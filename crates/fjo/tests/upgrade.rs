@@ -36,6 +36,9 @@ use std::time::Duration;
 use fjo::cmd::upgrade::{guard, release, target};
 use sha2::{Digest, Sha256};
 
+mod common;
+use common::kept_in;
+
 /// The version of the binary under test, and so the "installed" version in every scenario.
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
 /// The release the stub offers as newest.
@@ -215,6 +218,7 @@ impl Sandbox {
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("HOME", &self.home)
             .env("NO_COLOR", "1")
+            .envs(kept_in(&self.home))
             .env(release::API_OVERRIDE, stub.api())
             .env(release::DOWNLOAD_OVERRIDE, stub.download())
             .env("FJO_HOST", "https://git.example.org")

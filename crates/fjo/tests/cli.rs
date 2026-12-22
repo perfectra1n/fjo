@@ -15,6 +15,9 @@ use std::process::{Command as StdCommand, Stdio};
 use assert_cmd::Command;
 use predicates::str::contains;
 
+mod common;
+use common::kept_in;
+
 /// A configuration directory with nothing in it, plus every environment variable that could
 /// otherwise leak the developer's real setup into the test.
 ///
@@ -26,6 +29,7 @@ fn cmd(dir: &std::path::Path) -> Command {
     // Never the checkout the tests are run from: a command could act on it and its remotes.
     c.current_dir(dir);
     c.env("FJO_CONFIG_DIR", dir)
+        .envs(kept_in(dir))
         .env("FJO_CREDENTIAL_STORE", "env")
         .env_remove("FJO_HOST")
         .env_remove("FORGEJO_HOST")
