@@ -139,6 +139,8 @@ impl Here<'_> {
                 found.pr.title
             );
             confirm(yes, Action::Fragment(&what))?;
+            // Somebody may have taken a while to answer.
+            self.still_over(&found).await?;
         }
 
         let mut steps = Steps::default();
@@ -153,6 +155,18 @@ impl Here<'_> {
             }
             OnServer::Goes(branch) => self.delete_on_server(&found, &branch, &steps).await,
         }
+    }
+
+    /// The pull request as it is now, unless it was opened again: its branches are needed then.
+    async fn still_over(&self, found: &Found) -> Result<PullRequest> {
+        let (slug, n) = (&found.slug, found.pr.number);
+        let now = self.api.repo().get_pull_request(&slug.owner, &slug.name, found.index()).await?;
+        if PrState::from(&now).is_open() {
+            return Err(usage(format!(
+                "#{n} has just been opened again, so its head branch was left alone"
+            )));
+        }
+        Ok(now)
     }
 
     /// How the local branch to delete is found, if there is one. One found by commit alone is
@@ -261,8 +275,7 @@ impl Here<'_> {
     async fn delete_on_server(&self, found: &Found, branch: &str, steps: &Steps) -> Result<()> {
         let slug = &found.slug;
         let step = || format!("delete branch {branch} on the server");
-        let now = self.api.repo().get_pull_request(&slug.owner, &slug.name, found.index()).await;
-        let now = match now {
+        let now = match self.still_over(found).await {
             Ok(pr) => HeadBranch::of(self.api, slug, &pr, Closed::Before).await,
             Err(e) => Err(e),
         };
@@ -476,6 +489,17 @@ mod tests {
         untouched(result, "closed without a merge", &git, &fake);
         clean_said(&git, &fake, Match::HeadCommit, YesArg { yes: true }).await.unwrap();
         assert!(deleted_here(&git).is_some() && deleted_on_server(&fake));
+    }
+
+    /// Bug this prevents: a pull request closed again by the deletion of its branch, because somebody
+    /// opened it while the question was on the screen.
+    #[tokio::test]
+    async fn one_that_was_opened_again_keeps_its_branches() {
+        let of = |state: &str| pull(7, "o/r", "topic", state, false);
+        let fake = forge_where(of("closed"), of("open"), r#"{"name":"topic"}"#, &[]);
+        let git = clone();
+        let result = clean_said(&git, &fake, Match::HeadCommit, YesArg { yes: true }).await;
+        untouched(result, "#7 has just been opened again", &git, &fake);
     }
 
     /// A branch under another name goes too, unless it is somebody else's or `--ignore-sha` was
