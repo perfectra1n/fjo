@@ -53,15 +53,22 @@ impl Unpack {
     /// there. One that cannot be written refuses the archive.
     pub fn plan(file: File, dir: &Path, save: &Save, term: &Term) -> Result<Self> {
         let mut archive = ZipArchive::new(file).map_err(unreadable)?;
+        // The crate keeps only the last entry of a name.
+        if archive.has_duplicate_names() {
+            return Err(usage(
+                "the archive holds two entries of one name; nothing was unpacked. --zip keeps it \
+                 as it is",
+            ));
+        }
         let mut dirs = Vec::new();
         let mut placed: Vec<(usize, PathBuf)> = Vec::new();
         for i in 0..archive.len() {
             let entry = archive.by_index(i).map_err(unreadable)?;
             let name = entry.name().map_err(unreadable)?;
-            // The crate would take an absolute path as one below the directory.
-            let absolute = name.starts_with(['/', '\\']);
-            let inside = entry.enclosed_name().filter(|p| !absolute && p.file_name().is_some());
-            let Some(inside) = inside else {
+            // The crate knows more of what Windows cannot write, and elsewhere drops the `a:` of a
+            // file named `a:b`.
+            let writable = !cfg!(windows) || entry.enclosed_name().is_some();
+            let Some(inside) = inside(&name, cfg!(windows)).filter(|_| writable) else {
                 return Err(usage(format!(
                     "the archive holds {name:?}, which is no path below {}; nothing was unpacked",
                     dir.display()
@@ -115,6 +122,26 @@ impl Unpack {
         }
         Ok(())
     }
+}
+
+/// The path an entry's name gives below a directory, or `None` when it gives none: it is absolute,
+/// climbs out, or ends at the directory itself. `\` separates as `/` does, as in an archive made
+/// on Windows, where a `:` is refused too: it begins a drive or a stream of another file.
+fn inside(name: &str, windows: bool) -> Option<PathBuf> {
+    if name.starts_with(['/', '\\']) || name.contains('\0') || (windows && name.contains(':')) {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for part in name.split(['/', '\\']) {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            part => parts.push(part),
+        }
+    }
+    (!parts.is_empty()).then(|| parts.iter().collect())
 }
 
 fn unreadable(e: zip::result::ZipError) -> Error {
@@ -296,6 +323,50 @@ pub(crate) mod tests {
             let e = unpack(&bytes, tmp.path(), &Save::default()).expect_err(again);
             assert!(e.to_string().contains("a.txt twice; nothing was unpacked"), "{again}: {e}");
             assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0, "{again}");
+        }
+    }
+
+    /// Bug this prevents: an archive with two files of one name unpacked as one of them, and
+    /// reported as whole.
+    #[test]
+    fn two_entries_of_one_name_are_refused() {
+        // The writer refuses to make one, so the second is renamed after it was written.
+        let mut bytes = archive(&[("a.txt", "first"), ("b.txt", "second")]);
+        for at in 0..bytes.len() - 4 {
+            if &bytes[at..at + 5] == b"b.txt" {
+                bytes[at] = b'a';
+            }
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let e = unpack(&bytes, tmp.path(), &Save::default()).unwrap_err();
+        assert!(e.to_string().contains("two entries of one name; nothing was unpacked"), "{e}");
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+    }
+
+    /// Bug this prevents: `a:b` written as `b`, where a colon is a letter like any other; and
+    /// written into a stream of `a`, or to the drive `a:`, where it is not.
+    #[test]
+    fn a_name_with_a_colon_is_kept_or_refused() {
+        for (name, unix) in [
+            ("a:b", Some("a:b")),
+            ("sub/c:x", Some("sub/c:x")),
+            ("log 12:30.txt", Some("log 12:30.txt")),
+            ("a:../b", Some("a:../b")),
+        ] {
+            assert_eq!(inside(name, false), unix.map(PathBuf::from), "{name}");
+            assert_eq!(inside(name, true), None, "{name}");
+        }
+        for (name, to) in
+            [("sub\\x", Some("sub/x")), ("./a//b/", Some("a/b")), ("a/..", None), ("/a", None)]
+        {
+            for windows in [false, true] {
+                assert_eq!(inside(name, windows), to.map(PathBuf::from), "{name}");
+            }
+        }
+        if cfg!(not(windows)) {
+            let tmp = tempfile::tempdir().unwrap();
+            unpack(&archive(&[("a:b", "1"), ("b", "2")]), tmp.path(), &Save::default()).unwrap();
+            assert_eq!(read(tmp.path().join("a:b")) + &read(tmp.path().join("b")), "12");
         }
     }
 

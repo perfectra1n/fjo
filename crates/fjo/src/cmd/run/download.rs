@@ -220,7 +220,8 @@ impl Taken {
 /// component of a path and nothing more.
 fn directory(name: &str) -> Result<&str> {
     match Path::new(name).file_name() {
-        Some(base) if base == name => Ok(name),
+        // On Windows a colon begins a stream of another file.
+        Some(base) if base == name && !(cfg!(windows) && name.contains(':')) => Ok(name),
         Some(_) | None => Err(usage(format!(
             "the artifact name {name:?} is no name for a directory; pick it with -n to unpack it \
              into -D itself, or keep it as an archive with --zip -O"
