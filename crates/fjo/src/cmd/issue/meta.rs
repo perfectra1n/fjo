@@ -529,27 +529,37 @@ impl Rest {
         e: Error,
         flags: impl FnOnce(Command) -> Command,
     ) -> Result<()> {
-        if forgejo_core::dry_run::withheld(&e) {
-            self.withheld.get_or_insert(e);
-            return Ok(());
+        if self.take(step, e)? {
+            self.again = flags(self.again.clone());
+            self.asked = true;
         }
-        if !self.steps.reports(&e) {
-            return Err(e);
-        }
-        self.again = flags(self.again.clone());
-        self.asked = true;
-        self.failed.push((step, e));
         Ok(())
     }
 
     /// `step` failed with `e`, and `other` is the command that takes it.
     pub fn failed_apart(&mut self, step: &str, e: Error, other: Option<Carried>) -> Result<()> {
+        if self.take(step.to_owned(), e)? {
+            self.others.extend(other);
+        }
+        Ok(())
+    }
+
+    /// `others` are the commands of steps that were not tried.
+    pub fn left(&mut self, others: impl IntoIterator<Item = Carried>) {
+        self.others.extend(others);
+    }
+
+    /// Whether `e`, of `step`, is a failure to report at the end.
+    fn take(&mut self, step: String, e: Error) -> Result<bool> {
+        if forgejo_core::dry_run::withheld(&e) {
+            self.withheld.get_or_insert(e);
+            return Ok(false);
+        }
         if !self.steps.reports(&e) {
             return Err(e);
         }
-        self.others.extend(other);
-        self.failed.push((step.to_owned(), e));
-        Ok(())
+        self.failed.push((step, e));
+        Ok(true)
     }
 
     /// The end of the command: an error when a step failed or a dry run withheld one.

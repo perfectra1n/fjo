@@ -44,6 +44,7 @@ pub mod view;
 use clap::{Args as ClapArgs, Subcommand};
 use forgejo_core::Result;
 
+use crate::cmd::issue::attachment::AttachmentCmd;
 use crate::cmd::issue::lock::Change;
 use crate::cmd::support::{self, Emit, FieldTable, Prepared, in_runtime};
 use crate::global::GlobalOpts;
@@ -100,6 +101,18 @@ pub enum Cmd {
     Resolve(threads::ResolveArgs),
     /// Reopen resolved inline review threads
     Unresolve(threads::UnresolveArgs),
+    /// Files attached to a pull request, or to a comment on it
+    #[command(
+        subcommand,
+        long_about = "\
+Files attached to a pull request, or with --comment to a comment on it. The pull
+request is always named, by its number, URL or branch.
+
+  fjo pr attachment upload 42 before.png after.png
+  fjo pr attachment list my-branch
+  fjo pr attachment download 42 --comment 1234 -D shots"
+    )]
+    Attachment(AttachmentCmd<state::AttachedTo>),
 }
 
 impl Cmd {
@@ -110,6 +123,7 @@ impl Cmd {
             Self::Create(_) | Self::List(_) | Self::View(_) | Self::Edit(_) | Self::Status(_) => {
                 FieldTable::Model(fields::FIELDS_PULL_REQUEST)
             }
+            Self::Attachment(a) => a.fields(),
             Self::Comment(_) => FieldTable::Model(fields::FIELDS_COMMENT),
             Self::Review(_) => FieldTable::Model(fields::FIELDS_PULL_REVIEW),
             Self::Checks(_) => FieldTable::Model(fields::FIELDS_COMBINED_STATUS),
@@ -222,6 +236,9 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 threads::run_resolve(rt, globals, targets, false).await
             })
         }
+        Cmd::Attachment(a) => in_runtime(globals, emit, async |rt, out| {
+            state::run_attachment(rt, globals, a, out).await
+        }),
     }
 }
 

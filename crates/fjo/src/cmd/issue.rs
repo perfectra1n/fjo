@@ -26,7 +26,9 @@
 //! `/issues/42/dependencies` is *what blocks 42*, `/issues/42/blocks` is *what 42 blocks*.
 //! `--blocked-by` and `--blocks` name the direction the way a human says it out loud.
 
+pub mod attachment;
 pub mod board;
+pub mod comment;
 pub mod list;
 pub mod lock;
 pub mod meta;
@@ -97,6 +99,19 @@ pub enum Cmd {
     /// Issue dependencies
     #[command(subcommand)]
     Depends(DependsCmd),
+    /// Files attached to an issue, or to a comment on it
+    #[command(
+        subcommand,
+        long_about = "\
+Files attached to an issue, or with --comment to a comment on it.
+
+  fjo issue attachment upload 42 crash.log screenshot.png
+  fjo issue attachment upload 42 crash.log --clobber
+  fjo issue attachment download 42 '*.log' -D logs
+  fjo issue attachment edit 42 crash.log --name crash-17.log
+  fjo issue attachment delete 42 --comment 1234 crash.log"
+    )]
+    Attachment(attachment::AttachmentCmd<TargetArgs>),
 }
 
 /// Just an issue number, for the verbs that need nothing else.
@@ -168,6 +183,9 @@ pub struct CreateArgs {
     /// Put it on this project board, by title: the repository's, or else its owner's
     #[arg(short = 'p', long, value_name = "TITLE")]
     pub project: Option<String>,
+
+    #[command(flatten)]
+    pub attach: attachment::AttachArg,
 
     /// Start from a repository issue template, by name or file name
     #[arg(short = 'T', value_name = "NAME")]

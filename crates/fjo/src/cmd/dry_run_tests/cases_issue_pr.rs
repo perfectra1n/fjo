@@ -14,8 +14,26 @@ const REVIEWS: &str = r#"[{"id":9,"state":"COMMENT","comments_count":1}]"#;
 const REVIEW_COMMENTS: &str = r#"[{"id":123,"pull_request_review_id":9,"path":"a.rs","position":1,"original_position":0,"body":"x","html_url":"https://forge.test/o/r/pulls/5#issuecomment-123"}]"#;
 const RESOLVED_COMMENTS: &str = r#"[{"id":123,"pull_request_review_id":9,"path":"a.rs","position":1,"original_position":0,"body":"x","resolver":{"login":"o"},"html_url":"https://forge.test/o/r/pulls/5#issuecomment-123"}]"#;
 
+const ATTACHED: &str = r#"[{"id":3,"name":"a.txt"},{"id":6,"name":"Cargo.toml"}]"#;
+const FILE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
+
 pub const CASES: &[Case] = &[
     // ------------------------------------------------------------------------------------ issue
+    Case {
+        argv: &["issue", "attachment", "delete", "4", "a.txt", "-R", "o/r", "--yes"],
+        reads: &[("/api/v1/repos/o/r/issues/4/assets", ATTACHED)],
+        git: checkout,
+    },
+    Case {
+        argv: &["issue", "attachment", "edit", "4", "a.txt", "--name", "b.txt", "-R", "o/r"],
+        reads: &[("/api/v1/repos/o/r/issues/4/assets", ATTACHED)],
+        git: checkout,
+    },
+    Case {
+        argv: &["issue", "attachment", "upload", "4", FILE, "--clobber", "-R", "o/r"],
+        reads: &[("/api/v1/repos/o/r/issues/4/assets", ATTACHED)],
+        git: checkout,
+    },
     Case {
         argv: &["issue", "close", "4", "-R", "o/r"],
         reads: &[("/api/v1/repos/o/r/issues/4", ISSUE)],
@@ -93,6 +111,30 @@ pub const CASES: &[Case] = &[
         git: checkout,
     },
     // --------------------------------------------------------------------------------------- pr
+    Case {
+        argv: &["pr", "attachment", "delete", "5", "a.txt", "-R", "o/r", "--yes"],
+        reads: &[
+            ("/api/v1/repos/o/r/pulls/5", PR),
+            ("/api/v1/repos/o/r/issues/5/assets", ATTACHED),
+        ],
+        git: checkout,
+    },
+    Case {
+        argv: &["pr", "attachment", "edit", "5", "a.txt", "--name", "b.txt", "-R", "o/r"],
+        reads: &[
+            ("/api/v1/repos/o/r/pulls/5", PR),
+            ("/api/v1/repos/o/r/issues/5/assets", ATTACHED),
+        ],
+        git: checkout,
+    },
+    Case {
+        argv: &["pr", "attachment", "upload", "5", FILE, "--clobber", "-R", "o/r"],
+        reads: &[
+            ("/api/v1/repos/o/r/pulls/5", PR),
+            ("/api/v1/repos/o/r/issues/5/assets", ATTACHED),
+        ],
+        git: checkout,
+    },
     Case {
         argv: &["pr", "checkout", "5", "-R", "o/r"],
         reads: &[("/api/v1/repos/o/r/pulls/5", PR)],

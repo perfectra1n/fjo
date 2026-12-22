@@ -30,7 +30,9 @@ use serde_json::{Map, Value};
 use super::common;
 use super::head_branch::{Closed, HeadBranch};
 use crate::args::{PrSelector, UserArg, resolve_users};
+use crate::cmd::issue::attachment::{self, AttachmentCmd};
 use crate::cmd::issue::board::{BoardEdit, Move};
+use crate::cmd::issue::comment::On;
 use crate::cmd::issue::meta::{
     Asked, At, DueEdit, Got, Link, Links, LinksEdit, Rest, Written, not_made,
 };
@@ -274,6 +276,28 @@ pub async fn run_timeline(
     let api = support::api(rt);
     let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
     timeline::show(&api, &found.slug, found.pr.number, &args.opts, globals, emit).await
+}
+
+/// The pull request `pr attachment` is about. It cannot be left out for the branch's own, since
+/// the names of files come after it.
+#[derive(Debug, ClapArgs)]
+pub struct AttachedTo {
+    /// Pull request number, URL, or branch
+    #[arg(value_name = "PR")]
+    pub pr: PrSelector,
+}
+
+pub async fn run_attachment(
+    rt: &Runtime,
+    globals: &GlobalOpts,
+    args: &AttachmentCmd<AttachedTo>,
+    emit: &mut Emit,
+) -> Result<()> {
+    let api = support::api(rt);
+    let found = common::find(rt, globals, &api, Some(&args.target().pr)).await?;
+    let at = At { api: &api, slug: &found.slug, term: rt.term() };
+    let on = On { at, index: found.pr.number, group: "pr" };
+    attachment::run(on, args, globals, emit).await
 }
 
 /// A pull request as the user named it, for a failure report: the selector they typed, or the

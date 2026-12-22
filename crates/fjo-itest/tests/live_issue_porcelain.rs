@@ -114,6 +114,112 @@ fn several_issues_are_changed_and_a_pull_request_among_them_is_not() {
     assert_eq!(repo.api("GET", &format!("issues/{two}"), None).0, 404);
 }
 
+/// The whole life of an attachment, on an issue, a pull request and a comment of a private
+/// repository, whose files are read from the web root with the token.
+#[test]
+fn files_are_attached_downloaded_replaced_and_deleted() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: [
+        "issue attachment list", "issue attachment upload", "issue attachment download",
+        "issue attachment edit", "issue attachment delete", "issue create",
+        "pr attachment list", "pr attachment upload", "pr attachment download",
+        "pr attachment edit", "pr attachment delete"
+    ]);
+    let repo = TestRepo::create_initialized(inst, "attach");
+    let slug = repo.slug();
+    let scratch = Scratch::new("attach");
+    let dir = scratch.path();
+    repo.clone_to(dir);
+    commit_and_push(dir, "feature", "f.txt", "f\n", "add f");
+    let file = |name: &str, bytes: &[u8]| {
+        std::fs::write(dir.join(name), bytes).expect("a file");
+        dir.join(name).display().to_string()
+    };
+    let one = file("one two.zip", b"\x00\xff one");
+    let log = file("run.log", b"first");
+    let into = dir.join("got").display().to_string();
+    let got = |name: &str| std::fs::read(dir.join("got").join(name)).expect("downloaded");
+    let names = |path: &str| {
+        let all = read(&repo, path);
+        let mut names: Vec<String> = all
+            .as_array()
+            .expect("a list")
+            .iter()
+            .map(|a| a["name"].as_str().expect("a name").to_owned())
+            .collect();
+        names.sort();
+        names
+    };
+
+    let made = inst.fjo([
+        "issue",
+        "create",
+        "--title",
+        "t",
+        "-b",
+        "x",
+        "--attachment",
+        &one,
+        "-R",
+        &slug,
+        "--json",
+        "number",
+    ]);
+    made.assert_ok("issue create --attachment");
+    let n = made.json()["number"].to_string();
+    let run = |args: &[&str]| {
+        let args: Vec<&str> = args.iter().copied().chain(["-R", &slug]).collect();
+        let out = inst.fjo(&args);
+        out.assert_ok(&args.join(" "));
+        out
+    };
+    let assets = format!("issues/{n}/assets");
+    assert_eq!(names(&assets), ["one two.zip"]);
+    run(&["issue", "attachment", "upload", &n, &log]);
+    run(&["issue", "attachment", "download", &n, "-D", &into]);
+    assert_eq!((got("one two.zip"), got("run.log")), (b"\x00\xff one".to_vec(), b"first".to_vec()));
+
+    let refused = file("run.exe", b"MZ");
+    let refused = inst.fjo(["issue", "attachment", "upload", &n, &refused, "-R", &slug]);
+    assert!(!refused.ok());
+    refused.assert_says("ALLOWED_TYPES");
+
+    file("run.log", b"second");
+    let taken = inst.fjo(["issue", "attachment", "upload", &n, &log, "-R", &slug]);
+    assert_eq!(taken.code, Some(2), "{}", taken.stderr);
+    run(&["issue", "attachment", "upload", &n, &log, "--clobber"]);
+    assert_eq!(names(&assets), ["one two.zip", "run.log"], "one of each name");
+    run(&["issue", "attachment", "download", &n, "run.log", "-D", &into, "--clobber"]);
+    assert_eq!(got("run.log"), b"second");
+
+    run(&["issue", "attachment", "edit", &n, "run.log", "--name", "old.log"]);
+    let listed = run(&["issue", "attachment", "list", &n, "--json", "name,size"]).json();
+    assert!(listed.to_string().contains(r#"{"name":"old.log","size":6}"#), "{listed}");
+    run(&["issue", "attachment", "delete", &n, "old.log", "one two.zip", "--yes"]);
+    assert!(names(&assets).is_empty());
+
+    let pr = seed_pull(&repo, "feature", "main");
+    let said = sent(&repo, "POST", &format!("issues/{pr}/comments"), &json!({"body": "x"}));
+    let comment = said["id"].to_string();
+    let on = ["--comment", &comment];
+    run(&["pr", "attachment", "upload", &pr, &log]);
+    run(&["pr", "attachment", "upload", &pr, &log, "--name", "c.log", on[0], on[1]]);
+    assert_eq!(names(&format!("issues/{pr}/assets")), ["run.log"], "the comment's is not here");
+    // The comment's own document has its files, which is how `--edit` knows what is there.
+    let own = read(&repo, &format!("issues/comments/{comment}"));
+    assert_eq!(own["assets"][0]["name"], "c.log");
+    run(&["pr", "attachment", "download", &pr, "-D", &into, on[0], on[1]]);
+    assert_eq!(got("c.log"), b"second");
+    run(&["pr", "attachment", "edit", &pr, "c.log", "--name", "d.log", on[0], on[1]]);
+    let listed = run(&["pr", "attachment", "list", &pr, on[0], on[1], "--jq", ".[].name"]);
+    assert_eq!(listed.stdout.trim(), "d.log");
+    run(&["pr", "attachment", "delete", "feature", "d.log", "--yes", on[0], on[1]]);
+    let left = format!("issues/comments/{comment}/assets");
+    assert!(names(&left).is_empty());
+    let other = inst.fjo(["issue", "attachment", "list", &n, on[0], on[1], "-R", &slug]);
+    assert_eq!(other.code, Some(2), "another issue's comment: {}", other.stderr);
+}
+
 /// Forgejo closes the open pull requests that have a deleted branch as their head or base, and a
 /// closed one's `head.sha` follows its branch while `refs/pull/N/head` does not. Both are why
 /// `pr close -d` keeps a branch.

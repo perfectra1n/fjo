@@ -46,6 +46,9 @@ Options:
   -p, --project <TITLE>
           Put it on this project board, by title: the repository's, or else its owner's
 
+      --attachment <FILE>
+          Attach this file. Repeatable
+
   -T <NAME>
           Start from a repository issue template, by name or file name
 

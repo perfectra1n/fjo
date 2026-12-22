@@ -9,6 +9,8 @@
 //!   body.** `PUT /issues/{i}/labels` replaces the whole set, so an edit that used it would
 //!   silently discard a label somebody else added between the read and the write.
 
+use std::path::PathBuf;
+
 use forgejo_client::fields;
 use forgejo_client::query::{
     IssueGetCommentsQuery, IssueListBlocksQuery, IssueListIssueDependenciesQuery,
@@ -25,8 +27,12 @@ use crate::global::GlobalOpts;
 use crate::output::escape;
 use crate::runtime::Runtime;
 
+use super::attachment::{self, Files, Host};
+use super::comment::On;
 use super::list::list;
-use super::meta::{Asked, Change, Direction, Got, IssueRef, Link, Links, LinksArg, Rest, Written};
+use super::meta::{
+    Asked, At, Change, Direction, Got, IssueRef, Link, Links, LinksArg, Rest, Written,
+};
 use super::shared::{self, Cx, IssuePatch};
 use super::{
     Args, Cmd, CommentArgs, CreateArgs, DependsArgs, DependsCmd, EditArgs, PinArgs, TargetArgs,
@@ -45,8 +51,9 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     // able to answer before anything is built. `comment` produces a Comment; everything that
     // produces output at all produces an Issue.
     let table = match &args.command {
-        Cmd::Comment(_) => fields::FIELDS_COMMENT,
-        Cmd::Timeline(_) => fields::FIELDS_TIMELINE_COMMENT,
+        Cmd::Attachment(a) => a.fields(),
+        Cmd::Comment(_) => FieldTable::Model(fields::FIELDS_COMMENT),
+        Cmd::Timeline(_) => FieldTable::Model(fields::FIELDS_TIMELINE_COMMENT),
         Cmd::Create(_)
         | Cmd::List(_)
         | Cmd::View(_)
@@ -58,9 +65,9 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         | Cmd::Unpin(_)
         | Cmd::Lock(_)
         | Cmd::Unlock(_)
-        | Cmd::Depends(_) => fields::FIELDS_ISSUE,
+        | Cmd::Depends(_) => FieldTable::Model(fields::FIELDS_ISSUE),
     };
-    let Prepared::Ready(emit) = Emit::prepare(globals, FieldTable::Model(table))? else {
+    let Prepared::Ready(emit) = Emit::prepare(globals, table)? else {
         return Ok(());
     };
 
@@ -87,6 +94,12 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             Cmd::Depends(DependsCmd::List(a)) => depends_list(cx, globals, a).await,
             Cmd::Depends(DependsCmd::Add(a)) => depends_write(cx, a, Change::Add).await,
             Cmd::Depends(DependsCmd::Remove(a)) => depends_write(cx, a, Change::Remove).await,
+            Cmd::Attachment(a) => {
+                let slug = cx.repo()?.clone();
+                let at = At { api: &cx.api, slug: &slug, term: &cx.term };
+                let on = On { at, index: a.target().number, group: "issue" };
+                attachment::run(on, a, globals, &mut cx.emit).await
+            }
         }
     })
 }
@@ -116,6 +129,9 @@ struct Draft {
     links: LinksArg,
     #[serde(default)]
     project: Option<String>,
+    /// From the root, since the draft may be sent from another directory.
+    #[serde(default)]
+    attachments: Vec<PathBuf>,
 }
 
 async fn create(cx: &mut Cx, rt: &mut Runtime, a: &CreateArgs) -> Result<()> {
@@ -136,6 +152,8 @@ async fn create(cx: &mut Cx, rt: &mut Runtime, a: &CreateArgs) -> Result<()> {
         Some(title) => Some(board::Move::onto(rt, cx.repo()?, title).await?),
         None => None,
     };
+    let attachments = draft.attachments.clone();
+    let files = Files::named(&attachments, None)?;
     let asked = Asked {
         labels: option.labels.clone().map(|ids| ids.into_iter().map(LabelId::new).collect()),
         milestone: option.milestone,
@@ -186,6 +204,8 @@ async fn create(cx: &mut Cx, rt: &mut Runtime, a: &CreateArgs) -> Result<()> {
     if let Some(board) = board {
         board.write(rt, cx.repo()?, (issue.number, issue.id), &mut rest).await?;
     }
+    let on = On { at: cx.at()?, index: issue.number, group: "issue" };
+    files.attach(Host { on, comment: None }, None, &mut rest).await?;
     rest.finish()?;
     state::emit(cx, &issue, "Created")
 }
@@ -235,6 +255,7 @@ async fn compose(
             refers_to: a.refers_to.clone(),
             links: a.links.clone(),
             project: a.project.clone(),
+            attachments: a.attach.from_the_root(),
             ..Draft::default()
         },
     };
@@ -276,6 +297,11 @@ fn recovered(cx: &Cx, a: &CreateArgs, path: &std::path::Path) -> Result<Draft> {
         refers_to: a.refers_to.clone().or(saved.refers_to),
         links: if a.links.is_empty() { saved.links } else { a.links.clone() },
         project: a.project.clone().or(saved.project),
+        attachments: if a.attach.files.is_empty() {
+            saved.attachments
+        } else {
+            a.attach.from_the_root()
+        },
         title: saved.title,
         body: saved.body,
     })
@@ -380,6 +406,7 @@ async fn open_new_issue(
             ("--blocked-by", !draft.links.blocked_by.is_empty()),
             ("--blocks", !draft.links.blocks.is_empty()),
             ("--project", draft.project.is_some()),
+            ("--attachment", !draft.attachments.is_empty()),
             ("--body", lost && a.body.is_some()),
             ("--body-file", lost && a.body_file.is_some()),
             ("--editor", lost && a.editor),

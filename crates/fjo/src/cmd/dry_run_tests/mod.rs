@@ -575,6 +575,31 @@ fn webhook_edit_previews_the_stored_header_without_showing_it() {
     assert!(!report.to_string().contains("stored-header"), "{report}");
 }
 
+/// Bug this prevents: a preview of an upload that leaves out the old file it deletes, or the file
+/// after it.
+#[test]
+fn a_preview_of_a_replaced_attachment_shows_every_write() {
+    let argv = &[
+        "issue",
+        "attachment",
+        "upload",
+        "4",
+        "Cargo.toml",
+        "src/lib.rs",
+        "--clobber",
+        "-R",
+        "o/r",
+    ];
+    const THERE: &str = r#"[{"id":3,"name":"a.txt"},{"id":6,"name":"Cargo.toml"}]"#;
+    let reads = &[("/api/v1/repos/o/r/issues/4/assets", THERE)];
+    let o = run(&Case { argv, reads, git: checkout });
+    assert!(o.sent.is_empty() && o.result.as_ref().is_err_and(forgejo_core::dry_run::withheld));
+    let report = crate::dry_run::to_json(&o.withheld).to_string();
+    for part in ["assets?name=Cargo.toml", "assets/6", "assets?name=lib.rs"] {
+        assert!(report.contains(part), "{part}: {report}");
+    }
+}
+
 /// The JSON report's contract, through whole commands: under `--json` a write that has nothing
 /// to do withholds nothing and succeeds (its report is the empty one, which `exit::report`
 /// always prints in this mode), and a read made a write by its flag reports every write.
@@ -764,8 +789,8 @@ fn every_exception_to_a_refusal_is_a_read_a_dry_run_takes() {
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
 
-/// A placeholder for every argument `leaf` requires, so clap accepts the line and the refusal
-/// is what answers it.
+/// A placeholder for every argument `leaf` requires, so clap accepts the line and the refusal is
+/// what answers it: a number, which is a name and a path too.
 fn required_args(leaf: &str) -> Vec<std::ffi::OsString> {
     let mut cmd = crate::cli::command();
     for word in leaf.split(' ') {
@@ -779,7 +804,7 @@ fn required_args(leaf: &str) -> Vec<std::ffi::OsString> {
         let value = arg
             .get_possible_values()
             .first()
-            .map_or_else(|| "x".to_owned(), |v| v.get_name().to_owned());
+            .map_or_else(|| "1".to_owned(), |v| v.get_name().to_owned());
         match arg.get_long() {
             Some(long) => out.extend([format!("--{long}").into(), value.into()]),
             None => out.push(value.into()),

@@ -5,7 +5,9 @@
 //! table to the answers: a command that lists fields must have a row, and the row must list the
 //! same names in the same order. A row for a command that lists none is a failure too.
 
+use std::collections::BTreeMap;
 use std::process::Command;
+use std::sync::Mutex;
 
 mod common;
 use common::kept_in;
@@ -50,6 +52,18 @@ fn placeholder(names: Option<&[clap::builder::Str]>) -> &'static str {
 /// A placeholder for each argument `leaf` requires, and for one member of each required group,
 /// so that clap accepts the line and the command itself answers `--json`.
 fn required_args(leaf: &str) -> Vec<String> {
+    // Kept, since finding them builds the whole command line and a test asks for each leaf's
+    // several times.
+    static FOUND: Mutex<BTreeMap<String, Vec<String>>> = Mutex::new(BTreeMap::new());
+    let kept = FOUND.lock().expect("no test panics here").get(leaf).cloned();
+    kept.unwrap_or_else(|| {
+        let args = find_required_args(leaf);
+        FOUND.lock().expect("no test panics here").insert(leaf.to_owned(), args.clone());
+        args
+    })
+}
+
+fn find_required_args(leaf: &str) -> Vec<String> {
     let mut cmd = fjo::cli::command();
     // A group declared from its arguments (`group = "where"`) has no members until this.
     cmd.build();
@@ -77,6 +91,12 @@ fn required_args(leaf: &str) -> Vec<String> {
             Some(long) => out.push(format!("--{long}")),
             None => out.push(value),
         }
+    }
+    // Clap does not tell which are required unless another is given (a NAME, or its --id).
+    let argv = ["fjo".to_owned()].into_iter().chain(out.clone());
+    let refused = cmd.clone().try_get_matches_from(argv).err();
+    if refused.is_some_and(|e| e.kind() == clap::error::ErrorKind::MissingRequiredArgument) {
+        out.push("1".to_owned());
     }
     out
 }

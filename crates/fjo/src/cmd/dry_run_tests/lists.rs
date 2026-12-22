@@ -174,6 +174,8 @@ const LISTS: &[List] = &[
     list(&["git-hook", "list"], "/api/v1/repos/o/r/hooks/git", r#"{"name":"h#"}"#)
         .key(".name")
         .serves(Serves::Whole),
+    list(&["issue", "attachment", "list", "4"], "/api/v1/repos/o/r/issues/4/assets", NAMED)
+        .serves(Serves::Whole),
     list(&["issue", "depends", "list", "4"], "/api/v1/repos/o/r/issues/4/dependencies", ISSUE)
         .key(".number")
         .reads(&[("/api/v1/repos/o/r/issues/4/blocks", "[]")]),
@@ -212,6 +214,9 @@ const LISTS: &[List] = &[
         "/api/v1/packages/o",
         r#"{"id":#,"name":"p#","version":"1","type":"generic"}"#,
     ),
+    list(&["pr", "attachment", "list", "4"], "/api/v1/repos/o/r/issues/4/assets", NAMED)
+        .reads(PULL)
+        .serves(Serves::Whole),
     list(&["pr", "files", "4"], "/api/v1/repos/o/r/pulls/4/files", r#"{"filename":"f#"}"#)
         .key(".filename")
         .reads(PULL),
