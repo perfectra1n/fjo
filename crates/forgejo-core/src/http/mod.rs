@@ -385,7 +385,7 @@ pub struct RawResponse {
     pub status: u16,
     pub headers: Vec<(String, String)>,
     pub body: Bytes,
-    /// A 404 to a `DELETE` sent again because the answer to the first was lost: the first
+    /// Forgejo's 404 to a `DELETE` sent again because the answer to the first was lost: the first
     /// probably deleted it. See [`ClientBuilder::on_gone`].
     pub gone: bool,
 }
@@ -428,8 +428,8 @@ type GoneSink = Arc<dyn Fn(&str) + Send + Sync>;
 /// What came back for a request, after any retries.
 struct Answer {
     resp: Response,
-    /// As [`RawResponse::gone`].
-    gone: bool,
+    /// Whether an earlier attempt may have been carried out, its answer lost.
+    may_be_done: bool,
 }
 
 struct Inner {
@@ -585,8 +585,9 @@ impl Client {
     /// asked for. Callers decide, using [`RawResponse::is_success`] and
     /// [`Client::classify_raw`].
     pub async fn raw(&self, req: Request) -> Result<RawResponse> {
-        let Answer { resp, gone } = self.dispatch(&req, None).await?;
-        let (status, headers, body) = resp.into_parts();
+        let mut answer = self.dispatch(&req, None).await?;
+        let gone = self.was_deleted(&req, &mut answer).await?;
+        let (status, headers, body) = answer.resp.into_parts();
         let headers = headers
             .iter()
             .map(|(n, v)| (n.as_str().to_owned(), v.to_str().unwrap_or("<non-utf8>").to_owned()))
@@ -1104,7 +1105,9 @@ impl Client {
 
     /// Dispatch, then turn a non-2xx status into a classified error.
     async fn send(&self, req: &Request, url: Option<&str>) -> Result<Response> {
-        let Answer { mut resp, gone } = self.dispatch(req, url).await?;
+        let mut answer = self.dispatch(req, url).await?;
+        let gone = self.was_deleted(req, &mut answer).await?;
+        let Answer { mut resp, may_be_done } = answer;
         if gone {
             // As the lost answer was: done, and nothing to read.
             resp.status = http::StatusCode::NO_CONTENT;
@@ -1116,6 +1119,12 @@ impl Client {
         let (status, headers, body) = resp.into_parts();
         let bytes = collect(body).await.unwrap_or_default();
         let e = self.error_from(req, status.as_u16(), &headers, &bytes).await;
+        if may_be_done && req.method == Method::DELETE && status == http::StatusCode::NOT_FOUND {
+            return Err(e.with_hint(
+                "it was sent more than once, because an earlier answer was lost, and may have been \
+                 carried out then: look whether what it deletes is still there",
+            ));
+        }
         let to = headers.get(http::header::LOCATION).and_then(|to| to.to_str().ok());
         Err(match to {
             Some(to) if matches!(req.redirects, Redirects::Never) && status.is_redirection() => e.with_hint(format!(
@@ -1167,15 +1176,11 @@ impl Client {
                             attempt += 1;
                         }
                         retry::Decision::Retry { .. } | retry::Decision::Fail => {
-                            let gone = may_be_done && method == Method::DELETE && status == 404;
-                            if gone && let Some(tell) = &self.inner.on_gone {
-                                tell(&req.path);
-                            }
                             // So that a body cut off partway names its request as well.
                             let ctx = self.ctx(req, None);
                             let told = move |e: Error| e.with_ctx(ctx.clone());
                             resp.body = resp.body.map_err(told).boxed();
-                            return Ok(Answer { resp, gone });
+                            return Ok(Answer { resp, may_be_done });
                         }
                     }
                 }
@@ -1202,6 +1207,30 @@ impl Client {
                 }
             }
         }
+    }
+
+    /// Whether `answer`, to a `DELETE` that may have been carried out by an attempt before, says
+    /// that the object is gone, and tell [`ClientBuilder::on_gone`] so.
+    ///
+    /// Only a 404 of Forgejo's own does ([`classify::is_forgejos_404`]), and under a repository only
+    /// when that is there: a proxy whose server restarts answers 404 for anything, and Forgejo
+    /// says the same of a repository the login cannot see.
+    async fn was_deleted(&self, req: &Request, answer: &mut Answer) -> Result<bool> {
+        let missing = answer.resp.status == http::StatusCode::NOT_FOUND;
+        if !answer.may_be_done || req.method != Method::DELETE || !missing {
+            return Ok(false);
+        }
+        let body = std::mem::replace(&mut answer.resp.body, transport::empty_stream());
+        let body = collect(body).await?;
+        let mut gone = classify::is_forgejos_404(&body);
+        answer.resp.body = transport::once_stream(body);
+        if gone && let Some((owner, repo)) = classify::probe_target(404, &req.path) {
+            gone = self.probe_repo(&owner, &repo).await == RepoProbe::Exists;
+        }
+        if gone && let Some(tell) = &self.inner.on_gone {
+            tell(&req.path);
+        }
+        Ok(gone)
     }
 
     /// Announce a wait that a user would otherwise experience as a hang, then sleep.
@@ -1570,8 +1599,8 @@ impl ClientBuilder {
         self
     }
 
-    /// Called with the path of a `DELETE` that was answered 404 when it was sent again because the
-    /// answer to the first was lost. The first most likely did it, so the request is taken as
+    /// Called with the path of a `DELETE` that Forgejo answered 404 when it was sent again because
+    /// the answer to the first was lost. The first most likely did it, so the request is taken as
     /// done, and this is where to say on what grounds. A 404 to a first attempt is an error like
     /// any other.
     pub fn on_gone<F: Fn(&str) + Send + Sync + 'static>(mut self, f: F) -> Self {
@@ -2359,7 +2388,7 @@ mod tests {
     #[tokio::test]
     async fn a_404_to_a_repeated_delete_means_the_first_one_worked() {
         let answers = |first: u16| {
-            let gone = Canned::json(404, r#"{"message":"not there"}"#);
+            let gone = Canned::json(404, OURS);
             let answers = if first == 404 { vec![gone] } else { vec![Canned::new(first), gone] };
             let t =
                 FakeTransport::new().on_sequence(Method::DELETE, "/api/v1/user/keys/3", answers);
@@ -2396,7 +2425,8 @@ mod tests {
                         return Err(e);
                     }
                     let gone = http::StatusCode::NOT_FOUND;
-                    Ok(Response::new(gone, HeaderMap::new(), transport::empty_stream()))
+                    let body = transport::once_stream(Bytes::from_static(OURS.as_bytes()));
+                    Ok(Response::new(gone, HeaderMap::new(), body))
                 })
             }
         }
@@ -2431,6 +2461,58 @@ mod tests {
             let e = c.empty(delete()).await.unwrap_err();
             assert_eq!(e.exit_code(), 5, "{first}: {e:?}");
             assert!(told.lock().unwrap().is_empty(), "{first}");
+        }
+    }
+
+    /// What Forgejo answers a `DELETE` of something that is not there.
+    const OURS: &str = r#"{"message":"The target couldn't be found.","url":"https://git.example.org/api/swagger","errors":[]}"#;
+
+    /// Bug this prevents: "the first one probably worked", exit 0, for a 404 of the proxy in front
+    /// of a Forgejo that restarts, or of a repository that the login cannot see.
+    #[tokio::test]
+    async fn only_forgejos_404_for_the_object_means_it_was_deleted() {
+        const LABEL: &str = "/repos/o/r/labels/3";
+        let page = || Canned::html(404, "<html><title>404 Not Found</title></html>");
+        let there = || Canned::json(200, r#"{"id":1}"#);
+        for (path, answer, repo, done) in [
+            (LABEL, Canned::json(404, OURS), there(), true),
+            // `ctx.JSON(http.StatusNotFound, nil)`, as for an attachment.
+            (LABEL, Canned::json(404, "null"), there(), true),
+            (LABEL, Canned::json(404, OURS), Canned::json(404, OURS), false),
+            (LABEL, Canned::json(404, OURS), Canned::new(502), false),
+            (LABEL, page(), there(), false),
+            (LABEL, Canned::new(404), there(), false),
+            (LABEL, Canned::new(404).with_body("404 page not found\n"), there(), false),
+            (LABEL, Canned::json(404, r#"{"message":"no Route matched"}"#), there(), false),
+            ("/repos/o/r", Canned::json(404, OURS), there(), true),
+            ("/repos/o/r", page(), there(), false),
+            ("/user/keys/3", page(), there(), false),
+        ] {
+            let said = format!("{path} {answer:?} {repo:?}");
+            let t = FakeTransport::new()
+                .on_sequence(
+                    Method::DELETE,
+                    &format!("/api/v1{path}"),
+                    vec![Canned::new(502), answer.clone(), Canned::new(502), answer],
+                )
+                .on(Method::GET, "/api/v1/repos/o/r", repo);
+            let told = Arc::new(Mutex::new(0));
+            let count = Arc::clone(&told);
+            let c = Client::builder("https://git.example.org", Auth::token("t"))
+                .transport(Arc::new(t))
+                .retry(RetryPolicy { base: Duration::ZERO, jitter: 0.0, ..RetryPolicy::default() })
+                .on_gone(move |_| *count.lock().unwrap() += 1)
+                .build()
+                .unwrap();
+            let result = c.empty(Request::delete(path)).await;
+            assert_eq!(result.is_ok(), done, "{said}: {result:?}");
+            assert_eq!(*told.lock().unwrap(), usize::from(done), "{said}");
+            let raw = c.raw(Request::delete(path)).await.unwrap();
+            assert_eq!((raw.status, raw.is_success()), (404, done), "{said}: `fjo api`");
+            if let Err(e) = result {
+                assert_eq!(e.exit_code(), 5, "{said}: {e:?}");
+                assert!(e.ctx.hint.iter().any(|h| h.contains("may have been")), "{said}: {e:?}");
+            }
         }
     }
 

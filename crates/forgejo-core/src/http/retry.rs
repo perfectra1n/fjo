@@ -123,8 +123,8 @@ pub struct WaitNotice {
 /// Methods that are safe to repeat: the second request has the same effect as the first.
 ///
 /// `GET` and `HEAD` are obvious. `PUT` and `DELETE` are idempotent *by definition* in HTTP —
-/// `PUT` sets state to a value, `DELETE` removes a thing that is then already gone (a second
-/// `DELETE` returning 404 is taken as done; see [`super::ClientBuilder::on_gone`]). `POST` and
+/// `PUT` sets state to a value, `DELETE` removes a thing that is then already gone (Forgejo's 404
+/// to a second `DELETE` is taken as done; see [`super::ClientBuilder::on_gone`]). `POST` and
 /// `PATCH` are absent, and that absence is the point of this module.
 pub fn is_idempotent(method: &Method) -> bool {
     matches!(*method, Method::GET | Method::HEAD | Method::PUT | Method::DELETE | Method::OPTIONS)
