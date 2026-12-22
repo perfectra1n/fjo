@@ -57,7 +57,7 @@ use crate::output::color;
 use crate::runtime::Runtime;
 
 use crate::cmd::ci::target::Target;
-use crate::cmd::run_ref::{Fallback, JobRef, RunRef, job_at, resolve_job, resolve_run};
+use crate::cmd::run_ref::{Fallback, JobRef, RunRef, job_at, repo_of, resolve_job, resolve_run};
 
 use crate::args::{ActionsOutcome, OwnerScope, RunStatusFilter, Verdict, YesArg};
 use crate::cmd::support;
@@ -278,8 +278,7 @@ fn slug<'a>(rt: &'a Runtime, globals: &GlobalOpts) -> Result<&'a RepoSlug> {
     Ok(&here(rt, globals)?.slug)
 }
 
-/// The repository the command works in, and the instance it is on, which a run URL is checked
-/// against.
+/// The repository the command works in, and the instance it is on.
 fn here<'a>(rt: &'a Runtime, globals: &GlobalOpts) -> Result<&'a RepoContext> {
     rt.repo(globals)
 }
@@ -399,7 +398,7 @@ async fn fetch_runs(
 // ------------------------------------------------------------------------------------- view
 
 async fn view(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ViewArgs) -> Result<()> {
-    let here = here(rt, globals)?;
+    let here = &repo_of(rt, globals, &args.run)?;
     let slug = &here.slug;
 
     // `--web` is settled before anything overlaps, because it needs the run's URL and nothing
@@ -498,7 +497,7 @@ fn exit_status(
 // ------------------------------------------------------------------------------------ rerun
 
 async fn rerun(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &RerunArgs) -> Result<()> {
-    let here = here(rt, globals)?;
+    let here = &repo_of(rt, globals, &args.run)?;
     let (run, what) = rerun_run(api, here, args).await?;
     let watch = here.command(&format!("run watch {run}"));
     support::note(rt.term(), &format!("requested a rerun of {what}; follow it with `{watch}`"));
@@ -674,7 +673,7 @@ fn rerun_order(mut pending: Vec<&ActionRunJob>) -> Vec<&ActionRunJob> {
 // -------------------------------------------------------------------------- cancel / delete
 
 async fn cancel(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &OneArgs) -> Result<()> {
-    let here = here(rt, globals)?;
+    let here = &repo_of(rt, globals, &args.run)?;
     let slug = &here.slug;
     let run = cancel_run(api, here, &args.run).await?;
     // The endpoint answers 204 for a run that had already finished, so this deliberately does
@@ -696,7 +695,7 @@ async fn cancel_run(api: &Api, here: &RepoContext, r: &RunRef) -> Result<ActionR
 }
 
 async fn delete(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &DeleteArgs) -> Result<()> {
-    let run = delete_run(api, here(rt, globals)?, &args.run, |prompt| {
+    let run = delete_run(api, &repo_of(rt, globals, &args.run)?, &args.run, |prompt| {
         support::confirm_runtime(rt, args.yes.given(), prompt)
     })
     .await?;
@@ -751,7 +750,7 @@ fn chosen_job(
 // ------------------------------------------------------------------------------------- logs
 
 async fn logs(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &LogsArgs) -> Result<()> {
-    let here = here(rt, globals)?;
+    let here = &repo_of(rt, globals, &args.run)?;
     let (_, jobs) = fetch_view(api, here, &args.run).await?;
     let only = chosen_job(here, &jobs, &args.run, args.job.as_ref())?;
     print_logs(rt, globals, api, &here.slug, &jobs, only, args.failed).await
@@ -926,7 +925,7 @@ pub(crate) async fn fetch_logs(
 ///   `fjo`-managed handler would need tokio's `signal` feature, which this build does not
 ///   enable; it would also make Ctrl-C wait for the current request to finish, which is worse.)
 async fn watch(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &WatchArgs) -> Result<()> {
-    let here = here(rt, globals)?;
+    let here = &repo_of(rt, globals, &args.run)?;
     let slug = &here.slug;
     let interval = std::time::Duration::from_secs(args.interval);
     // The first poll is the resolution itself; every later one is by the resolved id.
@@ -962,7 +961,7 @@ async fn watch(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &WatchArgs) 
 // ------------------------------------------------------------------------------------- jobs
 
 async fn jobs(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &OneArgs) -> Result<()> {
-    let here = here(rt, globals)?;
+    let here = &repo_of(rt, globals, &args.run)?;
     let slug = &here.slug;
     let (_, mut jobs) = fetch_view(api, here, &args.run).await?;
     let total = i64::try_from(jobs.len()).ok();
@@ -1006,7 +1005,10 @@ async fn artifacts(
     api: &Api,
     args: &ArtifactsArgs,
 ) -> Result<()> {
-    let here = here(rt, globals)?;
+    let here = &match &args.run {
+        Some(run) => repo_of(rt, globals, run)?,
+        None => here(rt, globals)?.clone(),
+    };
     let slug = &here.slug;
     let window = support::Window::new(globals);
     let items: Vec<forgejo_model::ActionArtifact> = match &args.run {

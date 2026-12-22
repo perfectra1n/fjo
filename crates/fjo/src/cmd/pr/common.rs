@@ -103,10 +103,8 @@ async fn locate(
     };
     let (slug, index) = match selector.named() {
         PrRef::Url(url) => {
-            // One client speaks to one host: a URL on another instance is refused, as a
-            // repository argument naming one is, rather than read on this one.
-            let url = url.clone().on(rt.host())?;
-            (url.slug, url.page)
+            let (here, index) = rt.repo_of_url(globals, url)?;
+            (here.slug, index)
         }
         PrRef::Number(index) => (rt.repo(globals)?.slug.clone(), *index),
         PrRef::Branch(branch) => {
@@ -388,6 +386,30 @@ mod tests {
         );
         let asked = testing::calls(&fake, "GET", "/api/v1/repos/o/r/pulls/1");
         assert_eq!(asked.len(), 1, "this instance's URL is read: {:?}", fake.calls());
+    }
+
+    /// Bug this prevents: `-R o/r` beside a URL in `x/y` dropped in silence, so the command acted
+    /// on a repository other than the one named last.
+    #[test]
+    fn a_pull_request_url_is_read_in_its_repository_unless_another_is_named() {
+        use std::sync::Arc;
+
+        use crate::cmd::support::testing;
+        use forgejo_core::context::git::FakeGit;
+
+        let url = "https://forge.test/x/y/pulls/1";
+        for git in [testing::checkout, FakeGit::not_a_repo] {
+            let fake = Arc::new(testing::transport());
+            let _ = testing::run_argv(&["pr", "view", url], fake.clone(), git);
+            assert_eq!(testing::calls(&fake, "GET", "/api/v1/repos/x/y/pulls/1").len(), 1);
+        }
+        let fake = Arc::new(testing::transport());
+        let e =
+            testing::run_argv(&["pr", "view", url, "-R", "o/r"], fake.clone(), testing::checkout)
+                .expect_err("two repositories");
+        assert_eq!(e.exit_code(), 2, "{e}");
+        assert!(e.to_string().contains("x/y") && e.to_string().contains("-R names o/r"), "{e}");
+        assert_eq!(fake.call_count(), 0);
     }
 
     /// Bug this prevents: credentials typed into a URL (`https://user:pass@host/…`) kept in the

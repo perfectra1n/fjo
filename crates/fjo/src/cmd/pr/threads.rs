@@ -186,7 +186,6 @@ pub fn run_reply(globals: &GlobalOpts, args: &ReplyArgs) -> Result<()> {
         let mut rt = Runtime::new(globals)?;
         let checked = named.on(rt.host())?;
         let [target] = checked.refs.as_slice() else { return Err(one()) };
-        checked.in_repo(&rt, globals)?;
         let api = support::api(&rt);
         let found = common::find(&rt, globals, &api, checked.selector.as_ref()).await?;
         let threads = load(&api, &found.slug, found.index()).await?;
@@ -278,7 +277,6 @@ fn resolve_all(globals: &GlobalOpts, args: &ResolveArgs, resolve: bool) -> Resul
         let named = targets(args.pr.as_deref(), &args.comments, "--comment")?;
         let mut rt = Runtime::new(globals)?;
         let checked = named.on(rt.host())?;
-        checked.in_repo(&rt, globals)?;
         let api = support::api(&rt);
         let found = common::find(&rt, globals, &api, checked.selector.as_ref()).await?;
         let targets = checked.refs;
@@ -529,34 +527,6 @@ pub(crate) struct Checked {
     pub selector: Option<PrSelector>,
     /// The comments, in the order given.
     pub refs: Vec<CommentRef>,
-    /// The repository a comment URL names when the pull request was given by number, which
-    /// [`Checked::in_repo`] holds against the repository the number is resolved in.
-    comment_repo: Option<(RepoSlug, IssueIndex)>,
-}
-
-impl Checked {
-    /// A usage error unless the comment URLs, when the pull request was given by number, are in
-    /// the repository the number is resolved in: the one the command works on (`-R` or the
-    /// checkout), which need not be the URL's. The number agrees with the URL's, but the comment
-    /// ids would then be looked up, and written to, on a different pull request. Needs no
-    /// request, so it is called before the pull request is looked up.
-    pub(crate) fn in_repo(&self, rt: &Runtime, globals: &GlobalOpts) -> Result<()> {
-        match &self.comment_repo {
-            Some(_) => self.in_slug(&rt.repo(globals)?.slug),
-            None => Ok(()),
-        }
-    }
-
-    /// [`Checked::in_repo`], for a number resolved in `here`.
-    fn in_slug(&self, here: &RepoSlug) -> Result<()> {
-        match &self.comment_repo {
-            Some((slug, index)) if !slug.same_repo(here) => Err(support::usage(format!(
-                "the comment URL is on {slug}#{index}, but pull request #{index} is looked up \
-                 in {here}; pass the comment URL alone, or -R {slug}"
-            ))),
-            Some(_) | None => Ok(()),
-        }
-    }
 }
 
 impl Named {
@@ -570,8 +540,10 @@ impl Named {
     /// silently win. A *branch* next to a comment URL is refused outright: telling whether they
     /// agree would take a lookup, and passing both is never needed.
     ///
-    /// A number next to a comment URL is held to the URL's repository too, by
-    /// [`Checked::in_repo`] before the number is looked up.
+    /// A number next to a comment URL is that URL's pull request, in the URL's repository: the
+    /// comment ids mean nothing in the one a checkout suggests. `-R` naming another is refused
+    /// where the URL's repository is resolved
+    /// ([`Runtime::repo_of_url`](crate::runtime::Runtime::repo_of_url)).
     pub(crate) fn on(self, host: &Instance) -> Result<Checked> {
         let Self { selector, refs } = self;
         let mut urls = Vec::new();
@@ -594,21 +566,18 @@ impl Named {
                 (Some(_), None) | (None, Some(_)) => false,
             };
         let Some((first, rest)) = urls.split_first() else {
-            return Ok(Checked { selector, refs, comment_repo: None });
+            return Ok(Checked { selector, refs });
         };
         if rest.iter().any(|u| !same(u, first)) {
             return Err(support::usage("the comment URLs are on different pull requests"));
         }
+        let url = || refs.iter().find_map(|r| r.pr_url.clone());
         let Some((chosen, checked)) = chosen else {
-            let url = refs.iter().find_map(|r| r.pr_url.clone());
-            return Ok(Checked { selector: url, refs, comment_repo: None });
+            return Ok(Checked { selector: url(), refs });
         };
-        let (agrees, comment_repo) = match chosen.named() {
-            PrRef::Url(_) => (same(&checked, first), None),
-            PrRef::Number(index) => (
-                first.as_ref().is_some_and(|u| u.page == *index),
-                first.as_ref().map(|u| (u.slug.clone(), u.page)),
-            ),
+        let (agrees, selector) = match chosen.named() {
+            PrRef::Url(_) => (same(&checked, first), selector.clone()),
+            PrRef::Number(index) => (first.as_ref().is_some_and(|u| u.page == *index), url()),
             PrRef::Branch(_) => (false, None),
         };
         if !agrees {
@@ -616,7 +585,7 @@ impl Named {
                 "{chosen} and the comment URL name different pull requests; pass one of them"
             )));
         }
-        Ok(Checked { selector, refs, comment_repo })
+        Ok(Checked { selector, refs })
     }
 }
 
@@ -907,7 +876,7 @@ mod tests {
         let (pr, refs) = on(None, &strings(&[url, "5"]), "--comment").unwrap();
         assert_eq!((typed(pr.as_ref()), ids(&refs)), (Some("https://h/o/r/pulls/1"), vec![2, 5]));
         let (pr, _) = on(Some("1"), &strings(&[url]), "--comment").unwrap();
-        assert_eq!(typed(pr.as_ref()), Some("1"), "a number that agrees with the URL stands");
+        assert_eq!(typed(pr.as_ref()), Some("https://h/o/r/pulls/1"), "in the URL's repository");
     }
 
     /// Two names for the pull request that disagree must not quietly pick one.
@@ -964,58 +933,36 @@ mod tests {
     }
 
     /// Bug this prevents: `pr resolve 1 --comment <URL>` with the URL on `them/proj` and the
-    /// checkout (or `-R`) on `o/r`. The numbers agree, so the pair passed, and the comment id was
-    /// looked up, and resolved, on `o/r`'s pull request 1. It is refused before any write.
+    /// checkout on `o/r`. The numbers agree, so the pair passed, and the comment id was looked
+    /// up, and resolved, on `o/r`'s pull request 1. The URL's repository is the one used, inside
+    /// that checkout and outside any; `-R` naming another is refused before any request.
     #[test]
-    fn a_number_next_to_a_comment_url_must_resolve_in_the_urls_repository() {
+    fn a_number_next_to_a_comment_url_is_looked_up_in_the_urls_repository() {
         use std::sync::Arc;
 
+        use forgejo_core::context::git::FakeGit;
         use forgejo_core::http::FakeTransport;
         use forgejo_core::http::transport::Canned;
 
         use crate::cmd::support::testing;
 
-        let url = "https://h/them/proj/pulls/1#issuecomment-2";
-        let checked = targets(Some("1"), &strings(&[url]), "--comment")
-            .and_then(|n| n.on(&Instance::alone("h").expect("a host")))
-            .expect("the numbers agree");
-        let e = checked.in_slug(&RepoSlug::new("o", "r")).unwrap_err();
-        assert_eq!(e.exit_code(), 2, "{e}");
-        assert!(e.to_string().contains("-R them/proj"), "{e}");
-        checked
-            .in_slug(&RepoSlug::new("Them", "PROJ"))
-            .expect("the same repository, as Forgejo compares");
-
-        let pr = r#"{"number":1,"html_url":"https://forge.test/o/r/pulls/1"}"#;
+        let url = "https://forge.test/them/proj/pulls/1#issuecomment-2";
         for argv in [
-            &[
-                "pr",
-                "resolve",
-                "1",
-                "--comment",
-                "https://forge.test/them/proj/pulls/1#issuecomment-2",
-            ][..],
-            &[
-                "pr",
-                "reply",
-                "1",
-                "--to",
-                "https://forge.test/them/proj/pulls/1#issuecomment-2",
-                "-b",
-                "hi",
-            ][..],
+            &["pr", "resolve", "1", "--comment", url][..],
+            &["pr", "resolve", url][..],
+            &["pr", "reply", "1", "--to", url, "-b", "hi"][..],
         ] {
-            let fake = Arc::new(testing::on(
-                FakeTransport::new().fallback(Canned::json(200, "[]")),
-                "GET",
-                "/api/v1/repos/o/r/pulls/1",
-                Canned::json(200, pr),
-            ));
-            let e = testing::run_argv(argv, fake.clone(), testing::checkout).unwrap_err();
+            for git in [testing::checkout, FakeGit::not_a_repo] {
+                let fake = Arc::new(FakeTransport::new().fallback(Canned::json(500, "{}")));
+                let _ = testing::run_argv(argv, fake.clone(), git);
+                let asked: Vec<String> = fake.calls().into_iter().map(|c| c.path).collect();
+                assert_eq!(asked, ["/api/v1/repos/them/proj/pulls/1"], "{argv:?}");
+            }
+            let fake = Arc::new(FakeTransport::new().fallback(Canned::json(500, "{}")));
+            let argv = [argv, &["-R", "o/r"]].concat();
+            let e = testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap_err();
             assert_eq!(e.exit_code(), 2, "{argv:?}: {e}");
-            assert!(e.to_string().contains("-R them/proj"), "{argv:?}: {e}");
-            // The repository a number resolves in is known without asking the server, so the
-            // refusal costs no request at all.
+            assert!(e.to_string().contains("-R names o/r"), "{argv:?}: {e}");
             assert_eq!(fake.call_count(), 0, "{argv:?} sent {:?}", fake.calls());
         }
     }

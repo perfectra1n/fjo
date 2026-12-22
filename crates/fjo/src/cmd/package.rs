@@ -439,7 +439,7 @@ async fn owner_for(
     if let Some(o) = explicit {
         return o.resolve(api).await;
     }
-    if let Ok(ctx) = rt.repo(globals) {
+    if let Some(ctx) = rt.repo_if_any(globals)? {
         let owner = ctx.slug.owner.clone();
         porcelain::note(
             rt.term(),

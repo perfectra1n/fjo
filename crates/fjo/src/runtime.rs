@@ -43,14 +43,16 @@ use forgejo_core::config::{
     ColorPref, Config, Env, EnvSecrets, HostEntry, HostKey, Hosts, Instance, NamedHost,
 };
 use forgejo_core::context::git::TrustedRoots;
-use forgejo_core::context::{GitCli, GitCtx, RepoContext, ResolveOptions, resolve_repo};
+use forgejo_core::context::{
+    GitCli, GitCtx, RepoContext, RepoSource, ResolveOptions, resolve_repo,
+};
 use forgejo_core::dry_run::DryRunGit;
 use forgejo_core::error::{Error, ErrorKind, Result, TokenSource, render};
 use forgejo_core::http::{
     Auth, Client, ClientBuilder, Credentials as HttpCredentials, RetryPolicy, TlsPolicy, WaitNotice,
 };
 use forgejo_core::oauth::StoredOauth;
-use forgejo_core::types::{RepoRef, RepoSlug};
+use forgejo_core::types::{InstanceUrl, RepoRef, RepoSlug};
 use forgejo_core::web::{WebClient, WebCredential};
 
 use crate::exit;
@@ -359,6 +361,48 @@ impl Runtime {
         Ok(self.repo.get_or_init(|| ctx))
     }
 
+    /// [`Runtime::repo`] for a command that can do without one: `None` when nothing says which
+    /// repository this is about. One the user named, and that cannot be used, is still an error,
+    /// and so is a contradiction ([`unless_unsaid`]).
+    pub fn repo_if_any(&self, globals: &GlobalOpts) -> Result<Option<&RepoContext>> {
+        unless_unsaid(self.repo(globals), globals, SYS_ENV)
+    }
+
+    /// The repository a web URL on the command line is about, and the page it names there: the
+    /// one reading of such a URL, for every command that takes one.
+    ///
+    /// The URL has to be on this instance, and its repository is the one used, inside a checkout
+    /// of another or outside any: what a checkout suggests never outranks what was typed. Only
+    /// `-R`, `$FJO_REPO` or `$FORGEJO_REPO` naming a different repository is refused, since then
+    /// two were named.
+    pub fn repo_of_url<T>(
+        &self,
+        globals: &GlobalOpts,
+        url: &InstanceUrl<T>,
+    ) -> Result<(RepoContext, T)>
+    where
+        T: Clone,
+    {
+        let page = url.clone().on(&self.host)?;
+        if let Some((by, named)) = named_repo(globals, SYS_ENV)? {
+            let slug = self.host.slug_of(&format!("{by} {named}"), &named)?;
+            if !slug.same_repo(&page.slug) {
+                return Err(Error::new(ErrorKind::Usage(format!(
+                    "{url} is in {}, but {by} names {slug}; drop one of them",
+                    page.slug
+                ))));
+            }
+        }
+        let ctx = RepoContext {
+            host: self.host.clone(),
+            login: self.login.clone(),
+            slug: page.slug,
+            source: RepoSource::Url,
+        };
+        self.trace(&format!("repo {} via {}", ctx.slug, ctx.source));
+        Ok((ctx, page.page))
+    }
+
     /// One `--debug` line. Deliberately never prints headers or request bodies: the
     /// `Authorization`, `Sudo`, and `X-FORGEJO-OTP` headers are assembled inside the client,
     /// and a trace that cannot see them cannot leak them. URLs go through
@@ -502,13 +546,8 @@ impl Located {
             Some(ctx) => Some(ctx),
             None if want_repo || flagged.is_some() => {
                 let job = job_host(&mut hosts, env).ok().flatten();
-                match repo_for(globals, &hosts, job.as_ref(), &git, env) {
-                    Ok(ctx) => Some(ctx),
-                    // `-R` that disagrees with `--host`, say; without one, a checkout that says
-                    // nothing leaves the parameter for `bind` to ask for.
-                    Err(e) if flagged.is_some() => return Err(e),
-                    Err(_) => None,
-                }
+                // A checkout that says nothing leaves the parameter for `bind` to ask for.
+                unless_unsaid(repo_for(globals, &hosts, job.as_ref(), &git, env), globals, env)?
             }
             None => None,
         };
@@ -627,6 +666,22 @@ fn repo_for(
     env: &dyn Env,
 ) -> Result<RepoContext> {
     find_repo(globals, hosts, job, git, env).and_then(|ctx| stay_on_the_job(globals, ctx, job, env))
+}
+
+/// `found`, or `None` when the repository is unknown because nothing said which it is. An error
+/// when the user named one with `-R` or `$FJO_REPO`, and when what was said contradicts itself or
+/// does not parse (a usage error): going on without the repository would hide that.
+fn unless_unsaid<T>(found: Result<T>, globals: &GlobalOpts, env: &dyn Env) -> Result<Option<T>> {
+    match found {
+        Ok(repo) => Ok(Some(repo)),
+        Err(e)
+            if matches!(e.kind(), ErrorKind::Usage(_))
+                || !matches!(named_repo(globals, env), Ok(None)) =>
+        {
+            Err(e)
+        }
+        Err(_) => Ok(None),
+    }
 }
 
 /// [`resolve_repo`] with this invocation's options. A repository named without its host is on
@@ -899,20 +954,28 @@ fn host_named_explicitly(globals: &GlobalOpts, env: &dyn Env) -> bool {
     globals.host.is_some() || env_names_host(env)
 }
 
-/// The repository, if it was named with its host, and by what: `-R host/owner/name`, or the same in
-/// `$FJO_REPO`/`$FORGEJO_REPO`. The first of the three that is given is the one that counts, as
-/// in [`resolve_repo`].
-pub fn repo_with_host(globals: &GlobalOpts, env: &dyn Env) -> Option<(&'static str, RepoRef)> {
+/// The repository the user named, and by what: `-R`, `$FJO_REPO` or `$FORGEJO_REPO`. The first of
+/// the three that is given is the one that counts, as in [`resolve_repo`].
+fn named_repo(globals: &GlobalOpts, env: &dyn Env) -> Result<Option<(&'static str, RepoRef)>> {
     if let Some(repo) = &globals.repo {
-        return repo.host.is_some().then(|| ("-R", repo.clone()));
+        return Ok(Some(("-R", repo.clone())));
     }
-    ["FJO_REPO", "FORGEJO_REPO"]
-        .into_iter()
-        .find_map(|var| {
-            // The first that is set decides, whatever it says.
-            env.get(var).map(|v| (var, v.parse::<RepoRef>().ok()))
-        })
-        .and_then(|(var, repo)| Some((var, repo.filter(|r| r.host.is_some())?)))
+    for (var, label) in [("FJO_REPO", "$FJO_REPO"), ("FORGEJO_REPO", "$FORGEJO_REPO")] {
+        // The first that is set decides, whatever it says.
+        if let Some(value) = env.get(var) {
+            let repo = value.parse().map_err(|e| {
+                Error::new(ErrorKind::Usage(format!("{label} is not a repository: {e}")))
+            })?;
+            return Ok(Some((label, repo)));
+        }
+    }
+    Ok(None)
+}
+
+/// [`named_repo`], if it was named with its host. One that does not parse names none: the command
+/// that needs the repository says so.
+pub fn repo_with_host(globals: &GlobalOpts, env: &dyn Env) -> Option<(&'static str, RepoRef)> {
+    named_repo(globals, env).ok().flatten().filter(|(_, repo)| repo.host.is_some())
 }
 
 fn repo_names_host(globals: &GlobalOpts, env: &dyn Env) -> bool {

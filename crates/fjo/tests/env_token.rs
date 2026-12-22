@@ -657,3 +657,57 @@ fn a_pasted_repository_on_an_unknown_host_is_refused_even_with_a_token() {
     assert!(said.contains("FJO_TOKEN"), "{said}");
     assert_eq!(world.receivers(), []);
 }
+
+/// Bug this prevents: with `FJO_HOST` naming one instance and the repository another, the
+/// command reading, or deleting from, the repository of that name on the first.
+#[test]
+fn a_repository_on_another_instance_than_the_named_one_is_refused_before_any_request() {
+    let world = World::new(Layout::OwnAddress);
+    let named = format!("{}/o/r", world.other.url());
+    let commands: &[&[&str]] = &[
+        &["run", "delete", "#7", "--yes"],
+        &["issue", "view", "1"],
+        &["api", "repos/{owner}/{repo}"],
+        &["raw", "repo", "get"],
+    ];
+    let tell_git = |key: &str, value: &str| {
+        let done = std::process::Command::new("git")
+            .current_dir(world.checkout.path())
+            .args(["config", key, value])
+            .status()
+            .expect("git runs");
+        assert!(done.success());
+    };
+    let command = |args: &[&str]| {
+        let mut c =
+            world.command(&world.unreadable, Way::ActiveHost, false, Some("env"), Whose::Users);
+        c.args(args).env("FJO_HOST", world.active.url());
+        c
+    };
+    let refused = |mut c: Command, by: &str| {
+        let out = c.output().expect("runs");
+        let said = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert_eq!(out.status.code(), Some(2), "{c:?}: {said}");
+        assert!(said.contains(by) && said.contains(&world.other.name()), "{c:?}: {said}");
+        assert_eq!(world.receivers(), [], "{c:?}");
+    };
+    for args in commands {
+        for var in ["FJO_REPO", "FORGEJO_REPO"] {
+            let mut c = command(args);
+            c.env(var, &named);
+            refused(c, var);
+        }
+        let mut flag = command(args);
+        flag.args(["-R", &named]);
+        refused(flag, "-R");
+        // As `fjo repo set-default` writes it.
+        tell_git("remote.origin.fjo-resolved", &named);
+        let mut c = command(args);
+        c.current_dir(world.checkout.path());
+        refused(c, "fjo-resolved");
+    }
+    // Given in full, the operation does not ask which repository this is about.
+    let mut c = command(&["raw", "repo", "get", "o", "r"]);
+    c.env("FJO_REPO", &named).assert().success();
+    assert_eq!(world.receivers(), [On::Active]);
+}

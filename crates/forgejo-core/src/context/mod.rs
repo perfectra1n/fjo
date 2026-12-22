@@ -169,6 +169,8 @@ pub enum RepoSource {
     Flag,
     /// `$FJO_REPO` or `$FORGEJO_REPO`.
     Env { var: &'static str },
+    /// A web URL on the command line, of a page in the repository.
+    Url,
     /// git config `remote.<remote>.fjo-resolved = <value>`.
     GitConfig { remote: String, value: String },
     /// Remote-name scoring picked this remote.
@@ -180,6 +182,7 @@ impl std::fmt::Display for RepoSource {
         match self {
             Self::Flag => f.write_str("-R/--repo"),
             Self::Env { var } => write!(f, "${var}"),
+            Self::Url => f.write_str("the URL given"),
             Self::GitConfig { remote, value } => {
                 write!(f, "git config remote.{remote}.{RESOLVED_SUFFIX}={value}")
             }
@@ -263,28 +266,7 @@ pub fn resolve_repo(
 
     // ---------------------------------------------------------------- 1. -R/--repo
     if let Some(r) = opts.repo {
-        // A host inside `-R` is looked up as typed, as `--host` is ([`Hosts::lookup`]): exactly a
-        // saved name selects that entry, any other spelling of an instance saved twice is refused.
-        let host = match (&r.host, &host_pref) {
-            (Some(from_flag), Some((from_host, label))) => {
-                let asked = hosts.lookup(from_host)?;
-                match hosts.resolve_repo(r) {
-                    // One instance: the entry is the one `--host` spells, as the runtime that
-                    // builds the client reads it, so the two share credentials.
-                    Ok(Some(on)) if hosts.same_instance(&on, &asked) => asked,
-                    // Silently preferring one would send the request to a host the user did
-                    // not name, which for a destructive command is unacceptable.
-                    Ok(_) => return Err(disagree(from_flag, label, from_host)),
-                    Err(e) if matches!(e.kind(), ErrorKind::UnknownHost { .. }) => {
-                        return Err(disagree(from_flag, label, from_host));
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
-            // Without a host, `-R owner/name` inside a checkout picks up that checkout's host
-            // instead of `active`.
-            _ => repo_host(hosts, r, &host_pref, opts.default_host, git, env)?,
-        };
+        let host = repo_host(hosts, r, "-R", &host_pref, opts.default_host, git, env)?;
         return finish(hosts, host, login_pref.as_deref(), r.slug.clone(), RepoSource::Flag);
     }
     tried.push(Attempt::new("-R/--repo", "not given"));
@@ -298,7 +280,7 @@ pub fn resolve_repo(
         let r: RepoRef = value.parse().map_err(|e| {
             Error::new(ErrorKind::Usage(format!("${var} is not a repository: {e}")))
         })?;
-        let host = repo_host(hosts, &r, &host_pref, opts.default_host, git, env)?;
+        let host = repo_host(hosts, &r, label, &host_pref, opts.default_host, git, env)?;
         let var: &'static str = if var == "FJO_REPO" { "FJO_REPO" } else { "FORGEJO_REPO" };
         return finish(hosts, host, login_pref.as_deref(), r.slug, RepoSource::Env { var });
     }
@@ -391,7 +373,8 @@ pub fn resolve_repo(
                  `{RESOLVED_NONE}`, `owner/name`, or `host/owner/name`: {e}"
             )))
         })?;
-        let host = repo_host(hosts, &r, &host_pref, opts.default_host, git, env)?;
+        let named_by = format!("git config {key}");
+        let host = repo_host(hosts, &r, &named_by, &host_pref, opts.default_host, git, env)?;
         return finish(
             hosts,
             host,
@@ -475,25 +458,51 @@ pub fn resolve_repo(
     )
 }
 
-/// The host `repo` is on: the one it names, or [`host_from_pref`]'s answer.
+/// The host `repo` is on: the one it names, or [`host_from_pref`]'s answer. `named_by` is what
+/// named it (`-R`, `$FJO_REPO`, a git config key), for the refusal.
+///
+/// A host `repo` names must be the one `--host` or `$FJO_HOST` names when either does: the
+/// client is built for that one, so [`RepoContext::host`] would otherwise be an instance the
+/// command does not talk to, and a repository of the same name on the other would be acted on.
+/// Silently preferring either would send the request to a host the user did not name.
 fn repo_host(
     hosts: &Hosts,
     repo: &RepoRef,
+    named_by: &str,
     pref: &Option<(String, &'static str)>,
     default_host: Option<&HostKey>,
     git: &dyn GitCtx,
     env: &dyn Env,
 ) -> Result<HostKey> {
+    // A host inside a repository is looked up as typed, as `--host` is ([`Hosts::lookup`]):
+    // exactly a saved name selects that entry, any other spelling of an instance saved twice is
+    // refused.
+    if let (Some(named), Some((from_host, label))) = (&repo.host, pref) {
+        let asked = hosts.lookup(from_host)?;
+        return match hosts.resolve_repo(repo) {
+            // One instance: the entry is the one `--host` spells, as the runtime that builds the
+            // client reads it, so the two share credentials.
+            Ok(Some(on)) if hosts.same_instance(&on, &asked) => Ok(asked),
+            Ok(_) => Err(disagree(named_by, named, label, from_host)),
+            Err(e) if matches!(e.kind(), ErrorKind::UnknownHost { .. }) => {
+                Err(disagree(named_by, named, label, from_host))
+            }
+            Err(e) => Err(e),
+        };
+    }
     match hosts.resolve_repo(repo)? {
         Some(named) => Ok(named),
+        // Without a host, `owner/name` inside a checkout picks up that checkout's host instead of
+        // `active`.
         None => host_from_pref(hosts, pref, default_host, git, env),
     }
 }
 
-fn disagree(from_flag: &NamedHost, label: &str, from_host: &str) -> Error {
+fn disagree(named_by: &str, named: &NamedHost, label: &str, from_host: &str) -> Error {
+    let from_host = crate::http::redact::typed(from_host);
     Error::new(ErrorKind::Usage(format!(
-        "-R names host {from_flag}, but {label} says {from_host}; they must agree, so drop one of \
-         them"
+        "{named_by} names host {named}, but {label} says {from_host}; they must agree, so drop \
+         one of them, or name the repository with -R owner/name"
     )))
 }
 
@@ -801,6 +810,40 @@ mod tests {
         match &*err.kind {
             ErrorKind::Usage(m) => assert!(m.contains("FORGEJO_HOST"), "{m}"),
             other => panic!("wrong kind: {other:?}"),
+        }
+    }
+
+    /// Bug this prevents: `$FJO_REPO`, `$FORGEJO_REPO` or `fjo-resolved` naming one instance and
+    /// `--host` or `$FJO_HOST` another. The context said the first while the client was built for
+    /// the second, so a run of the repository named was deleted on the other instance.
+    #[test]
+    fn a_repository_on_another_host_than_the_one_named_is_refused_wherever_it_is_named() {
+        let hosts = hosts_with(&["git.example.org", "codeberg.org"]);
+        let elsewhere = "https://codeberg.org/them/proj";
+        let plain = FakeGit::repo().with_remote("origin", "https://git.example.org/me/proj.git");
+        let key = resolved_key("origin");
+        let pinned = FakeGit::repo()
+            .with_remote("origin", "https://git.example.org/me/proj.git")
+            .with_config(&key, "codeberg.org/them/proj");
+        let env = |host: &str| MapEnv::new().with("FJO_HOST", host);
+        for (git, env, by) in [
+            (&plain, env("git.example.org").with("FJO_REPO", elsewhere), "$FJO_REPO"),
+            (&plain, env("git.example.org").with("FORGEJO_REPO", elsewhere), "$FORGEJO_REPO"),
+            (&pinned, env("git.example.org"), key.as_str()),
+        ] {
+            let err = resolve(git, &hosts, &env, ResolveOptions::default()).unwrap_err();
+            assert_eq!(err.exit_code(), 2, "{by}: {err}");
+            let said = err.to_string();
+            assert!(said.contains(by) && said.contains("$FJO_HOST"), "{by}: {said}");
+            assert!(said.contains("codeberg.org") && said.contains("git.example.org"), "{said}");
+        }
+        // Naming the same instance twice is agreement, however it is spelled.
+        for (git, env) in [
+            (&plain, env("https://codeberg.org").with("FJO_REPO", elsewhere)),
+            (&pinned, env("codeberg.org")),
+        ] {
+            let ctx = resolve(git, &hosts, &env, ResolveOptions::default()).unwrap();
+            assert_eq!(ctx.host.as_str(), "codeberg.org");
         }
     }
 

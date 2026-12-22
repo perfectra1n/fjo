@@ -53,6 +53,8 @@ use forgejo_model::{ActionRun, ActionRunJob};
 use crate::args::Refusal;
 use crate::cmd::support;
 use crate::cmd::support::resolve::{Matching, Miss, pick};
+use crate::global::GlobalOpts;
+use crate::runtime::Runtime;
 
 /// The accepted forms, as one clause. Shared by the parse error and the not-found hint, so the
 /// two cannot come to describe different syntaxes.
@@ -66,10 +68,9 @@ pub enum RunRef {
     Bare(RunId),
     /// `#3623`: explicitly the per-repository run number.
     Number(RunNumber),
-    /// A run's web URL, resolved like [`RunRef::Number`]. Its repository is **not** used to
-    /// switch repository (`-R` does that), only to warn when it differs from the one the command
-    /// resolved; its instance must be the one the command talks to, which [`InstanceUrl::on`]
-    /// checks before the number can be read.
+    /// A run's web URL, resolved like [`RunRef::Number`] in the repository it names
+    /// ([`repo_of`]); its instance must be the one the command talks to, which
+    /// [`InstanceUrl::on`] checks before the number can be read.
     Url(InstanceUrl<RunPage>),
 }
 
@@ -181,6 +182,15 @@ pub(crate) enum Fallback {
     Never,
 }
 
+/// The repository `r` is looked up in: the one a run URL names, wherever the command is run
+/// ([`Runtime::repo_of_url`]), and otherwise the one the command resolves to.
+pub(crate) fn repo_of(rt: &Runtime, globals: &GlobalOpts, r: &RunRef) -> Result<RepoContext> {
+    match r {
+        RunRef::Url(url) => Ok(rt.repo_of_url(globals, url)?.0),
+        RunRef::Bare(_) | RunRef::Number(_) => rt.repo(globals).cloned(),
+    }
+}
+
 /// Turn a [`RunRef`] into the run it names, in `slug`.
 ///
 /// * [`RunRef::Bare`]: `GET …/actions/runs/{n}`. With [`Fallback::ToNumber`], on a 404 **only**,
@@ -191,8 +201,9 @@ pub(crate) enum Fallback {
 ///   nothing about whether `n` was the wrong kind of number, and retrying it as one would only
 ///   hide it.
 /// * [`RunRef::Url`]: the run with the number the URL carries, and never `GET …/actions/runs/{n}`,
-///   which would name another run, whatever `fallback` says. A note on stderr when the URL names a different repository, and a usage
-///   error, before any request, when it names a different instance from `here`'s.
+///   which would name another run, whatever `fallback` says. A usage error, before any request,
+///   when it names a different instance or repository from `here`'s, which [`repo_of`] made the
+///   URL's.
 /// * [`RunRef::Number`]: the run with that number, or `ResourceNotFound`.
 ///
 /// The notes go through `support::warn` (stderr, always): a script that typed one thing and got
@@ -215,10 +226,7 @@ pub(crate) async fn resolve_run(
             let OnInstance { slug: named, page: RunPage { run, .. }, .. } =
                 url.clone().on(&here.host)?;
             if !named.same_repo(slug) {
-                support::warn(&format!(
-                    "note: the URL names {named}, but this command is working in {slug}; \
-                         looking run #{run} up in {slug} (pass -R {named} to use the URL's)"
-                ));
+                return Err(support::usage(format!("{url} is in {named}, not in {slug}")));
             }
             return run_by_number(api, slug, run).await?.ok_or_else(|| number_not_found(slug, run));
         }
@@ -665,8 +673,7 @@ mod tests {
             "/api/v1/repos/o/r/actions/runs",
             Canned::json(200, format!(r#"{{"total_count":1,"workflow_runs":[{RUN_6442}]}}"#)),
         ));
-        let r: RunRef =
-            "https://git.example.org/other/repo/actions/runs/3623/jobs/1".parse().unwrap();
+        let r: RunRef = "https://git.example.org/o/r/actions/runs/3623/jobs/1".parse().unwrap();
         for fallback in [Fallback::ToNumber, Fallback::Never] {
             let run = resolve_run(&testing::api(fake.clone()), &here(), &r, fallback).await;
             assert_eq!(run.unwrap().id.get(), 6442);
@@ -846,5 +853,69 @@ mod tests {
         let err = job_at(&jobs, 4).unwrap_err();
         assert_eq!(err.exit_code(), 5, "{err}");
         assert!(err.to_string().contains("at position 4"), "{err}");
+    }
+
+    /// Bug this prevents: a run's URL acting on the run with that number in the checkout's own
+    /// repository, so `fjo run delete https://forge/x/y/actions/runs/7` deleted a run of `o/r`.
+    #[test]
+    fn a_run_url_acts_on_the_repository_it_names() {
+        use forgejo_core::context::git::FakeGit;
+
+        let url = "https://forge.test/x/y/actions/runs/7";
+        let answering = || {
+            let runs = |slug: &str| {
+                let run = RUN_6442.replace("3623", "7");
+                let path = format!("/api/v1/repos/{slug}/actions/runs");
+                (path, format!(r#"{{"total_count":1,"workflow_runs":[{run}]}}"#))
+            };
+            let mut fake = testing::transport();
+            for (path, body) in [runs("x/y"), runs("o/r")] {
+                fake = testing::on(fake, "GET", &path, Canned::json(200, body));
+            }
+            for slug in ["x/y", "o/r"] {
+                let path = format!("/api/v1/repos/{slug}/actions/runs/6442");
+                fake = testing::on(fake, "DELETE", &path, testing::empty());
+            }
+            Arc::new(fake)
+        };
+        let delete = ["run", "delete", url, "--yes"];
+        for git in [testing::checkout, FakeGit::not_a_repo] {
+            let fake = answering();
+            testing::run_argv(&delete, fake.clone(), git).expect("deleted");
+            let asked: Vec<_> = fake.calls().iter().map(|c| c.path.clone()).collect();
+            assert!(asked.iter().all(|p| p.starts_with("/api/v1/repos/x/y/")), "{asked:?}");
+            let gone = "/api/v1/repos/x/y/actions/runs/6442";
+            assert_eq!(testing::calls(&fake, "DELETE", gone).len(), 1, "{asked:?}");
+        }
+
+        // Every other command that takes a run reads the same repository.
+        for args in [
+            &["run", "view", url][..],
+            &["run", "rerun", url],
+            &["run", "cancel", url],
+            &["run", "watch", url],
+            &["run", "logs", url],
+            &["run", "jobs", url],
+            &["run", "artifacts", url],
+        ] {
+            let fake = answering();
+            let _ = testing::run_argv(args, fake.clone(), testing::checkout);
+            let asked: Vec<_> = fake.calls().iter().map(|c| c.path.clone()).collect();
+            assert!(!asked.is_empty(), "{args:?}");
+            assert!(!asked.iter().any(|p| p.contains("/o/r/")), "{args:?}: {asked:?}");
+        }
+
+        // Two repositories were named, so neither is guessed at.
+        for named in ["o/r", "https://forge.test/o/r"] {
+            let fake = answering();
+            let argv = [&delete[..], &["-R", named]].concat();
+            let e = testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap_err();
+            assert_eq!(e.exit_code(), 2, "{e}");
+            assert!(e.to_string().contains("x/y") && e.to_string().contains("-R"), "{e}");
+            assert!(fake.calls().is_empty());
+        }
+        // The same one twice is no contradiction.
+        let argv = [&delete[..], &["-R", "X/Y"]].concat();
+        testing::run_argv(&argv, answering(), testing::checkout).expect("the same repository");
     }
 }

@@ -25,7 +25,6 @@ use fjo_raw::PlannedRequest;
 use forgejo_client::meta_types::{self, OpMeta, Produces};
 use forgejo_core::error::{Result, usage};
 use forgejo_core::http::{Accept, Body, Part, Request};
-use forgejo_core::types::RepoSlug;
 use futures::StreamExt;
 use serde_json::Value;
 
@@ -127,10 +126,15 @@ pub fn run(globals: &GlobalOpts, op: &'static OpMeta, m: &ArgMatches) -> Result<
         // can use one. A resolution failure is swallowed on purpose: `bind`'s own message names
         // every way to supply the value ("pass it as <OWNER> or --owner, or -R owner/repo, or
         // run inside a clone"), which is more useful here than the resolver's list of attempts.
-        let slug: Option<RepoSlug> =
-            if needs_context(op) { rt.repo(globals).ok().map(|c| c.slug.clone()) } else { None };
-
-        let plan = fjo_raw::bind(op, m, slug.as_ref(), &mut std::io::stdin())?;
+        // One that was named and cannot be used, or that contradicts `--host`, is the answer
+        // when the operation needs it, and nothing when every value was given.
+        let named = if needs_context(op) { rt.repo_if_any(globals) } else { Ok(None) };
+        let (slug, refused) = match named {
+            Ok(ctx) => (ctx.map(|c| c.slug.clone()), None),
+            Err(e) => (None, Some(e)),
+        };
+        let plan = fjo_raw::bind(op, m, slug.as_ref(), &mut std::io::stdin())
+            .map_err(|e| refused.unwrap_or(e))?;
         execute(&rt, globals, &plan, selected.as_deref()).await
     })
 }
