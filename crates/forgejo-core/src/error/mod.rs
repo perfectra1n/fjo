@@ -83,6 +83,7 @@ impl Error {
             && match &*self.kind {
                 ErrorKind::Connect { .. }
                 | ErrorKind::Timeout { .. }
+                | ErrorKind::CutOff { .. }
                 | ErrorKind::Decode { .. } => true,
                 ErrorKind::ServerError { status, .. }
                 | ErrorKind::UnexpectedStatus { status, .. }
@@ -219,6 +220,7 @@ impl std::error::Error for Error {
             | Connect { .. }
             | Tls { .. }
             | Timeout { .. }
+            | CutOff { .. }
             | Proxy { .. }
             | NoHostConfigured
             | UnknownHost { .. }
@@ -942,6 +944,11 @@ pub enum ErrorKind {
         after: Duration,
         phase: Phase,
     },
+    /// The connection ended after the head of the answer and before the end of its body.
+    CutOff {
+        host: String,
+        cause: String,
+    },
     Proxy {
         proxy: String,
         cause: String,
@@ -1559,7 +1566,12 @@ impl ErrorKind {
 
             RepoNotFound { .. } | ResourceNotFound { .. } | RouteNotFound { .. } => 5,
 
-            Dns { .. } | Connect { .. } | Tls { .. } | Timeout { .. } | Proxy { .. } => 6,
+            Dns { .. }
+            | Connect { .. }
+            | Tls { .. }
+            | Timeout { .. }
+            | CutOff { .. }
+            | Proxy { .. } => 6,
 
             ServerError { .. } | PaginationDidNotTerminate { .. } => 7,
 
@@ -1743,6 +1755,7 @@ impl ErrorKind {
             | Connect { .. }
             | Tls { .. }
             | Timeout { .. }
+            | CutOff { .. }
             | Proxy { .. }
             | TlsVerificationDisabled
             | InsecureRedirectRefused { .. }
@@ -1803,7 +1816,12 @@ impl ErrorKind {
         use ErrorKind::*;
         matches!(
             self,
-            Dns { .. } | Connect { .. } | Timeout { .. } | RateLimited { .. } | ServerError { .. }
+            Dns { .. }
+                | Connect { .. }
+                | Timeout { .. }
+                | CutOff { .. }
+                | RateLimited { .. }
+                | ServerError { .. }
         )
     }
 }

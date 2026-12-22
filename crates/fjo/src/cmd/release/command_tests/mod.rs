@@ -451,6 +451,36 @@ fn a_failed_download_makes_no_directory() {
     assert!(!dir.path().join("new").exists());
 }
 
+/// Bug this prevents: a connection that broke partway through a download reported as a failed
+/// local file operation, with advice to look for disk space.
+#[test]
+fn a_download_cut_off_partway_is_a_network_failure_and_leaves_no_file() {
+    use forgejo_core::error::render;
+    for held in [None, Some("mine")] {
+        let dir = tempfile::tempdir().unwrap();
+        if let Some(held) = held {
+            std::fs::write(dir.path().join("a.tgz"), held).unwrap();
+        }
+        let to = dir.path().display().to_string();
+        let half = Canned::bytes(200, "application/gzip", "half").cut_off();
+        let url = "/o/r/releases/download/v1/a.tgz";
+        let release = format!(
+            r#"{{"id":1,"tag_name":"v1","assets":[{{"id":11,"name":"a.tgz","size":9,
+                "browser_download_url":"https://git.example.org{url}"}}]}}"#
+        );
+        let fake = t::on(t::transport(), "GET", &format!("{TAGS}/v1"), Canned::json(200, release));
+        let fake = t::on(fake, "GET", url, half);
+        let (result, ..) = run(&["download", "v1", "-D", &to, "-p", "a.tgz", "--clobber"], fake);
+        let failure = result.expect_err("half a file");
+        let said = render::render(&failure, render::Color::Never);
+        assert_eq!(failure.exit_code(), 6, "{said}");
+        assert!(said.contains("was lost partway") && !said.contains("df -h"), "{said}");
+        let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
+        assert_eq!(left.len(), usize::from(held.is_some()), "{left:?}");
+        assert_eq!(std::fs::read_to_string(dir.path().join("a.tgz")).ok().as_deref(), held);
+    }
+}
+
 /// Bug this prevents: the first asset saved and the second then refused as already there, so
 /// that exit 2 no longer meant that nothing was done.
 #[test]

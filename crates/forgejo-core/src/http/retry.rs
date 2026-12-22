@@ -217,6 +217,8 @@ fn transport_retryable(kind: &ErrorKind) -> bool {
         // No response bytes yet, so the request was not answered. A body timeout was: the
         // server accepted and replied, and repeating it would repeat the side effect.
         Timeout { phase, .. } => matches!(phase, Phase::Connect | Phase::Headers),
+        // The answer had started, so the server had acted on the request.
+        CutOff { .. } => false,
         // The certificate or the proxy configuration: neither changes between attempts, so a
         // retry only delays the same answer. Every other handshake failure is not one of these:
         // the transport classifies it as `Connect`.
@@ -438,6 +440,8 @@ mod tests {
         let p = RetryPolicy::default();
         let kind =
             ErrorKind::Timeout { host: "h".into(), after: Duration::ZERO, phase: Phase::Body };
+        assert_eq!(p.on_transport(&Method::GET, &kind, 1, true, MID), Decision::Fail);
+        let kind = ErrorKind::CutOff { host: "h".into(), cause: "eof".into() };
         assert_eq!(p.on_transport(&Method::GET, &kind, 1, true, MID), Decision::Fail);
     }
 

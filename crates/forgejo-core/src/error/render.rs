@@ -513,6 +513,9 @@ pub fn headline(kind: &ErrorKind) -> String {
         Connect { host, .. } => format!("cannot connect to {host}"),
         Tls { host, .. } => format!("TLS connection to {host} failed"),
         Timeout { host, .. } => format!("timed out waiting for {host}"),
+        CutOff { host, .. } => {
+            format!("the connection to {host} was lost partway through its answer")
+        }
         Proxy { proxy, .. } => format!("proxy {proxy} rejected the request"),
 
         NoHostConfigured => "no Forgejo host configured".to_owned(),
@@ -1751,6 +1754,22 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 Phase::Headers => "the request was sent, so a write may have completed. Read-only requests are safe to retry.",
                 Phase::Body => "the response had started. Check the result before retrying a write.",
             })),
+
+        CutOff { host, cause } => a
+            .fact("host", host)
+            .fact("cause", cause)
+            .todo(Line::text("the connection ended before all of the answer had arrived."))
+            .todo(
+                Line::step(1, here(ctx, Some(host), "api version", None))
+                    .and_text("  (check server availability)"),
+            )
+            .todo(
+                Line::text(
+                    "2. run the command again. If a large file always stops partway, a proxy in \
+                     front of the server may limit how long or how large an answer can be",
+                )
+                .hang(3),
+            ),
 
         Proxy { proxy, cause } => a
             .fact("proxy", proxy)
@@ -3465,6 +3484,7 @@ mod tests {
             Connect { .. } => "Connect",
             Tls { .. } => "Tls",
             Timeout { .. } => "Timeout",
+            CutOff { .. } => "CutOff",
             Proxy { .. } => "Proxy",
             NoHostConfigured => "NoHostConfigured",
             UnknownHost { .. } => "UnknownHost",
@@ -3664,6 +3684,10 @@ mod tests {
                 host: "git.example.org".into(),
                 after: Duration::from_secs(30),
                 phase: Phase::Headers,
+            },
+            CutOff {
+                host: "git.example.org".into(),
+                cause: "end of file before message length reached".into(),
             },
             Proxy {
                 proxy: "proxy.corp:3128".into(),
