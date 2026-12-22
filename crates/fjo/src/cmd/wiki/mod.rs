@@ -211,7 +211,7 @@ impl Cmd {
             }
             Self::Create(_) | Self::Edit(_) => PAGE_FIELDS,
             Self::Revisions(_) => COMMIT_FIELDS,
-            Self::Delete(_) => FieldTable::Ignored,
+            Self::Delete(_) => FieldTable::REPORTS,
         }
     }
 }

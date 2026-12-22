@@ -177,9 +177,7 @@ pub fn fields(cmd: &Cmd) -> FieldTable {
         Cmd::Rule(Rule::List | Rule::Create(_) | Rule::Edit(_)) => FieldTable::Op(OP_RULE),
         Cmd::Group(Group::List | Group::Create(_)) => FieldTable::Op(OP_GROUP),
         Cmd::Group(Group::Users(_)) => FieldTable::Op("adminSearchUsers"),
-        Cmd::Rule(Rule::Delete(_)) | Cmd::Group(_) => FieldTable::Prose(
-            "this command reports what it changed on stderr and prints no document",
-        ),
+        Cmd::Rule(Rule::Delete(_)) | Cmd::Group(_) => FieldTable::REPORTS,
     }
 }
 
@@ -422,7 +420,7 @@ mod tests {
     }
 
     fn emit_to(term: Term, buf: &Buffer, globals: &GlobalOpts) -> Emit {
-        testing::emit_into(globals, FieldTable::Ignored, &term, buf)
+        testing::emit_into(globals, FieldTable::REPORTS, &term, buf)
     }
 
     /// The bug this exists to prevent: `EditQuotaRuleOptions` has no `Option` fields, so handing

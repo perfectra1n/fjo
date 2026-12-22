@@ -93,7 +93,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     let table = match &args.command {
         Cmd::List(_) => FieldTable::Op(OP_LIST),
         // Blocking and unblocking answer 204.
-        Cmd::Add(_) | Cmd::Remove(_) => FieldTable::Ignored,
+        Cmd::Add(_) | Cmd::Remove(_) => FieldTable::REPORTS,
     };
     let Prepared::Ready(emit) = Emit::prepare(globals, table)? else { return Ok(()) };
 

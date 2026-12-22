@@ -427,22 +427,20 @@ https://forge.test/o/r
 -> ok
 
 $ fjo repo rename o/r r2 --json
-https://forge.test/o/r
--> ok
+-> exit 2: this command prints a message, not a document, so there are no --json fields to select; drop --json
 
 $ fjo repo set-default --view
 o/r
 -> ok
 
 $ fjo repo set-default --view --json
-o/r
--> ok
+-> exit 2: this command prints a message, not a document, so there are no --json fields to select; drop --json
 
 $ fjo repo archive o/r --yes
 -> ok
 
 $ fjo repo unarchive o/r --yes --json
--> ok
+-> exit 2: this command reports what it changed on stderr and prints no document, so there are no --json fields to select; drop --json
 
 $ fjo repo delete o/r --yes
 -> ok

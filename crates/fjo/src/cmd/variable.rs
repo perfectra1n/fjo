@@ -104,9 +104,7 @@ fn fields_for(cmd: &Cmd) -> FieldTable {
     match cmd {
         Cmd::List(_) => FieldTable::Op("getRepoVariablesList"),
         Cmd::Get(_) => FieldTable::Op("getRepoVariable"),
-        Cmd::Set(_) | Cmd::Delete(_) => FieldTable::Prose(
-            "this command reports what it changed on stderr and prints no document",
-        ),
+        Cmd::Set(_) | Cmd::Delete(_) => FieldTable::REPORTS,
     }
 }
 

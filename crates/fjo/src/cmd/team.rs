@@ -235,9 +235,7 @@ fn fields_for(cmd: &Cmd) -> FieldTable {
         Cmd::Repo(RepoCmd::List(_)) => FieldTable::Op("orgListTeamRepos"),
         Cmd::Delete(_)
         | Cmd::Member(MemberCmd::Add(_) | MemberCmd::Remove(_))
-        | Cmd::Repo(RepoCmd::Add(_) | RepoCmd::Remove(_)) => FieldTable::Prose(
-            "this command reports what it changed on stderr and prints no document",
-        ),
+        | Cmd::Repo(RepoCmd::Add(_) | RepoCmd::Remove(_)) => FieldTable::REPORTS,
     }
 }
 

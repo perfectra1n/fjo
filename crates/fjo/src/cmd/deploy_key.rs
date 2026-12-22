@@ -97,7 +97,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     let table = match &args.command {
         Cmd::List => FieldTable::Op(OP_LIST),
         Cmd::Add(_) | Cmd::View(_) => FieldTable::Op(OP_ONE),
-        Cmd::Delete(_) => FieldTable::Ignored,
+        Cmd::Delete(_) => FieldTable::REPORTS,
     };
     let Prepared::Ready(emit) = Emit::prepare(globals, table)? else { return Ok(()) };
 
@@ -333,7 +333,7 @@ mod tests {
         .unwrap();
         let out = testing::emitted(
             &GlobalOpts::default(),
-            crate::cmd::support::FieldTable::Ignored,
+            crate::cmd::support::FieldTable::REPORTS,
             &crate::output::Term::piped(),
             |emit| {
                 emit.list(

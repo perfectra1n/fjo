@@ -73,7 +73,7 @@ pub fn fields(cmd: &Cmd) -> FieldTable {
         // to select and says so.
         Cmd::List(_) => FieldTable::Op("adminUnadoptedList"),
         // The two mutations answer 204.
-        Cmd::Adopt(_) | Cmd::Delete(_) => FieldTable::Ignored,
+        Cmd::Adopt(_) | Cmd::Delete(_) => FieldTable::REPORTS,
     }
 }
 
@@ -193,7 +193,7 @@ mod tests {
         {
             let mut emit = testing::emit_into(
                 &globals,
-                crate::cmd::support::FieldTable::Ignored,
+                crate::cmd::support::FieldTable::REPORTS,
                 &crate::output::Term::piped(),
                 &buf,
             );
@@ -231,7 +231,7 @@ mod tests {
         let buf = crate::output::capture::Buffer::default();
         let mut emit = testing::emit_into(
             &globals,
-            crate::cmd::support::FieldTable::Ignored,
+            crate::cmd::support::FieldTable::REPORTS,
             &crate::output::Term::piped(),
             &buf,
         );
@@ -276,7 +276,7 @@ mod tests {
         let buf = crate::output::capture::Buffer::default();
         let mut emit = testing::emit_into(
             &globals,
-            crate::cmd::support::FieldTable::Ignored,
+            crate::cmd::support::FieldTable::REPORTS,
             &crate::output::Term::piped(),
             &buf,
         );

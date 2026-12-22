@@ -81,4 +81,4 @@ $ fjo times delete 42 9 --yes -R them/proj
 -> ok
 
 $ fjo times delete 42 9 --yes --json id -R them/proj
--> ok
+-> exit 2: this command reports what it changed on stderr and prints no document, so there are no --json fields to select; drop --json

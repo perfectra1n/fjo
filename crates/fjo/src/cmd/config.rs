@@ -88,6 +88,11 @@ pub struct ListArgs {}
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     match &args.command {
+        Cmd::Get(_) => support::no_document(globals, "`config get` prints one bare value")?,
+        Cmd::Set(_) | Cmd::Unset(_) => support::no_document(globals, support::emit::REPORTS)?,
+        Cmd::List(_) => {}
+    }
+    match &args.command {
         Cmd::Get(a) => get(globals, a),
         Cmd::Set(a) => set(globals, a),
         Cmd::Unset(a) => unset(globals, a),

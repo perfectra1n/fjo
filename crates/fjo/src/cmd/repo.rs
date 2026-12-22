@@ -88,14 +88,13 @@ impl Cmd {
             Self::Create(_) | Self::Fork(_) | Self::View(_) | Self::List(_) | Self::Edit(_) => {
                 FieldTable::Model(forgejo_client::fields::FIELDS_REPOSITORY)
             }
-            // Notes on stderr, a URL or a slug: these have never read the output flags.
             Self::Clone(_)
             | Self::Delete(_)
-            | Self::Rename(_)
             | Self::Archive(_)
             | Self::Unarchive(_)
-            | Self::Sync(_)
-            | Self::SetDefault(_) => FieldTable::Ignored,
+            | Self::Sync(_) => FieldTable::REPORTS,
+            // The new address, and the name recorded.
+            Self::Rename(_) | Self::SetDefault(_) => FieldTable::MESSAGE,
         }
     }
 }

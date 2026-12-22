@@ -122,7 +122,13 @@ or search repository names and descriptions:
   fjo search repos fn --host forge.test
 
 $ fjo search code fn --json
--> exit 2: Forgejo's code search is a web page, not a document, so there are no --json fields to select; drop --json to see it
+-> exit 2: Forgejo code search is only available in the web interface. Open it with:
+  fjo search code fn --web
+or search repository names and descriptions:
+  fjo search repos fn
 
 $ fjo search code fn --jq .
--> exit 2: Forgejo's code search is a web page, not a document, so --jq has nothing to work on; drop it
+-> exit 2: Forgejo code search is only available in the web interface. Open it with:
+  fjo search code fn --web
+or search repository names and descriptions:
+  fjo search repos fn

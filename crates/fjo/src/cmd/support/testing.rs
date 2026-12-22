@@ -226,7 +226,7 @@ pub fn listed<T: serde::Serialize>(
     shown: Shown<'_>,
     fill: impl FnOnce(&mut crate::output::Table),
 ) -> String {
-    emitted(&GlobalOpts::default(), FieldTable::Ignored, term, |e| e.list(items, shown, fill))
+    emitted(&GlobalOpts::default(), FieldTable::REPORTS, term, |e| e.list(items, shown, fill))
 }
 
 /// A throwaway [`Request`] carrying the named method, so this module never names `http::Method`.

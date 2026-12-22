@@ -94,15 +94,20 @@ fn every_commands_placeholder_arguments_parse() {
     assert!(refused.is_empty(), "extend `required_args`:\n{}", refused.join("\n"));
 }
 
-/// What `fjo <leaf> --json` lists, or `None` when it lists nothing (an error, or no table).
-fn listed(leaf: &str, dir: &std::path::Path) -> Option<Vec<String>> {
+/// `fjo <leaf> <its placeholders> <flags>` in a sandbox with no host, no token and no terminal.
+fn answer(leaf: &str, flags: &[&str], dir: &std::path::Path) -> std::process::Output {
     let mut c = Command::new(env!("CARGO_BIN_EXE_fjo"));
     c.current_dir(dir).env("FJO_CONFIG_DIR", dir).env("FJO_CREDENTIAL_STORE", "env");
     for var in ["FJO_HOST", "FORGEJO_HOST", "FJ_FALLBACK_HOST", "FJO_TOKEN", "FORGEJO_TOKEN"] {
         c.env_remove(var);
     }
-    c.args(leaf.split(' ')).args(required_args(leaf)).arg("--json");
-    let out = c.output().expect("fjo runs");
+    c.args(leaf.split(' ')).args(required_args(leaf)).args(flags);
+    c.stdin(std::process::Stdio::null()).output().expect("fjo runs")
+}
+
+/// What `fjo <leaf> --json` lists, or `None` when it lists nothing (an error, or no table).
+fn listed(leaf: &str, dir: &std::path::Path) -> Option<Vec<String>> {
+    let out = answer(leaf, &["--json"], dir);
     let names: Vec<String> =
         String::from_utf8_lossy(&out.stdout).lines().map(str::to_owned).collect();
     (out.status.success() && !names.is_empty()).then_some(names)
@@ -129,6 +134,40 @@ fn fjo_schema_agrees_with_every_commands_bare_json() {
                 problems.push(format!("{leaf}: has a row but lists no --json fields"))
             }
             _ => {}
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+/// Commands with no field list whose document `--jq` still reaches.
+const FILTERED_ONLY: &[&str] = &["admin adopt list", "ci watch", "schema"];
+
+/// Commands that answer with what to run instead, whatever output flag they are given.
+const EXPLAINED: &[&str] = &["git-hook delete", "search code", "secret get"];
+
+/// Bug this prevents: a command that prints no document taking `--json` or `--jq`, doing its
+/// write, and printing nothing for the script that asked. A command either has a row in
+/// `fjo schema` or refuses every output flag, by name, before it looks for a host.
+#[test]
+fn a_command_without_a_document_refuses_every_output_flag() {
+    let dir = tempfile::tempdir().expect("a sandbox");
+    let mut problems = Vec::new();
+    for leaf in leaves() {
+        if schema_names(&leaf).is_some() || FILTERED_ONLY.contains(&leaf.as_str()) {
+            continue;
+        }
+        for flags in
+            [&["--json"][..], &["--json", "id"], &["--csv", "id"], &["--jq", "."], &["-t", "x"]]
+        {
+            let out = answer(&leaf, flags, dir.path());
+            let said = String::from_utf8_lossy(&out.stderr);
+            let flag = if flags[0] == "-t" { "--template" } else { flags[0] };
+            let refusal = said.lines().next().unwrap_or_default();
+            let named =
+                refusal.ends_with(&format!("; drop {flag}")) || EXPLAINED.contains(&leaf.as_str());
+            if out.status.code() != Some(2) || !out.stdout.is_empty() || !named {
+                problems.push(format!("{leaf} {}: {:?} {said}", flags.join(" "), out.status));
+            }
         }
     }
     assert!(problems.is_empty(), "{}", problems.join("\n"));

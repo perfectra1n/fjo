@@ -85,16 +85,16 @@ impl Flag {
 
 /// Flags `--dry-run` refuses on any command: each hands control to something a dry run cannot
 /// preview.
-const DRY_RUN_REFUSED_FLAGS: &[Flag] = &[
-    Flag {
-        id: "web",
-        spelled: "--web",
-        why: "it opens a browser instead of sending anything",
-        // A web *session*, on commands that refuse a dry run as a whole anyway.
-        elsewhere: &["auth export", "auth import", "auth login"],
-    },
-    EDITOR,
-];
+const DRY_RUN_REFUSED_FLAGS: &[Flag] = &[WEB, EDITOR];
+
+/// `-w/--web`, which opens a page instead of doing or printing anything else.
+const WEB: Flag = Flag {
+    id: "web",
+    spelled: "--web",
+    why: "it opens a browser instead of sending anything",
+    // A web *session*, on commands that refuse a dry run as a whole anyway.
+    elsewhere: &["auth export", "auth import", "auth login"],
+};
 
 /// `-e/--editor`, refused by a dry run and by `--no-input` alike.
 const EDITOR: Flag = Flag {
@@ -372,6 +372,9 @@ pub fn check(leaf: &str, matches: &ArgMatches, globals: &GlobalOpts) -> Result<(
              --body-file instead",
         ));
     }
+    if WEB.applies_to(leaf, matches) {
+        crate::cmd::support::no_document(globals, "--web opens a page and prints no document")?;
+    }
     if globals.page.is_some() && leaf.starts_with("raw ") {
         // An operation that has pages has its own `--page`, which clap gives it instead.
         return Err(usage(format!("`fjo {leaf}` has no --page; it does not answer in pages")));
@@ -401,6 +404,21 @@ mod tests {
         let mut globals = parsed.globals();
         globals.validate(Effect::of(&parsed.leaf_path(), parsed.leaf(), &globals))?;
         check(&parsed.leaf_path(), parsed.leaf(), &globals)
+    }
+
+    /// Bug this prevents: `pr view 5 --web --json title` opening a page and leaving the script that
+    /// asked for a document with none.
+    #[test]
+    fn web_and_an_output_flag_are_refused_together() {
+        for flags in [&["--json", "id"][..], &["--jq", "."], &["-t", "x"], &["--csv", "id"]] {
+            for leaf in [&["pr", "view", "5"][..], &["issue", "list"], &["repo", "view"]] {
+                let words = [&["fjo"], leaf, &["--web"], flags].concat();
+                let e = check_argv(&words).expect_err("refused");
+                assert!(e.to_string().starts_with("--web opens a page"), "{words:?}: {e}");
+            }
+        }
+        // There `--web` is a kind of login.
+        check_argv(&["fjo", "auth", "export", "--web", "--jq", "."]).expect("the command answers");
     }
 
     #[test]

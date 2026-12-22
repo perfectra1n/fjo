@@ -57,20 +57,20 @@ boom
 -> ok
 
 $ fjo ci logs f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed --json
--> exit 2: job logs are text, not a JSON document, so there are no --json fields to select; drop --json to see it
+-> exit 2: job logs are text, not a JSON document, so there are no --json fields to select; drop --json
 
 $ fjo ci logs f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed --jq .
--> exit 2: job logs are text, not a JSON document, so --jq has nothing to work on; drop it
+-> exit 2: job logs are text, not a JSON document, so --jq has nothing to work on; drop --jq
 
 $ fjo ci rerun f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed
 next: fjo ci watch f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed --host forge.test
 -> ok
 
 $ fjo ci rerun f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed --json id
--> exit 2: `ci rerun` prints the next command, not a document, so there are no --json fields to select; drop --json to see it
+-> exit 2: `ci rerun` prints the next command, not a document, so there are no --json fields to select; drop --json
 
 $ fjo ci rerun f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed --jq .
--> exit 2: `ci rerun` prints the next command, not a document, so --jq has nothing to work on; drop it
+-> exit 2: `ci rerun` prints the next command, not a document, so --jq has nothing to work on; drop --jq
 
 $ fjo ci watch f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed
 commit f36d1a7 at f36d1a7

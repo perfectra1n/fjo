@@ -47,7 +47,7 @@ pub fn fields(cmd: &Cmd) -> FieldTable {
     match cmd {
         Cmd::List => FieldTable::Op(OP_CRON),
         // Triggering a task answers 204.
-        Cmd::Run(_) => FieldTable::Ignored,
+        Cmd::Run(_) => FieldTable::REPORTS,
     }
 }
 
@@ -155,7 +155,7 @@ mod tests {
         {
             let mut emit = testing::emit_into(
                 &globals,
-                crate::cmd::support::FieldTable::Ignored,
+                crate::cmd::support::FieldTable::REPORTS,
                 &crate::output::Term::tty(100),
                 &buf,
             );
@@ -175,7 +175,7 @@ mod tests {
         let buf = crate::output::capture::Buffer::default();
         let mut emit = testing::emit_into(
             &globals,
-            crate::cmd::support::FieldTable::Ignored,
+            crate::cmd::support::FieldTable::REPORTS,
             &crate::output::Term::piped(),
             &buf,
         );
@@ -198,7 +198,7 @@ mod tests {
         let buf = crate::output::capture::Buffer::default();
         let mut emit = testing::emit_into(
             &globals,
-            crate::cmd::support::FieldTable::Ignored,
+            crate::cmd::support::FieldTable::REPORTS,
             &crate::output::Term::piped(),
             &buf,
         );

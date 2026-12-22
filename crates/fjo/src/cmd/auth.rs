@@ -35,6 +35,7 @@ mod web_transfer;
 use clap::{Args as ClapArgs, Subcommand};
 use forgejo_core::Result;
 
+use crate::cmd::support;
 use crate::global::GlobalOpts;
 
 /// `after_long_help` rather than `long_about`, throughout this group and the rest of the setup
@@ -99,6 +100,20 @@ pub enum Cmd {
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
+    // Before anything is read, asked, sent or saved. `status` has a document of its own.
+    match &args.command {
+        Cmd::Status(_) => {}
+        Cmd::Token(_) => support::no_document(globals, "`auth token` prints the bare token")?,
+        Cmd::Export(_) => {
+            support::no_document(globals, "`auth export` prints one session for `auth import`")?;
+        }
+        Cmd::GitCredential(_) => {
+            support::no_document(globals, "`auth git-credential` answers git in git's format")?;
+        }
+        Cmd::Login(_) | Cmd::Logout(_) | Cmd::Switch(_) | Cmd::Import(_) | Cmd::SetupGit(_) => {
+            support::no_document(globals, support::emit::MESSAGE)?;
+        }
+    }
     match &args.command {
         Cmd::Login(a) => login::run(globals, a),
         Cmd::Logout(a) => logout::run(globals, a),

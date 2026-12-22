@@ -1399,6 +1399,34 @@ fn a_bad_output_flag_on_a_web_write_sends_nothing() {
     assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 0, "nothing was sent");
 }
 
+/// Bug this prevents: `fjo raw repo delete o r --jq .` deleting and printing nothing. An operation
+/// that answers with no JSON refuses the output flags before it is sent, as does the search.
+#[test]
+fn an_output_flag_on_a_raw_operation_without_json_sends_nothing() {
+    let (host, seen) = counting_host();
+    let dir = tmp();
+    for (words, answer) in [
+        (&["raw", "repo", "delete", "o", "r"][..], "answers with nothing, not JSON"),
+        (&["raw", "repo", "get-archive", "o", "r", "main.zip"], "answers with a byte stream"),
+        (&["raw", "misc", "render-markdown"], "answers with HTML, not JSON"),
+        (&["raw", "search", "delete"], "`raw search` prints"),
+    ] {
+        for flags in [&["--json"][..], &["--json", "id"], &["--jq", "."], &["-t", "x"]] {
+            cmd(dir.path())
+                .env("FJO_HOST", &host)
+                .env("FJO_TOKEN", "t")
+                .args(words)
+                .args(flags)
+                .write_stdin("{}")
+                .assert()
+                .code(2)
+                .stderr(contains(answer).and(contains("; drop --")));
+        }
+    }
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 0, "nothing was sent");
+}
+
 /// The same rule for the porcelain that prints what it wrote: `project` checks its output flags
 /// before building anything, so a `--csv` on a board change, which prints a confirmation and no
 /// document, is refused and sends nothing.

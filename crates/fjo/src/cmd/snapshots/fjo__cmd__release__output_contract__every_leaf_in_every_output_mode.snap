@@ -190,13 +190,13 @@ Downloaded [tmp]/all/checksums.txt (9 B)
 -> ok
 
 $ fjo release download v1.0.0 -D [tmp]/one -p *.txt --json id
--> ok
+-> exit 2: `release download` writes files, not a document, so there are no --json fields to select; drop --json
 
 $ fjo release download v1.0.0 -D [tmp]/all --skip-existing
 -> ok
 
 $ fjo release download v1.0.0 -D [tmp]/both --jq .
--> ok
+-> exit 2: `release download` writes files, not a document, so --jq has nothing to work on; drop --jq
 
 $ fjo release download v0.1.0
 -> ok

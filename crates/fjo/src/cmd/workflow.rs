@@ -179,13 +179,11 @@ fn fields_for(cmd: &Cmd) -> FieldTable {
     match cmd {
         Cmd::List(_) => FieldTable::Local(WORKFLOW_FIELDS),
         Cmd::View(a) if a.yaml => {
-            FieldTable::None("`--yaml` prints the workflow file, not a JSON document")
+            FieldTable::Prose("`--yaml` prints the workflow file, not a JSON document")
         }
         Cmd::View(_) => FieldTable::Local(WORKFLOW_FIELDS),
         Cmd::Run(_) => FieldTable::Op("DispatchWorkflow"),
-        Cmd::Enable(_) | Cmd::Disable(_) => FieldTable::Prose(
-            "this command reports what it changed on stderr and prints no document",
-        ),
+        Cmd::Enable(_) | Cmd::Disable(_) => FieldTable::REPORTS,
     }
 }
 

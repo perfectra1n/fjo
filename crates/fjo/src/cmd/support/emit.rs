@@ -50,23 +50,26 @@ pub enum FieldTable {
     /// markdown, not a JSON document"`), while `--jq` and `--template` still apply to whatever
     /// document the command does produce.
     None(&'static str),
-    /// The command prints prose or text and no document at all, so `--json`, `--jq` and
-    /// `--template` are all refused, naming why, before anything is sent.
+    /// The command prints prose or text and no document at all, so `--json`, `--csv`, `--jq` and
+    /// `--template` are all refused, naming why, before anything is sent: a filter that silently
+    /// did nothing would read as success, and by then the write has happened.
     Prose(&'static str),
-    /// The command has never looked at the output flags: they are neither validated nor
-    /// refused, and its output is always the human view. For a leaf whose only output is a
-    /// stderr note (a delete answered with 204).
-    Ignored,
 }
 
 impl FieldTable {
+    /// A write whose only output is a note on stderr (a delete answered with 204).
+    pub const REPORTS: Self = Self::Prose(REPORTS);
+
+    /// A command that prints a line for a person: a confirmation, a name.
+    pub const MESSAGE: Self = Self::Prose(MESSAGE);
+
     /// The selectable fields, as a bare `--json` lists them; empty when there are none.
     pub fn specs(self) -> Vec<FieldSpec> {
         match self {
             Self::Op(op_id) => fields::for_op(op_id),
             Self::Model(table) => fields::for_table(table),
             Self::Local(table) => table.to_vec(),
-            Self::None(_) | Self::Prose(_) | Self::Ignored => Vec::new(),
+            Self::None(_) | Self::Prose(_) => Vec::new(),
         }
     }
 
@@ -84,12 +87,44 @@ impl FieldTable {
                 }
                 Ok(specs)
             }
-            Self::Model(_) | Self::Local(_) | Self::Ignored => Ok(self.specs()),
-            Self::None(why) | Self::Prose(why) => Err(usage(format!(
-                "{why}, so there are no {flag} fields to select; drop {flag} to see it"
-            ))),
+            Self::Model(_) | Self::Local(_) => Ok(self.specs()),
+            Self::None(why) | Self::Prose(why) => Err(no_fields(globals, why)),
         }
     }
+}
+
+/// Why [`FieldTable::REPORTS`] has no document.
+pub const REPORTS: &str = "this command reports what it changed on stderr and prints no document";
+
+/// Why [`FieldTable::MESSAGE`] has no document.
+pub const MESSAGE: &str = "this command prints a message, not a document";
+
+/// Refuse `--json`, `--csv`, `--jq` and `--template` for a command that prints no document, `why`
+/// saying what it prints instead.
+///
+/// The one rule for such a command. [`Emit::prepare`] applies it to [`FieldTable::Prose`]; one
+/// that prints without a table (`auth`, `config set`) calls it before it does anything. Under a
+/// dry run of a write the flags ask for the report and are gone by now
+/// ([`GlobalOpts::validate`]), so nothing is refused.
+pub fn no_document(globals: &GlobalOpts, why: &str) -> Result<()> {
+    if globals.json.is_some() {
+        return Err(no_fields(globals, why));
+    }
+    if globals.wants_machine_output() {
+        return Err(nothing_to_filter(why, globals.machine_flag()));
+    }
+    Ok(())
+}
+
+fn nothing_to_filter(why: &str, flag: &str) -> forgejo_core::Error {
+    usage(format!("{why}, so {flag} has nothing to work on; drop {flag}"))
+}
+
+/// The refusal of `--json` (or `--csv`) by a command with no fields to select, `why` saying what it
+/// prints instead.
+fn no_fields(globals: &GlobalOpts, why: &str) -> forgejo_core::Error {
+    let flag = globals.fields_flag();
+    usage(format!("{why}, so there are no {flag} fields to select; drop {flag}"))
 }
 
 /// What `--json` resolved to.
@@ -199,22 +234,12 @@ impl Emit {
     /// usage errors here rather than after a request (or a mutation). The result writes to
     /// `--output` or stdout; [`Emit::bind`] gives it the terminal.
     pub fn prepare(globals: &GlobalOpts, table: FieldTable) -> Result<Prepared> {
-        let triad = match table {
-            FieldTable::Ignored => Triad::default(),
-            FieldTable::Prose(why) if globals.json.is_none() && globals.wants_machine_output() => {
-                return Err(usage(format!(
-                    "{why}, so {} has nothing to work on; drop it",
-                    globals.machine_flag()
-                )));
-            }
-            FieldTable::Op(_)
-            | FieldTable::Model(_)
-            | FieldTable::Local(_)
-            | FieldTable::None(_)
-            | FieldTable::Prose(_) => match select(globals, table)? {
-                Json::Listed => return Ok(Prepared::Listed),
-                Json::Fields(fields) => Triad::compile(globals, fields)?,
-            },
+        if let FieldTable::Prose(why) = table {
+            no_document(globals, why)?;
+        }
+        let triad = match select(globals, table)? {
+            Json::Listed => return Ok(Prepared::Listed),
+            Json::Fields(fields) => Triad::compile(globals, fields)?,
         };
         Ok(Prepared::Ready(Emit {
             // Until `bind`: the plainest form, so nothing styled reaches an unknown destination.
@@ -226,10 +251,10 @@ impl Emit {
         }))
     }
 
-    /// The output channel of a command that never looks at the output flags
-    /// ([`FieldTable::Ignored`]): its human output goes to `--output` or stdout, and nothing is
-    /// listed or refused. For a leaf whose output is a confirmation or a generated text.
+    /// The output channel of a command that prints a message or a generated text and has already
+    /// refused the output flags with [`no_document`], before it did anything.
     pub fn plain(globals: &GlobalOpts) -> Self {
+        debug_assert!(!globals.wants_machine_output(), "refuse the flags with `no_document` first");
         Emit {
             term: Term::piped(),
             console: Term::piped(),
@@ -406,11 +431,7 @@ impl Emit {
     /// and a filter that silently did nothing would read as success.
     pub fn line(&mut self, text: &str) -> Result<()> {
         if self.machine() {
-            return Err(usage(format!(
-                "this command prints a message, not a document, so {} has nothing to work on; \
-                 drop it",
-                self.machine_flag
-            )));
+            return Err(nothing_to_filter(MESSAGE, self.machine_flag));
         }
         self.write_bytes(format!("{text}\n").as_bytes())
     }
@@ -431,10 +452,7 @@ impl Emit {
         render: impl FnOnce(&mut dyn Write) -> std::io::Result<()>,
     ) -> Result<()> {
         if self.machine() {
-            return Err(usage(format!(
-                "this command returns plain text, so {} has nothing to work on; drop it",
-                self.machine_flag
-            )));
+            return Err(nothing_to_filter("this command returns plain text", self.machine_flag));
         }
         let mut text = Vec::new();
         render(&mut text)?;
@@ -745,14 +763,30 @@ mod tests {
         assert!(Emit::prepare(&GlobalOpts::default(), prose).is_ok());
     }
 
-    /// A leaf that never looked at the output flags keeps not looking: no listing, no refusal,
-    /// and the human view.
+    /// A refusal names the flag to drop, and never offers to show what it has just said does not
+    /// exist.
     #[test]
-    fn an_ignored_table_neither_lists_nor_refuses() {
-        let (e, _) = ready(&globals(Some("")), FieldTable::Ignored, &Term::piped());
-        assert!(!e.machine());
-        let bad_jq = GlobalOpts { jq: Some(".[".into()), ..GlobalOpts::default() };
-        assert!(Emit::prepare(&bad_jq, FieldTable::Ignored).is_ok());
+    fn a_refusal_ends_with_the_flag_to_drop() {
+        let secret = "a secret cannot be read back";
+        let jq = GlobalOpts { jq: Some(".".into()), ..GlobalOpts::default() };
+        let template = GlobalOpts { template: Some("x".into()), ..GlobalOpts::default() };
+        let mut csv = GlobalOpts { csv: Some("id".into()), ..GlobalOpts::default() };
+        csv.validate(crate::global::Effect::MayWrite).expect("--csv alone is fine");
+        for (g, end) in [
+            (globals(Some("")), "fields to select; drop --json"),
+            (globals(Some("id")), "fields to select; drop --json"),
+            (csv, "fields to select; drop --csv"),
+            (jq, "nothing to work on; drop --jq"),
+            (template, "nothing to work on; drop --template"),
+        ] {
+            let e = no_document(&g, secret).expect_err("refused").to_string();
+            assert!(e.starts_with(secret) && e.ends_with(end), "{e}");
+            let Err(prepared) = Emit::prepare(&g, FieldTable::Prose(secret)) else {
+                panic!("refused")
+            };
+            assert_eq!(prepared.to_string(), e);
+        }
+        assert!(no_document(&GlobalOpts::default(), secret).is_ok());
     }
 
     /// A typo in `--jq` is a usage error before any request, not after a mutation.
@@ -777,7 +811,7 @@ mod tests {
     /// The counted banner states the size whenever a terminal sees the list.
     #[test]
     fn the_counted_banner_states_the_size_on_a_terminal() {
-        let (mut e, buf) = ready(&GlobalOpts::default(), FieldTable::Ignored, &Term::tty(80));
+        let (mut e, buf) = ready(&GlobalOpts::default(), FieldTable::REPORTS, &Term::tty(80));
         e.list(&[1, 2], Shown::counted("entries"), |t| {
             t.row(["1"]);
             t.row(["2"]);
@@ -804,7 +838,7 @@ mod tests {
     /// into a pipe where it becomes a bogus record.
     #[test]
     fn an_empty_list_is_success_and_writes_nothing_or_an_empty_array() {
-        let (mut e, buf) = ready(&GlobalOpts::default(), FieldTable::Ignored, &Term::piped());
+        let (mut e, buf) = ready(&GlobalOpts::default(), FieldTable::REPORTS, &Term::piped());
         e.list::<Value>(&[], Shown::counted("webhooks").when_empty("none here"), |_| {
             unreachable!("an empty list has no rows")
         })
@@ -817,7 +851,7 @@ mod tests {
         assert_eq!(buf.text(), "[]\n");
 
         // The truncated form still draws its table, whose header a terminal shows.
-        let (mut e, buf) = ready(&GlobalOpts::default(), FieldTable::Ignored, &Term::tty(80));
+        let (mut e, buf) = ready(&GlobalOpts::default(), FieldTable::REPORTS, &Term::tty(80));
         e.list::<Value>(&[], Shown::truncated("runs"), |t| {
             t.headers(["ID"]);
         })
@@ -842,7 +876,7 @@ mod tests {
     /// machine flag rather than silently ignoring it.
     #[test]
     fn prose_and_text_are_written_as_given_and_refuse_machine_flags() {
-        let (mut e, buf) = ready(&GlobalOpts::default(), FieldTable::Ignored, &Term::piped());
+        let (mut e, buf) = ready(&GlobalOpts::default(), FieldTable::REPORTS, &Term::piped());
         e.line("https://forge.test/o/r").unwrap();
         e.text("log line\nno newline").unwrap();
         assert_eq!(buf.text(), "https://forge.test/o/r\nlog line\nno newline");
@@ -869,14 +903,14 @@ mod tests {
     fn a_file_is_drawn_for_as_a_pipe_while_notes_follow_the_terminal() {
         let colour = Term { color: true, hyperlinks: true, ..Term::tty(80) };
         let g = GlobalOpts { output: Some(PathBuf::from("never-opened")), ..GlobalOpts::default() };
-        let Ok(Prepared::Ready(emit)) = Emit::prepare(&g, FieldTable::Ignored) else {
+        let Ok(Prepared::Ready(emit)) = Emit::prepare(&g, FieldTable::REPORTS) else {
             panic!("prepared")
         };
         let emit = emit.bind(&colour);
         assert_eq!(*emit.term(), Term::piped());
         assert_eq!(*emit.console(), colour);
 
-        let (on_stdout, _) = ready(&GlobalOpts::default(), FieldTable::Ignored, &colour);
+        let (on_stdout, _) = ready(&GlobalOpts::default(), FieldTable::REPORTS, &colour);
         assert_eq!(*on_stdout.term(), colour);
     }
 
@@ -889,7 +923,7 @@ mod tests {
         let g = GlobalOpts { output: Some(path.clone()), ..GlobalOpts::default() };
         for shown in [Shown::counted("webhooks"), Shown::truncated("runs")] {
             std::fs::write(&path, "stale\trow\n").unwrap();
-            let Ok(Prepared::Ready(emit)) = Emit::prepare(&g, FieldTable::Ignored) else {
+            let Ok(Prepared::Ready(emit)) = Emit::prepare(&g, FieldTable::REPORTS) else {
                 panic!("prepared")
             };
             let mut emit = emit.bind(&Term::tty(80));
@@ -909,7 +943,7 @@ mod tests {
         let path = dir.path().join("out.txt");
         let g = GlobalOpts { output: Some(path.clone()), ..GlobalOpts::default() };
         crate::session::begin(&g);
-        let Ok(Prepared::Ready(emit)) = Emit::prepare(&g, FieldTable::Ignored) else {
+        let Ok(Prepared::Ready(emit)) = Emit::prepare(&g, FieldTable::REPORTS) else {
             panic!("prepared")
         };
         let mut emit = emit.bind(&Term::piped());

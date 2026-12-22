@@ -112,7 +112,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         Cmd::List(_) => FieldTable::Op(OP_LIST),
         Cmd::Add(_) => FieldTable::Op(OP_ONE),
         // `remove` answers 200 with no body worth selecting.
-        Cmd::Remove(_) => FieldTable::Ignored,
+        Cmd::Remove(_) => FieldTable::REPORTS,
     };
     let Prepared::Ready(emit) = Emit::prepare(globals, table)? else { return Ok(()) };
 
@@ -341,7 +341,7 @@ mod tests {
         .unwrap();
         let out = testing::emitted(
             &GlobalOpts::default(),
-            crate::cmd::support::FieldTable::Ignored,
+            crate::cmd::support::FieldTable::REPORTS,
             &crate::output::Term::tty(60),
             |e| {
                 e.list(

@@ -147,7 +147,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         Cmd::View(_) => FieldTable::Op(OP_ONE),
         Cmd::Edit(_) => FieldTable::Op(OP_EDIT),
         // A 204 with no body: there are no fields to select from.
-        Cmd::Disable(_) | Cmd::Delete(_) => FieldTable::Ignored,
+        Cmd::Disable(_) | Cmd::Delete(_) => FieldTable::REPORTS,
     };
     let Prepared::Ready(emit) = Emit::prepare(globals, table)? else { return Ok(()) };
 
@@ -433,7 +433,7 @@ mod tests {
 
         let human = testing::emitted(
             &GlobalOpts::default(),
-            crate::cmd::support::FieldTable::Ignored,
+            crate::cmd::support::FieldTable::REPORTS,
             &crate::output::Term::piped(),
             |e| {
                 e.list(
@@ -459,7 +459,7 @@ mod tests {
     fn a_repository_with_no_hooks_is_success_not_an_error() {
         let human = testing::emitted(
             &GlobalOpts::default(),
-            crate::cmd::support::FieldTable::Ignored,
+            crate::cmd::support::FieldTable::REPORTS,
             &crate::output::Term::piped(),
             |e| {
                 e.list::<GitHook>(

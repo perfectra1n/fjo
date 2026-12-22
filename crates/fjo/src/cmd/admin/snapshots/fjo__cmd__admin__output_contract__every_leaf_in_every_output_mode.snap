@@ -72,7 +72,7 @@ $ fjo admin user delete ada --yes
 -> ok
 
 $ fjo admin user delete ada --yes --json id
--> ok
+-> exit 2: this command reports what it changed on stderr and prints no document, so there are no --json fields to select; drop --json
 
 $ fjo admin org list
 acme	Acme	public	
@@ -126,7 +126,7 @@ $ fjo admin cron run update_mirrors --yes
 -> ok
 
 $ fjo admin cron run update_mirrors --yes --json x
--> ok
+-> exit 2: this command reports what it changed on stderr and prints no document, so there are no --json fields to select; drop --json
 
 $ fjo admin runner list
 2	r1	online	instance	ubuntu	9.0.0

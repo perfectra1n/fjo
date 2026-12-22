@@ -65,6 +65,8 @@ fn all_cases() -> Vec<&'static Case> {
 struct Outcome {
     leaf: String,
     result: forgejo_core::Result<()>,
+    /// Every request, reads included.
+    asked: usize,
     sent: Vec<String>,
     withheld: Vec<Withheld>,
 }
@@ -108,20 +110,19 @@ fn reply(body: &str) -> Canned {
 
 /// Run a case with `--dry-run`.
 fn run(case: &Case) -> Outcome {
-    run_with(case, true)
+    run_with(case, &["--dry-run"])
 }
 
-fn run_with(case: &Case, dry_run: bool) -> Outcome {
-    run_on(case, dry_run, Arc::new(transport(case.reads)))
+/// Run a case with `flags` added.
+fn run_with(case: &Case, flags: &[&str]) -> Outcome {
+    run_on(case, flags, Arc::new(transport(case.reads)))
 }
 
-fn run_on(case: &Case, dry_run: bool, fake: Arc<FakeTransport>) -> Outcome {
+fn run_on(case: &Case, flags: &[&str], fake: Arc<FakeTransport>) -> Outcome {
     testing::install(Seam { transport: fake.clone(), git: case.git });
     let mut argv: Vec<std::ffi::OsString> = vec!["fjo".into()];
     argv.extend(case.argv.iter().map(Into::into));
-    if dry_run {
-        argv.push("--dry-run".into());
-    }
+    argv.extend(flags.iter().map(Into::into));
     let parsed = match Parsed::from_argv(&argv) {
         Ok(p) => p,
         Err(e) => panic!("`fjo {}` does not parse: {e:?}", case.argv.join(" ")),
@@ -144,7 +145,7 @@ fn run_on(case: &Case, dry_run: bool, fake: Arc<FakeTransport>) -> Outcome {
         .filter(|c| !is_read(&c.method, &c.path))
         .map(|c| format!("{} {}", c.method, c.path))
         .collect();
-    Outcome { leaf, result, sent, withheld }
+    Outcome { leaf, result, asked: fake.calls().len(), sent, withheld }
 }
 
 /// The exit criterion. See the module docs.
@@ -165,6 +166,61 @@ fn every_porcelain_write_honours_dry_run() {
         }
     }
     assert!(failures.is_empty(), "{} case(s) failed:\n{}", failures.len(), failures.join("\n"));
+}
+
+/// Bug this prevents: a write that prints no document taking `--json`, `--csv`, `--jq` or
+/// `--template`, sending its request, and leaving the script that asked with nothing. Each is
+/// refused before any request at all. Under `--dry-run` the same flags ask for the report, which
+/// every one of them still gives.
+#[test]
+fn a_write_without_a_document_refuses_the_output_flags_and_keeps_its_dry_run_report() {
+    let mut problems = Vec::new();
+    for case in all_cases() {
+        let leaf = parse(case.argv).leaf_path();
+        if crate::cmd::schema::SCHEMA.iter().any(|(row, _)| *row == leaf) || leaf == "ci watch" {
+            continue;
+        }
+        let line = format!("fjo {}", case.argv.join(" "));
+        for flags in
+            [&["--json"][..], &["--json", "id"], &["--csv", "id"], &["--jq", "."], &["-t", "x"]]
+        {
+            let o = run_with(case, flags);
+            if o.asked > 0 || !o.result.as_ref().is_err_and(|e| e.exit_code() == 2) {
+                problems.push(format!("{line} {flags:?}: {} asked, {:?}", o.asked, o.result));
+            }
+        }
+        for flags in [&["--dry-run", "--json"][..], &["--dry-run", "--jq", "."]] {
+            let o = run_with(case, flags);
+            let reached = o.result.as_ref().err().is_none_or(forgejo_core::dry_run::withheld);
+            if !o.sent.is_empty() || o.withheld.is_empty() || !reached {
+                problems.push(format!("{line} {flags:?}: no report: {:?}", o.result));
+            }
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+/// The other half: a write listed as having fields prints a document for them. Bug this prevents:
+/// a row in `fjo schema` for a command that then answers `--jq` with nothing at all.
+#[test]
+fn a_write_with_fields_prints_its_document() {
+    // What a canned server cannot give them: a password, and a timer that has started running.
+    const NOT_HERE: &[&str] = &["user token create", "stopwatch start"];
+    let mut silent = Vec::new();
+    for case in all_cases() {
+        let leaf = parse(case.argv).leaf_path();
+        let listed = crate::cmd::schema::SCHEMA.iter().any(|(row, _)| *row == leaf);
+        if !listed || NOT_HERE.contains(&leaf.as_str()) {
+            continue;
+        }
+        let buf = crate::output::capture::install();
+        let o = run_with(case, &["--jq", "."]);
+        crate::output::capture::release();
+        if serde_json::from_str::<serde_json::Value>(&buf.text()).is_err() {
+            silent.push(format!("{}: {:?}, {:?}", case.argv.join(" "), buf.text(), o.result));
+        }
+    }
+    assert!(silent.is_empty(), "{}", silent.join("\n"));
 }
 
 /// Whether a withheld request was bound for a web route rather than the API.
@@ -198,7 +254,7 @@ fn every_web_session_write_is_withheld_and_is_really_sent_without_the_flag() {
         assert!(dry.sent.is_empty(), "{line}: SENT {:?}", dry.sent);
         assert!(dry.withheld.iter().any(is_web_write), "{line}: {:?}", dry.withheld);
 
-        let real = run_with(case, false);
+        let real = run_with(case, &[]);
         assert!(real.withheld.is_empty(), "{line}: {:?}", real.withheld);
         assert!(
             real.sent.iter().any(|s| !s.contains("/api/v1/")),
@@ -239,7 +295,7 @@ fn a_web_write_is_done_only_when_the_route_says_so() {
     for case in web {
         let line = case.argv.join(" ");
         let creates = case.argv.starts_with(&["project", "create"]);
-        let sent = run_with(case, false).sent;
+        let sent = run_with(case, &[]).sent;
         let to_web = sent.iter().find(|s| !s.contains("/api/v1/")).expect("a web write");
         let (method, path) = to_web.split_once(' ').expect("METHOD PATH");
         let away = |status: u16, to: &str| Canned::new(status).with_header("location", to);
@@ -258,7 +314,7 @@ fn a_web_write_is_done_only_when_the_route_says_so() {
             let what = format!("{line}: {} {:?}", answer.status, answer.headers);
             let method: Method = method.parse().expect("a method");
             let fake = signs_in(transport(case.reads)).on(method, path, answer);
-            let result = run_on(case, false, Arc::new(fake)).result;
+            let result = run_on(case, &[], Arc::new(fake)).result;
             let (got, said) = match &result {
                 Ok(()) => (0, String::new()),
                 Err(e) => (e.exit_code(), e.to_string()),
@@ -305,7 +361,7 @@ fn a_refused_web_write_is_explained_only_by_what_was_answered() {
         let method: Method = method.parse().expect("a method");
         let fake = transport(case(words).reads);
         let fake = signs_in(fake).on(method, path, answer);
-        let e = run_on(case(words), false, Arc::new(fake)).result.expect_err("refused");
+        let e = run_on(case(words), &[], Arc::new(fake)).result.expect_err("refused");
         let hint = e.ctx.hint.clone().unwrap_or_default();
         assert_eq!(hint.is_empty(), hinted.is_empty(), "{words:?}: {e}: {hint}");
         assert!(hint.contains(hinted), "{words:?}: {e}: {hint}");
@@ -322,7 +378,7 @@ fn a_projects_page_that_is_not_there_is_not_an_empty_one() {
         (Canned::html(404, "<html></html>"), 5, "HTTP 404"),
     ] {
         let fake = signs_in(FakeTransport::new()).on(Method::GET, "/o/r/projects", answer);
-        let e = run_on(&list, false, Arc::new(fake)).result.expect_err("no page");
+        let e = run_on(&list, &[], Arc::new(fake)).result.expect_err("no page");
         assert_eq!(e.exit_code(), code, "{e}");
         assert!(e.to_string().contains(says), "{e}");
     }
@@ -345,12 +401,12 @@ fn a_rename_is_answered_in_the_form_the_repository_was_named_in() {
         [(by_url, true), (&["pr", "resolve", "5", "--comment", "123", "-R", "o/r"], false)]
     {
         let case = resolve(argv);
-        let sent = run_with(&case, false).sent;
+        let sent = run_with(&case, &[]).sent;
         let to_web = sent.iter().find(|s| !s.contains("/api/v1/")).expect("a web write");
         let (_, path) = to_web.split_once(' ').expect("METHOD PATH");
         let moved = Canned::new(301).with_header("location", path.replace("/o/r/", "/n/m/"));
         let fake = signs_in(transport(case.reads)).on(Method::POST, path, moved);
-        let e = run_on(&case, false, Arc::new(fake)).result.expect_err("moved");
+        let e = run_on(&case, &[], Arc::new(fake)).result.expect_err("moved");
         let forgejo_core::ErrorKind::WebRefused { answer, .. } = e.kind() else { panic!("{e}") };
         let forgejo_core::error::WebAnswer::Moved { by_url, .. } = answer else { panic!("{e}") };
         assert_eq!(*by_url, url, "{argv:?}");
@@ -383,7 +439,7 @@ fn a_card_is_an_issue_or_a_pull_request() {
             .fold(signs_in(transport(board)), |f, path| f.on(Method::GET, path, page()))
             .on(Method::GET, "/o/r/issues/4", away(to))
             .on(Method::POST, "/o/r/issues/projects", Canned::json(200, "{}"));
-        let done = run_on(add, false, Arc::new(fake));
+        let done = run_on(add, &[], Arc::new(fake));
         assert_eq!(done.result.is_ok(), works, "{to}: {:?}", done.result);
         let wrote = done.sent.iter().any(|s| s.starts_with("POST"));
         assert_eq!(wrote, works, "{to}: {:?}", done.sent);

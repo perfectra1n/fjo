@@ -283,7 +283,7 @@ mod tests {
         let repo = api.repo().get("ada", "widget").await.unwrap();
         let out = testing::emitted(
             &GlobalOpts::default(),
-            crate::cmd::support::FieldTable::Ignored,
+            crate::cmd::support::FieldTable::REPORTS,
             &crate::output::Term::tty(100),
             |e| e.one(&repo, |t| detail(t, &repo, &slug())),
         );
@@ -306,7 +306,7 @@ mod tests {
         assert!(repo.repo_transfer.is_none());
         let out = testing::emitted(
             &GlobalOpts::default(),
-            crate::cmd::support::FieldTable::Ignored,
+            crate::cmd::support::FieldTable::REPORTS,
             &crate::output::Term::piped(),
             |e| e.one(&repo, |t| detail(t, &repo, &slug())),
         );

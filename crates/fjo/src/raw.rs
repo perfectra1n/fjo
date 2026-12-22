@@ -85,6 +85,10 @@ pub fn parse(
 
 /// Run one layer-2 operation.
 pub fn run(globals: &GlobalOpts, op: &'static OpMeta, m: &ArgMatches) -> Result<()> {
+    if let Some(answer) = not_json(op.produces) {
+        let why = format!("fjo raw {} {} answers with {answer}, not JSON", op.group, op.command);
+        crate::cmd::support::no_document(globals, &why)?;
+    }
     // Field discovery first: no runtime, no credential, no network. A fresh install with no
     // configured host must still be able to answer this.
     let selected = match globals.json.as_deref() {
@@ -181,15 +185,6 @@ async fn execute(
         }
 
         Produces::Text | Produces::Html => {
-            if pipeline.is_explicit() {
-                return Err(usage(format!(
-                    "fjo raw {} {} answers with {}, not JSON, so {} has nothing to work on",
-                    plan.op.group,
-                    plan.op.command,
-                    if plan.op.produces == Produces::Html { "HTML" } else { "plain text" },
-                    globals.machine_flag()
-                )));
-            }
             let (_, mut body) = rt.client().bytes(req).await?;
             let dest = output::dest_for(globals.output.as_deref());
             let mut out = output::server_text(output::open_dest(&dest)?, rt.term());
@@ -290,16 +285,21 @@ fn resolve_fields(op: &'static OpMeta, raw: &str) -> Result<Selection> {
              use --jq to reach into the response instead",
             op.group,
             op.command,
-            match op.produces {
-                Produces::Empty => "nothing",
-                Produces::Text => "plain text",
-                Produces::Html => "HTML",
-                Produces::Bytes => "a byte stream",
-                _ => "an untyped value",
-            }
+            not_json(op.produces).unwrap_or("an untyped value"),
         )));
     }
     project::resolve(raw, &fields)
+}
+
+/// What an operation that has no JSON to select from or filter answers with.
+fn not_json(produces: Produces) -> Option<&'static str> {
+    match produces {
+        Produces::Json | Produces::LdJson => None,
+        Produces::Text => Some("plain text"),
+        Produces::Html => Some("HTML"),
+        Produces::Bytes => Some("a byte stream"),
+        Produces::Empty => Some("nothing"),
+    }
 }
 
 /// The generated field table for an operation, in the output module's vocabulary.

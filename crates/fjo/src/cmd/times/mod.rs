@@ -193,7 +193,7 @@ impl Cmd {
             Self::List(a) if a.total => FieldTable::Local(TOTAL_FIELDS),
             Self::List(_) => TRACKED,
             // Both answer with a 204; there is no document to select from.
-            Self::Delete(_) | Self::Reset(_) => FieldTable::Ignored,
+            Self::Delete(_) | Self::Reset(_) => FieldTable::REPORTS,
         }
     }
 }

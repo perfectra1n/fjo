@@ -170,7 +170,7 @@ impl Cmd {
         match self {
             Self::List(_) | Self::View(_) => PACKAGE_FIELDS,
             Self::Files(_) => FILE_FIELDS,
-            Self::Delete(_) => FieldTable::Ignored,
+            Self::Delete(_) => FieldTable::REPORTS,
         }
     }
 }

@@ -135,6 +135,13 @@ pub struct CodeArgs {
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
+    // What works instead is the answer whatever output flag came with it.
+    if let Cmd::Code(a) = &args.command
+        && !a.web
+        && globals.wants_machine_output()
+    {
+        return Err(no_code_api(&a.query, globals.host.as_deref()));
+    }
     let Prepared::Ready(emit) = Emit::prepare(globals, fields_for(&args.command))? else {
         return Ok(());
     };
@@ -451,7 +458,7 @@ mod tests {
             let globals = GlobalOpts { limit: Some(limit), ..GlobalOpts::default() };
             let out = testing::emitted(
                 &globals,
-                crate::cmd::support::FieldTable::Ignored,
+                crate::cmd::support::FieldTable::REPORTS,
                 &crate::output::Term::piped(),
                 |e| {
                     futures::executor::block_on(users(
@@ -484,7 +491,7 @@ mod tests {
         let globals = GlobalOpts { paginate: true, ..GlobalOpts::default() };
         let out = crate::cmd::support::testing::emitted(
             &globals,
-            crate::cmd::support::FieldTable::Ignored,
+            crate::cmd::support::FieldTable::REPORTS,
             &crate::output::Term::piped(),
             |e| {
                 futures::executor::block_on(users(

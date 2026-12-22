@@ -36,11 +36,7 @@ Pages are named after the command: fjo.1, fjo-pr.1, fjo-pr-create.1.
 Layer-2 operations (fjo raw) are not included; `fjo raw <group> --help` covers them.";
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    if globals.wants_machine_output() {
-        return Err(support::usage(
-            "a man page is roff, not a JSON document; drop --json, --jq, --template and --csv",
-        ));
-    }
+    support::no_document(globals, "a man page is roff, not a JSON document")?;
     let mut root = crate::cli::command();
     root.build();
     if let Some(dir) = &args.dir {

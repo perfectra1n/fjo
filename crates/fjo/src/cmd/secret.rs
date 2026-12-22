@@ -144,13 +144,14 @@ pub struct GetArgs {
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    let Prepared::Ready(emit) = Emit::prepare(globals, fields_for(&args.command))? else {
-        return Ok(());
-    };
-    // Refused before the runtime: it needs no host and no network to be wrong.
+    // Refused before anything else: it needs no host and no network to be wrong, and what it
+    // should be instead is the answer whatever output flag came with it.
     if let Cmd::Get(a) = &args.command {
         return Err(cannot_read(&a.name));
     }
+    let Prepared::Ready(emit) = Emit::prepare(globals, fields_for(&args.command))? else {
+        return Ok(());
+    };
     support::in_runtime(globals, emit, async |rt, emit| {
         let api = Api::new(rt.client().clone());
         match &args.command {
@@ -165,9 +166,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 fn fields_for(cmd: &Cmd) -> FieldTable {
     match cmd {
         Cmd::List(_) => FieldTable::Op("repoListActionsSecrets"),
-        Cmd::Set(_) | Cmd::Delete(_) => FieldTable::Prose(
-            "this command reports what it changed on stderr and prints no document",
-        ),
+        Cmd::Set(_) | Cmd::Delete(_) => FieldTable::REPORTS,
         Cmd::Get(_) => FieldTable::Prose("a secret cannot be read back"),
     }
 }
@@ -462,8 +461,12 @@ mod tests {
             "/api/v1/user/actions/secrets",
             testing::one_page(r#"[{"name":"TOKEN","created_at":"2026-09-01T00:00:00Z"}]"#),
         ));
-        testing::run_argv(&["secret", "list", "--user"], fake.clone(), testing::checkout)
-            .expect("the listing");
+        testing::run_argv(
+            &["secret", "list", "--user", "--json", "name"],
+            fake.clone(),
+            testing::checkout,
+        )
+        .expect("the listing");
         assert_eq!(testing::calls(&fake, "GET", "/api/v1/user/actions/secrets").len(), 1);
     }
 
@@ -510,19 +513,20 @@ mod output_contract {
         let fake = t::on(fake, "PUT", "/api/v1/repos/o/r/actions/secrets/TOKEN", t::empty());
         let fake = t::on(fake, "DELETE", "/api/v1/repos/o/r/actions/secrets/TOKEN", t::empty());
 
-        let runs: [&[&str]; 12] = [
+        let runs: [&[&str]; 13] = [
             &["secret", "list", "--json", "name"],
             &["secret", "list", "--jq", ".[].name"],
             &["secret", "list", "--json"],
             &["secret", "list", "--org", "acme"],
             &["secret", "list", "--org", "acme", "--json", "name"],
-            &["secret", "list", "--user"],
+            &["secret", "list", "--user", "--json", "name"],
             &["secret", "set", "TOKEN", "-b", "v"],
             &["secret", "set", "TOKEN", "-b", "v", "--json"],
             &["secret", "set", "TOKEN", "-b", "v", "--json", "name"],
             &["secret", "set", "TOKEN", "-b", "v", "--jq", "."],
             &["secret", "delete", "TOKEN", "--yes"],
             &["secret", "get", "TOKEN"],
+            &["secret", "get", "TOKEN", "--jq", "."],
         ];
         insta::assert_snapshot!(t::output_report(&runs, &Arc::new(fake), t::checkout));
     }

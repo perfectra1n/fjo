@@ -85,7 +85,7 @@ $ fjo org delete acme --yes
 -> ok
 
 $ fjo org delete acme --yes --json id
--> exit 2: this command reports what it changed on stderr and prints no document, so there are no --json fields to select; drop --json to see it
+-> exit 2: this command reports what it changed on stderr and prints no document, so there are no --json fields to select; drop --json
 
 $ fjo org member list acme
 ada	Ada L	ada@acme.test	yes
@@ -99,4 +99,4 @@ $ fjo org member list acme --public
 -> ok
 
 $ fjo org member remove acme ada --yes --jq .
--> exit 2: this command reports what it changed on stderr and prints no document, so --jq has nothing to work on; drop it
+-> exit 2: this command reports what it changed on stderr and prints no document, so --jq has nothing to work on; drop --jq

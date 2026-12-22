@@ -82,7 +82,7 @@ $ fjo user ssh-key delete 5 --yes
 -> ok
 
 $ fjo user ssh-key delete 5 --yes --json id
--> exit 2: this command reports what it changed on stderr and prints no document, so there are no --json fields to select; drop --json to see it
+-> exit 2: this command reports what it changed on stderr and prints no document, so there are no --json fields to select; drop --json
 
 $ fjo user gpg-key list
 6	ABCDEF	ada@forge.test	yes	yes	
@@ -112,10 +112,10 @@ $ fjo user follow bob
 -> ok
 
 $ fjo user follow bob --json
--> exit 2: this command reports what it changed on stderr and prints no document, so there are no --json fields to select; drop --json to see it
+-> exit 2: this command reports what it changed on stderr and prints no document, so there are no --json fields to select; drop --json
 
 $ fjo user follow bob --jq .
--> exit 2: this command reports what it changed on stderr and prints no document, so --jq has nothing to work on; drop it
+-> exit 2: this command reports what it changed on stderr and prints no document, so --jq has nothing to work on; drop --jq
 
 $ fjo user stars --json
 allow_fast_forward_only_merge

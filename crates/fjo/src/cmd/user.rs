@@ -272,9 +272,7 @@ fn fields_for(cmd: &Cmd) -> FieldTable {
         | Cmd::Star(_)
         | Cmd::Unstar(_)
         | Cmd::Watch(_)
-        | Cmd::Unwatch(_) => FieldTable::Prose(
-            "this command reports what it changed on stderr and prints no document",
-        ),
+        | Cmd::Unwatch(_) => FieldTable::REPORTS,
     }
 }
 

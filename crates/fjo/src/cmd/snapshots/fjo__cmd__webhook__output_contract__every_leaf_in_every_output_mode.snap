@@ -79,7 +79,7 @@ $ fjo webhook delete 4 --yes
 -> ok
 
 $ fjo webhook delete 4 --yes --json id
--> ok
+-> exit 2: this command reports what it changed on stderr and prints no document, so there are no --json fields to select; drop --json
 
 $ fjo webhook test 4 --jq .
--> ok
+-> exit 2: this command reports what it changed on stderr and prints no document, so --jq has nothing to work on; drop --jq

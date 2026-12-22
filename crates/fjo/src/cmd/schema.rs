@@ -141,7 +141,6 @@ pub const SCHEMA: &[(&str, FieldTable)] = &[
     ("release create", FieldTable::Model(f::FIELDS_RELEASE)),
     ("release delete", FieldTable::Model(f::FIELDS_RELEASE)),
     ("release delete-asset", FieldTable::Model(f::FIELDS_ATTACHMENT)),
-    ("release download", FieldTable::Model(f::FIELDS_RELEASE)),
     ("release edit", FieldTable::Model(f::FIELDS_RELEASE)),
     ("release list", FieldTable::Model(f::FIELDS_RELEASE)),
     ("release upload", FieldTable::Model(f::FIELDS_ATTACHMENT)),

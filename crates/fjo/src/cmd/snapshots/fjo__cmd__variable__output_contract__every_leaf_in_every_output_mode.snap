@@ -47,13 +47,13 @@ $ fjo variable set REGISTRY quay.io
 -> ok
 
 $ fjo variable set REGISTRY quay.io --json
--> exit 2: this command reports what it changed on stderr and prints no document, so there are no --json fields to select; drop --json to see it
+-> exit 2: this command reports what it changed on stderr and prints no document, so there are no --json fields to select; drop --json
 
 $ fjo variable set REGISTRY quay.io --jq .
--> exit 2: this command reports what it changed on stderr and prints no document, so --jq has nothing to work on; drop it
+-> exit 2: this command reports what it changed on stderr and prints no document, so --jq has nothing to work on; drop --jq
 
 $ fjo variable delete REGISTRY --yes
 -> ok
 
 $ fjo variable delete REGISTRY --yes --json name
--> exit 2: this command reports what it changed on stderr and prints no document, so there are no --json fields to select; drop --json to see it
+-> exit 2: this command reports what it changed on stderr and prints no document, so there are no --json fields to select; drop --json

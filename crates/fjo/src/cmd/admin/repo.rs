@@ -235,7 +235,7 @@ mod tests {
         {
             let mut emit = testing::emit_into(
                 &globals,
-                crate::cmd::support::FieldTable::Ignored,
+                crate::cmd::support::FieldTable::REPORTS,
                 &crate::output::Term::piped(),
                 &buf,
             );
@@ -272,7 +272,7 @@ mod tests {
         {
             let mut emit = testing::emit_into(
                 &globals,
-                crate::cmd::support::FieldTable::Ignored,
+                crate::cmd::support::FieldTable::REPORTS,
                 &crate::output::Term::piped(),
                 &buf,
             );
@@ -313,7 +313,7 @@ mod tests {
         {
             let mut emit = testing::emit_into(
                 &globals,
-                crate::cmd::support::FieldTable::Ignored,
+                crate::cmd::support::FieldTable::REPORTS,
                 &crate::output::Term::piped(),
                 &buf,
             );

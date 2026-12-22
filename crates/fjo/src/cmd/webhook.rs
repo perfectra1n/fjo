@@ -229,7 +229,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         Cmd::List(_) => FieldTable::Op(OP_LIST),
         Cmd::View(_) | Cmd::Create(_) | Cmd::Edit(_) => FieldTable::Op(OP_ONE),
         // `delete` and `test` answer 204, so there is nothing to select.
-        Cmd::Delete(_) | Cmd::Test(_) => FieldTable::Ignored,
+        Cmd::Delete(_) | Cmd::Test(_) => FieldTable::REPORTS,
     };
     let Prepared::Ready(emit) = Emit::prepare(globals, table)? else { return Ok(()) };
 
@@ -573,7 +573,7 @@ mod tests {
             let buf = crate::output::capture::Buffer::default();
             let mut emit = testing::emit_into(
                 &globals,
-                crate::cmd::support::FieldTable::Ignored,
+                crate::cmd::support::FieldTable::REPORTS,
                 &crate::output::Term::piped(),
                 &buf,
             );
@@ -612,7 +612,7 @@ mod tests {
         let buf = crate::output::capture::Buffer::default();
         let mut emit = testing::emit_into(
             &globals,
-            crate::cmd::support::FieldTable::Ignored,
+            crate::cmd::support::FieldTable::REPORTS,
             &crate::output::Term::piped(),
             &buf,
         );
@@ -653,7 +653,7 @@ mod tests {
         let buf = crate::output::capture::Buffer::default();
         let mut emit = testing::emit_into(
             &globals,
-            crate::cmd::support::FieldTable::Ignored,
+            crate::cmd::support::FieldTable::REPORTS,
             &crate::output::Term::piped(),
             &buf,
         );
@@ -709,7 +709,7 @@ mod tests {
         let buf = crate::output::capture::Buffer::default();
         let mut emit = testing::emit_into(
             &globals,
-            crate::cmd::support::FieldTable::Ignored,
+            crate::cmd::support::FieldTable::REPORTS,
             &crate::output::Term::piped(),
             &buf,
         );

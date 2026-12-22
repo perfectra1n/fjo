@@ -355,7 +355,7 @@ mod tests {
 
         let human = testing::emitted(
             &GlobalOpts::default(),
-            crate::cmd::support::FieldTable::Ignored,
+            crate::cmd::support::FieldTable::REPORTS,
             &crate::output::Term::piped(),
             |e| show(e, Window::ALL, &topics),
         );

@@ -134,6 +134,9 @@ pub struct ImportArgs {
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
+    if !matches!(args.command, Cmd::List(_)) {
+        support::no_document(globals, support::emit::REPORTS)?;
+    }
     match &args.command {
         Cmd::Set(a) => set(globals, a),
         Cmd::List(a) => list(globals, a),

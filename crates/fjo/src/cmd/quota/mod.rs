@@ -240,9 +240,7 @@ pub struct GroupUserArgs {
 
 impl Cmd {
     fn fields(&self) -> FieldTable {
-        const DONE: FieldTable = FieldTable::Prose(
-            "this command reports what it changed on stderr and prints no document",
-        );
+        const DONE: FieldTable = FieldTable::REPORTS;
         match self {
             Self::Status(_) => INFO_FIELDS,
             Self::Rules(RulesCmd::Delete(_)) => DONE,
@@ -918,7 +916,7 @@ mod tests {
         let shown = |write: &dyn Fn(&mut Emit) -> Result<()>| {
             testing::emitted(
                 &GlobalOpts::default(),
-                FieldTable::Ignored,
+                FieldTable::REPORTS,
                 &testing::term(),
                 |e: &mut Emit| write(e),
             )

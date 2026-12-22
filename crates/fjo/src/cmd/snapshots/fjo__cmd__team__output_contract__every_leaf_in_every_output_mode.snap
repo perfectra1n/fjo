@@ -69,7 +69,7 @@ $ fjo team delete acme core --yes
 -> ok
 
 $ fjo team delete acme core --yes --json id
--> exit 2: this command reports what it changed on stderr and prints no document, so there are no --json fields to select; drop --json to see it
+-> exit 2: this command reports what it changed on stderr and prints no document, so there are no --json fields to select; drop --json
 
 $ fjo team member list acme core
 ada	Ada L	ada@acme.test
@@ -83,7 +83,7 @@ $ fjo team member add acme core ada
 -> ok
 
 $ fjo team member add acme core ada --jq .
--> exit 2: this command reports what it changed on stderr and prints no document, so --jq has nothing to work on; drop it
+-> exit 2: this command reports what it changed on stderr and prints no document, so --jq has nothing to work on; drop --jq
 
 $ fjo team repo list acme core
 acme/anvil	private	Heavy

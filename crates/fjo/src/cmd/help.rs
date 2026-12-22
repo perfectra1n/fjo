@@ -59,11 +59,7 @@ impl Topic {
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    if globals.wants_machine_output() {
-        return Err(support::usage(
-            "help is text, not a JSON document; drop --json, --jq, --template and --csv",
-        ));
-    }
+    support::no_document(globals, "help is text, not a JSON document")?;
     let text = render(&args.words)?;
     Emit::plain(globals).text(&text)
 }

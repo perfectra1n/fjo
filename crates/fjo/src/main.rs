@@ -140,6 +140,7 @@ fn layer2(argv: &[OsString], group: Option<&str>, leaf: Option<&str>) -> Result<
 
 /// `fjo raw search <words>`: the answer to "506 commands are undiscoverable".
 fn search(globals: &GlobalOpts, m: &clap::ArgMatches) -> Result<(), forgejo_core::Error> {
+    fjo::cmd::support::no_document(globals, "`raw search` prints a list of commands to read")?;
     let terms: Vec<String> =
         m.get_many::<String>("terms").map(|v| v.cloned().collect()).unwrap_or_default();
     let hits = fjo_raw::search::search(OPS, &terms, fjo_raw::search::DEFAULT_LIMIT);

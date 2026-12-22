@@ -164,7 +164,7 @@ impl Cmd {
         match self {
             Self::List | Self::Add(_) | Self::Status => MIRROR_FIELDS,
             // Both are 204s.
-            Self::Delete(_) | Self::Sync(_) => FieldTable::Ignored,
+            Self::Delete(_) | Self::Sync(_) => FieldTable::REPORTS,
         }
     }
 }

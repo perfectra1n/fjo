@@ -303,13 +303,7 @@ README.md
 -> ok
 
 $ fjo pr diff 5 --json
-diff --git a/src/a.rs b/src/a.rs
---- a/src/a.rs
-+++ b/src/a.rs
-@@ -1 +1 @@
--old
-+new
--> ok
+-> exit 2: `pr diff` prints the diff itself, not a document, so there are no --json fields to select; drop --json
 
 $ fjo pr comment 5 -b hi
 https://forge.test/o/r/pulls/5#issuecomment-77
@@ -506,7 +500,7 @@ $ fjo pr close 5
 -> ok
 
 $ fjo pr close 5 --json
--> ok
+-> exit 2: this command reports what it changed on stderr and prints no document, so there are no --json fields to select; drop --json
 
 $ fjo pr ready 5
 -> ok

@@ -205,9 +205,7 @@ fn fields_for(cmd: &Cmd) -> FieldTable {
         Cmd::View(_) | Cmd::Create(_) | Cmd::Edit(_) => FieldTable::Op("orgGet"),
         Cmd::Member(MemberCmd::List(_)) => FieldTable::Op("orgListMembers"),
         Cmd::Delete(_) | Cmd::Member(MemberCmd::Add(_) | MemberCmd::Remove(_)) => {
-            FieldTable::Prose(
-                "this command reports what it changed on stderr and prints no document",
-            )
+            FieldTable::REPORTS
         }
     }
 }

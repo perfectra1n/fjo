@@ -109,16 +109,14 @@ impl Cmd {
             Self::Threads(_) | Self::Reply(_) => {
                 FieldTable::Model(fields::FIELDS_PULL_REVIEW_COMMENT)
             }
-            // Notes on stderr, or (`diff`) the diff itself: these have never read the output
-            // flags.
+            Self::Diff(_) => FieldTable::Prose("`pr diff` prints the diff itself, not a document"),
             Self::Checkout(_)
-            | Self::Diff(_)
             | Self::Merge(_)
             | Self::Close(_)
             | Self::Reopen(_)
             | Self::Ready(_)
             | Self::Resolve(_)
-            | Self::Unresolve(_) => FieldTable::Ignored,
+            | Self::Unresolve(_) => FieldTable::REPORTS,
         }
     }
 }

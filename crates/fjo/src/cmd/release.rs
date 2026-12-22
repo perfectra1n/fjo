@@ -281,10 +281,13 @@ pub struct DeleteAssetArgs {
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     let table = match &args.cmd {
-        Cmd::Upload(_) | Cmd::DeleteAsset(_) => forgejo_client::fields::FIELDS_ATTACHMENT,
-        _ => forgejo_client::fields::FIELDS_RELEASE,
+        Cmd::Upload(_) | Cmd::DeleteAsset(_) => {
+            FieldTable::Model(forgejo_client::fields::FIELDS_ATTACHMENT)
+        }
+        Cmd::Download(_) => FieldTable::Prose("`release download` writes files, not a document"),
+        _ => FieldTable::Model(forgejo_client::fields::FIELDS_RELEASE),
     };
-    let Prepared::Ready(emit) = Emit::prepare(globals, FieldTable::Model(table))? else {
+    let Prepared::Ready(emit) = Emit::prepare(globals, table)? else {
         return Ok(());
     };
 
@@ -946,8 +949,6 @@ fn report_written(cx: &mut Cx, dest: &Dest, name: &str, bytes: u64) -> Result<()
             );
             Ok(())
         }
-        // Under machine output there is no document to give, so nothing at all.
-        Dest::File(_) if cx.emit.machine() => Ok(()),
         Dest::File(path) => cx.emit.text(&format!(
             "Downloaded {} ({})\n",
             path.display(),

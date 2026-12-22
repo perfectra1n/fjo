@@ -1,6 +1,5 @@
 ---
 source: crates/fjo/src/cmd/notification.rs
-assertion_line: 591
 expression: "t::output_report(&runs, &Arc::new(fake), t::checkout)"
 ---
 $ fjo notification list
@@ -40,13 +39,13 @@ $ fjo notification read 11
 -> ok
 
 $ fjo notification read 11 --json
--> exit 2: this command reports what it changed on stderr and prints no document, so there are no --json fields to select; drop --json to see it
+-> exit 2: this command reports what it changed on stderr and prints no document, so there are no --json fields to select; drop --json
 
 $ fjo notification read 11 --jq .
--> exit 2: this command reports what it changed on stderr and prints no document, so --jq has nothing to work on; drop it
+-> exit 2: this command reports what it changed on stderr and prints no document, so --jq has nothing to work on; drop --jq
 
 $ fjo notification read
 -> ok
 
 $ fjo notification pin 11 --json id
--> exit 2: this command reports what it changed on stderr and prints no document, so there are no --json fields to select; drop --json to see it
+-> exit 2: this command reports what it changed on stderr and prints no document, so there are no --json fields to select; drop --json

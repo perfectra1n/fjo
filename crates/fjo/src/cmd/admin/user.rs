@@ -252,7 +252,7 @@ pub struct Delete {
 pub fn fields(cmd: &Cmd) -> FieldTable {
     match cmd {
         Cmd::List(_) | Cmd::Create(_) | Cmd::Edit(_) => FieldTable::Op(OP_USER),
-        Cmd::Delete(_) => FieldTable::Ignored,
+        Cmd::Delete(_) => FieldTable::REPORTS,
     }
 }
 
@@ -636,7 +636,7 @@ mod tests {
         let globals = GlobalOpts::default();
         let mut emit = testing::emit_into(
             &globals,
-            crate::cmd::support::FieldTable::Ignored,
+            crate::cmd::support::FieldTable::REPORTS,
             &crate::output::Term::piped(),
             &buf,
         );
@@ -681,7 +681,7 @@ mod tests {
         {
             let mut emit = testing::emit_into(
                 &globals,
-                crate::cmd::support::FieldTable::Ignored,
+                crate::cmd::support::FieldTable::REPORTS,
                 &crate::output::Term::piped(),
                 &buf,
             );
@@ -708,7 +708,7 @@ mod tests {
         let globals = GlobalOpts::default();
         let emit = testing::emit_into(
             &globals,
-            crate::cmd::support::FieldTable::Ignored,
+            crate::cmd::support::FieldTable::REPORTS,
             &crate::output::Term::piped(),
             &buf,
         );
@@ -725,7 +725,7 @@ mod tests {
         let globals = GlobalOpts::default();
         let emit = testing::emit_into(
             &globals,
-            crate::cmd::support::FieldTable::Ignored,
+            crate::cmd::support::FieldTable::REPORTS,
             &crate::output::Term::piped(),
             &buf,
         );
@@ -744,7 +744,7 @@ mod tests {
         .unwrap();
         let out = testing::emitted(
             &GlobalOpts::default(),
-            crate::cmd::support::FieldTable::Ignored,
+            crate::cmd::support::FieldTable::REPORTS,
             &crate::output::Term::tty(90),
             |e| {
                 e.list(

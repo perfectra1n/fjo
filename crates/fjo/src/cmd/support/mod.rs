@@ -70,7 +70,7 @@ pub use editor::{
     BodyOpts, TitleBody, WHOLE_BUFFER_HELP, editor_seed, read_flagged, read_source,
     split_editor_text,
 };
-pub use emit::{Emit, FieldTable, Prepared, Shown, Sink};
+pub use emit::{Emit, FieldTable, Prepared, Shown, Sink, no_document};
 pub use interact::{Action, Ext, Interact, can_prompt, confirm, may_prompt, open_url};
 pub use page::{
     DEFAULT_LIMIT, Fetched, Walked, Window, banner, envelope, fetch, limit, plural_s,

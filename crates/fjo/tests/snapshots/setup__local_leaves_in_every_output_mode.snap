@@ -38,8 +38,7 @@ hx
 -> Some(0)
 
 == fjo config get editor --json x
-hx
--> Some(0)
+-> Some(2)
 
 == fjo auth status --json
 host
@@ -63,15 +62,14 @@ perf3ct
 -> Some(0)
 
 == fjo auth token --jq .
-<token>-> Some(0)
+-> Some(2)
 
 == fjo auth switch --host localhost:1 --login perf3ct
 Active account is now perf3ct on localhost:1
 -> Some(0)
 
 == fjo auth switch --host localhost:1 --login perf3ct --json x
-Active account is now perf3ct on localhost:1
--> Some(0)
+-> Some(2)
 
 == fjo schema topic list
 {"schema_version":1,"commands":[{"command":"fjo topic list","fields":[{"name":"topics","type":"[string]","description":""}]}]}

@@ -79,6 +79,8 @@ Several global flags change what a command does without the command asking for t
 
 `fjo schema` must list a command that takes `--json`: add a row to `cmd::schema::SCHEMA` naming the same field table it resolves `--json` against. `tests/schema.rs` runs every command's bare `--json` and fails on a missing or disagreeing row.
 
+A command that prints no document refuses `--json`, `--csv`, `--jq` and `--template` before it does anything: give it `FieldTable::REPORTS` (its result is a note on stderr), `FieldTable::MESSAGE` (it prints a line for a person) or a `FieldTable::Prose` naming what it prints, or call `support::no_document` when it has no table. There is no way to ignore the flags: `tests/schema.rs` runs every command without a row with each of them. `--web` refuses them for every command, in `cmd::policy::check`. Under `--dry-run` a write's `--json` and `--jq` ask for the report and never reach the command.
+
 ### Writing a command that honours `--dry-run`
 
 - **API writes and `git` writes need no code.** Build clients only with `Runtime::new` or `runtime::client_builder`, and run `git` only through `rt.git()` or `rt.git_in(dir)`. A client built with `Client::builder` directly bypasses the dry run. The one exception is the OAuth refresh, which builds with `runtime::upkeep_client_builder`: renewing a token is credential upkeep a read-only command performs too. Nothing that changes what a command acts on may use it.
