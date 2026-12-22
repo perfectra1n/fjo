@@ -326,27 +326,26 @@ impl Draft {
 
     /// Write the recovery file, returning where it went. Failure is not fatal.
     fn save(&self, rt: &Runtime, slug: &RepoSlug) -> Option<PathBuf> {
-        let json = serde_json::to_vec_pretty(self).ok()?;
-        support::fs::write_private(support::fs::Target::Replace(&recovery_path(rt, slug)), &json)
-            .ok()
+        let path = recovery_path(rt, slug);
+        support::drafts::save(support::fs::Target::Replace(&path), rt.host(), slug, self)
     }
 }
 
 /// One recovery file per repository, so two half-finished pull requests do not overwrite each
-/// other. The slug is flattened rather than nested, so there are no stray directories to clean up.
+/// other.
 fn recovery_path(rt: &Runtime, slug: &RepoSlug) -> PathBuf {
-    let safe: String =
-        slug.to_string().chars().map(|c| if c.is_alphanumeric() { c } else { '-' }).collect();
-    rt.config().dir().join("recover").join(format!("pr-create-{safe}.json"))
+    rt.config().dir().join("recover").join(support::drafts::file_name("pr-create", rt.host(), slug))
 }
 
 fn load(rt: &Runtime, slug: &RepoSlug) -> Result<Draft> {
     let path = recovery_path(rt, slug);
-    let text = std::fs::read_to_string(&path).map_err(|e| {
-        usage(format!("--recover found nothing saved for {slug} at {}: {e}", path.display()))
-    })?;
-    serde_json::from_str(&text)
-        .map_err(|e| usage(format!("{} is not a saved draft: {e}", path.display())))
+    if !path.exists() {
+        return Err(usage(format!(
+            "--recover found nothing saved for {slug} at {}",
+            path.display()
+        )));
+    }
+    support::drafts::load(&path, rt.host(), slug)
 }
 
 /// `--fill` / `--fill-first`: a title and body from the commits on this branch.

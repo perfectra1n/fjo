@@ -116,11 +116,7 @@ async fn create(cx: &Cx, a: &CreateArgs) -> Result<()> {
     // `--recover` first, so a template and explicit flags can still override the recovered
     // draft rather than being overridden by it.
     if let Some(path) = &a.recover {
-        let text = std::fs::read_to_string(path)
-            .map_err(|e| support::usage(format!("--recover {}: {e}", path.display())))?;
-        let saved: Draft = serde_json::from_str(&text).map_err(|e| {
-            support::usage(format!("--recover {}: not a draft fjo wrote ({e})", path.display()))
-        })?;
+        let saved: Draft = support::drafts::load(path, &cx.host, cx.repo()?)?;
         draft = Draft {
             labels: if a.label.is_empty() { saved.labels } else { a.label.clone() },
             assignees: if a.assignee.is_empty() { saved.assignees } else { a.assignee.clone() },
@@ -220,7 +216,8 @@ async fn create(cx: &Cx, a: &CreateArgs) -> Result<()> {
         Err(e) if forgejo_core::dry_run::withheld(&e) => return Err(e),
         Err(e) => {
             // Never swallow the server's reason; add the draft path and re-raise.
-            if let Some(path) = save_draft(&draft) {
+            let target = support::fs::Target::Fresh { prefix: "fjo-issue-draft", ext: "json" };
+            if let Some(path) = support::drafts::save(target, &cx.host, cx.repo()?, &draft) {
                 support::warn(&format!(
                     "the issue was not created; your draft is at {} — retry with `fjo issue \
                      create --recover {}`",
@@ -232,16 +229,6 @@ async fn create(cx: &Cx, a: &CreateArgs) -> Result<()> {
         }
     };
     emit_issue(cx, &issue, "Created")
-}
-
-/// Save a draft as a new private file in the temporary directory, returning where.
-///
-/// Best effort: a failure to save is reported by *not* mentioning a path, never by replacing
-/// the server's error with a filesystem one.
-fn save_draft(draft: &Draft) -> Option<std::path::PathBuf> {
-    let json = serde_json::to_vec_pretty(draft).ok()?;
-    let target = support::fs::Target::Fresh { prefix: "fjo-issue-draft", ext: "json" };
-    support::fs::write_private(target, &json).ok()
 }
 
 async fn pick_template(cx: &Cx, name: &str) -> Result<forgejo_model::IssueTemplate> {
@@ -1733,6 +1720,32 @@ mod tests {
         assert_eq!(e.exit_code(), 2);
         assert!(e.to_string().contains("--add-label"), "{e}");
         assert_eq!(fake.call_count(), 0);
+    }
+
+    /// Bug this prevents: a draft of an issue in one repository filed in another, because
+    /// `--recover` was run from a different checkout.
+    #[test]
+    fn a_draft_is_recovered_only_into_the_repository_it_was_written_for() {
+        let host = forgejo_core::config::HostKey::parse("forge.test").unwrap();
+        let draft = Draft { title: "leak".into(), body: "private".into(), ..Draft::default() };
+        for (repo, sent) in [("o/r", 1), ("o/private", 0)] {
+            let target = support::fs::Target::Fresh { prefix: "fjo-test-draft", ext: "json" };
+            let path =
+                support::drafts::save(target, &host, &repo.parse().unwrap(), &draft).unwrap();
+            let fake =
+                Arc::new(FakeTransport::new().fallback(Canned::json(201, r#"{"number":4}"#)));
+            let argv = ["issue", "create", "--recover", path.to_str().unwrap()];
+            let done = testing::run_argv(&argv, fake.clone(), testing::checkout);
+            std::fs::remove_file(&path).unwrap();
+            let posts = testing::calls(&fake, "POST", "/api/v1/repos/o/r/issues");
+            assert_eq!(posts.len(), sent, "{repo}: {done:?}");
+            match done {
+                Ok(()) => assert_eq!(sent, 1),
+                Err(e) => {
+                    assert!(e.to_string().contains("written for forge.test/o/private"), "{e}");
+                }
+            }
+        }
     }
 
     /// Bug this prevents: `--add-label bug --remove-label bug` meaning "remove" here and "add"

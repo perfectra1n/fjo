@@ -56,6 +56,7 @@ use std::sync::{Arc, Mutex};
 
 use forgejo_client::Api;
 use forgejo_client::meta_types::FieldSpec as GenSpec;
+use forgejo_core::config::HostKey;
 use forgejo_core::error::{Error, Resource, Result};
 use forgejo_core::http::Request;
 use forgejo_core::types::ids::{
@@ -189,6 +190,8 @@ pub struct Cx {
     pub out: Out,
     /// The instance's web root, for `-w/--web` and for `html_url` fallbacks.
     pub web: String,
+    /// The instance, as `hosts.toml` names it.
+    pub host: HostKey,
     repo: Option<RepoSlug>,
     prompt: bool,
     /// Resolved — `git config core.editor` and all — only when an editor is opened.
@@ -215,6 +218,7 @@ impl Cx {
             term: *rt.term(),
             out,
             web: rt.client().web_base().to_owned(),
+            host: rt.host().key().clone(),
             repo: None,
             // The one gate, so --no-input, --dry-run and FJO_PROMPT_DISABLED hold here too.
             prompt: support::can_prompt(rt),
@@ -230,6 +234,7 @@ impl Cx {
     pub fn for_test(api: Api, slug: Option<RepoSlug>, term: Term, out: Out) -> Self {
         Self {
             web: "https://git.example.org".to_owned(),
+            host: HostKey::parse("git.example.org").expect("a host"),
             api,
             term,
             out,
