@@ -55,6 +55,25 @@ url
 user
 -> ok
 
+$ fjo pr list --local
+-> ok
+
+$ fjo pr list --local --json branch,number
+[]
+-> ok
+
+$ fjo pr list --local --json
+branch
+current
+commit
+number
+state
+title
+url
+head_sha
+checks
+-> ok
+
 $ fjo pr list -R o/empty
 -> ok
 

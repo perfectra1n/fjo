@@ -35,6 +35,7 @@ pub mod delete;
 pub mod diff;
 pub mod files;
 pub mod list;
+pub mod local;
 pub mod merge;
 pub mod pin;
 pub mod record;
@@ -112,6 +113,7 @@ impl Cmd {
     fn fields(&self) -> FieldTable {
         use forgejo_client::fields;
         match self {
+            Self::List(a) if a.local => FieldTable::Local(local::FIELDS),
             Self::Create(_)
             | Self::List(_)
             | Self::View(_)
@@ -150,6 +152,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             in_runtime(globals, emit, async |rt, out| create::run(rt, globals, a, out).await)
         }
         Cmd::List(a) => {
+            a.check()?;
             in_runtime(globals, emit, async |rt, out| list::run(rt, globals, a, out).await)
         }
         Cmd::View(a) => {
@@ -341,6 +344,9 @@ mod output_contract {
             &["pr", "list", "--json", "number,title"],
             &["pr", "list", "--jq", ".[].number"],
             &["pr", "list", "--json"],
+            &["pr", "list", "--local"],
+            &["pr", "list", "--local", "--json", "branch,number"],
+            &["pr", "list", "--local", "--json"],
             &["pr", "list", "-R", "o/empty"],
             &["pr", "list", "-R", "o/empty", "--json", "number"],
             &["pr", "view", "5"],

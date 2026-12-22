@@ -71,11 +71,23 @@ const STATUSES_PAGE_SIZE: i32 = 50;
 
 /// What the checks add up to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Verdict {
+pub enum Verdict {
     None,
     Passed,
     Pending,
     Failed,
+}
+
+impl Verdict {
+    /// The word a table and a `checks` field say it in.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Passed => "passed",
+            Self::Pending => "pending",
+            Self::Failed => "failed",
+        }
+    }
 }
 
 /// How one check counts towards the summary line.
@@ -110,7 +122,7 @@ fn tally(check: &CommitStatus) -> Tally {
 /// no enum arm means. Reading the statuses list is unambiguous: nothing there is `None`, any failure
 /// is `Failed` (a failure outranks a pending sibling, because waiting for a run that already failed
 /// is a wasted loop), any pending is `Pending`, otherwise `Passed`.
-fn verdict(status: &CombinedStatus) -> Verdict {
+pub fn verdict(status: &CombinedStatus) -> Verdict {
     if status.statuses.is_empty() {
         return Verdict::None;
     }

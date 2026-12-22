@@ -121,7 +121,7 @@ async fn locate(
             "a pull request's number, URL or branch name",
         )?;
         let slug = repo.slug.clone();
-        let pr = of_current(api, Clone::of(rt), &slug, &branch).await?;
+        let pr = of_current(api, Clone::of(rt), &slug, &branch).await??;
         return Ok(Found { slug, pr });
     };
     let (slug, index) = match selector.named() {
@@ -181,15 +181,17 @@ async fn of_typed(
 /// request whose head it is ([`record::is_the_branchs`]), where an open one wins over a closed
 /// record ([`the_branchs`]). A scan that failed or stopped at its cap is the answer, not a reason
 /// to act on a closed pull request.
-async fn of_current(
+///
+/// The inner error says why no pull request is this branch's; the outer one, what could not be read.
+pub async fn of_current(
     api: &Api,
     clone: Clone<'_>,
     slug: &RepoSlug,
     branch: &str,
-) -> Result<PullRequest> {
+) -> Result<Result<PullRequest>> {
     let recorded = recorded_on(clone.git, api, slug, branch).await?;
     if let Some(pr) = recorded.as_ref().filter(|pr| PrState::from(*pr).is_open()) {
-        return Ok(pr.clone());
+        return Ok(Ok(pr.clone()));
     }
     let scan = scan(api, slug, branch).await?;
     let named = |b: &LocalBranch| b.name == branch;
@@ -200,27 +202,31 @@ async fn of_current(
     let here = |pr: &PullRequest| record::is_the_branchs(clone, slug, &local, pr);
     let (own, others): (Vec<_>, Vec<_>) = scan.prs.into_iter().partition(here);
     let at = || local.tip.parse().ok();
-    let named = resolve::the_one_meant(slug, branch, &own, at, resolve::from_one_repo)?.cloned();
+    let named = match resolve::the_one_meant(slug, branch, &own, at, resolve::from_one_repo) {
+        Ok(one) => one.cloned(),
+        Err(several) => return Ok(Err(several)),
+    };
     let found = match (named, recorded) {
         (None, Some(_)) if scan.capped => None,
         (named, recorded) => the_branchs(recorded, named),
     };
     let Some(pr) = found else {
         // Several forks' are refused by name; one fork's is named, and not taken for this branch.
-        let one = resolve::the_one_meant(slug, branch, &others, || None, resolve::from_one_repo)?;
+        let one = resolve::the_one_meant(slug, branch, &others, || None, resolve::from_one_repo);
         let e = no_pull_request_for(slug, branch, scan.capped);
-        return Err(match one {
-            Some(pr) => e.with_hint(format!(
+        return Ok(Err(match one {
+            Err(several) => several,
+            Ok(Some(pr)) => e.with_hint(format!(
                 "#{} comes from a branch {branch} of {}, which the {branch} here does not track \
                  and is not at; pass {} if you mean it",
                 pr.number,
                 head_repo_name(pr),
                 pr.number
             )),
-            None => e,
-        });
+            Ok(None) => e,
+        }));
     };
-    Ok(pr)
+    Ok(Ok(pr))
 }
 
 /// Which pull request a local branch is: the one `pr checkout` `recorded` on it while that is

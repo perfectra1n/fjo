@@ -2,6 +2,7 @@
 //! updates, pins, deletion, reviews and their lifecycle, and what the commands do to a clone.
 
 use std::path::Path;
+use std::time::Duration;
 
 use fjo_itest::{Instance, ScopedUser, TestRepo, commit_and_push, cover, git, instance_or_skip};
 
@@ -31,6 +32,18 @@ fn pull(repo: &TestRepo<'_>, index: i64) -> serde_json::Value {
     let (code, body) = repo.api("GET", &format!("pulls/{index}"), None);
     assert_eq!(code, 200, "reading #{index} back: {body}");
     serde_json::from_str(&body).expect("a pull request")
+}
+
+/// [`commit_and_push`] to #`index`'s head branch, once the server has moved `refs/pull/N/head`
+/// there: it does that in the background, after the push has been answered.
+fn push_to_the_head(dir: &Path, index: &str, file: &str, contents: &str) {
+    commit_and_push(dir, "feature", file, contents, &format!("{file}: {contents}"));
+    let head = git(dir, &["rev-parse", "HEAD"]);
+    let pull_ref = format!("refs/pull/{index}/head");
+    let moved = fjo_itest::eventually(Duration::from_secs(20), || {
+        git(dir, &["ls-remote", "origin", &pull_ref]).starts_with(head.trim()).then_some(())
+    });
+    assert!(moved.is_some(), "{pull_ref} never reached {head}");
 }
 
 fn head_sha(repo: &TestRepo<'_>, index: i64) -> String {
@@ -151,7 +164,7 @@ fn pr_checkout_again_fast_forwards_the_current_branch() {
     repo.clone_to(&reviewer);
     inst.fjo_in(&reviewer, ["pr", "checkout", &index, "-R", &repo.slug()])
         .assert_ok("the first fjo pr checkout");
-    commit_and_push(&author, "feature", "f.txt", "2\n", "second");
+    push_to_the_head(&author, &index, "f.txt", "2\n");
     let new_head = git(&author, &["rev-parse", "HEAD"]).trim().to_owned();
     inst.fjo_in(&reviewer, ["pr", "checkout", &index, "-R", &repo.slug()])
         .assert_ok("fjo pr checkout again, on the checked-out branch");
@@ -174,7 +187,7 @@ fn pr_checkout_again_fast_forwards_the_current_branch() {
             "mine",
         ],
     );
-    commit_and_push(&author, "feature", "f.txt", "3\n", "third");
+    push_to_the_head(&author, &index, "f.txt", "3\n");
     inst.fjo_in(&reviewer, ["pr", "checkout", &index, "-R", &repo.slug()])
         .assert_code(2, "a diverged checked-out branch");
 }
@@ -200,7 +213,7 @@ fn pr_checkout_refuses_to_overwrite_an_ignored_file_the_head_tracks() {
     let mine = reviewer.join("local.toml");
     std::fs::write(&mine, "mine\n").expect("write the ignored file");
 
-    commit_and_push(&author, "feature", "local.toml", "theirs\n", "track local.toml");
+    push_to_the_head(&author, &index, "local.toml", "theirs\n");
     let slug = repo.slug();
     for extra in [None, Some("-f")] {
         let mut argv = vec!["pr", "checkout", index.as_str(), "-R", slug.as_str()];
@@ -290,4 +303,116 @@ fn a_forks_main_is_not_taken_for_the_main_here() {
     view(&[]).assert_ok("the branch checked out for it").assert_says(&n);
     let _ =
         inst.api_as(&author.token, "DELETE", &format!("repos/{}/{}", author.name, repo.name), None);
+}
+
+/// Open a pull request from `branch`, which is pushed already.
+fn open_from(repo: &TestRepo<'_>, branch: &str, title: &str) -> i64 {
+    let (code, body) = repo.api(
+        "POST",
+        "pulls",
+        Some(&format!(r#"{{"title":"{title}","head":"{branch}","base":"main"}}"#)),
+    );
+    assert_eq!(code, 201, "could not open a pull request from {branch}: {body}");
+    serde_json::from_str::<serde_json::Value>(&body).expect("a pull request")["number"]
+        .as_i64()
+        .expect("a number")
+}
+
+fn numbers(v: &serde_json::Value) -> Vec<i64> {
+    v.as_array().expect("a list").iter().filter_map(|p| p["number"].as_i64()).collect()
+}
+
+/// `-m` by title, `-d`, `--no-assignee` and `--sort`, on two pull requests that differ in each.
+#[test]
+fn pr_list_filters_by_milestone_draft_and_assignee() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["pr list"], hits: ["repoListPullRequests", "issueGetMilestonesList"]);
+    let repo = TestRepo::create_initialized(inst, "prl-filters");
+    let scratch = tempfile::tempdir().expect("a scratch directory");
+    repo.clone_to(scratch.path());
+    commit_and_push(scratch.path(), "one", "one.txt", "1\n", "add one");
+    git(scratch.path(), &["checkout", "--quiet", "main"]);
+    commit_and_push(scratch.path(), "two", "two.txt", "2\n", "add two");
+
+    let (code, body) = repo.api("POST", "milestones", Some(r#"{"title":"m1"}"#));
+    assert_eq!(code, 201, "creating the milestone: {body}");
+    let milestone = serde_json::from_str::<serde_json::Value>(&body).expect("json")["id"]
+        .as_i64()
+        .expect("an id");
+
+    let first = open_from(&repo, "one", "ready one");
+    let second = open_from(&repo, "two", "WIP: draft two");
+    // The first is assigned, the second carries the milestone.
+    let (code, body) = repo.api(
+        "PATCH",
+        &format!("issues/{first}"),
+        Some(&format!(r#"{{"assignees":["{}"]}}"#, inst.user)),
+    );
+    assert_eq!(code, 201, "assigning #{first}: {body}");
+    let (code, body) = repo.api(
+        "PATCH",
+        &format!("issues/{second}"),
+        Some(&format!(r#"{{"milestone":{milestone}}}"#)),
+    );
+    assert_eq!(code, 201, "setting the milestone on #{second}: {body}");
+
+    let slug = repo.slug();
+    let listed = |extra: &[&str]| {
+        let mut argv = vec!["pr", "list", "-R", &slug, "--json", "number"];
+        argv.extend_from_slice(extra);
+        let run = inst.fjo(&argv);
+        run.assert_ok(&format!("fjo pr list {extra:?}"));
+        numbers(&run.json())
+    };
+    assert_eq!(listed(&["-m", "m1"]), [second], "milestone by title");
+    assert_eq!(listed(&["--draft"]), [second], "drafts only");
+    assert_eq!(listed(&["--no-assignee"]), [second], "nobody assigned");
+    assert_eq!(listed(&["--sort", "oldest"]), [first, second], "oldest first");
+
+    // Forgejo lists what carries any of the labels, once for each it carries.
+    for (name, on) in [("bug", vec![first, second]), ("ui", vec![second])] {
+        let label = format!(r##"{{"name":"{name}","color":"#ff0000"}}"##);
+        let (code, body) = repo.api("POST", "labels", Some(&label));
+        assert_eq!(code, 201, "creating the label: {body}");
+        for n in on {
+            let label = format!(r#"{{"labels":["{name}"]}}"#);
+            let (code, body) = repo.api("POST", &format!("issues/{n}/labels"), Some(&label));
+            assert_eq!(code, 200, "labelling #{n}: {body}");
+        }
+    }
+    assert_eq!(listed(&["-l", "bug", "-l", "ui"]), [second], "both labels, once");
+    for flag in ["-A", "-a"] {
+        inst.fjo(["pr", "list", "-R", &slug, flag, "nobody-has-this-name"])
+            .assert_code(5, "a user nobody has");
+    }
+    inst.fjo(["pr", "list", "-R", &slug, "-m", "no-such-milestone"])
+        .assert_code(2, "an unknown milestone title");
+}
+
+/// In a clone, `pr list --local` pairs each branch with its pull request; a branch with none has
+/// `number: null`.
+#[test]
+fn pr_list_local_matches_branches() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["pr list"], hits: ["repoListPullRequests"]);
+    let repo = TestRepo::create_initialized(inst, "pr-local");
+    let dir = tempfile::tempdir().expect("a scratch directory");
+    let clone = dir.path().join("clone");
+    let index = open_pull_request(&repo, &clone, "feature", "f.txt");
+    git(&clone, &["checkout", "--quiet", "-b", "orphan", "main"]);
+
+    let run = inst.fjo_in(&clone, ["pr", "list", "--local", "--json", "branch,number,current"]);
+    run.assert_ok("fjo pr list --local --json");
+    let rows = run.json();
+    let find = |name: &str| {
+        rows.as_array()
+            .and_then(|a| a.iter().find(|r| r["branch"] == name).cloned())
+            .unwrap_or_else(|| panic!("no row for {name}: {rows}"))
+    };
+    assert_eq!(find("feature")["number"], index);
+    assert!(find("orphan")["number"].is_null());
+    assert_eq!(find("orphan")["current"], true);
+    inst.fjo_in(&clone, ["pr", "list", "--local"])
+        .assert_ok("the human view")
+        .assert_says("feature");
 }
