@@ -320,11 +320,10 @@ pub fn retry_after(value: &str) -> Option<Duration> {
     if let Ok(secs) = v.parse::<u64>() {
         return Some(Duration::from_secs(secs));
     }
-    if let Ok(secs) = v.parse::<f64>()
-        && secs.is_finite()
-        && secs >= 0.0
-    {
-        return Some(Duration::from_secs_f64(secs));
+    // Checked: a number no `Duration` holds (`1e30`, twenty nines) says nothing about when to
+    // come back, as a negative one does not.
+    if let Ok(secs) = v.parse::<f64>() {
+        return Duration::try_from_secs_f64(secs).ok();
     }
     http_date_delay(v, jiff::Timestamp::now())
 }
@@ -527,6 +526,71 @@ mod tests {
         assert_eq!(retry_after("1.5"), Some(Duration::from_millis(1500)));
         assert_eq!(retry_after(""), None);
         assert_eq!(retry_after("soon"), None);
+    }
+
+    /// Bug this prevents: a header with a number too large for a `Duration` panicking the process.
+    /// No value may, whatever a server or a proxy sends.
+    #[test]
+    fn no_retry_after_panics() {
+        for huge in ["99999999999999999999", "1e30", "18446744073709551616", "1e400"] {
+            assert_eq!(retry_after(huge), None, "{huge}");
+        }
+        assert_eq!(retry_after("18446744073709551615"), Some(Duration::from_secs(u64::MAX)));
+        for not_a_wait in ["-1", "-0.5", "NaN", "inf", "-inf", "1e", "+", "0x10"] {
+            assert_eq!(retry_after(not_a_wait), None, "{not_a_wait}");
+        }
+        // Then anything: strings of the pieces numbers and dates are made of, from a fixed seed
+        // so that a failure repeats.
+        const PIECES: &[&str] = &[
+            "0",
+            "1",
+            "9",
+            "99999999",
+            "4294967296",
+            ".",
+            "-",
+            "+",
+            "e",
+            "E",
+            "inf",
+            "nan",
+            " ",
+            "Wed, ",
+            "21 ",
+            "31 ",
+            "Oct ",
+            "Feb ",
+            "0000",
+            "2015",
+            "9999",
+            "99999",
+            "07:28:00",
+            "24:60:61",
+            " GMT",
+            " +0000",
+            " -9999",
+            "\u{e9}",
+            "\0",
+            ",",
+            ":",
+        ];
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut below = |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+        let now = jiff::Timestamp::now();
+        for _ in 0..20_000 {
+            let value: String = (0..=below(8)).map(|_| PIECES[below(PIECES.len())]).collect();
+            let waits =
+                std::panic::catch_unwind(|| (retry_after(&value), http_date_delay(&value, now)));
+            assert!(waits.is_ok(), "{value:?} panics");
+        }
+        for now in [jiff::Timestamp::MIN, jiff::Timestamp::MAX] {
+            http_date_delay("Thu, 30 Dec 9999 12:00:00 GMT", now).expect("a date");
+        }
     }
 
     /// The form everyone forgets. A proxy that rewrites `Retry-After` into a date turns an
