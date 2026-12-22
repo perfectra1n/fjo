@@ -74,6 +74,14 @@ impl Triad {
         self.fields.is_some() || self.filter.is_some() || self.template.is_some()
     }
 
+    /// Whether what is printed is a CSV table, header and all: `--csv`, with nothing after it to
+    /// turn its rows into something else.
+    pub fn is_csv(&self) -> bool {
+        self.encoding == crate::output::Encoding::Csv
+            && self.filter.is_none()
+            && self.template.is_none()
+    }
+
     /// Whether machine output selects `field`: always, unless `--json` (or `--csv`) names only
     /// others. For a command that answers a field with requests of its own.
     pub fn selects(&self, field: &str) -> bool {

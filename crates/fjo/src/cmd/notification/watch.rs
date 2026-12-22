@@ -123,7 +123,7 @@ pub(super) async fn watch(
                 at_deadline(first.is_some(), &mut outage, unfinished)?;
                 // A watch that printed nothing still leaves `--output`'s file holding this run's
                 // (empty) answer.
-                return emit.nothing();
+                return emit.end_of_stream();
             }
         }
     }
@@ -547,6 +547,15 @@ mod tests {
         let (result, out) = run_watch(inbox(), &globals, &args("6")).await;
         result.unwrap();
         assert_eq!(out, "{\"id\":1,\"unread\":true}\n{\"id\":2,\"unread\":true}\n");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_watch_of_an_empty_inbox_writes_the_csv_header() {
+        let encoding = crate::output::Encoding::Csv;
+        let globals = GlobalOpts { encoding, ..t::json_globals("id,unread") };
+        let (result, out) = run_watch(paging(Vec::new(), 10), &globals, &args("6")).await;
+        result.unwrap();
+        assert_eq!(out, "id,unread\n");
     }
 
     /// 45 threads: the first poll shows the newest `--limit` of them and says so; 45 that move

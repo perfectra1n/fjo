@@ -467,6 +467,18 @@ impl Emit {
         self.write_bytes(&record)
     }
 
+    /// The end of a stream that [`Emit::record`] printed: nothing more, except the header of a
+    /// `--csv` that had no record, which is how an empty list is written there.
+    pub fn end_of_stream(&mut self) -> Result<()> {
+        if self.streaming || !self.triad.is_csv() {
+            return self.nothing();
+        }
+        let (triad, term) = (&self.triad, &self.term);
+        let header = output::rendered(|out| triad.render(Value::Array(Vec::new()), term, out))?;
+        self.streaming = true;
+        self.write_bytes(&header)
+    }
+
     /// One line of prose on stdout (a URL, `✓ created board …`), with a newline added.
     ///
     /// Refused under `--json`/`--jq`/`--template`: prose is not a document a filter can work on,
@@ -941,6 +953,27 @@ mod tests {
             ..GlobalOpts::default()
         };
         assert_eq!(records(&g, &Term::piped()), "user,host\nada,a.example\nbob,b.example\n");
+    }
+
+    /// Bug this prevents: a watch under `--csv` that saw nothing writing a file without a header,
+    /// which a reader of CSV refuses where the empty list has one.
+    #[test]
+    fn a_stream_without_a_record_is_an_empty_list() {
+        let ended = |g: &GlobalOpts, records: usize| {
+            let (mut e, buf) = ready(g, FieldTable::Local(LOCAL), &Term::piped());
+            for _ in 0..records {
+                e.record(&json!({"host": "h", "user": "u"}), |_| String::new()).unwrap();
+            }
+            e.end_of_stream().unwrap();
+            buf.text()
+        };
+        let encoding = output::Encoding::Csv;
+        let csv = GlobalOpts { json: Some("user,host".into()), encoding, ..Default::default() };
+        assert_eq!(ended(&csv, 0), "user,host\n");
+        assert_eq!(ended(&csv, 1), "user,host\nu,h\n");
+        assert_eq!(ended(&GlobalOpts { jq: Some(".user".into()), ..csv }, 0), "");
+        assert_eq!(ended(&globals(Some("user")), 0), "");
+        assert_eq!(ended(&globals(None), 0), "");
     }
 
     #[test]
