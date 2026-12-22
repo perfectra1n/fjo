@@ -282,7 +282,10 @@ variable delete                    org                    Org ValueName
 org list                           user                   User Type
 org view                           org                    Org ValueName
 org edit                           org                    Org ValueName
+org rename                         org                    Org ValueName
 org delete                         org                    Org ValueName
+org avatar set                     org                    Org ValueName
+org avatar remove                  org                    Org ValueName
 org member list                    org                    Org ValueName
 org member add                     org                    Org ValueName
 org member add                     user                   User Type
@@ -373,6 +376,7 @@ quota rules view                   name                   Listed(/admin/quota/ru
 quota rules edit                   name                   Listed(/admin/quota/rules) Under
 quota rules delete                 name                   Listed(/admin/quota/rules) Under
 quota groups view                  name                   Listed(/admin/quota/groups) Under
+quota groups create                rule                   Listed(/admin/quota/rules) Under
 quota groups delete                name                   Listed(/admin/quota/groups) Under
 quota groups add-rule              group                  Listed(/admin/quota/groups) Under
 quota groups add-rule              rule                   Listed(/admin/quota/rules) Under
@@ -425,25 +429,32 @@ admin user delete                  username               User Type
 admin user key list                username               User Type
 admin user key add                 username               User Type
 admin user key delete              username               User Type
+admin user email list              username               User Type
+admin user email delete            username               User Type
+admin user token list              username               User Type
+admin user token create            username               User Type
+admin user token delete            username               User Type
 admin org create                   owner                  User Type
 admin repo list                    owner                  Owner ValueName
 admin repo create                  owner                  Owner ValueName
 admin repo create                  license                Listed(/licenses) Under
 admin repo create                  gitignores             Listed(/gitignore/templates) Under
 admin cron run                     task                   Listed(/admin/cron) Under
+admin quota rule view              name                   Listed(/admin/quota/rules) Under
 admin quota rule edit              name                   Listed(/admin/quota/rules) Under
 admin quota rule delete            name                   Listed(/admin/quota/rules) Under
+admin quota group view             name                   Listed(/admin/quota/groups) Under
 admin quota group create           rule                   Listed(/admin/quota/rules) Under
 admin quota group delete           name                   Listed(/admin/quota/groups) Under
-admin quota group users            name                   Listed(/admin/quota/groups) Under
 admin quota group add-rule         group                  Listed(/admin/quota/groups) Under
 admin quota group add-rule         rule                   Listed(/admin/quota/rules) Under
 admin quota group remove-rule      group                  Listed(/admin/quota/groups) Under
 admin quota group remove-rule      rule                   Listed(/admin/quota/rules) Under
 admin quota group add-user         group                  Listed(/admin/quota/groups) Under
-admin quota group add-user         username               User Type
+admin quota group add-user         user                   User Type
 admin quota group remove-user      group                  Listed(/admin/quota/groups) Under
-admin quota group remove-user      username               User Type
+admin quota group remove-user      user                   User Type
+admin quota group users            name                   Listed(/admin/quota/groups) Under
 help                               words                  HelpTopic Under
 schema                             command                HelpTopic Under
 man                                command                HelpTopic Under

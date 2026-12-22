@@ -107,6 +107,7 @@ const UNLISTED: &[(&str, &str, &str)] = &[
     ("web", "target", "a path of the web pages"),
     ("auth login", "scope", "words the login page explains"),
     ("user token create", "scope", "words the login page explains"),
+    ("admin user token create", "scope", "words the login page explains"),
     ("auth login", "token_name", "a name to give"),
     ("alias set", "name", "a name to give"),
     ("repo clone", "upstream_name", "a name to give"),
@@ -120,6 +121,7 @@ const UNLISTED: &[(&str, &str, &str)] = &[
     ("runner create", "name", "a name to give"),
     ("team edit", "name", "a name to give"),
     ("user token create", "name", "a name to give"),
+    ("admin user token create", "name", "a name to give"),
     ("admin user create", "full_name", "a name to give"),
     ("admin user edit", "full_name", "a name to give"),
     ("admin org create", "full_name", "a name to give"),
@@ -186,6 +188,10 @@ const UNLISTED: &[(&str, &str, &str)] = &[
     ("admin user create", "login_name", "an authentication source, which no route lists"),
     ("admin user create", "source_id", "an authentication source, which no route lists"),
     ("admin user key delete", "id", "listed one account at a time, by `admin user key list`"),
+    ("admin user token delete", "name", "listed one account at a time, by `admin user token list`"),
+    ("admin user token delete", "id", "listed one account at a time, by `admin user token list`"),
+    ("user edit", "language", "any the instance has, which no route lists"),
+    ("user edit", "theme", "any the instance has, which no route lists"),
     ("admin runner delete", "runner", "runners are listed per scope at once"),
 ];
 
