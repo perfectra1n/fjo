@@ -44,6 +44,7 @@ pub(super) const OP_ADD_RULE_TO_QUOTA_GROUP: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:admin"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_ADD_USER_TO_QUOTA_GROUP: OpMeta = OpMeta {
@@ -84,6 +85,7 @@ pub(super) const OP_ADD_USER_TO_QUOTA_GROUP: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:admin"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_ADOPT_REPOSITORY: OpMeta = OpMeta {
@@ -124,5 +126,6 @@ pub(super) const OP_ADOPT_REPOSITORY: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:admin"),
+    answers_secret: false,
     deprecated: None,
 };

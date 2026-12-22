@@ -30,6 +30,7 @@ pub(super) const OP_GET: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:user"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_GET_CURRENT: OpMeta = OpMeta {
@@ -45,6 +46,7 @@ pub(super) const OP_GET_CURRENT: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:user"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_GET_HEATMAP_DATA: OpMeta = OpMeta {
@@ -71,6 +73,7 @@ pub(super) const OP_GET_HEATMAP_DATA: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:user"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_GET_HOOK: OpMeta = OpMeta {
@@ -97,6 +100,7 @@ pub(super) const OP_GET_HOOK: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:user"),
+    answers_secret: true,
     deprecated: None,
 };
 pub(super) const OP_GET_OAUTH2_APPLICATION: OpMeta = OpMeta {
@@ -123,6 +127,7 @@ pub(super) const OP_GET_OAUTH2_APPLICATION: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:user"),
+    answers_secret: true,
     deprecated: None,
 };
 pub(super) const OP_GET_QUOTA: OpMeta = OpMeta {
@@ -138,6 +143,7 @@ pub(super) const OP_GET_QUOTA: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:user"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_GET_RUNNER_REGISTRATION_TOKEN: OpMeta = OpMeta {
@@ -153,6 +159,7 @@ pub(super) const OP_GET_RUNNER_REGISTRATION_TOKEN: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:user"),
+    answers_secret: true,
     deprecated: Some(
         "deprecated by the Forgejo API; see the endpoint's documentation for the replacement",
     ),
@@ -195,6 +202,7 @@ pub(super) const OP_GET_STOP_WATCHES: OpMeta = OpMeta {
     pagination: Pagination::Paged,
     produces: Produces::Json,
     scope: Some("read:user"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_GET_TOKENS: OpMeta = OpMeta {
@@ -247,6 +255,7 @@ pub(super) const OP_GET_TOKENS: OpMeta = OpMeta {
     pagination: Pagination::Paged,
     produces: Produces::Json,
     scope: Some("read:user"),
+    answers_secret: true,
     deprecated: None,
 };
 pub(super) const OP_GET_USER_RUNNER: OpMeta = OpMeta {
@@ -273,6 +282,7 @@ pub(super) const OP_GET_USER_RUNNER: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:user"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_GET_USER_RUNNERS: OpMeta = OpMeta {
@@ -325,6 +335,7 @@ pub(super) const OP_GET_USER_RUNNERS: OpMeta = OpMeta {
     pagination: Pagination::Paged,
     produces: Produces::Json,
     scope: Some("read:user"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_GET_USER_SETTINGS: OpMeta = OpMeta {
@@ -340,6 +351,7 @@ pub(super) const OP_GET_USER_SETTINGS: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:user"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_GET_USER_VARIABLE: OpMeta = OpMeta {
@@ -366,6 +378,7 @@ pub(super) const OP_GET_USER_VARIABLE: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:user"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_GET_USER_VARIABLES_LIST: OpMeta = OpMeta {
@@ -406,6 +419,7 @@ pub(super) const OP_GET_USER_VARIABLES_LIST: OpMeta = OpMeta {
     pagination: Pagination::Paged,
     produces: Produces::Json,
     scope: Some("read:user"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_GET_VERIFICATION_TOKEN: OpMeta = OpMeta {
@@ -421,5 +435,6 @@ pub(super) const OP_GET_VERIFICATION_TOKEN: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Text,
     scope: Some("read:user"),
+    answers_secret: false,
     deprecated: None,
 };

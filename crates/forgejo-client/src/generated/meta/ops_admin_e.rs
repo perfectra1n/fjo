@@ -77,6 +77,7 @@ pub(super) const OP_EDIT_HOOK: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("write:admin"),
+    answers_secret: true,
     deprecated: None,
 };
 pub(super) const OP_EDIT_QUOTA_RULE: OpMeta = OpMeta {
@@ -126,6 +127,7 @@ pub(super) const OP_EDIT_QUOTA_RULE: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("write:admin"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_EDIT_USER: OpMeta = OpMeta {
@@ -319,5 +321,6 @@ pub(super) const OP_EDIT_USER: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("write:admin"),
+    answers_secret: false,
     deprecated: None,
 };

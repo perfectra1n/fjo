@@ -365,6 +365,10 @@ fn warning_text(warning: &Error, color: render::Color) -> String {
         Some(hint) => advised.with_hint(hint.clone()),
         None => advised,
     };
+    let advised = match &warning.ctx.instance {
+        Some(host) => advised.on_instance(host.clone()),
+        None => advised,
+    };
     let mut text = format!("{label} {}\n", render::error_headline(warning));
     let full = render::render(&advised, color);
     let body = full.split_once('\n').map(|(_, rest)| rest).unwrap_or("");
@@ -403,7 +407,9 @@ fn with_own_advice(kind: &ErrorKind) -> Option<Error> {
             login: login.clone(),
             reason: reason.clone(),
         },
-        ErrorKind::TlsVerificationDisabled => ErrorKind::TlsVerificationDisabled,
+        ErrorKind::TlsVerificationDisabled { source } => {
+            ErrorKind::TlsVerificationDisabled { source: source.clone() }
+        }
         _ => return None,
     };
     Some(Error::new(kind))
@@ -454,7 +460,8 @@ fn notes(color: render::Color) {
 
 #[cfg(test)]
 mod tests {
-    use forgejo_core::error::usage;
+    use forgejo_core::error::{Proof, usage};
+    use forgejo_core::http::InsecureSource;
 
     use super::*;
 
@@ -498,10 +505,10 @@ mod tests {
                 login: "alice".into(),
                 reason: None,
             },
-            ErrorKind::TlsVerificationDisabled,
+            ErrorKind::TlsVerificationDisabled { source: InsecureSource::Flag },
             crate::cmd::alias::already_set("co", "aliases.toml"),
             crate::cmd::alias::refused("my co", &refused, "aliases.toml"),
-            crate::cmd::auth::login::login_ignored("alice", "bob", &host),
+            crate::cmd::auth::login::login_ignored("alice", "bob", &host, Proof::Token),
             crate::cmd::auth::logout::token_still_exported(vec!["FJO_TOKEN".into()]),
             crate::cmd::config::unknown_keys(std::path::Path::new("/h/config.toml"), &["x".into()]),
         ];
@@ -539,8 +546,8 @@ mod tests {
              correct my co, then pipe the aliases to fjo alias import -\n"
         );
         assert_eq!(
-            text(crate::cmd::auth::login::login_ignored("alice", "bob", &host)),
-            "warning: --login alice was ignored: this token belongs to bob, and a token is \
+            text(crate::cmd::auth::login::login_ignored("alice", "bob", &host, Proof::Token)),
+            "warning: --login alice was ignored: this token belongs to bob, and a login is \
              always filed under the account it actually authenticates as\n\nwhat to do:\n  \
              to save a token as alice, log in with one alice created:\n  \
              fjo auth login --host git.example.org\n"
@@ -722,7 +729,7 @@ mod tests {
             phase,
             failed: failed.clone(),
             total: 3,
-            retry: None,
+            retry: vec![],
         });
         let listed = serde_json::json!([
             {

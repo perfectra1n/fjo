@@ -177,6 +177,9 @@ async fn execute(
     let (method, raw_path) = method_and_path(args)?;
     let body = body_for(args, &parsed, &method)?;
     let path = substitute(&raw_path, rt, globals)?;
+    if names_a_repository(&method, &path) {
+        rt.repository_host()?;
+    }
     // Every output flag is checked before anything is sent — a bare `--csv`, a `--jq` that does
     // not compile — so a usage error never follows a write that already happened.
     let triad = crate::cmd::support::machine::Triad::untabled(globals)?;
@@ -196,6 +199,52 @@ async fn execute(
         };
     }
     classify(rt, &m, &path, &resp)
+}
+
+/// First words of a web route that are nobody's name: `reservedUsernames` in Forgejo's
+/// `models/user/user.go`, those of them that have more below them.
+const NOBODY: [&str; 22] = [
+    "-",
+    ".well-known",
+    "admin",
+    "api",
+    "assets",
+    "attachments",
+    "avatar",
+    "avatars",
+    "captcha",
+    "explore",
+    "issues",
+    "login",
+    "metrics",
+    "milestones",
+    "notifications",
+    "org",
+    "pulls",
+    "repo",
+    "repo-avatars",
+    "report_abuse",
+    "user",
+    "v2",
+];
+
+/// Whether `path`, below the instance's root, is a repository's page or below one: `/o/r/…`, and
+/// not `/user/settings` or `/o/-/projects`. A path of the API is judged as `fjo api` does.
+fn names_a_repository(method: &str, path: &str) -> bool {
+    let path = path.split(['?', '#']).next().unwrap_or_default();
+    let decoded = forgejo_core::http::encode::decode_query(path);
+    let path = decoded.as_deref().unwrap_or(path);
+    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    match segments.as_slice() {
+        ["api", "v1", below @ ..] => {
+            use forgejo_client::{meta, meta_types};
+            meta_types::names_repository(meta::OPS, method, &below.join("/"))
+        }
+        [owner, name, ..] => {
+            *name != "-" && !NOBODY.iter().any(|word| word.eq_ignore_ascii_case(owner))
+        }
+        _ => false,
+    }
 }
 
 /// One authenticated web request, with the whole session lifecycle around it.
@@ -422,10 +471,13 @@ fn worth_renewing(resp: &WebResponse) -> bool {
     session::is_lapsed(resp) || resp.status.as_u16() == 404
 }
 
-/// Mint a session and write it down *before* it is used.
+/// Mint a session and write it down *before* it is used. One that cannot be written down is still
+/// used: the command was not run to save it, and the next one signs in again.
 async fn renew(rt: &mut Runtime, client: &WebClient, cred: WebCredential) -> Result<WebCredential> {
     let fresh = session::renew(client, cred).await?;
-    rt.store_web_credential(&fresh)?;
+    if let Err(e) = rt.store_web_credential(&fresh) {
+        crate::exit::warn(&e, crate::exit::color());
+    }
     Ok(fresh)
 }
 
@@ -577,6 +629,28 @@ fn classify(rt: &Runtime, method: &Method, path: &str, resp: &WebResponse) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: a page of a repository taken from the active host in a checkout that is
+    /// on another; or the user's own settings refused there, which are nobody's repository.
+    #[test]
+    fn a_web_path_names_a_repository_unless_its_first_word_is_nobodys() {
+        for (path, names) in [
+            ("/o/r", true),
+            ("o/r/projects/3/12/move?x=1", true),
+            ("/o%2Fr/settings", true),
+            ("//o//r", true),
+            ("/api/v1/repos/o/r/issues", true),
+            ("/api/v1/repos/issues/search", false),
+            ("/o", false),
+            ("/o/-/projects/3", false),
+            ("/user/settings/keys", false),
+            ("/Org/acme/teams", false),
+            ("/api/packages/o/npm", false),
+            ("/", false),
+        ] {
+            assert_eq!(names_a_repository("GET", path), names, "{path}");
+        }
+    }
 
     /// Bug this prevents: `fjo web -i` printing the session cookie a page just issued into a
     /// terminal, a log or a bug report.

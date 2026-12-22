@@ -246,6 +246,7 @@ pub(super) const OP_SEARCH_ISSUES: OpMeta = OpMeta {
     pagination: Pagination::Paged,
     produces: Produces::Json,
     scope: Some("read:issue"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_START_STOP_WATCH: OpMeta = OpMeta {
@@ -298,6 +299,7 @@ pub(super) const OP_START_STOP_WATCH: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:issue"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_STOP_STOP_WATCH: OpMeta = OpMeta {
@@ -350,6 +352,7 @@ pub(super) const OP_STOP_STOP_WATCH: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:issue"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_SUBSCRIPTIONS: OpMeta = OpMeta {
@@ -426,5 +429,6 @@ pub(super) const OP_SUBSCRIPTIONS: OpMeta = OpMeta {
     pagination: Pagination::Paged,
     produces: Produces::Json,
     scope: Some("read:issue"),
+    answers_secret: false,
     deprecated: None,
 };

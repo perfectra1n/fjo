@@ -17,16 +17,19 @@
 //! written only in the `ssh://` form, which is what Forgejo advertises for an SSH server off port
 //! 22.
 //!
-//! ## Known limitation, deferred on purpose
+//! ## SSH aliases: named, not discovered
 //!
-//! `~/.ssh/config` `Host` aliases are **not** resolved. `git@work-forge:o/r` yields the host
-//! `work-forge`, which matches no configured host, and the resulting
-//! [`crate::ErrorKind::RemoteHostUnknown`] says so and points at `fjo repo set-default`,
-//! which bypasses URL parsing entirely. Reading `ssh_config` properly means implementing
-//! `Match`, `Include`, and token expansion; shelling out to `ssh -G` costs a process spawn on
-//! every invocation. Neither is worth it before someone asks.
+//! `git@work-forge:o/r` yields the host `work-forge`, an `~/.ssh/config` `Host` alias that only
+//! ssh can resolve. It resolves once the instance's `ssh_host` setting names it
+//! (`fjo config set ssh_host work-forge --host git.example.org`): every [`RemoteTarget`] carries
+//! its host's alias, and an SSH-like URL matches either. Until then the remote matches nothing,
+//! and [`crate::ErrorKind::RemoteHostUnknown`] says how to name it.
+//!
+//! `~/.ssh/config` itself is still **not** read. Reading it properly means implementing `Match`,
+//! `Include`, and token expansion; shelling out to `ssh -G` costs a process spawn on every
+//! invocation. Naming the alias once is cheaper than either.
 
-use crate::config::{HostKey, HostPart, hosts};
+use crate::config::{HostKey, HostPart, SshHost, hosts};
 use crate::types::RepoSlug;
 use crate::types::TypedUrl;
 
@@ -80,11 +83,31 @@ impl RemoteUrl {
         let part = if self.is_ssh_like() { HostPart::Hostname } else { HostPart::Authority };
         key.same_host(&self.authority(), part)
     }
+
+    /// Whether this is an SSH remote on `alias`: the same host, and the same port when the
+    /// alias names one, a remote that names none being on SSH's own, 22. An HTTP(S) remote
+    /// never matches an SSH alias.
+    pub(crate) fn matches_alias(&self, alias: &SshHost) -> bool {
+        self.is_ssh_like()
+            && alias.host() == self.host
+            && alias.port().is_none_or(|p| self.port.unwrap_or(SSH_PORT) == p)
+    }
+}
+
+/// The port an SSH remote that names none is on.
+const SSH_PORT: u16 = 22;
+
+/// What a remote URL is matched against: a configured host's key, plus the name it goes by in
+/// SSH remotes, if one is set. [`crate::config::Hosts::remote_targets`] has every saved host's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RemoteTarget<'a> {
+    pub key: &'a HostKey,
+    pub ssh_host: Option<&'a SshHost>,
 }
 
 /// The outcome of matching a remote URL against the configured hosts.
 ///
-/// Four cases rather than an `Option`, because the caller needs to tell them apart: a URL we
+/// Five cases rather than an `Option`, because the caller needs to tell them apart: a URL we
 /// could not parse is skipped silently, an unconfigured host becomes
 /// [`crate::ErrorKind::RemoteHostUnknown`] naming that host, and a matched host with a
 /// non-repository path is a different message again.
@@ -94,9 +117,16 @@ pub enum Resolution<'a> {
         host: &'a HostKey,
         slug: RepoSlug,
     },
-    /// Parsed, but no configured host matches. `host` is what we saw, ready for an error.
+    /// Parsed, but no configured host matches. `url` is what we saw: its
+    /// [`RemoteUrl::authority`] is the host an error names, and [`RemoteUrl::is_ssh_like`] says
+    /// whether it could be an SSH alias.
     UnknownHost {
-        host: String,
+        url: RemoteUrl,
+    },
+    /// An SSH URL on a name that more than one configured host goes by: nothing in it says which.
+    Ambiguous {
+        url: RemoteUrl,
+        hosts: Vec<&'a HostKey>,
     },
     /// A configured host matched, but the remaining path is not exactly `owner/name`.
     NotARepoPath {
@@ -158,28 +188,144 @@ pub fn parse(input: &str) -> Option<RemoteUrl> {
     Some(RemoteUrl { scheme, host: host.to_ascii_lowercase(), port, path: clean_path(&path) })
 }
 
+/// The hosts whose `ssh_host` names this SSH remote. One that names the port too is about that
+/// server alone, so those come before the ones that take any port. More than one left is a tie.
+pub(crate) fn called<'a, 'k>(
+    url: &RemoteUrl,
+    known: &'k [RemoteTarget<'a>],
+) -> Vec<&'k RemoteTarget<'a>> {
+    let on = |ported: bool| -> Vec<&'k RemoteTarget<'a>> {
+        let named = |a: &SshHost| a.port().is_some() == ported && url.matches_alias(a);
+        known.iter().filter(|t| t.ssh_host.is_some_and(named)).collect()
+    };
+    let exact = on(true);
+    if exact.is_empty() { on(false) } else { exact }
+}
+
 /// Matches a remote URL against the configured hosts, longest subpath prefix first, and only
 /// then splits the remainder into exactly `owner/name`.
-pub fn resolve<'a>(input: &str, known: &'a [HostKey]) -> Resolution<'a> {
+///
+/// An SSH URL says no more than a hostname and a port, so an `ssh_host` that names it is asked
+/// first: of two installs on one hostname it says which. A name that two hosts go by, by their
+/// `ssh_host` or because it is one's `ssh_host` and another's own, is
+/// [`Resolution::Ambiguous`]: a pick would send a write to the wrong instance. So is a hostname
+/// that several hosts have, unless the path says which. The port of an SSH URL says nothing: it is
+/// the SSH server's, and a host's is its web server's.
+pub fn resolve<'a>(input: &str, known: &[RemoteTarget<'a>]) -> Resolution<'a> {
     let Some(url) = parse(input) else {
         return Resolution::Unparseable;
     };
+
+    let named = called(&url, known);
+    if let [first, ..] = named[..] {
+        let on_name = |t: &&RemoteTarget<'_>| url.matches(t.key);
+        let mut hosts: Vec<&HostKey> = named.iter().map(|t| t.key).collect();
+        if !named.iter().any(on_name) {
+            hosts.extend(known.iter().filter(on_name).map(|t| t.key));
+        }
+        if hosts.len() > 1 {
+            return Resolution::Ambiguous { url, hosts };
+        }
+        if known.len() > 1 {
+            return resolve(input, &[*first]);
+        }
+    }
 
     let segments = hosts::split_segments(&url.path);
     // Authority filtering is the only thing this does differently from `Hosts::match_prefix`:
     // an SSH remote's port is not the API port, so `RemoteUrl::matches` compares hostnames
     // for SSH and `host:port` for HTTP(S). The prefix walk itself is shared, so the two
     // callers cannot drift apart.
-    let candidates = known.iter().filter(|k| url.matches(k)).map(|k| (k, k.read_subpath()));
+    let on_host: Vec<&HostKey> = known.iter().map(|t| t.key).filter(|k| url.matches(k)).collect();
+    let candidates = on_host.iter().map(|k| (*k, k.read_subpath()));
+    let below = hosts::longest_subpath_prefix(candidates, &segments);
+    if url.is_ssh_like() && several(&on_host) {
+        // The one install whose prefix is written before an `owner/name` is said by the URL. Any
+        // other path is on whichever of them, whatever it begins with.
+        return match below {
+            Some((host, skip)) if skip > 0 && segments.len() == skip + 2 => {
+                repo_path(host, &segments[skip..])
+            }
+            _ => Resolution::Ambiguous { url, hosts: on_host },
+        };
+    }
+    if let Some((host, skip)) = below {
+        // Forgejo's SSH paths never carry the subpath, so for an SSH remote a "subpath" that
+        // leaves no `owner/name` behind was the owner: `git@example.org:forgejo/tea` is the
+        // repository tea of the owner forgejo on the install at example.org/forgejo.
+        return match repo_path(host, &segments[skip..]) {
+            Resolution::NotARepoPath { .. } if url.is_ssh_like() && skip > 0 => {
+                repo_path(host, &segments)
+            }
+            found => found,
+        };
+    }
 
-    let Some((host, skip)) = hosts::longest_subpath_prefix(candidates, &segments) else {
-        return Resolution::UnknownHost { host: url.authority() };
-    };
+    // Forgejo's SSH paths are `owner/name` even on a subpath install, so an SSH remote on the
+    // install's alias or its own host takes the whole path, with no subpath to strip.
+    let on_it = named.first().map(|t| t.key).or(on_host.first().copied());
+    match on_it.filter(|_| url.is_ssh_like()) {
+        Some(host) => repo_path(host, &segments),
+        None => Resolution::UnknownHost { url },
+    }
+}
 
-    match &segments[skip..] {
+/// Whether `hosts` are more than one instance, rather than one saved under two names, which is
+/// refused as such where the host is looked up.
+fn several(hosts: &[&HostKey]) -> bool {
+    hosts.first().is_some_and(|first| {
+        hosts.iter().any(|other| !first.same_host(other.as_str(), HostPart::Site))
+    })
+}
+
+/// `segments` as exactly `owner/name` on `host`, or why not.
+fn repo_path<'a>(host: &'a HostKey, segments: &[&str]) -> Resolution<'a> {
+    match segments {
         [owner, name] => Resolution::Matched { host, slug: RepoSlug::new(*owner, *name) },
         rest => Resolution::NotARepoPath { host, path: rest.join("/") },
     }
+}
+
+/// `ssh_url` (as the API advertises it) with its host replaced by `alias`, keeping the user and
+/// the path: `git@ssh.example:o/r.git` becomes `git@work-forge:o/r.git`. A remote written this
+/// way goes through the user's `~/.ssh/config`, and resolves again through `ssh_host`.
+///
+/// An alias that names a port gets it; one that does not keeps the URL's own port, since an
+/// instance's SSH server on a non-standard port is still there behind the alias. Either way a
+/// port is written in the `ssh://` form, because the scp-like form cannot carry one.
+/// `None` when `ssh_url` is not an SSH URL.
+pub fn with_ssh_host(ssh_url: &str, alias: &SshHost) -> Option<String> {
+    let t = ssh_url.trim();
+    let (scheme, user, port, path) = match t.split_once("://") {
+        Some((scheme, rest)) => {
+            let scheme = scheme.to_ascii_lowercase();
+            if !matches!(scheme.as_str(), "ssh" | "git+ssh") {
+                return None;
+            }
+            let (authority, path) = rest.split_once('/')?;
+            let (_, port) = split_host_port(strip_userinfo(authority))?;
+            (Some(scheme), user_of(authority), port, path)
+        }
+        None => {
+            let user = user_of(t.split_once(':')?.0);
+            let (_, path) = split_scp(strip_userinfo(t))?;
+            (None, user, None, path)
+        }
+    };
+    let host = alias.host();
+    // The alias's own port wins; without one, the instance's SSH port is kept (in the `ssh://`
+    // form, the only one that carries a port), since an alias need not set a `Port`.
+    Some(match (scheme, alias.port().or(port)) {
+        (Some(scheme), Some(port)) => format!("{scheme}://{user}{host}:{port}/{path}"),
+        (Some(scheme), None) => format!("{scheme}://{user}{host}/{path}"),
+        (None, Some(port)) => format!("ssh://{user}{host}:{port}/{path}"),
+        (None, None) => format!("{user}{host}:{path}"),
+    })
+}
+
+/// `user@` from an authority, or empty when it has none.
+fn user_of(authority: &str) -> &str {
+    authority.rsplit_once('@').map_or("", |(user, _)| &authority[..=user.len()])
 }
 
 /// Drops `user[:password]@`. Userinfo cannot contain an unescaped `@`, so the *last* `@` is
@@ -235,6 +381,22 @@ mod tests {
 
     fn key(s: &str) -> HostKey {
         HostKey::parse(s).unwrap()
+    }
+
+    /// Targets for `keys`, none with an SSH alias.
+    fn plain(keys: &[HostKey]) -> Vec<RemoteTarget<'_>> {
+        keys.iter().map(|key| RemoteTarget { key, ssh_host: None }).collect()
+    }
+
+    fn alias(s: &str) -> SshHost {
+        s.parse().unwrap()
+    }
+
+    fn matched(r: Resolution<'_>) -> (String, String) {
+        match r {
+            Resolution::Matched { host, slug } => (host.to_string(), slug.to_string()),
+            other => panic!("did not resolve: {other:?}"),
+        }
     }
 
     /// Every row here is a real bug: a form that a naive parser gets wrong, and that a user
@@ -321,7 +483,7 @@ mod tests {
 
         for r in rows {
             let known = [key(r.configured)];
-            match resolve(r.input, &known) {
+            match resolve(r.input, &plain(&known)) {
                 Resolution::Matched { host, slug } => {
                     assert_eq!(host.as_str(), r.host, "host for {:?} ({})", r.input, r.note);
                     assert_eq!(host.subpath(), r.subpath, "subpath for {:?}", r.input);
@@ -361,12 +523,12 @@ mod tests {
         let known = [key("git.example.org")];
         // An SSH remote on a nonstandard port still matches the plain configured host.
         assert!(matches!(
-            resolve("ssh://git@git.example.org:2222/o/r", &known),
+            resolve("ssh://git@git.example.org:2222/o/r", &plain(&known)),
             Resolution::Matched { .. }
         ));
         // An HTTP remote on a nonstandard port is a *different* instance and must not.
         assert!(matches!(
-            resolve("http://git.example.org:3000/o/r", &known),
+            resolve("http://git.example.org:3000/o/r", &plain(&known)),
             Resolution::UnknownHost { .. }
         ));
     }
@@ -377,7 +539,7 @@ mod tests {
         // owner — the "last two segments" rule gets this right by accident and then gets
         // `https://example.org/forgejo/owner` wrong.
         let known = [key("https://example.org"), key("https://example.org/forgejo")];
-        match resolve("https://example.org/forgejo/owner/repo.git", &known) {
+        match resolve("https://example.org/forgejo/owner/repo.git", &plain(&known)) {
             Resolution::Matched { host, slug } => {
                 assert_eq!(host.as_str(), "example.org/forgejo");
                 assert_eq!(slug.to_string(), "owner/repo");
@@ -385,7 +547,7 @@ mod tests {
             other => panic!("{other:?}"),
         }
         // And a root-install repo on the same authority still resolves to the root host.
-        match resolve("https://example.org/owner/repo", &known) {
+        match resolve("https://example.org/owner/repo", &plain(&known)) {
             Resolution::Matched { host, slug } => {
                 assert_eq!(host.as_str(), "example.org");
                 assert_eq!(slug.to_string(), "owner/repo");
@@ -411,11 +573,11 @@ mod tests {
         let known = [key("git.example.org")];
         // One segment is not a repository, and neither are three.
         assert!(matches!(
-            resolve("https://git.example.org/owner", &known),
+            resolve("https://git.example.org/owner", &plain(&known)),
             Resolution::NotARepoPath { .. }
         ));
         assert!(matches!(
-            resolve("https://git.example.org/a/b/c", &known),
+            resolve("https://git.example.org/a/b/c", &plain(&known)),
             Resolution::NotARepoPath { .. }
         ));
     }
@@ -430,14 +592,230 @@ mod tests {
     }
 
     #[test]
-    fn ssh_alias_is_a_known_limitation() {
-        // Documented and deferred: ~/.ssh/config Host aliases are not resolved. The value of
-        // this test is that the failure is the *specific* one whose message mentions SSH
-        // aliases, not a silent misparse.
+    fn an_ssh_alias_without_ssh_host_is_an_unknown_host() {
+        // ~/.ssh/config is not read, so an alias nobody named is an unknown host, the specific
+        // failure whose message says how to name it, not a silent misparse.
         let known = [key("git.example.org")];
-        match resolve("git@work-forge:o/r.git", &known) {
-            Resolution::UnknownHost { host } => assert_eq!(host, "work-forge"),
+        match resolve("git@work-forge:o/r.git", &plain(&known)) {
+            Resolution::UnknownHost { url } => {
+                assert_eq!(url.authority(), "work-forge");
+                assert!(url.is_ssh_like());
+            }
             other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_ssh_alias_resolves_through_ssh_host() {
+        let keys = [key("git.example.org"), key("codeberg.org")];
+        let forge = alias("work-forge");
+        let known = [
+            RemoteTarget { key: &keys[0], ssh_host: Some(&forge) },
+            RemoteTarget { key: &keys[1], ssh_host: None },
+        ];
+        for input in ["git@work-forge:o/r.git", "ssh://git@WORK-FORGE:2222/o/r", "work-forge:o/r"] {
+            assert_eq!(
+                matched(resolve(input, &known)),
+                ("git.example.org".to_owned(), "o/r".to_owned()),
+                "{input}"
+            );
+        }
+        // The host's own name still resolves, and another host is untouched.
+        assert_eq!(matched(resolve("git@codeberg.org:a/b", &known)).0, "codeberg.org");
+        assert_eq!(matched(resolve("git@git.example.org:o/r", &known)).0, "git.example.org");
+    }
+
+    /// Bug this prevents: a remote on a name two hosts go by taken for the first one saved, so a
+    /// write went to the wrong instance.
+    #[test]
+    fn a_name_two_hosts_go_by_is_never_a_pick() {
+        let keys = [
+            key("a.example"),
+            key("b.example"),
+            key("https://h.example/f1"),
+            key("https://h.example/f2"),
+        ];
+        let resolved = |url: &str, aliases: [&str; 4]| {
+            let aliases = aliases.map(|a| (!a.is_empty()).then(|| alias(a)));
+            let known: Vec<_> = keys
+                .iter()
+                .zip(&aliases)
+                .map(|(key, a)| RemoteTarget { key, ssh_host: a.as_ref() })
+                .collect();
+            match resolve(url, &known) {
+                Resolution::Matched { host, .. } => host.to_string(),
+                Resolution::Ambiguous { hosts, .. } => {
+                    let hosts: Vec<_> = hosts.iter().map(ToString::to_string).collect();
+                    format!("tie: {}", hosts.join(", "))
+                }
+                other => panic!("{url}: {other:?}"),
+            }
+        };
+        let tie = "tie: a.example, b.example";
+        assert_eq!(resolved("git@forge:o/r", ["forge", "forge", "", ""]), tie);
+        assert_eq!(resolved("ssh://git@forge:22/o/r", ["forge:22", "forge:22", "", ""]), tie);
+        // The one on the exact port is meant, in either order; without a port, SSH's own is.
+        for (one, two) in [(0, 1), (1, 0)] {
+            let mut aliases = [""; 4];
+            (aliases[one], aliases[two]) = ("forge", "forge:2222");
+            let on = |i: usize| keys[i].to_string();
+            assert_eq!(resolved("ssh://git@forge:2222/o/r", aliases), on(two));
+            assert_eq!(resolved("git@forge:o/r", aliases), on(one));
+        }
+        // One host's `ssh_host` is another's own name.
+        assert_eq!(resolved("git@b.example:o/r", ["b.example", "", "", ""]), tie);
+        // Installs on one hostname are told apart by the one that has it.
+        let f2 = ["", "", "", "h.example"];
+        assert_eq!(resolved("git@h.example:o/r", f2), "h.example/f2");
+        assert_eq!(resolved("ssh://git@h.example/f2/o/r", f2), "h.example/f2");
+        // Only the name both have is in doubt.
+        assert_eq!(resolved("git@b.example:o/r", ["forge", "forge", "", ""]), "b.example");
+        assert_eq!(resolved("https://a.example/o/r", ["b.example", "", "", ""]), "a.example");
+    }
+
+    #[test]
+    fn ssh_host_with_port_must_match_the_port() {
+        let keys = [key("git.example.org")];
+        let forge = alias("ssh.example.org:2222");
+        let known = [RemoteTarget { key: &keys[0], ssh_host: Some(&forge) }];
+        assert_eq!(matched(resolve("ssh://git@ssh.example.org:2222/o/r", &known)).1, "o/r");
+        // An alias on port 22 matches a remote that names no port, which is on 22.
+        let on_22 = alias("ssh.example.org:22");
+        let at_22 = [RemoteTarget { key: &keys[0], ssh_host: Some(&on_22) }];
+        for input in [
+            "git@ssh.example.org:o/r.git",
+            "ssh://git@ssh.example.org/o/r",
+            "ssh://git@ssh.example.org:22/o/r",
+        ] {
+            assert_eq!(matched(resolve(input, &at_22)).1, "o/r", "{input}");
+        }
+        for other in ["ssh://git@ssh.example.org:22/o/r", "git@ssh.example.org:o/r.git"] {
+            assert!(
+                matches!(resolve(other, &known), Resolution::UnknownHost { .. }),
+                "{other} is on another port"
+            );
+        }
+    }
+
+    /// Forgejo serves SSH paths as `owner/name` even when its web UI lives under a subpath, so the
+    /// subpath must not be stripped from (or demanded of) an alias match.
+    #[test]
+    fn ssh_host_match_on_a_subpath_install_has_no_subpath_in_the_path() {
+        let keys = [key("https://example.org/forgejo")];
+        let forge = alias("work-forge");
+        let known = [RemoteTarget { key: &keys[0], ssh_host: Some(&forge) }];
+        assert_eq!(
+            matched(resolve("git@work-forge:owner/repo.git", &known)),
+            ("example.org/forgejo".to_owned(), "owner/repo".to_owned())
+        );
+        assert!(matches!(
+            resolve("git@work-forge:forgejo/owner/repo.git", &known),
+            Resolution::NotARepoPath { .. }
+        ));
+    }
+
+    /// Bug this prevents: an SSH remote of a subpath install (`git@example.org:o/r`, which is
+    /// how Forgejo writes it, with no subpath) resolving only once `ssh_host` named the host.
+    #[test]
+    fn an_ssh_remote_of_a_subpath_install_resolves_without_ssh_host() {
+        let keys = [key("https://example.org/forgejo")];
+        let known = plain(&keys);
+        for input in ["git@example.org:owner/repo.git", "ssh://git@example.org:2222/owner/repo"] {
+            assert_eq!(
+                matched(resolve(input, &known)),
+                ("example.org/forgejo".to_owned(), "owner/repo".to_owned()),
+                "{input}"
+            );
+        }
+        // An owner named like the subpath is an owner, over SSH.
+        assert_eq!(
+            matched(resolve("git@example.org:forgejo/tea.git", &known)),
+            ("example.org/forgejo".to_owned(), "forgejo/tea".to_owned())
+        );
+        // An HTTPS remote still has to carry the subpath.
+        assert!(!matches!(
+            resolve("https://example.org/owner/repo", &known),
+            Resolution::Matched { .. }
+        ));
+    }
+
+    /// Bug this prevents: an SSH remote on a hostname that two saved instances have, at two ports
+    /// or at the root and under a prefix, taken for the first one saved: a write to the other one's
+    /// repository went to it.
+    #[test]
+    fn two_installs_on_a_hostname_are_told_apart_or_not_at_all() {
+        let ports = [key("http://h.example:3000"), key("http://h.example:4000")];
+        let prefixed = [key("https://h.example"), key("https://h.example/f1")];
+        let prefixes = [key("https://h.example/f1"), key("https://h.example/f2")];
+        for (known, input, expected) in [
+            (&ports, "git@h.example:o/r.git", None),
+            (&ports, "ssh://git@h.example:2222/o/r.git", None),
+            // The web server's port is not the SSH server's.
+            (&ports, "ssh://git@h.example:4000/o/r.git", None),
+            (&ports, "http://h.example:4000/o/r.git", Some("h.example:4000 o/r")),
+            (&prefixed, "git@h.example:o/r.git", None),
+            (&prefixed, "git@h.example:f1/r.git", None),
+            (&prefixed, "ssh://git@h.example/f1/o/r.git", Some("h.example/f1 o/r")),
+            (&prefixed, "https://h.example/o/r", Some("h.example o/r")),
+            (&prefixes, "git@h.example:o/r.git", None),
+            (&prefixes, "git@h.example:f2/o/r.git", Some("h.example/f2 o/r")),
+            (&prefixes, "git@h.example:f1/../o/r.git", None),
+        ] {
+            let forwards = plain(known);
+            let backwards: Vec<_> = forwards.iter().rev().copied().collect();
+            for known in [&forwards, &backwards] {
+                let got = match resolve(input, known) {
+                    Resolution::Matched { host, slug } => Some(format!("{host} {slug}")),
+                    Resolution::Ambiguous { hosts, .. } => {
+                        assert_eq!(hosts.len(), 2, "{input}");
+                        None
+                    }
+                    other => panic!("{input}: {other:?}"),
+                };
+                let key = |s: &str| s.replace("h.example:4000", ports[1].as_str());
+                assert_eq!(got, expected.map(key), "{input}");
+            }
+        }
+    }
+
+    #[test]
+    fn ssh_host_rewrites_the_ssh_url_authority() {
+        let forge = alias("work-forge");
+        let cases = [
+            ("git@ssh.example:o/r.git", "git@work-forge:o/r.git"),
+            ("ssh://git@ssh.example:2222/o/r.git", "ssh://git@work-forge:2222/o/r.git"),
+            ("ssh://git@ssh.example/o/r.git", "ssh://git@work-forge/o/r.git"),
+            ("ssh.example:o/r.git", "work-forge:o/r.git"),
+        ];
+        for (input, want) in cases {
+            assert_eq!(with_ssh_host(input, &forge).as_deref(), Some(want), "{input}");
+        }
+        let ported = alias("ssh.example.org:2200");
+        assert_eq!(
+            with_ssh_host("git@ssh.example:o/r.git", &ported).as_deref(),
+            Some("ssh://git@ssh.example.org:2200/o/r.git")
+        );
+        assert_eq!(with_ssh_host("https://forge/o/r.git", &forge), None);
+        // An scp-like tail is a path: an owner `2024` stays an owner, never a port.
+        assert_eq!(
+            with_ssh_host("git@ssh.example:2024/r.git", &forge).as_deref(),
+            Some("git@work-forge:2024/r.git")
+        );
+        // What fjo writes resolves again through the alias.
+        let keys = [key("git.example.org")];
+        let known = [RemoteTarget { key: &keys[0], ssh_host: Some(&forge) }];
+        for (_, written) in cases {
+            assert_eq!(matched(resolve(written, &known)).1, "o/r", "{written}");
+        }
+    }
+
+    #[test]
+    fn https_remotes_ignore_ssh_host() {
+        let keys = [key("git.example.org")];
+        let forge = alias("work-forge");
+        let known = [RemoteTarget { key: &keys[0], ssh_host: Some(&forge) }];
+        for input in ["https://work-forge/o/r.git", "http://work-forge/o/r"] {
+            assert!(matches!(resolve(input, &known), Resolution::UnknownHost { .. }), "{input}");
         }
     }
 
@@ -468,12 +846,15 @@ mod tests {
         ] {
             let known = [key(saved)];
             assert!(
-                matches!(resolve(remote, &known), Resolution::Matched { .. }),
+                matches!(resolve(remote, &plain(&known)), Resolution::Matched { .. }),
                 "{remote} against {saved}"
             );
         }
         let known = [key("127.0.0.2")];
-        assert!(matches!(resolve("git@0x7f.1:o/r.git", &known), Resolution::UnknownHost { .. }));
+        assert!(matches!(
+            resolve("git@0x7f.1:o/r.git", &plain(&known)),
+            Resolution::UnknownHost { .. }
+        ));
     }
 
     #[test]
@@ -481,7 +862,7 @@ mod tests {
         let known = [key("git.example.org")];
         for input in ["https://git.example.org:443/o/r", "http://git.example.org:80/o/r"] {
             assert!(
-                matches!(resolve(input, &known), Resolution::Matched { .. }),
+                matches!(resolve(input, &plain(&known)), Resolution::Matched { .. }),
                 "input {input:?}"
             );
         }

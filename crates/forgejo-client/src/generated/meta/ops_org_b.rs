@@ -44,5 +44,6 @@ pub(super) const OP_BLOCK_USER: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:organization"),
+    answers_secret: false,
     deprecated: None,
 };

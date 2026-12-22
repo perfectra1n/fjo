@@ -15,7 +15,7 @@ use clap::Args as ClapArgs;
 use forgejo_core::config::secrets::CredentialStore;
 use forgejo_core::config::{EnvSecrets, HostEntry, HostKey};
 use forgejo_core::error::{Error, ErrorKind, Result, TokenSource, render};
-use forgejo_core::http::{Client, TlsPolicy};
+use forgejo_core::http::Client;
 use serde_json::{Value, json};
 
 use super::common::{self, Setup};
@@ -52,8 +52,13 @@ pub(crate) const FIELDS: &[FieldSpec] = &[
     FieldSpec { name: "scopes", kind: FieldKind::Array(&FieldKind::Str), doc: "recorded at login" },
     FieldSpec {
         name: "credential_kind",
-        kind: FieldKind::Enum(&["pat", "oauth2"]),
-        doc: "a personal access token, or an OAuth session",
+        kind: FieldKind::Enum(&["pat", "oauth2", common::SIGNED_KIND]),
+        doc: "a personal access token, an OAuth session, or an SSH key that signs requests",
+    },
+    FieldSpec {
+        name: "ssh_key",
+        kind: FieldKind::Str,
+        doc: "the SSH key that signs requests: its fingerprint and where it is; else null",
     },
     FieldSpec {
         name: "expires_at",
@@ -132,6 +137,8 @@ struct Row {
     scopes: Vec<String>,
     kind: Option<&'static str>,
     expires_at: Option<String>,
+    /// `SHA256:… (path or ssh-agent)`, for a login that signs its requests.
+    ssh_key: Option<String>,
     /// The web session filed beside the API token, if any: where it lives, and the date its
     /// remember token lapses.
     ///
@@ -160,6 +167,7 @@ impl Row {
             "authenticated": self.outcome.is_ok(),
             "scopes": self.scopes,
             "credential_kind": self.kind,
+            "ssh_key": self.ssh_key,
             "expires_at": self.expires_at,
             "web_session": self.web.as_ref().map(|(src, until)| json!({
                 "source": common::source_label(src),
@@ -178,7 +186,6 @@ pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
     };
 
     let mut setup = Setup::load()?;
-    let tls = crate::runtime::tls_policy(globals);
 
     // Resolved first because that is what makes a host only the environment names (a job's
     // instance, `FORGEJO_HOST`) a known one, listed like the rest. No default host is no error.
@@ -220,7 +227,7 @@ pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
     // order-sensitive, and neither touches the network, so there is nothing here to overlap.
     let mut pending: Vec<Pending> = Vec::new();
     for key in &selected {
-        pending.extend(plan_host(&mut setup, key, &which, tls));
+        pending.extend(plan_host(&mut setup, key, &which, globals));
     }
 
     // Phase 2, concurrent. This is the only part that talks to a server, and it is the one loop in
@@ -288,6 +295,8 @@ struct Pending {
     kind: Option<&'static str>,
     /// When an OAuth access token lapses, RFC 3339. `None` for a personal access token.
     expires_at: Option<String>,
+    /// `SHA256:… (path or ssh-agent)`, for a login that signs its requests.
+    ssh_key: Option<String>,
     /// The web session filed beside the API token, if any: where it lives, and the date its
     /// remember token lapses.
     ///
@@ -329,6 +338,7 @@ async fn check_all(pending: Vec<Pending>) -> Vec<Row> {
                 scopes,
                 kind,
                 expires_at,
+                ssh_key,
                 web,
                 check,
             } = p;
@@ -351,6 +361,7 @@ async fn check_all(pending: Vec<Pending>) -> Vec<Row> {
                 scopes,
                 kind,
                 expires_at,
+                ssh_key,
                 web,
                 outcome,
             }
@@ -371,13 +382,40 @@ struct Which<'a> {
     env_secrets_for: EnvSecrets,
 }
 
+/// The host's connection error once more, for each of its logins' rows. `Error` is not `Clone`;
+/// the one error building a connection raises is rebuilt in full, anything else as its headline.
+fn again(e: &Error) -> Error {
+    match e.kind() {
+        ErrorKind::ConnectionSetting { host, key, header, path, reason } => {
+            Error::new(ErrorKind::ConnectionSetting {
+                host: host.clone(),
+                key: *key,
+                header: header.clone(),
+                path: path.clone(),
+                reason: reason.clone(),
+            })
+        }
+        other => crate::cmd::support::usage(render::headline(other)),
+    }
+}
+
 /// Every login on one host, resolved down to "which client would check this row".
 ///
 /// Synchronous on purpose — see the phase-1 comment in [`run`]. The network call this used to make
 /// inline is now the `check` field, handed to [`check_all`].
-fn plan_host(setup: &mut Setup, key: &HostKey, which: &Which<'_>, tls: TlsPolicy) -> Vec<Pending> {
+///
+/// Each host gets its own connection, built from its own settings: one host's CA, client
+/// certificate and headers must never reach another.
+fn plan_host(
+    setup: &mut Setup,
+    key: &HostKey,
+    which: &Which<'_>,
+    globals: &GlobalOpts,
+) -> Vec<Pending> {
     let only = which.login;
     let Some(entry) = setup.hosts.get(key) else { return Vec::new() };
+    // An error here — a CA file that went missing — fails this host's rows, not the others'.
+    let conn = crate::runtime::connection(globals, &setup.config, Some(entry));
     let url = entry.url.clone();
     let active_login = entry.active_login.clone();
     let active_host = which.default.as_ref() == Some(key);
@@ -397,9 +435,7 @@ fn plan_host(setup: &mut Setup, key: &HostKey, which: &Which<'_>, tls: TlsPolicy
         let mut creds = setup.credentials(key, which.env_secrets_for.clone());
         let store = creds.effective_store(&setup.hosts, key);
         let token = crate::runtime::read_token(&mut creds, &mut setup.hosts, key, login.as_deref());
-        for kind in creds.take_warnings() {
-            common::warn(&forgejo_core::Error::new(kind));
-        }
+        common::warn_of(&mut creds, key);
 
         // Deliberately read after the API token, and deliberately not network-checked; see the
         // field's comment on `Pending`.
@@ -418,13 +454,11 @@ fn plan_host(setup: &mut Setup, key: &HostKey, which: &Which<'_>, tls: TlsPolicy
                 forgejo_core::web::WebCredential::parse(t.expose())
                     .map(|c| (source, c.remember_expires_at.strftime("%Y-%m-%d").to_string()))
             });
-        for kind in web_creds.take_warnings() {
-            common::warn(&forgejo_core::Error::new(kind));
-        }
+        common::warn_of(&mut web_creds, key);
 
-        let (source, kind, expires_at, check) = match token {
-            Err(e) => (None, None, None, Err(e)),
-            Ok(None) => (None, None, None, Err(setup.hosts.not_logged_in(key))),
+        let (source, kind, expires_at, ssh_key, check) = match token {
+            Err(e) => (None, None, None, None, Err(e)),
+            Ok(None) => (None, None, None, None, Err(setup.hosts.not_logged_in(key))),
             Ok(Some(t)) => {
                 let source = t.source().clone();
                 // The credential is read here and never outlives this expression: what crosses
@@ -433,12 +467,32 @@ fn plan_host(setup: &mut Setup, key: &HostKey, which: &Which<'_>, tls: TlsPolicy
                 // OAuth session too, which is why only the expiry — not the document — is kept.
                 let credential = common::Credential::new(t);
                 let session = credential.session();
-                let kind = Some(if session.is_some() { "oauth2" } else { "pat" });
+                let kind = Some(credential.kind());
                 let expires_at = session.map(|s| s.expires_at.to_string());
-                let check = HostEntry::from_input(&url).and_then(|e| {
-                    common::client_for_kind(&setup.hosts, &e, &credential, source.clone(), tls)
-                });
-                (Some(source), kind, expires_at, check)
+                let ssh_key = match &credential {
+                    common::Credential::Signed(s) => {
+                        Some(format!("{} ({})", s.key_id, s.describe()))
+                    }
+                    common::Credential::Pat(_) | common::Credential::Oauth(_) => None,
+                };
+                let may_prompt = crate::cmd::support::interact::may_prompt_for(
+                    &setup.config,
+                    Some(key.as_str()),
+                );
+                let check = match &conn {
+                    Ok(conn) => HostEntry::from_input(&url).and_then(|e| {
+                        common::client_for_kind(
+                            &setup.hosts,
+                            &e,
+                            &credential,
+                            source.clone(),
+                            conn,
+                            may_prompt,
+                        )
+                    }),
+                    Err(e) => Err(again(e)),
+                };
+                (Some(source), kind, expires_at, ssh_key, check)
             }
         };
 
@@ -454,6 +508,7 @@ fn plan_host(setup: &mut Setup, key: &HostKey, which: &Which<'_>, tls: TlsPolicy
             scopes,
             kind,
             expires_at,
+            ssh_key,
             web,
             check,
         });
@@ -471,6 +526,7 @@ fn plan_host(setup: &mut Setup, key: &HostKey, which: &Which<'_>, tls: TlsPolicy
             scopes: Vec::new(),
             kind: None,
             expires_at: None,
+            ssh_key: None,
             web: None,
             check: Err(setup.hosts.not_logged_in(key)),
         });
@@ -518,8 +574,9 @@ fn write_human(rows: &[Row], term: &Term, out: &mut dyn Write) -> std::io::Resul
         }
         writeln!(out, "  - Active account: {}", row.active && row.active_host)?;
         writeln!(out, "  - Credential store: {}", common::store_label(row.store))?;
+        let credential = if row.ssh_key.is_some() { "SSH key recorded" } else { "Token kept" };
         match &row.source {
-            Some(s) => writeln!(out, "  - Token kept in: {}", common::source_label(s))?,
+            Some(s) => writeln!(out, "  - {credential} in: {}", common::source_label(s))?,
             None => writeln!(out, "  - Token kept in: nowhere fjo can find one")?,
         }
         match &row.web {
@@ -535,6 +592,10 @@ fn write_human(rows: &[Row], term: &Term, out: &mut dyn Write) -> std::io::Resul
                 "  - Web session: none (run `{}` for fjo project)",
                 command(row, "login --with-password")
             )?,
+        }
+        if let Some(key) = &row.ssh_key {
+            writeln!(out, "  - SSH key: {key}; it signs each request, and no token is sent")?;
+            continue;
         }
         // Never the token. `fjo auth token` is the way to get the value, and this line says so
         // rather than leaving a reader to look for a flag that does not exist.
@@ -568,6 +629,23 @@ fn write_human(rows: &[Row], term: &Term, out: &mut dyn Write) -> std::io::Resul
 mod tests {
     use super::*;
 
+    /// Bug this prevents: a login that signs shown as one with a token to print and scopes.
+    #[test]
+    fn a_signing_login_is_shown_with_its_key() {
+        let mut r = row(true);
+        r.kind = Some(common::SIGNED_KIND);
+        r.ssh_key = Some("SHA256:abc (ssh-agent)".to_owned());
+        r.scopes = Vec::new();
+        let json = r.to_json();
+        assert_eq!(json["ssh_key"], "SHA256:abc (ssh-agent)");
+        assert_eq!(json["credential_kind"], "ssh-signature");
+        let mut out = Vec::new();
+        write_human(&[r], &Term::piped(), &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("SSH key: SHA256:abc (ssh-agent)"), "{text}");
+        assert!(!text.contains("Token"), "{text}");
+    }
+
     fn row(ok: bool) -> Row {
         Row {
             host: HostKey::parse("git.example.org").unwrap(),
@@ -580,6 +658,7 @@ mod tests {
             scopes: vec!["read:repository".to_owned(), "write:issue".to_owned()],
             kind: Some("pat"),
             expires_at: None,
+            ssh_key: None,
             web: None,
             outcome: if ok {
                 Ok(false)

@@ -8,9 +8,10 @@ error: TLS connection to git.example.org failed
   cause: received fatal alert: CertificateRequired
 
 what to do:
-  the server asks for a client certificate (mutual TLS), and fjo does not
-  present one.
+  the server asks for a client certificate (mutual TLS), and was sent none it
+  accepts.
   1. see which CAs the server accepts client certificates from:
      openssl s_client -connect git.example.org:443 -servername git.example.org </dev/null 2>/dev/null | grep -A5 'Acceptable client certificate CA names'
-  2. ask the server administrator to let fjo in without a client certificate,
-     or reach the instance through a proxy that presents one
+  2. have fjo present one: fjo config set client_cert /path/to/cert.pem --host git.example.org
+  note: if the key is not in the same file, set client_key to the one it
+        is in, unencrypted.

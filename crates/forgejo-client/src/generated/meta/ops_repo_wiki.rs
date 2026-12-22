@@ -75,6 +75,7 @@ pub(super) const OP_CREATE_WIKI_PAGE: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("write:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_DELETE_WIKI_PAGE: OpMeta = OpMeta {
@@ -127,6 +128,7 @@ pub(super) const OP_DELETE_WIKI_PAGE: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_EDIT_WIKI_PAGE: OpMeta = OpMeta {
@@ -210,6 +212,7 @@ pub(super) const OP_EDIT_WIKI_PAGE: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("write:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_GET_WIKI_PAGE: OpMeta = OpMeta {
@@ -262,6 +265,7 @@ pub(super) const OP_GET_WIKI_PAGE: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_GET_WIKI_PAGE_REVISIONS: OpMeta = OpMeta {
@@ -326,6 +330,7 @@ pub(super) const OP_GET_WIKI_PAGE_REVISIONS: OpMeta = OpMeta {
     pagination: Pagination::Paged,
     produces: Produces::Json,
     scope: Some("read:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_GET_WIKI_PAGES: OpMeta = OpMeta {
@@ -390,5 +395,6 @@ pub(super) const OP_GET_WIKI_PAGES: OpMeta = OpMeta {
     pagination: Pagination::Paged,
     produces: Produces::Json,
     scope: Some("read:repository"),
+    answers_secret: false,
     deprecated: None,
 };

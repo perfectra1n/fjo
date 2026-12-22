@@ -42,12 +42,11 @@ impl InstanceRoot {
     #[must_use]
     pub fn with_neighbours<'a>(mut self, urls: impl IntoIterator<Item = &'a str>) -> Self {
         let own = split_segments(self.url.path()).len();
-        self.neighbours = urls
+        let here = urls
             .into_iter()
             .filter_map(|url| Url::parse(url).ok())
-            .filter(|url| url.host_str() == self.url.host_str())
-            .filter(|url| split_segments(url.path()).len() > own)
-            .collect();
+            .filter(|url| url.host_str() == self.url.host_str());
+        self.neighbours.extend(here.filter(|url| split_segments(url.path()).len() > own));
         self
     }
 
@@ -128,8 +127,24 @@ impl InstanceRoot {
         upgraded.set_path(self.url.path());
         upgraded.set_query(None);
         upgraded.set_fragment(None);
-        let upgraded = Self { url: upgraded, neighbours: self.neighbours.clone() };
+        let upgraded = Self { url: upgraded, ..self.clone() };
         upgraded.contains(next).then_some(upgraded)
+    }
+
+    /// Where `saved` is now, a URL of this instance from when it was reached over `http`: the same
+    /// path over `https`. `None` when this instance is not that one moved, or `saved` was not on it.
+    pub(crate) fn moved_here(&self, saved: &str) -> Option<Url> {
+        let saved = Url::parse(saved).ok()?;
+        let mut before = saved.clone();
+        before.set_path(self.url.path());
+        before.set_query(None);
+        before.set_fragment(None);
+        if !is_upgrade(&before, &self.url) {
+            return None;
+        }
+        let before = Self { url: before, ..self.clone() };
+        let below = before.contains(&saved).then(|| before.path_below(&saved))?;
+        self.admit(&format!("{}{below}", self.address()))
     }
 
     /// Whether `url` is on an instance below this one, by the longest prefix as everywhere. The
@@ -172,6 +187,11 @@ impl InstanceRoot {
         url.path().strip_prefix(root).filter(|rest| rest.is_empty() || rest.starts_with('/'))
     }
 
+    /// The root as it is typed: `https://host/prefix`.
+    pub(crate) fn address(&self) -> &str {
+        self.url.as_str().trim_end_matches('/')
+    }
+
     /// The path and query of `url`, a URL on this instance, below its root: `/` for the root.
     pub(crate) fn path_below(&self, url: &Url) -> String {
         let path = self.below(url).filter(|p| !p.is_empty()).unwrap_or("/");
@@ -193,13 +213,17 @@ fn is_scheme_relative(text: &str) -> bool {
     slash(chars.next()) && slash(chars.next())
 }
 
-/// The same host moving from `http` to `https`: on the default https port, or on the port it was
-/// already on. Any other port on that host is another service.
+/// The same host moving from `http` to `https`: from the default port of the one to that of the
+/// other, or on the port it was already on. Any other port is another service: what answers on
+/// `https://host` need not be what `http://host:3000` is.
 pub(crate) fn is_upgrade(from: &Url, to: &Url) -> bool {
     from.scheme() == "http"
         && to.scheme() == "https"
         && from.host_str() == to.host_str()
-        && (to.port_or_known_default() == Some(443) || to.port() == from.port())
+        && match (from.port_or_known_default(), to.port_or_known_default()) {
+            (Some(80), Some(443)) => true,
+            (from, to) => from == to,
+        }
 }
 
 /// `scheme://host:port`, with the port made explicit so `https://h` and `https://h:443` agree.
@@ -215,6 +239,35 @@ pub(crate) fn origin_of(url: &Url) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: a session that was made over `http` never renewed again once its instance
+    /// is reached over `https`; or, for that, one sent to where its instance never was.
+    #[test]
+    fn an_address_from_before_https_is_the_one_there_now() {
+        let near = ["https://h/f1/other"];
+        let on = |root: &str| InstanceRoot::parse(root).unwrap().with_neighbours(near);
+        let moved = |root: &str, saved: &str| on(root).moved_here(saved).map(String::from);
+        for (root, saved, now) in [
+            ("https://h/f1", "http://h/f1/login/t?a=b", "https://h/f1/login/t?a=b"),
+            ("https://h/f1", "http://H:80/f1/login/t", "https://h/f1/login/t"),
+            ("https://h:3000/f1", "http://h:3000/f1/login/t", "https://h:3000/f1/login/t"),
+        ] {
+            assert_eq!(moved(root, saved).as_deref(), Some(now), "{root} {saved}");
+        }
+        for (root, saved) in [
+            ("https://h/f1", "http://h:3000/f1/login/t"),
+            ("https://h/f1", "http://other/f1/login/t"),
+            ("https://h/f1", "http://h/f2/login/t"),
+            ("https://h/f1", "http://h/f1/../f2/login/t"),
+            ("https://h/f1", "http://h/f1/other/login/t"),
+            ("https://h/f1", "http://me:pw@h/f1/login/t"),
+            ("https://h/f1", "https://h/f1/login/t"),
+            ("http://h/f1", "http://h/f1/login/t"),
+            ("https://h/f1", "/login/t"),
+        ] {
+            assert_eq!(moved(root, saved), None, "{root} {saved}");
+        }
+    }
 
     /// Bug this prevents: another instance under the same host collecting this one's token,
     /// through a URL that starts with this one's address and climbs out of it.
@@ -295,6 +348,23 @@ mod tests {
         assert!(below.admit("http://h/f1/x").is_some());
         // Nothing says that this is another instance's.
         assert!(InstanceRoot::parse("http://h").unwrap().admit("http://h/f1/x").is_some());
+    }
+
+    /// Bug this prevents: `http://host:3000` redirecting to `https://host`, where something else
+    /// is, and its token going along because that looked like the instance moved to https.
+    #[test]
+    fn another_port_is_no_upgrade() {
+        for (from, to, same) in [
+            ("http://h", "https://h/x", true),
+            ("http://h:80", "https://h:443/x", true),
+            ("http://h:3000", "https://h:3000/x", true),
+            ("http://h:3000", "https://h/x", false),
+            ("http://h", "https://h:3000/x", false),
+            ("https://h", "http://h/x", false),
+        ] {
+            let root = InstanceRoot::parse(from).unwrap();
+            assert_eq!(root.follow(&Url::parse(to).unwrap()).is_some(), same, "{from} {to}");
+        }
     }
 
     #[test]

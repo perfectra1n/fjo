@@ -118,6 +118,9 @@ pub fn run(globals: &GlobalOpts, op: &'static OpMeta, m: &ArgMatches) -> Result<
     // would go is worked out from the configuration and the checkout alone.
     if let Some(dry_run) = crate::session::dry_run() {
         let place = crate::runtime::Located::find(globals, fjo_raw::wants_context(op, m))?;
+        if op.names_repository() {
+            place.settled()?;
+        }
         let plan = fjo_raw::bind(op, m, place.repo.as_ref(), &mut std::io::stdin())?;
         dry_run.log().withhold(plan.withheld(place.api_base.as_deref().unwrap_or("")));
         return Ok(());
@@ -125,6 +128,9 @@ pub fn run(globals: &GlobalOpts, op: &'static OpMeta, m: &ArgMatches) -> Result<
 
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
+        if op.names_repository() {
+            rt.repository_host()?;
+        }
 
         // `bind` wants the repository up front, and only operations with a `ctx_fill` parameter
         // can use one. A resolution failure is swallowed on purpose: `bind`'s own message names
@@ -244,6 +250,7 @@ pub fn build_request(plan: &PlannedRequest) -> Result<Request> {
     // every pull-request route. Assigned rather than built with `Request::scope` because
     // `OpMeta::scope` is already an `Option`.
     req.scope = plan.op.scope;
+    req.answers_secret = plan.op.answers_secret;
     for (key, value) in &plan.query {
         req = req.query(key.clone(), value.clone());
     }

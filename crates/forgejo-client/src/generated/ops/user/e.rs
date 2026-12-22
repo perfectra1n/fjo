@@ -16,8 +16,10 @@ impl super::User<'_> {
         id: i64,
         body: &forgejo_model::EditHookOption,
     ) -> Result<forgejo_model::Hook> {
-        let req =
-            Request::patch(format!("/user/hooks/{}", id)).scope("write:user").json_body(body)?;
+        let req = Request::patch(format!("/user/hooks/{}", id))
+            .scope("write:user")
+            .answers_secret()
+            .json_body(body)?;
         self.client.json(req).await
     }
 }

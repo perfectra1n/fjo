@@ -1,11 +1,12 @@
-//! Which instance roots git may reach with certificate verification off.
+//! The TLS settings git uses for an instance, and which roots they cover.
 //!
-//! One rule, for every git process fjo runs under `--insecure-skip-tls-verify`: certificate
-//! checks are skipped for URLs under an [`InstanceRoot`] of the instance, and for nothing else.
-//! git's own `http.<url>.*` configuration does the matching — by scheme, host, port and path
-//! prefix — so one `-c http.<root>.sslVerify=false` per root covers every repository URL on the
-//! instance (`origin`, `upstream`, a fork, a remote found for a pull request) and nothing on
-//! another host or outside the instance's path prefix.
+//! One rule, for every git process fjo runs: the instance's TLS settings — certificate checks off
+//! (`--insecure-skip-tls-verify`, or `insecure` on the host), its own CA (`ca_file`), a client
+//! certificate (`client_cert`, `client_key`) — apply to URLs under an [`InstanceRoot`] of the
+//! instance, and to nothing else. git's own `http.<url>.*` configuration does the matching — by
+//! scheme, host, port and path prefix — so one `-c http.<root>.<setting>=…` per root covers every
+//! repository URL on the instance (`origin`, `upstream`, a fork, a remote found for a pull
+//! request) and nothing on another host or outside the instance's path prefix.
 //!
 //! # Which roots
 //!
@@ -15,25 +16,31 @@
 //!    not; checked against the v17.0.4 specification), so it is derived from a `clone_url` the API
 //!    returned, by removing the `owner/name.git` the URL ends with.
 //!
-//! (2) counts only on the **same host name** as (1). That answer arrived over a connection whose
-//! certificate nobody checked, so whoever answers it chooses the URL. Taking its word for another
-//! host would switch verification off there, and git would then ask the credential helper for that
-//! host's password and send it.
+//! (2) counts only on the **same host name** as (1). With checks off, that answer arrived over a
+//! connection whose certificate nobody checked, so whoever answers it chooses the URL: taking its
+//! word for another host would switch verification off there, and git would then ask the
+//! credential helper for that host's password and send it. With them on, the client certificate
+//! and the CA are still for the host the user configured, not for one the server names.
 //!
 //! # No redirects
 //!
-//! git applies `sslVerify` to a request and to every redirect it leads to, on any host. So each
+//! git applies these settings to a request and to every redirect it leads to, on any host. So each
 //! root also gets `followRedirects=false`: git stops with the redirect's status instead of
-//! following it somewhere unverified. Only a user's own `followRedirects` for a longer URL beats
+//! following it somewhere unverified, or presenting the client certificate there, or taking the
+//! instance's private CA as proof of who that host is. Only a user's own `followRedirects` for a longer URL beats
 //! this, because git ranks `http.<url>` keys by how specific they are.
 //!
 //! # Never a credential in argv
 //!
 //! A root is built from a parsed URL with userinfo, query and fragment removed, so a token
 //! embedded in a remote or clone URL can never reach the `-c` argument every git process gets —
-//! and with it `ps` and shell history.
+//! and with it `ps` and shell history. File *paths* do appear there (`sslCAInfo`, `sslCert`,
+//! `sslKey`); configured header values never do, which is why git is not given those headers.
 
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
+
+use crate::config::{Insecure, InstanceSettings, PemPath};
 
 /// `scheme://host[:port]/path-prefix/` of a Forgejo instance: no userinfo, query or fragment, and
 /// always ending in `/` so that, as a git `http.<url>` key, it matches only paths under it.
@@ -93,6 +100,102 @@ impl InstanceRoot {
     }
 }
 
+/// An instance's TLS settings as git needs them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GitTls {
+    /// Whether git checks the server's certificate.
+    pub insecure: Insecure,
+    /// `http.sslCAInfo`: the CA bundle git trusts for the instance.
+    pub ca_file: Option<PathBuf>,
+    /// `http.sslCert`: the client certificate.
+    pub client_cert: Option<PathBuf>,
+    /// `http.sslKey`: the client key. Without it git is given `client_cert` as the key too, the
+    /// way the API client reads a PEM holding both.
+    pub client_key: Option<PathBuf>,
+}
+
+/// Why git was told to follow no redirect: see the module docs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RedirectsOff {
+    /// Certificate checks are off for the instance.
+    Unverified,
+    /// The instance has a CA or a client certificate of its own.
+    OwnTls,
+}
+
+impl GitTls {
+    /// A host's stored settings as git needs them, with certificate checks as `insecure` says
+    /// (the global flag can turn them off where the setting does not).
+    pub fn for_settings(settings: &InstanceSettings, insecure: Insecure) -> Self {
+        let path = |p: &Option<PemPath>| p.as_ref().map(|p| p.as_path().to_owned());
+        Self {
+            insecure,
+            ca_file: path(&settings.ca_file),
+            client_cert: path(&settings.client_cert),
+            client_key: path(&settings.client_key),
+        }
+    }
+
+    /// Whether git needs nothing beyond its defaults.
+    pub fn is_default(&self) -> bool {
+        self.redirects_off().is_none()
+    }
+
+    /// Why these settings have git follow no redirect, or `None` when they ask for nothing.
+    fn redirects_off(&self) -> Option<RedirectsOff> {
+        if self.insecure == Insecure::SkipVerification {
+            return Some(RedirectsOff::Unverified);
+        }
+        (*self != Self::default()).then_some(RedirectsOff::OwnTls)
+    }
+
+    /// The `http.<root>.<setting>` keys and values for one root, as the settings ask: empty when
+    /// they ask for nothing.
+    pub fn settings_for(&self, root: &InstanceRoot) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        if self.is_default() {
+            return out;
+        }
+        let mut set = |name: &str, value: String| out.push((http_key(root, name), value));
+        if self.insecure == Insecure::SkipVerification {
+            set("sslVerify", "false".to_owned());
+        }
+        if let Some(ca) = &self.ca_file {
+            set("sslCAInfo", ca.display().to_string());
+        }
+        if let Some(cert) = &self.client_cert {
+            set("sslCert", cert.display().to_string());
+            set("sslKey", self.client_key.as_ref().unwrap_or(cert).display().to_string());
+        }
+        set("followRedirects", "false".to_owned());
+        out
+    }
+
+    /// Every key [`GitTls::settings_for`] may write for `root`, set or not: what a writer of git's
+    /// configuration clears first, so a setting since removed from the host does not linger there.
+    pub fn keys_for(root: &InstanceRoot) -> impl Iterator<Item = String> + '_ {
+        ["sslVerify", "sslCAInfo", "sslCert", "sslKey", "followRedirects"]
+            .into_iter()
+            .map(move |name| http_key(root, name))
+    }
+
+    /// What to tell the user about `host`'s `ca_file` as git takes it: as its whole bundle for
+    /// the instance (`sslCAInfo`), not beside the system's CAs, as fjo's own requests take it.
+    /// The one wording, for every command that sets the file or writes it for git.
+    pub fn ca_file_note(host: &str) -> String {
+        format!(
+            "note: git trusts {host}'s ca_file alone for it (http.sslCAInfo), in place of the \
+             system's CAs, where fjo adds it to them: for git, the file must hold every CA the \
+             instance's certificate chains to"
+        )
+    }
+}
+
+/// `http.<root>.<name>`.
+fn http_key(root: &InstanceRoot, name: &str) -> String {
+    format!("http.{}.{name}", root.as_str())
+}
+
 /// The instance builds its clone URLs on a host name other than the configured one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OtherHost {
@@ -100,20 +203,27 @@ pub struct OtherHost {
     pub clone_url: String,
 }
 
-/// The roots one fjo invocation relaxes git for. Cheap to clone and shared: every [`super::GitCli`]
-/// the runtime hands out holds the same set, so a root learned partway through a command — from
-/// the first repository the API returns — reaches git processes started afterwards by any of them.
+/// The roots one fjo invocation applies its [`GitTls`] to. Cheap to clone and shared: every
+/// [`super::GitCli`] the runtime hands out holds the same set, so a root learned partway through a
+/// command — from the first repository the API returns — reaches git processes started afterwards
+/// by any of them.
 ///
-/// Empty means verify everything, which is what a default `GitCli` has.
+/// Empty means git's defaults, which is what a default `GitCli` has.
 #[derive(Debug, Clone, Default)]
-pub struct TrustedRoots(Arc<Mutex<Vec<InstanceRoot>>>);
+pub struct TrustedRoots {
+    tls: Arc<GitTls>,
+    roots: Arc<Mutex<Vec<InstanceRoot>>>,
+}
 
 impl TrustedRoots {
     /// A set holding the configured instance's root, and its `https` twin when it is configured
     /// over plain `http`: a remote may use either, and fjo matches remotes to hosts ignoring the
-    /// scheme.
-    pub fn for_instance(instance_url: &str) -> Self {
-        let roots = Self::default();
+    /// scheme. Empty when `tls` asks for nothing.
+    pub fn for_instance(instance_url: &str, tls: GitTls) -> Self {
+        if tls.is_default() {
+            return Self::default();
+        }
+        let roots = Self { tls: Arc::new(tls), roots: Arc::default() };
         if let Some(rest) = instance_url.strip_prefix("http://")
             && let Some(twin) = InstanceRoot::from_instance_url(&format!("https://{rest}"))
         {
@@ -134,9 +244,10 @@ impl TrustedRoots {
     }
 
     /// Learn the instance's `ROOT_URL` root from a repository the API returned. A no-op on an
-    /// empty set, where verification is on and there is nothing to widen, and for a URL on any
+    /// empty set, where git has its defaults and there is nothing to widen, and for a URL on any
     /// host but the configured one: see the module docs. That host is returned, because git will
-    /// verify it and the user should know why a flag that turns checks off did not.
+    /// verify it, without the instance's settings, and the user should know why those did not
+    /// apply.
     pub fn learn_from_clone_url(&self, clone_url: &str, full_name: &str) -> Option<OtherHost> {
         let root = InstanceRoot::from_clone_url(clone_url, full_name)?;
         let configured = self.lock().first()?.host.clone();
@@ -147,33 +258,34 @@ impl TrustedRoots {
         Some(OtherHost { configured, clone_url: root.host })
     }
 
-    /// Whether every host is verified.
-    pub fn is_empty(&self) -> bool {
-        self.lock().is_empty()
+    /// Why git follows no redirect from the instance's URLs, or `None` when it has its defaults.
+    pub fn redirects_off(&self) -> Option<RedirectsOff> {
+        self.tls.redirects_off().filter(|_| !self.lock().is_empty())
     }
 
-    /// The `-c` arguments for a git process: per root, no certificate checks and no redirects.
+    /// The `-c` arguments for a git process: per root, the settings and no redirects.
     pub fn git_args(&self) -> Vec<String> {
         self.lock()
             .iter()
-            .flat_map(|root| {
-                ["sslVerify", "followRedirects"].into_iter().flat_map(|key| {
-                    ["-c".to_owned(), format!("http.{}.{key}=false", root.as_str())]
-                })
-            })
+            .flat_map(|root| self.tls.settings_for(root))
+            .flat_map(|(key, value)| ["-c".to_owned(), format!("{key}={value}")])
             .collect()
     }
 
     /// A poisoned lock still holds a valid list — pushing a `String` cannot leave it half
     /// written — so it is recovered rather than turned into a panic.
     fn lock(&self) -> MutexGuard<'_, Vec<InstanceRoot>> {
-        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.roots.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn insecure() -> GitTls {
+        GitTls { insecure: Insecure::SkipVerification, ..GitTls::default() }
+    }
 
     fn root(s: &str) -> Option<String> {
         InstanceRoot::from_instance_url(s).map(|r| r.url)
@@ -229,7 +341,7 @@ mod tests {
         assert!(off.git_args().is_empty(), "verification on: nothing learned");
         assert_eq!(off.learn_from_clone_url("https://codeberg.org/a/b.git", "a/b"), None);
 
-        let on = TrustedRoots::for_instance("https://git.example.org/api/v1");
+        let on = TrustedRoots::for_instance("https://git.example.org/api/v1", insecure());
         let shared = on.clone();
         on.learn_from_clone_url("https://GIT.example.org:3000/them/proj.git", "them/proj");
         on.learn_from_clone_url("https://git.example.org:3000/them/other.git", "them/other");
@@ -249,7 +361,7 @@ mod tests {
     /// and git then sending that host's stored password to whoever gave the answer.
     #[test]
     fn a_clone_url_on_another_host_is_never_trusted() {
-        let on = TrustedRoots::for_instance("https://git.example.org");
+        let on = TrustedRoots::for_instance("https://git.example.org", insecure());
         let before = on.git_args();
         for (url, other) in [
             ("https://codeberg.org/them/proj.git", Some("codeberg.org")),
@@ -267,8 +379,70 @@ mod tests {
 
     #[test]
     fn an_instance_configured_over_http_covers_its_https_remotes() {
-        let roots = settings(&TrustedRoots::for_instance("http://git.example.org/sub"));
+        let roots = settings(&TrustedRoots::for_instance("http://git.example.org/sub", insecure()));
         assert!(roots.contains(&"http.https://git.example.org/sub/.sslVerify=false".to_owned()));
         assert!(roots.contains(&"http.http://git.example.org/sub/.sslVerify=false".to_owned()));
+    }
+
+    #[test]
+    fn default_git_tls_adds_no_args() {
+        let roots = TrustedRoots::for_instance("https://git.example.org", GitTls::default());
+        roots.learn_from_clone_url("https://git.example.org:3000/them/proj.git", "them/proj");
+        assert!(roots.git_args().is_empty());
+        assert_eq!(roots.redirects_off(), None);
+    }
+
+    fn own_tls() -> GitTls {
+        GitTls {
+            ca_file: Some("/ca.pem".into()),
+            client_cert: Some("/c.pem".into()),
+            ..GitTls::default()
+        }
+    }
+
+    /// Bug this prevents: the API trusting a configured CA and presenting a client certificate
+    /// while `git clone` of the same instance fails the handshake. Checks stay on, and the
+    /// redirects that would carry both to another host stay off.
+    #[test]
+    fn a_ca_and_a_client_certificate_reach_git_for_each_root_of_the_instance() {
+        let roots = TrustedRoots::for_instance("https://h", own_tls());
+        roots.learn_from_clone_url("https://h:3000/them/proj.git", "them/proj");
+        assert_eq!(
+            settings(&roots),
+            [
+                "http.https://h/.sslCAInfo=/ca.pem",
+                "http.https://h/.sslCert=/c.pem",
+                "http.https://h/.sslKey=/c.pem",
+                "http.https://h/.followRedirects=false",
+                "http.https://h:3000/.sslCAInfo=/ca.pem",
+                "http.https://h:3000/.sslCert=/c.pem",
+                "http.https://h:3000/.sslKey=/c.pem",
+                "http.https://h:3000/.followRedirects=false",
+            ]
+        );
+        assert_eq!(roots.redirects_off(), Some(RedirectsOff::OwnTls));
+        let both = GitTls { insecure: Insecure::SkipVerification, ..own_tls() };
+        let roots = TrustedRoots::for_instance("https://h", both);
+        assert_eq!(roots.redirects_off(), Some(RedirectsOff::Unverified));
+    }
+
+    /// Bug this prevents: a client certificate presented to, or a private CA trusted for, a host
+    /// the API merely named in a clone URL.
+    #[test]
+    fn another_host_gets_no_ca_or_client_certificate() {
+        let roots = TrustedRoots::for_instance("https://h/sub", own_tls());
+        let told = roots.learn_from_clone_url("https://int:3000/them/proj.git", "them/proj");
+        assert_eq!(told.map(|o| o.clone_url).as_deref(), Some("int"));
+        assert!(settings(&roots).iter().all(|s| s.starts_with("http.https://h/sub/.")));
+    }
+
+    /// Whatever may be written for a root is cleared with it.
+    #[test]
+    fn every_written_key_is_one_a_writer_clears() {
+        let root = InstanceRoot::from_instance_url("https://h").expect("a root");
+        let all = GitTls { insecure: Insecure::SkipVerification, ..own_tls() };
+        let known: Vec<String> = GitTls::keys_for(&root).collect();
+        assert!(all.settings_for(&root).iter().all(|(key, _)| known.contains(key)));
+        assert_eq!(all.settings_for(&root).len(), known.len());
     }
 }

@@ -36,6 +36,22 @@ path_like = ["filepath", "treePath", "ref", "path", "filename"]
 demote_required = []
 
 # ---------------------------------------------------------------------------------------------
+# secret_fields — response fields that hold a credential
+# ---------------------------------------------------------------------------------------------
+#
+# An error about an answer quotes the start of it. For an operation whose answer can contain one
+# of these fields it does not: a body that could not be decoded can hold the token it was asked
+# for, in a shape no masking recognises. A test in ir/lower.rs fails when a response model gains a
+# field that is named like a credential and is neither here nor on its list of those that are not.
+secret_fields = [
+    "AccessToken.sha1",
+    "Hook.authorization_header",
+    "OAuth2Application.client_secret",
+    "RegisterRunnerResponse.token",
+    "RegistrationToken.token",
+]
+
+# ---------------------------------------------------------------------------------------------
 # [op] — operationId → (group, command)
 # ---------------------------------------------------------------------------------------------
 #

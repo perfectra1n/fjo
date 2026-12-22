@@ -415,9 +415,12 @@ fn name_in(url: &CloneUrl) -> Result<&str> {
 
 /// Where `args` says to import to, on the instance the command talks to.
 async fn target(rt: &Runtime, api: &forgejo_client::Api, args: &Args) -> Result<Target> {
+    if args.name.as_ref().is_none_or(|name| name.host().is_none()) {
+        rt.repository_host()?;
+    }
     match &args.name {
         Some(arg) if arg.owner().is_some() => {
-            Ok(Target::from(&arg.complete(rt.host(), api, DefaultOwner::Me).await?))
+            Ok(Target::from(&arg.complete(rt.host_of(arg)?, api, DefaultOwner::Me).await?))
         }
         Some(arg) => Ok(Target { owner: None, name: arg.name().to_owned() }),
         None => Ok(Target { owner: None, name: name_in(&args.url)?.to_owned() }),
@@ -593,7 +596,7 @@ async fn explain(
             return e;
         }
         let view = support::command("repo view").operand(&target.to_string());
-        return e.with_hint(format!(
+        return e.with_arrival(format!(
             "Forgejo imports while the request waits, so the import may be running still, or be \
              done: look with `{view}` before importing again, which fails while {target} is there"
         ));

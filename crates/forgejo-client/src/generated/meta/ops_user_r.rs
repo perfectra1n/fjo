@@ -50,5 +50,6 @@ pub(super) const OP_REGISTER_USER_RUNNER: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("write:user"),
+    answers_secret: true,
     deprecated: None,
 };

@@ -44,6 +44,7 @@ const NOT_LISTS: &[(&str, &str)] = &[
     ("commit view", "one commit"),
     ("completion", "one script"),
     ("config get", "one value"),
+    ("config path", "where two files are"),
     ("deploy-key view", "one key"),
     ("git-hook delete", "always fails"),
     ("git-hook view", "one hook"),
@@ -533,4 +534,10 @@ fn every_read_is_a_list_or_says_why_not() {
         }
     }
     assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+/// Every list's command line, with the reads it makes first.
+pub(super) fn lines()
+-> impl Iterator<Item = (&'static [&'static str], &'static [(&'static str, &'static str)])> {
+    LISTS.iter().map(|l| (l.argv, l.reads))
 }

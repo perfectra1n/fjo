@@ -30,6 +30,7 @@ pub(super) const OP_GET: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:organization"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_GET_ALL: OpMeta = OpMeta {
@@ -70,6 +71,7 @@ pub(super) const OP_GET_ALL: OpMeta = OpMeta {
     pagination: Pagination::Paged,
     produces: Produces::Json,
     scope: Some("read:organization"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_GET_HOOK: OpMeta = OpMeta {
@@ -110,6 +112,7 @@ pub(super) const OP_GET_HOOK: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:organization"),
+    answers_secret: true,
     deprecated: None,
 };
 pub(super) const OP_GET_LABEL: OpMeta = OpMeta {
@@ -150,6 +153,7 @@ pub(super) const OP_GET_LABEL: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:organization"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_GET_ORG_RUNNER: OpMeta = OpMeta {
@@ -190,6 +194,7 @@ pub(super) const OP_GET_ORG_RUNNER: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:organization"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_GET_ORG_RUNNERS: OpMeta = OpMeta {
@@ -254,6 +259,7 @@ pub(super) const OP_GET_ORG_RUNNERS: OpMeta = OpMeta {
     pagination: Pagination::Paged,
     produces: Produces::Json,
     scope: Some("read:organization"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_GET_ORG_VARIABLE: OpMeta = OpMeta {
@@ -294,6 +300,7 @@ pub(super) const OP_GET_ORG_VARIABLE: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:organization"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_GET_ORG_VARIABLES_LIST: OpMeta = OpMeta {
@@ -346,6 +353,7 @@ pub(super) const OP_GET_ORG_VARIABLES_LIST: OpMeta = OpMeta {
     pagination: Pagination::Paged,
     produces: Produces::Json,
     scope: Some("read:organization"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_GET_QUOTA: OpMeta = OpMeta {
@@ -372,6 +380,7 @@ pub(super) const OP_GET_QUOTA: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:organization"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_GET_RUNNER_REGISTRATION_TOKEN: OpMeta = OpMeta {
@@ -398,6 +407,7 @@ pub(super) const OP_GET_RUNNER_REGISTRATION_TOKEN: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:organization"),
+    answers_secret: true,
     deprecated: Some(
         "deprecated by the Forgejo API; see the endpoint's documentation for the replacement",
     ),
@@ -426,6 +436,7 @@ pub(super) const OP_GET_TEAM: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:organization"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_GET_USER_PERMISSIONS: OpMeta = OpMeta {
@@ -466,5 +477,6 @@ pub(super) const OP_GET_USER_PERMISSIONS: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:organization"),
+    answers_secret: false,
     deprecated: None,
 };

@@ -147,6 +147,7 @@ pub(super) const OP_GENERATE_REPO: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("write:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_GET: OpMeta = OpMeta {
@@ -187,6 +188,7 @@ pub(super) const OP_GET: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_GET_ARCHIVE: OpMeta = OpMeta {
@@ -239,6 +241,7 @@ pub(super) const OP_GET_ARCHIVE: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Bytes,
     scope: Some("read:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_GET_BY_ID: OpMeta = OpMeta {
@@ -265,6 +268,7 @@ pub(super) const OP_GET_BY_ID: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_GET_EDITOR_CONFIG: OpMeta = OpMeta {
@@ -329,6 +333,7 @@ pub(super) const OP_GET_EDITOR_CONFIG: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_GET_ISSUE_CONFIG: OpMeta = OpMeta {
@@ -369,6 +374,7 @@ pub(super) const OP_GET_ISSUE_CONFIG: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_GET_ISSUE_TEMPLATES: OpMeta = OpMeta {
@@ -409,6 +415,7 @@ pub(super) const OP_GET_ISSUE_TEMPLATES: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_GET_LANGUAGES: OpMeta = OpMeta {
@@ -449,6 +456,7 @@ pub(super) const OP_GET_LANGUAGES: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_GET_PUSH_MIRROR_BY_REMOTE_NAME: OpMeta = OpMeta {
@@ -501,6 +509,7 @@ pub(super) const OP_GET_PUSH_MIRROR_BY_REMOTE_NAME: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_GET_TAG_PROTECTION: OpMeta = OpMeta {
@@ -553,5 +562,6 @@ pub(super) const OP_GET_TAG_PROTECTION: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:repository"),
+    answers_secret: false,
     deprecated: None,
 };

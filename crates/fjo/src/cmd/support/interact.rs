@@ -91,6 +91,9 @@ pub fn prompting(config: Option<(&Config, Option<&str>)>) -> Prompting {
     refusal(Asking::Question, disabled).map_or(Prompting::Allowed, Prompting::Disabled)
 }
 
+/// The switch that turns every prompt off, whatever the configuration says.
+pub const PROMPT_VAR: &str = "FJO_PROMPT_DISABLED";
+
 /// What is about to be asked of the person at the keyboard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Asking {
@@ -142,7 +145,7 @@ pub fn switched_off(config_disabled: bool) -> Option<Why> {
 /// Whether prompting has been switched off by the environment: `FJO_PROMPT_DISABLED` read as a
 /// switch (see [`crate::env::switch`]), so even an empty value disables prompting.
 pub fn prompting_disabled() -> bool {
-    crate::env::switch("FJO_PROMPT_DISABLED")
+    crate::env::switch(PROMPT_VAR)
 }
 
 /// Both streams are terminals. See the module docs for why both.
@@ -643,7 +646,7 @@ impl EditorCmd {
 
     /// The chain from an environment and the configured editor, minus the `core.editor` link
     /// [`EditorCmd::resolve`] adds.
-    fn from_env(env: &dyn forgejo_core::config::Env, configured: Option<String>) -> Self {
+    pub fn from_env(env: &dyn forgejo_core::config::Env, configured: Option<String>) -> Self {
         let set = |name: &str, source| {
             env.get(name).filter(|e| !e.trim().is_empty()).map(|e| (e, source))
         };

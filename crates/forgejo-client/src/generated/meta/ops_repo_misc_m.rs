@@ -198,6 +198,7 @@ pub(super) const OP_MIGRATE: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("write:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_MIRROR_SYNC: OpMeta = OpMeta {
@@ -238,5 +239,6 @@ pub(super) const OP_MIRROR_SYNC: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:repository"),
+    answers_secret: false,
     deprecated: None,
 };

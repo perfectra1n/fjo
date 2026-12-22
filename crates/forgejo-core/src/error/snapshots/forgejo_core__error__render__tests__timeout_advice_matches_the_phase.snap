@@ -1,6 +1,5 @@
 ---
 source: crates/forgejo-core/src/error/render.rs
-assertion_line: 3165
 expression: report
 ---
 == Connect
@@ -17,6 +16,20 @@ what to do:
   2. check the server status before retrying a long-running operation
   note: the connection never opened, so nothing was sent. Retrying is
         safe.
+== Send
+error: timed out waiting for git.example.org
+
+  request: POST /api/v1/repos/perf3ct/fjo/issues
+  host:    git.example.org
+  phase:   sending the request
+  waited:  30.0s
+
+what to do:
+  the request timed out during the phase shown above.
+  1. fjo api version --host git.example.org  (check server availability)
+  2. check the server status before retrying a long-running operation
+  note: part of the request was sent. Check the result before retrying a
+        write.
 == Headers
 error: timed out waiting for git.example.org
 
@@ -45,3 +58,18 @@ what to do:
   2. check the server status before retrying a long-running operation
   note: the response had started. Check the result before retrying a
         write.
+== http_timeout
+error: timed out waiting for git.example.org
+
+  request: POST /api/v1/repos/perf3ct/fjo/issues
+  host:    git.example.org
+  phase:   waiting for a response
+  waited:  30s, the http_timeout set for it
+
+what to do:
+  the request timed out during the phase shown above.
+  1. fjo api version --host git.example.org  (check server availability)
+  2. check the server status before retrying a long-running operation
+  3. fjo config set http_timeout 1m --host git.example.org  (if the server only needs longer)
+  note: the request was sent, so a write may have completed. Read-only
+        requests are safe to retry.

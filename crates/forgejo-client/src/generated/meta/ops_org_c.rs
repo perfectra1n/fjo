@@ -44,6 +44,7 @@ pub(super) const OP_CHECK_QUOTA: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:organization"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_CONCEAL_MEMBER: OpMeta = OpMeta {
@@ -84,6 +85,7 @@ pub(super) const OP_CONCEAL_MEMBER: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:organization"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_CREATE: OpMeta = OpMeta {
@@ -170,6 +172,7 @@ pub(super) const OP_CREATE: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("write:organization"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_CREATE_HOOK: OpMeta = OpMeta {
@@ -263,6 +266,7 @@ pub(super) const OP_CREATE_HOOK: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("write:organization"),
+    answers_secret: true,
     deprecated: None,
 };
 pub(super) const OP_CREATE_LABEL: OpMeta = OpMeta {
@@ -336,6 +340,7 @@ pub(super) const OP_CREATE_LABEL: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("write:organization"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_CREATE_ORG_REPO: OpMeta = OpMeta {
@@ -465,6 +470,7 @@ pub(super) const OP_CREATE_ORG_REPO: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("write:organization"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_CREATE_ORG_REPO_DEPRECATED: OpMeta = OpMeta {
@@ -594,6 +600,7 @@ pub(super) const OP_CREATE_ORG_REPO_DEPRECATED: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("write:organization"),
+    answers_secret: false,
     deprecated: Some(
         "deprecated by the Forgejo API; see the endpoint's documentation for the replacement",
     ),
@@ -649,6 +656,7 @@ pub(super) const OP_CREATE_ORG_VARIABLE: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:organization"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_CREATE_TEAM: OpMeta = OpMeta {
@@ -738,5 +746,6 @@ pub(super) const OP_CREATE_TEAM: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("write:organization"),
+    answers_secret: false,
     deprecated: None,
 };

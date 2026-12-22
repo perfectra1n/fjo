@@ -466,6 +466,190 @@ fn logout_removes_the_token_from_disk_and_says_the_environment_still_has_one() {
     no_token_anywhere(&status, &inst.token, "fjo auth status with a token in the environment");
 }
 
+/// Run `fjo` with `stdin` piped in and this test's configuration, the way [`Instance::fjo_env`]
+/// runs it otherwise. For the commands that read a password from a pipe.
+fn fjo_stdin(inst: &fjo_itest::Instance, env: &[(&str, &str)], stdin: &str, args: &[&str]) -> Run {
+    use std::io::Write as _;
+    use std::process::Stdio;
+    let mut cmd = fjo_testenv::command(fjo_itest::fjo_bin());
+    cmd.args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    for (k, v) in inst.child_env() {
+        cmd.env(k, v);
+    }
+    for k in fjo_itest::Instance::HOSTILE_ENV {
+        cmd.env_remove(k);
+    }
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn().expect("the fjo binary should be executable");
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin was piped")
+        .write_all(stdin.as_bytes())
+        .expect("writing to fjo's stdin");
+    let out = child.wait_with_output().expect("fjo should finish");
+    Run {
+        code: out.status.code(),
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+    }
+}
+
+/// `--with-password --create-token` against the server that decides: a password becomes a stored
+/// token with the scopes asked for plus `read:user`, made for the account's login when an email
+/// address signed in, and a wrong password is said to be one.
+#[test]
+fn a_password_mints_a_working_scoped_token() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["auth login", "auth status"], hits: ["userCreateToken", "userGetCurrent"]);
+
+    let name = format!("minter{}", std::process::id());
+    let password = "fjo-itest-minter-3";
+    let (code, body) = inst.api(
+        "POST",
+        "admin/users",
+        Some(&format!(
+            r#"{{"username":"{name}","email":"{name}@example.invalid","password":"{password}","must_change_password":false}}"#
+        )),
+    );
+    assert!((200..300).contains(&code) || code == 422, "could not create {name}: {code}: {body}");
+
+    let cfg = Config::new("mint");
+    let mut env = cfg.env();
+    // Nothing but the minted token may authenticate what follows.
+    env.push(("FJO_TOKEN", ""));
+    let login = |user: &str, password: &str, extra: &[&str]| {
+        let mut args = vec!["auth", "login", "--host", inst.base_url.as_str()];
+        args.extend(["--with-password", "--create-token", "--login", user]);
+        args.extend_from_slice(extra);
+        fjo_stdin(inst, &env, &format!("{password}\n"), &args)
+    };
+
+    let wrong = login(&name, "not-the-password", &[]);
+    wrong.assert_code(4, "fjo auth login --create-token with a wrong password");
+    wrong.assert_says("did not accept the login and password");
+
+    let first = login(&name, password, &["--scope", "read:repository", "--token-name", "ci"]);
+    first.assert_ok("fjo auth login --with-password --create-token");
+    first.assert_says("read:user is added");
+    first.assert_says(&format!("as {name}"));
+    // The token is stored, never printed.
+    let made = inst.fjo_env(Path::new("."), &env, ["auth", "token"]);
+    made.assert_ok("fjo auth token");
+    no_token_anywhere(&first, made.stdout.trim(), "fjo auth login --create-token");
+
+    let status = inst.fjo_env(Path::new("."), &env, ["auth", "status", "--json", "login,scopes"]);
+    status.assert_ok("fjo auth status --json");
+    let row = &status.json()[0];
+    assert_eq!(row["login"].as_str(), Some(name.as_str()), "{row}");
+    assert_eq!(row["scopes"], serde_json::json!(["read:repository", "read:user"]), "{row}");
+    let write =
+        inst.fjo_env(Path::new("."), &env, ["api", "-X", "POST", "/user/repos", "-f", "name=x"]);
+    write.assert_code(4, "a write outside the token's scopes");
+    // The route takes no token, whatever its scopes, and that is not the token's fault.
+    login(&name, password, &[]).assert_ok("a token with the default scopes and name");
+    let another = format!("/users/{name}/tokens");
+    let refused =
+        inst.fjo_env(Path::new("."), &env, ["api", "-X", "POST", &another, "-f", "name=y"]);
+    refused.assert_code(4, "fjo api POST /users/{name}/tokens with a token");
+    refused.assert_says("takes a password for this");
+
+    let again = login(&name, password, &["--token-name", "ci"]);
+    again.assert_code(2, "a name the account has used");
+    again.assert_says("--token-name");
+
+    let by_email = login(&format!("{name}@example.invalid"), password, &[]);
+    by_email.assert_ok("fjo auth login --create-token --login <email>");
+    by_email.assert_says(&format!("saved as {name}"));
+    inst.api("DELETE", &format!("admin/users/{name}?purge=true"), None);
+}
+
+/// The claim `--header` and `config set headers` make: the header reaches the server, on every
+/// request, from the setting alone.
+///
+/// The oracle is the harness's reverse-proxy authentication (see
+/// `fjo_itest::PROXY_AUTH_HEADER`): a request with no token that carries the header comes back
+/// as the named user, and one without it is a 401. So the stored token is removed first —
+/// by editing the token line out of `hosts.toml`, because `auth logout` would remove the host and
+/// its settings with it — and `FJO_TOKEN` is emptied; whatever authenticates after that is the
+/// header.
+#[test]
+fn a_configured_header_reaches_the_api_and_persists() {
+    let inst = instance_or_skip!();
+    let Some(header) = inst.proxy_auth_header() else {
+        eprintln!("skipping: the instance was not started by this harness");
+        return;
+    };
+    cover!(
+        porcelain: ["auth login", "config get", "config set", "config unset"],
+        hits: ["userGetCurrent"]
+    );
+
+    let cfg = Config::new("header");
+    let spec = format!("{header}: {}", inst.user);
+    let run = inst.fjo_env(
+        Path::new("."),
+        &cfg.env(),
+        ["auth", "login", "--host", &inst.base_url, "--token", &inst.token, "--header", &spec],
+    );
+    run.assert_ok("fjo auth login --header");
+    no_token_anywhere(&run, &inst.token, "fjo auth login --header");
+
+    let shown = inst.fjo_env(
+        Path::new("."),
+        &cfg.env(),
+        ["config", "get", "headers", "--host", &inst.base_url],
+    );
+    shown.assert_ok("fjo config get headers");
+    assert_eq!(shown.stdout.trim(), "x-fjo-itest-user: <set>", "the value must not print");
+
+    // No credential left but the header.
+    let hosts = cfg.read("hosts.toml");
+    let stripped: String = hosts
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("token"))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    assert_ne!(stripped.len(), hosts.len(), "the file store held no token line to remove");
+    std::fs::write(cfg.dir.join("hosts.toml"), stripped).expect("rewrite hosts.toml");
+    let mut env = cfg.env();
+    env.push(("FJO_TOKEN", ""));
+
+    let me = inst.fjo_env(Path::new("."), &env, ["api", "/user"]);
+    me.assert_ok("fjo api /user with only the configured header");
+    assert_eq!(me.json()["login"].as_str(), Some(inst.user.as_str()), "{}", me.stdout);
+
+    // Removing it is `"Name:"`, and then nothing authenticates the request.
+    let removed = format!("{header}:");
+    inst.fjo_env(
+        Path::new("."),
+        &cfg.env(),
+        ["config", "set", "headers", &removed, "--host", &inst.base_url],
+    )
+    .assert_ok("fjo config set headers 'Name:'");
+    let anon = inst.fjo_env(Path::new("."), &env, ["api", "/user"]);
+    assert_eq!(anon.code, Some(4), "without the header the request is anonymous: {}", anon.stderr);
+
+    // And `config set` adds it back, which is the same as the login flag.
+    inst.fjo_env(
+        Path::new("."),
+        &cfg.env(),
+        ["config", "set", "headers", &spec, "--host", &inst.base_url],
+    )
+    .assert_ok("fjo config set headers");
+    inst.fjo_env(Path::new("."), &env, ["api", "/user"])
+        .assert_ok("fjo api /user, header re-added");
+    inst.fjo_env(
+        Path::new("."),
+        &cfg.env(),
+        ["config", "unset", "headers", "--host", &inst.base_url],
+    )
+    .assert_ok("fjo config unset headers");
+    assert!(!cfg.read("hosts.toml").contains("x-fjo-itest-user"));
+}
+
 /// The end-to-end claim `auth setup-git` makes: after it, `git` clones a **private** repository
 /// over HTTP with no token anywhere in the URL.
 ///
@@ -567,6 +751,80 @@ fn git_clones_a_private_repository_with_the_credential_helper_setup_git_wrote() 
     assert!(remote.trim() == url, "the remote should be exactly what was cloned: {remote}");
 }
 
+/// `setup-git --local --keep-helpers` writes only the checkout's `.git/config`, keeps a helper
+/// that was there first (fjo's goes after it), and is then enough for git to fetch a private
+/// repository. `--all` configures every host with a login, without touching the network.
+#[test]
+fn setup_git_local_keeps_other_helpers_and_still_clones() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["auth setup-git", "auth git-credential"]);
+
+    let repo = TestRepo::create_initialized(inst, "setupgitlocal");
+    let cfg = Config::new("setupgitlocal");
+    let home = Scratch::new("setupgitlocal-home");
+    let home_path = home.path().to_string_lossy().into_owned();
+    let mut env = cfg.env();
+    env.push(("HOME", &home_path));
+    env.push(("XDG_CONFIG_HOME", &home_path));
+    let git_env: Vec<(&str, &str)> = vec![
+        ("HOME", &home_path),
+        ("XDG_CONFIG_HOME", &home_path),
+        ("FJO_CONFIG_DIR", &cfg.path),
+        ("FJO_CREDENTIAL_STORE", "file"),
+    ];
+    inst.fjo_env(
+        Path::new("."),
+        &env,
+        ["auth", "login", "--host", &inst.base_url, "--token", &inst.token],
+    )
+    .assert_ok("fjo auth login");
+
+    // A checkout with a token-less remote and a helper of its own that answers nothing.
+    let checkout = home.path().join("checkout");
+    std::fs::create_dir_all(&checkout).unwrap();
+    let url = format!("{}/{}.git", inst.base_url, repo.slug());
+    let section = format!("credential.{}.helper", inst.base_url.trim_end_matches('/'));
+    for args in [
+        vec!["init", "--quiet"],
+        vec!["remote", "add", "origin", &url],
+        vec!["config", "--local", &section, "!true"],
+    ] {
+        let (ok, text) = git_try(&checkout, &git_env, &args);
+        assert!(ok, "git {args:?}: {text}");
+    }
+    let (ok, text) = git_try(&checkout, &git_env, &["fetch", "--quiet", "origin"]);
+    assert!(!ok, "the fetch succeeded before setup-git, so the one below proves nothing:\n{text}");
+
+    let checkout_arg = checkout.to_string_lossy().into_owned();
+    inst.fjo_env(
+        Path::new("."),
+        &env,
+        ["auth", "setup-git", "--local", "--keep-helpers", "--cwd", &checkout_arg],
+    )
+    .assert_ok("fjo auth setup-git --local --keep-helpers");
+
+    let (_, helpers) = git_try(&checkout, &git_env, &["config", "--local", "--get-all", &section]);
+    let helpers: Vec<&str> = helpers.lines().collect();
+    assert_eq!(helpers.len(), 2, "{helpers:?}");
+    assert_eq!(helpers[0], "!true", "the helper that was there stays first: {helpers:?}");
+    assert!(helpers[1].ends_with("auth git-credential"), "fjo's comes last: {helpers:?}");
+    assert!(!home.path().join(".gitconfig").exists(), "--local wrote the global configuration");
+
+    let (ok, text) = git_try(&checkout, &git_env, &["fetch", "--quiet", "origin"]);
+    assert!(ok, "git could not fetch with fjo's helper after the kept one:\n{text}");
+
+    // `--all`: the live host and one that cannot be reached; both are configured, offline.
+    let hosts = cfg.read("hosts.toml");
+    let unreachable = "\n[[hosts]]\nname = \"localhost:1\"\nurl = \"http://localhost:1\"\n\
+                       active_login = \"nobody\"\n\n[[hosts.logins]]\nuser = \"nobody\"\n";
+    std::fs::write(cfg.dir.join("hosts.toml"), format!("{hosts}{unreachable}")).unwrap();
+    let all = inst.fjo_env(Path::new("."), &env, ["auth", "setup-git", "--all"]);
+    all.assert_ok("fjo auth setup-git --all");
+    let gitconfig = std::fs::read_to_string(home.path().join(".gitconfig")).unwrap_or_default();
+    assert!(gitconfig.contains("http://localhost:1"), "{gitconfig}");
+    assert!(gitconfig.contains(inst.base_url.trim_end_matches('/')), "{gitconfig}");
+}
+
 // ------------------------------------------------------------------------------------ config
 
 /// `config` is a file round trip, and its one observable consequence against a live instance is
@@ -646,7 +904,190 @@ fn a_stored_configuration_value_survives_the_file_and_reaches_a_live_command() {
     );
 }
 
+/// `config path` names the files the other `config` leaves really read and write, and
+/// `config get --show-source` says which one a value came from.
+#[test]
+fn config_path_names_the_files_in_use() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["config path", "config get"]);
+
+    let cfg = Config::new("config-path");
+    let env = cfg.env();
+    let run = inst.fjo_env(Path::new("."), &env, ["config", "path", "--json", "config,hosts"]);
+    run.assert_ok("fjo config path --json");
+    let doc = run.json();
+    let config_file = cfg.dir.join("config.toml");
+    assert_eq!(doc["config"].as_str(), config_file.to_str(), "{}", run.stdout);
+    assert_eq!(doc["hosts"].as_str(), cfg.dir.join("hosts.toml").to_str(), "{}", run.stdout);
+    assert!(!config_file.exists(), "config path must not create the file it names");
+
+    inst.fjo_env(Path::new("."), &env, ["config", "set", "editor", "hx"])
+        .assert_ok("fjo config set editor");
+    assert!(config_file.exists(), "config set wrote somewhere other than config path said");
+    let shown = inst.fjo_env(Path::new("."), &env, ["config", "get", "editor", "--show-source"]);
+    shown.assert_ok("fjo config get editor --show-source");
+    assert_eq!(shown.stdout, "hx\tconfig\n");
+}
+
+/// `git_protocol = "ssh"` gives every remote fjo writes the `ssh_url` the server advertises:
+/// `repo clone`, `repo create --source` and `repo fork --remote`; `--https` takes it back. No
+/// SSH connection is made: the clone is a dry run, and the other two only add a remote.
+#[test]
+fn git_protocol_ssh_makes_every_new_remote_an_ssh_one() {
+    let inst = instance_or_skip!();
+    cover!(
+        porcelain: ["config set", "repo clone", "repo create", "repo fork"],
+        hits: ["repoGet"],
+    );
+
+    let repo = TestRepo::create_initialized(inst, "git-protocol");
+    let (code, body) = repo.api("GET", "", None);
+    assert_eq!(code, 200, "{body}");
+    let found: serde_json::Value = serde_json::from_str(&body).expect("a repository");
+    let ssh_url = found["ssh_url"].as_str().expect("an ssh_url").to_owned();
+    let clone_url = found["clone_url"].as_str().expect("a clone_url").to_owned();
+    assert!(!ssh_url.is_empty() && ssh_url != clone_url, "the instance advertises SSH: {body}");
+
+    let cfg = Config::new("git-protocol");
+    // The harness's FJO_HOST/FJO_TOKEN authenticate; only the configuration directory is ours.
+    let env = [("FJO_CONFIG_DIR", cfg.path.as_str())];
+    let here = Scratch::new("git-protocol");
+    inst.fjo_env(here.path(), &env, ["config", "set", "git_protocol", "ssh"])
+        .assert_ok("fjo config set git_protocol ssh");
+
+    let ssh = inst.fjo_env(here.path(), &env, ["repo", "clone", &repo.slug(), "--dry-run"]);
+    ssh.assert_ok("fjo repo clone --dry-run under git_protocol = ssh");
+    ssh.assert_says(&ssh_url);
+    let https =
+        inst.fjo_env(here.path(), &env, ["repo", "clone", &repo.slug(), "--https", "--dry-run"]);
+    https.assert_ok("fjo repo clone --https --dry-run");
+    https.assert_says(&clone_url);
+    assert!(!https.stdout.contains(&ssh_url), "--https still used SSH:\n{}", https.stdout);
+
+    let url_of = |dir: &Path, remote: &str| {
+        let (ok, text) = git_try(dir, &[], &["config", "--local", &format!("remote.{remote}.url")]);
+        assert!(ok, "no remote {remote}: {text}");
+        text.trim().to_owned()
+    };
+    let source = here.path().join("source");
+    std::fs::create_dir_all(&source).unwrap();
+    fjo_itest::git(&source, &["init", "--quiet"]);
+    let name = inst.unique_repo_name("git-protocol-new");
+    let new = format!("{}/{name}", inst.user);
+    let source_arg = source.to_string_lossy().into_owned();
+    inst.fjo_env(here.path(), &env, ["repo", "create", &new, "--private", "--source", &source_arg])
+        .assert_ok("fjo repo create --source");
+    assert_eq!(url_of(&source, "origin"), ssh_url.replace(&repo.slug(), &new));
+    inst.api("DELETE", &format!("repos/{new}"), None);
+
+    let checkout = here.path().join("checkout");
+    repo.clone_to(&checkout);
+    let fork = inst.unique_repo_name("git-protocol-fork");
+    let org = inst.unique_repo_name("gpo");
+    let (code, body) = inst.api("POST", "orgs", Some(&format!(r#"{{"username":"{org}"}}"#)));
+    assert!((200..300).contains(&code), "{code}: {body}");
+    let args = ["repo", "fork", "--remote", "--org", &org, "--fork-name", &fork];
+    inst.fjo_env(&checkout, &env, args).assert_ok("fjo repo fork --remote");
+    assert_eq!(
+        url_of(&checkout, "origin"),
+        ssh_url.replace(&repo.slug(), &format!("{org}/{fork}"))
+    );
+    // In a checkout of something else the source has no remote yet, and gets the server's address.
+    let other = here.path().join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    fjo_itest::git(&other, &["init", "--quiet"]);
+    let args = ["repo", "fork", &repo.slug(), "--remote", "--org", &org, "--fork-name", &fork];
+    inst.fjo_env(&other, &env, args).assert_ok("fjo repo fork --remote elsewhere");
+    assert_eq!(url_of(&other, "upstream"), ssh_url);
+    inst.api("DELETE", &format!("repos/{org}/{fork}"), None);
+    inst.api("DELETE", &format!("orgs/{org}"), None);
+}
+
+/// A checkout whose remote goes through an `~/.ssh/config` alias resolves once the instance's
+/// `ssh_host` names the alias. Only remote parsing is involved: no SSH connection is made.
+#[test]
+fn an_ssh_alias_remote_resolves_once_ssh_host_names_it() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["config set", "pr list"], hits: ["repoListPullRequests"]);
+
+    let repo = TestRepo::create_initialized(inst, "ssh-alias");
+    let work = Scratch::new("ssh-alias");
+    let dir = work.path().join("checkout");
+    repo.clone_to(&dir);
+    let alias_url = format!("git@work-forge:{}.git", repo.slug());
+    fjo_itest::git(&dir, &["remote", "set-url", "origin", &alias_url]);
+
+    let cfg = Config::new("ssh-alias");
+    login(inst, &cfg, &inst.token);
+    // The host comes from hosts.toml and the checkout, not from the harness's FJO_HOST, which
+    // would skip remote resolution altogether. Empty counts as unset.
+    let mut env = cfg.env();
+    env.extend([("FJO_HOST", ""), ("FJO_TOKEN", "")]);
+    let cwd = dir.to_string_lossy().into_owned();
+
+    let unknown = inst.fjo_env(Path::new("."), &env, ["pr", "list", "--cwd", &cwd]);
+    unknown.assert_code(1, "fjo pr list in a checkout on an unnamed SSH alias");
+    unknown.assert_says("fjo config set ssh_host work-forge --host");
+
+    inst.fjo_env(
+        Path::new("."),
+        &env,
+        ["config", "set", "ssh_host", "work-forge", "--host", &inst.base_url],
+    )
+    .assert_ok("fjo config set ssh_host");
+    let listed =
+        inst.fjo_env(Path::new("."), &env, ["pr", "list", "--cwd", &cwd, "--json", "number"]);
+    listed.assert_ok("fjo pr list once ssh_host names the alias");
+    assert_eq!(listed.json(), serde_json::json!([]), "{}", listed.stdout);
+}
+
 // ------------------------------------------------------------------------------------- alias
+
+/// `alias set` refuses to replace an alias silently, `--clobber` replaces it (and the new
+/// expansion really runs), and `alias delete` takes several names, all or nothing, or `--all`.
+#[test]
+fn aliases_refuse_silent_replacement_and_delete_in_bulk() {
+    let inst = instance_or_skip!();
+    cover!(
+        porcelain: ["alias set", "alias delete", "alias list", "issue list"],
+        hits: ["issueListIssues"],
+    );
+
+    let repo = TestRepo::create(inst, "alias-bulk");
+    let (code, body) = repo.api("POST", "issues", Some(r#"{"title":"only issue"}"#));
+    assert!((200..300).contains(&code), "seeding failed: HTTP {code}: {body}");
+    let cfg = Config::new("alias-bulk");
+    let env = cfg.env();
+    let fjo = |args: &[&str]| inst.fjo_env(Path::new("."), &env, args);
+    let prs = format!("pr list -R {}", repo.slug());
+    let issues = format!("issue list -R {}", repo.slug());
+
+    fjo(&["alias", "set", "prs", &prs]).assert_ok("fjo alias set prs");
+    fjo(&["alias", "set", "prs", &prs]).assert_ok("the same expansion again");
+    let refused = fjo(&["alias", "set", "prs", &issues]);
+    refused.assert_code(2, "fjo alias set over a different expansion");
+    refused.assert_says("--clobber");
+    fjo(&["alias", "set", "prs", &issues, "--clobber"]).assert_ok("fjo alias set --clobber");
+    let ran = fjo(&["prs", "--json", "number,title"]);
+    ran.assert_ok("fjo prs, now an alias for issue list");
+    assert_eq!(ran.json()[0]["title"].as_str(), Some("only issue"), "{}", ran.stdout);
+
+    let names = || {
+        let listed = fjo(&["alias", "list", "--json", "name"]);
+        listed.assert_ok("fjo alias list");
+        listed.json()
+    };
+    fjo(&["alias", "set", "a", &prs]).assert_ok("fjo alias set a");
+    fjo(&["alias", "delete", "prs", "a", "nope"]).assert_code(2, "a missing name deletes nothing");
+    assert_eq!(names(), serde_json::json!([{ "name": "a" }, { "name": "prs" }]));
+    fjo(&["alias", "delete", "prs", "a"]).assert_ok("fjo alias delete prs a");
+    assert_eq!(names(), serde_json::json!([]));
+
+    fjo(&["alias", "set", "b", &prs]).assert_ok("fjo alias set b");
+    fjo(&["alias", "delete", "--all"]).assert_code(2, "--all without --yes and no terminal");
+    fjo(&["alias", "delete", "--all", "--yes"]).assert_ok("fjo alias delete --all --yes");
+    assert_eq!(names(), serde_json::json!([]));
+}
 
 /// The claim the whole alias feature makes: `fjo alias set X '<command>'` then `fjo X` runs that
 /// command — including its positional placeholders — against the server.

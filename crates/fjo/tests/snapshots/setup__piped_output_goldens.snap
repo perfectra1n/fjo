@@ -4,12 +4,14 @@ expression: report
 ---
 == fjo config list
 browser		default
-color	auto	default
-credential_store	keyring	default
+color	never	env NO_COLOR
+credential_store	file	env FJO_CREDENTIAL_STORE
 editor	hx	config
+git_protocol	https	default
+http_timeout	0	default
 oauth_client_id		default
 pager		default
-prompt	enabled	default
+prompt	disabled	env FJO_PROMPT_DISABLED
 
 == fjo alias list
 prs	pr list

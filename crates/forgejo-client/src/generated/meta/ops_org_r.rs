@@ -61,6 +61,7 @@ pub(super) const OP_REGISTER_ORG_RUNNER: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("write:organization"),
+    answers_secret: true,
     deprecated: None,
 };
 pub(super) const OP_REMOVE_TEAM_MEMBER: OpMeta = OpMeta {
@@ -101,6 +102,7 @@ pub(super) const OP_REMOVE_TEAM_MEMBER: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:organization"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_REMOVE_TEAM_REPOSITORY: OpMeta = OpMeta {
@@ -153,6 +155,7 @@ pub(super) const OP_REMOVE_TEAM_REPOSITORY: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:organization"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_RENAME_ORG: OpMeta = OpMeta {
@@ -192,5 +195,6 @@ pub(super) const OP_RENAME_ORG: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:organization"),
+    answers_secret: false,
     deprecated: None,
 };

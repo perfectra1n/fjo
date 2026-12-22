@@ -30,6 +30,7 @@ pub(super) const OP_GET_ACTION_RUN_JOBS: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:admin"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_GET_ADMIN_RUNNER: OpMeta = OpMeta {
@@ -56,6 +57,7 @@ pub(super) const OP_GET_ADMIN_RUNNER: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:admin"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_GET_ADMIN_RUNNERS: OpMeta = OpMeta {
@@ -108,6 +110,7 @@ pub(super) const OP_GET_ADMIN_RUNNERS: OpMeta = OpMeta {
     pagination: Pagination::Paged,
     produces: Produces::Json,
     scope: Some("read:admin"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_GET_ALL_EMAILS: OpMeta = OpMeta {
@@ -148,6 +151,7 @@ pub(super) const OP_GET_ALL_EMAILS: OpMeta = OpMeta {
     pagination: Pagination::Paged,
     produces: Produces::Json,
     scope: Some("read:admin"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_GET_ALL_ORGS: OpMeta = OpMeta {
@@ -188,6 +192,7 @@ pub(super) const OP_GET_ALL_ORGS: OpMeta = OpMeta {
     pagination: Pagination::Paged,
     produces: Produces::Json,
     scope: Some("read:admin"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_GET_HOOK: OpMeta = OpMeta {
@@ -214,6 +219,7 @@ pub(super) const OP_GET_HOOK: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:admin"),
+    answers_secret: true,
     deprecated: None,
 };
 pub(super) const OP_GET_QUOTA_GROUP: OpMeta = OpMeta {
@@ -240,6 +246,7 @@ pub(super) const OP_GET_QUOTA_GROUP: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:admin"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_GET_QUOTA_RULE: OpMeta = OpMeta {
@@ -266,6 +273,7 @@ pub(super) const OP_GET_QUOTA_RULE: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:admin"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_GET_REGISTRATION_TOKEN: OpMeta = OpMeta {
@@ -281,6 +289,7 @@ pub(super) const OP_GET_REGISTRATION_TOKEN: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:admin"),
+    answers_secret: true,
     deprecated: Some(
         "deprecated by the Forgejo API; see the endpoint's documentation for the replacement",
     ),
@@ -298,6 +307,7 @@ pub(super) const OP_GET_RUNNER_REGISTRATION_TOKEN: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:admin"),
+    answers_secret: true,
     deprecated: Some(
         "deprecated by the Forgejo API; see the endpoint's documentation for the replacement",
     ),
@@ -326,5 +336,6 @@ pub(super) const OP_GET_USER_QUOTA: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:admin"),
+    answers_secret: false,
     deprecated: None,
 };

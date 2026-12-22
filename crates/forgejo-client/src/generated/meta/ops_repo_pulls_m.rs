@@ -134,5 +134,6 @@ pub(super) const OP_MERGE_PULL_REQUEST: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:repository"),
+    answers_secret: false,
     deprecated: None,
 };

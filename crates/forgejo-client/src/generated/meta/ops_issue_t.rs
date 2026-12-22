@@ -116,5 +116,6 @@ pub(super) const OP_TRACKED_TIMES: OpMeta = OpMeta {
     pagination: Pagination::Paged,
     produces: Produces::Json,
     scope: Some("read:issue"),
+    answers_secret: false,
     deprecated: None,
 };

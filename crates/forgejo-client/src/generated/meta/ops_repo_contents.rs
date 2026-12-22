@@ -91,6 +91,7 @@ pub(super) const OP_CHANGE_FILES: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("write:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_CREATE_FILE: OpMeta = OpMeta {
@@ -198,6 +199,7 @@ pub(super) const OP_CREATE_FILE: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("write:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_DELETE_FILE: OpMeta = OpMeta {
@@ -305,6 +307,7 @@ pub(super) const OP_DELETE_FILE: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("write:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_GET_CONTENTS: OpMeta = OpMeta {
@@ -369,6 +372,7 @@ pub(super) const OP_GET_CONTENTS: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_GET_CONTENTS_LIST: OpMeta = OpMeta {
@@ -421,6 +425,7 @@ pub(super) const OP_GET_CONTENTS_LIST: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_GET_RAW_FILE: OpMeta = OpMeta {
@@ -485,6 +490,7 @@ pub(super) const OP_GET_RAW_FILE: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Bytes,
     scope: Some("read:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_GET_RAW_FILE_OR_LFS: OpMeta = OpMeta {
@@ -549,6 +555,7 @@ pub(super) const OP_GET_RAW_FILE_OR_LFS: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Bytes,
     scope: Some("read:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_UPDATE_FILE: OpMeta = OpMeta {
@@ -672,5 +679,6 @@ pub(super) const OP_UPDATE_FILE: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("write:repository"),
+    answers_secret: false,
     deprecated: None,
 };

@@ -80,6 +80,7 @@ pub(super) const OP_LIST_ACTIVITY_FEEDS: OpMeta = OpMeta {
     pagination: Pagination::Paged,
     produces: Produces::Json,
     scope: Some("read:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_LIST_FLAGS: OpMeta = OpMeta {
@@ -120,6 +121,7 @@ pub(super) const OP_LIST_FLAGS: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_LIST_FORKS: OpMeta = OpMeta {
@@ -184,6 +186,7 @@ pub(super) const OP_LIST_FORKS: OpMeta = OpMeta {
     pagination: Pagination::Paged,
     produces: Produces::Json,
     scope: Some("read:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_LIST_PUSH_MIRRORS: OpMeta = OpMeta {
@@ -248,6 +251,7 @@ pub(super) const OP_LIST_PUSH_MIRRORS: OpMeta = OpMeta {
     pagination: Pagination::Paged,
     produces: Produces::Json,
     scope: Some("read:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_LIST_STARGAZERS: OpMeta = OpMeta {
@@ -312,6 +316,7 @@ pub(super) const OP_LIST_STARGAZERS: OpMeta = OpMeta {
     pagination: Pagination::Paged,
     produces: Produces::Json,
     scope: Some("read:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_LIST_STATUSES: OpMeta = OpMeta {
@@ -412,6 +417,7 @@ pub(super) const OP_LIST_STATUSES: OpMeta = OpMeta {
     pagination: Pagination::Paged,
     produces: Produces::Json,
     scope: Some("read:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_LIST_TAG_PROTECTION: OpMeta = OpMeta {
@@ -452,5 +458,6 @@ pub(super) const OP_LIST_TAG_PROTECTION: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:repository"),
+    answers_secret: false,
     deprecated: None,
 };

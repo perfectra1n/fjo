@@ -131,12 +131,14 @@ fn connect(globals: &GlobalOpts) -> Result<(Client, Term, String)> {
             let entry = HostEntry::from_input(given)?;
             crate::runtime::spell_host(&entry);
             crate::session::ran_against(&entry.name);
+            let config = crate::cmd::auth::common::Setup::load_config()?;
+            let conn = crate::runtime::connection(globals, &config, None)?;
             // With no credential to keep from anyone, the hosts fjo knows do not matter.
             let client = crate::runtime::client_builder(
                 &Hosts::empty_at(std::path::Path::new("")),
                 &entry.url,
                 Auth::None,
-                crate::runtime::tls_policy(globals),
+                &conn,
             )
             .build()?;
             Ok((client, Term::detect(), entry.name.to_string()))

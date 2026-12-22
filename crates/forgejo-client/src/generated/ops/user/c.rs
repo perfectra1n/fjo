@@ -34,7 +34,8 @@ impl super::User<'_> {
         &self,
         body: &forgejo_model::CreateHookOption,
     ) -> Result<forgejo_model::Hook> {
-        let req = Request::post("/user/hooks").scope("write:user").json_body(body)?;
+        let req =
+            Request::post("/user/hooks").scope("write:user").answers_secret().json_body(body)?;
         self.client.json(req).await
     }
     /// Creates a new OAuth2 application
@@ -44,7 +45,10 @@ impl super::User<'_> {
         &self,
         body: &forgejo_model::CreateOAuth2ApplicationOptions,
     ) -> Result<forgejo_model::OAuth2Application> {
-        let req = Request::post("/user/applications/oauth2").scope("write:user").json_body(body)?;
+        let req = Request::post("/user/applications/oauth2")
+            .scope("write:user")
+            .answers_secret()
+            .json_body(body)?;
         self.client.json(req).await
     }
     /// Generate an access token for the specified user
@@ -57,6 +61,7 @@ impl super::User<'_> {
     ) -> Result<forgejo_model::AccessToken> {
         let req = Request::post(format!("/users/{}/tokens", encode::seg(username)?))
             .scope("write:user")
+            .answers_secret()
             .json_body(body)?;
         self.client.json(req).await
     }

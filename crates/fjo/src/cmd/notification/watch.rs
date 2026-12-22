@@ -864,7 +864,7 @@ mod tests {
             &self,
             req: forgejo_core::http::HttpRequest,
         ) -> futures::future::BoxFuture<'_, Result<forgejo_core::http::Response>> {
-            let slow = req.url.contains("since=") && req.url.contains("page=2");
+            let slow = req.url.as_str().contains("since=") && req.url.as_str().contains("page=2");
             let answer = self.0.execute(req);
             Box::pin(async move {
                 if slow {
@@ -928,7 +928,7 @@ mod tests {
             &self,
             req: forgejo_core::http::HttpRequest,
         ) -> futures::future::BoxFuture<'_, Result<forgejo_core::http::Response>> {
-            if !req.url.contains("/notifications") {
+            if !req.url.as_str().contains("/notifications") {
                 return self.0.execute(req);
             }
             Box::pin(async move {
@@ -940,6 +940,7 @@ mod tests {
                     host: "h".into(),
                     after,
                     phase: forgejo_core::error::Phase::Headers,
+                    stalled: false,
                 }))
             })
         }

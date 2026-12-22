@@ -718,8 +718,8 @@ impl Rest {
             return failed.pop().map_or(Ok(()), |(_, e)| Err(e));
         }
         let failed = steps::failures(failed);
-        let (phase, total) = (TargetsPhase::Act, failed.len());
-        Err(Error::new(ErrorKind::TargetsFailed { phase, failed, total, retry: again }))
+        let (phase, total, retry) = (TargetsPhase::Act, failed.len(), again.into_iter().collect());
+        Err(Error::new(ErrorKind::TargetsFailed { phase, failed, total, retry }))
     }
 }
 
@@ -1384,13 +1384,13 @@ mod tests {
             for (more, steps) in [(&[][..], 3), (&["--title", "N"], 4)] {
                 let argv: Vec<&str> = argv.iter().chain(more).copied().collect();
                 let e = t::run_said(&argv, fake.clone(), t::checkout).0.expect_err("refused");
-                let ErrorKind::TargetsFailed { failed, total, retry: Some(retry), .. } = e.kind()
-                else {
+                let ErrorKind::TargetsFailed { failed, total, retry, .. } = e.kind() else {
                     panic!("{e:?}")
                 };
                 assert_eq!((failed.len(), *total), (steps, steps), "{e:?}");
                 assert_eq!(e.exit_code(), failed[0].1.exit);
                 let asked = argv[5..].join(" ");
+                let [retry] = retry.as_slice() else { panic!("{retry:?}") };
                 assert!(retry.to_string().ends_with(&asked), "{retry}");
             }
         }

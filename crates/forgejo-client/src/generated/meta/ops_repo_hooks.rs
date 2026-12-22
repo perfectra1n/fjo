@@ -111,6 +111,7 @@ pub(super) const OP_CREATE_HOOK: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("write:repository"),
+    answers_secret: true,
     deprecated: None,
 };
 pub(super) const OP_DELETE_GIT_HOOK: OpMeta = OpMeta {
@@ -163,6 +164,7 @@ pub(super) const OP_DELETE_GIT_HOOK: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_DELETE_HOOK: OpMeta = OpMeta {
@@ -215,6 +217,7 @@ pub(super) const OP_DELETE_HOOK: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_EDIT_GIT_HOOK: OpMeta = OpMeta {
@@ -280,6 +283,7 @@ pub(super) const OP_EDIT_GIT_HOOK: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("write:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_EDIT_HOOK: OpMeta = OpMeta {
@@ -379,6 +383,7 @@ pub(super) const OP_EDIT_HOOK: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("write:repository"),
+    answers_secret: true,
     deprecated: None,
 };
 pub(super) const OP_GET_GIT_HOOK: OpMeta = OpMeta {
@@ -431,6 +436,7 @@ pub(super) const OP_GET_GIT_HOOK: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_GET_HOOK: OpMeta = OpMeta {
@@ -483,6 +489,7 @@ pub(super) const OP_GET_HOOK: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:repository"),
+    answers_secret: true,
     deprecated: None,
 };
 pub(super) const OP_LIST_GIT_HOOKS: OpMeta = OpMeta {
@@ -523,6 +530,7 @@ pub(super) const OP_LIST_GIT_HOOKS: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_LIST_HOOKS: OpMeta = OpMeta {
@@ -587,6 +595,7 @@ pub(super) const OP_LIST_HOOKS: OpMeta = OpMeta {
     pagination: Pagination::Paged,
     produces: Produces::Json,
     scope: Some("read:repository"),
+    answers_secret: true,
     deprecated: None,
 };
 pub(super) const OP_TEST_HOOK: OpMeta = OpMeta {
@@ -651,5 +660,6 @@ pub(super) const OP_TEST_HOOK: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:repository"),
+    answers_secret: false,
     deprecated: None,
 };

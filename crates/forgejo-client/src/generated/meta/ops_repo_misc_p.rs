@@ -44,5 +44,6 @@ pub(super) const OP_PUSH_MIRROR_SYNC: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:repository"),
+    answers_secret: false,
     deprecated: None,
 };

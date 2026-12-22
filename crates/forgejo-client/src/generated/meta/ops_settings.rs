@@ -19,6 +19,7 @@ pub(super) const OP_GET_GENERAL_API_SETTINGS: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:misc"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_GET_GENERAL_ATTACHMENT_SETTINGS: OpMeta = OpMeta {
@@ -34,6 +35,7 @@ pub(super) const OP_GET_GENERAL_ATTACHMENT_SETTINGS: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:misc"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_GET_GENERAL_REPOSITORY_SETTINGS: OpMeta = OpMeta {
@@ -49,6 +51,7 @@ pub(super) const OP_GET_GENERAL_REPOSITORY_SETTINGS: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:misc"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_GET_GENERAL_UI_SETTINGS: OpMeta = OpMeta {
@@ -64,5 +67,6 @@ pub(super) const OP_GET_GENERAL_UI_SETTINGS: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:misc"),
+    answers_secret: false,
     deprecated: None,
 };

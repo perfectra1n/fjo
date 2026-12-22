@@ -199,7 +199,8 @@ impl super::Org<'_> {
         crate::items(self.client, "page", || {
             Ok(query.apply(
                 Request::get(format!("/orgs/{}/hooks", encode::seg(org)?))
-                    .scope("read:organization"),
+                    .scope("read:organization")
+                    .answers_secret(),
             ))
         })
     }
@@ -219,7 +220,8 @@ impl super::Org<'_> {
         let req = crate::page_request(
             query.apply(
                 Request::get(format!("/orgs/{}/hooks", encode::seg(org)?))
-                    .scope("read:organization"),
+                    .scope("read:organization")
+                    .answers_secret(),
             ),
             paging,
         );

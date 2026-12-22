@@ -30,6 +30,7 @@ mod cases_issue_pr;
 mod cases_misc;
 mod cases_repo;
 mod lists;
+mod tied;
 
 /// One write: `argv` after `fjo` (without `--dry-run`, which the harness adds), the reads that
 /// must be answered for it to reach its write, and the `git` it sees.
@@ -783,6 +784,22 @@ fn the_json_report_mode_through_whole_commands() {
         .collect();
     assert_eq!(patches.len(), 2, "every listed thread's PATCH: {parsed}");
     assert!(patches.iter().all(|u| u.contains("/notifications/threads/")), "{patches:?}");
+}
+
+/// Bug this prevents: `git_protocol = "ssh"` accepted and then not reaching the `git clone` it is
+/// for, or `--https` not overriding it.
+#[test]
+fn git_protocol_and_its_override_reach_the_clone_url() {
+    const REPO: &str = r#"{"id":1,"name":"r","full_name":"o/r","clone_url":"https://forge.test/o/r.git","ssh_url":"git@forge.test:o/r.git","owner":{"login":"o"}}"#;
+    let clone_of = |argv: &'static [&'static str]| {
+        testing::configure("git_protocol", "ssh");
+        let o = run(&Case { argv, reads: &[("/api/v1/repos/o/r", REPO)], git: no_checkout });
+        o.withheld.iter().map(ToString::to_string).find(|w| w.contains(" clone "))
+    };
+    let ssh = clone_of(&["repo", "clone", "o/r"]).expect("a clone is reported");
+    assert!(ssh.contains("git@forge.test:o/r.git"), "{ssh}");
+    let https = clone_of(&["repo", "clone", "o/r", "--https"]).expect("a clone is reported");
+    assert!(https.contains("https://forge.test/o/r.git"), "{https}");
 }
 
 /// `repo migrate`'s source token under a dry run: the file is never read (here it does not

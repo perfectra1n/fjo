@@ -26,7 +26,7 @@ use forgejo_core::types::RepoSlug;
 use forgejo_core::{ErrorKind, Result};
 use forgejo_model::{CreateForkOption, Repository};
 
-use super::clone::clone_url;
+use super::protocol::{ProtocolArgs, warn_unfindable};
 use crate::args::RepoArg;
 use crate::cmd::support::steps::{self, Local, Steps};
 use crate::cmd::support::usage;
@@ -76,9 +76,8 @@ pub struct Args {
     #[arg(long, value_name = "NAME", default_value = "upstream")]
     pub upstream_name: String,
 
-    /// Clone or add remotes over SSH instead of HTTPS
-    #[arg(long)]
-    pub ssh: bool,
+    #[command(flatten)]
+    pub protocol: ProtocolArgs,
 }
 
 pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emit) -> Result<()> {
@@ -201,11 +200,11 @@ fn clone_the_fork(
     // The directory is named explicitly rather than left to git, so that the remotes below are
     // wired into the directory the clone actually landed in — see `repo clone`, which does the
     // same for the same reason.
-    let url = clone_url(fork, args.ssh);
+    let url = args.protocol.url_of(rt, fork);
     let dir = Path::new(&fork.name);
     rt.learn_instance_root(fork);
     let upstream = args.upstream_name.as_str();
-    let source_url = clone_url(source, args.ssh);
+    let source_url = args.protocol.url_of(rt, source);
     let landed = std::cell::OnceCell::new();
     // Where the clone landed. The steps that ask run after the one that says.
     let there = || rt.git_in(landed.get().map_or(dir, PathBuf::as_path));
@@ -216,6 +215,7 @@ fn clone_the_fork(
             by: steps::git(None, &["clone", &url, &fork.name]),
             act: Box::new(|| {
                 let _ = landed.set(rt.git().clone_repo(&CloneSpec::new(&url).into_dir(dir))?);
+                warn_unfindable(rt, &url);
                 Ok(())
             }),
         },
@@ -283,8 +283,9 @@ enum Upstream {
     Named,
     /// This remote points at it.
     Rename(String),
-    /// No remote does, so one is added, for this URL.
-    Add { source: RepoSlug, url: String },
+    /// No remote does, so one is added. Its address is the server's to say, once the fork names its
+    /// parent.
+    Add { source: RepoSlug },
 }
 
 impl Rewiring {
@@ -310,10 +311,7 @@ impl Rewiring {
         let upstream = match existing {
             Some(existing) if existing == *upstream => Upstream::Named,
             Some(existing) => Upstream::Rename(existing),
-            None => {
-                let url = source_url(rt, source, args.ssh)?;
-                Upstream::Add { source: source.clone(), url }
-            }
+            None => Upstream::Add { source: source.clone() },
         };
         // A rename frees the name it takes.
         let name = &args.remote_name;
@@ -334,7 +332,7 @@ fn rewire_here(
     let git = rt.git();
     let upstream = args.upstream_name.as_str();
     let name = args.remote_name.as_str();
-    let url = clone_url(fork, args.ssh);
+    let url = args.protocol.url_of(rt, fork);
     let done = format!("remote {upstream} is there");
     let mut plan: Vec<Local<'_>> = Vec::new();
     match &rewiring.upstream {
@@ -349,18 +347,30 @@ fn rewire_here(
                 Ok(())
             }),
         }),
-        Upstream::Add { source, url } => plan.push(Local {
-            doing: format!("add remote {upstream}"),
-            done,
-            by: steps::git(None, &["remote", "add", upstream, url]),
-            act: Box::new(move || {
-                support::note(
-                    rt.term(),
-                    &format!("no remote in this checkout points at {source}; adding {upstream}"),
-                );
-                git.remote_add(upstream, url)
-            }),
-        }),
+        Upstream::Add { source } => {
+            let url = match fork.parent.as_deref() {
+                Some(parent) => args.protocol.url_of(rt, parent),
+                // Forgejo names a fork's parent; without it only the web address is certain.
+                None => support::WebUrl::root(rt)
+                    .segment(&source.owner)?
+                    .segment(&format!("{}.git", source.name))?
+                    .into(),
+            };
+            plan.push(Local {
+                doing: format!("add remote {upstream}"),
+                done,
+                by: steps::git(None, &["remote", "add", upstream, &url]),
+                act: Box::new(move || {
+                    support::note(
+                        rt.term(),
+                        &format!(
+                            "no remote in this checkout points at {source}; adding {upstream}"
+                        ),
+                    );
+                    git.remote_add(upstream, &url)
+                }),
+            });
+        }
     }
     // No step at all, so that the commands left by one that fails do not add a remote that is
     // there.
@@ -374,6 +384,7 @@ fn rewire_here(
             act: Box::new(|| {
                 git.remote_add(name, &url)?;
                 support::note(rt.term(), &format!("added remote {name} -> {url}"));
+                warn_unfindable(rt, &url);
                 Ok(())
             }),
         });
@@ -386,23 +397,10 @@ fn rewire_here(
     steps.take(plan)
 }
 
-/// A clone URL for the source repository built from the instance's own web base, for the rare
-/// case where this checkout has no remote pointing at it at all.
-fn source_url(rt: &Runtime, source: &RepoSlug, ssh: bool) -> Result<String> {
-    if ssh {
-        // No API field to read here, so this is assembled: `git@<host>:<owner>/<name>.git` is the
-        // shape Forgejo advertises, and `insteadOf` rules still get their say.
-        return Ok(format!("git@{}:{source}.git", rt.client().host()));
-    }
-    Ok(crate::cmd::support::WebUrl::root(rt)
-        .segment(&source.owner)?
-        .segment(&format!("{}.git", source.name))?
-        .into())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use forgejo_core::context::git::FakeGit;
     use forgejo_core::http::transport::Canned;
     use std::sync::Arc;
     use support::testing;
@@ -437,6 +435,46 @@ mod tests {
         let sent = testing::body(&t, "POST", "/api/v1/repos/them/proj/forks");
         assert_eq!(sent["name"], "proj-x");
         assert_eq!(sent["organization"], "my-team");
+    }
+
+    /// Bug this prevents: `--remote --ssh` adding `upstream` as `git@<web host>:o/r.git`, which is
+    /// another server, or none, where the instance's SSH has a port or a name of its own.
+    #[test]
+    fn upstream_has_the_address_the_server_gives_the_parent() {
+        use std::{cell::RefCell, rc::Rc};
+
+        let parent = r#","parent":{"id":1,"full_name":"o/r",
+            "clone_url":"https://forge.test/o/r.git","ssh_url":"ssh://git@ssh.test:2222/o/r.git"}"#;
+        let cases = [
+            ("--ssh", parent, "ssh://git@ssh.test:2222/o/r.git"),
+            ("--https", parent, "https://forge.test/o/r.git"),
+            // No guess at an SSH address either.
+            ("--ssh", "", "https://forge.test/o/r.git"),
+        ];
+        for (flag, parent, want) in cases {
+            let added: Rc<RefCell<Vec<String>>> = Rc::default();
+            let seen = Rc::clone(&added);
+            crate::runtime::testing::watch_git(Some(Rc::new(move |_, words| {
+                if words.starts_with(&["remote".to_owned(), "add".to_owned()]) {
+                    seen.borrow_mut().push(words[words.len() - 2..].join(" "));
+                }
+                None
+            })));
+            let fork = format!(
+                r#"{{"id":10,"name":"r","full_name":"me/r","fork":true,
+                "clone_url":"https://forge.test/me/r.git",
+                "ssh_url":"ssh://git@ssh.test:2222/me/r.git"{parent}}}"#
+            );
+            let path = "/api/v1/repos/o/r/forks";
+            let server = testing::on(testing::transport(), "POST", path, Canned::json(202, fork));
+            let argv = ["repo", "fork", "o/r", "--remote", flag, "--remote-name", "mine"];
+            let done = testing::run_argv(&argv, Arc::new(server), || {
+                FakeGit::repo().with_remote("else", "https://forge.test/z/z.git")
+            });
+            crate::runtime::testing::watch_git(None);
+            done.unwrap_or_else(|e| panic!("{argv:?}: {e:?}"));
+            assert_eq!(added.borrow()[0], format!("upstream {want}"), "{flag}");
+        }
     }
 
     /// Bug this prevents: `fjo repo fork o/r` and `fjo repo fork o/r --remote` each spending a

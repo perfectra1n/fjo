@@ -25,13 +25,17 @@
 pub mod auth;
 pub mod base64;
 mod bound;
+pub mod connection;
 pub mod encode;
 pub mod instance;
 pub mod multipart;
 pub mod paginate;
+mod proxy;
 pub mod redact;
 pub mod retry;
 pub mod root_path;
+pub mod sign;
+pub(crate) mod stall;
 pub mod transport;
 
 use std::borrow::Cow;
@@ -49,6 +53,7 @@ use serde::de::DeserializeOwned;
 
 use crate::capabilities::{self, Capabilities};
 use crate::error::classify::{self, ClassifyCtx, RepoProbe, excerpt};
+use crate::error::render::Command;
 use crate::error::{CredentialKind, Error, ErrorKind, RequestCtx, Result, TokenSource, usage};
 
 /// The HTTP method type, re-exported.
@@ -68,13 +73,14 @@ pub use http::Method;
 
 pub use auth::{Auth, Credentials, SudoStyle};
 pub use bound::{Bounded, bound_requests};
+pub use connection::{Connection, ConnectionSpec, ConnectionWarning, InsecureSource, TlsPolicy};
 pub use instance::InstanceRoot;
 pub use multipart::{Part, Progress};
 pub use paginate::{PageInfo, Paginator, StopReason};
 pub use retry::{RetryPolicy, WaitNotice};
 pub use root_path::RootPath;
 pub use transport::{
-    ByteStream, FakeTransport, HttpRequest, OutBody, ReqwestTransport, Response, TlsPolicy,
+    ByteStream, FakeTransport, HttpRequest, OutBody, Redirects, ReqwestTransport, Response,
     Transport,
 };
 
@@ -217,8 +223,9 @@ pub struct Request {
     /// Byte counter for uploads. Default counts nothing.
     pub progress: Progress,
     pub timeout: Option<Duration>,
-    /// Take a redirect as the answer: see [`Client::root_empty`].
-    pub no_redirects: bool,
+    /// Which redirects it follows. A download says for itself that it may leave the instance
+    /// ([`Client::bytes`], [`Client::web_bytes`]).
+    pub redirects: Redirects,
     /// The token scope this operation is documented to need, e.g. `write:repository`.
     ///
     /// This is the *authoritative* value: codegen derives it from the specification's `tags[0]`
@@ -239,6 +246,10 @@ pub struct Request {
     /// see the 403 arm of [`crate::error::classify::classify`], where the server's message
     /// decides that and this only decides what to call it.
     pub scope: Option<&'static str>,
+    /// The answer holds a credential: a token just made, an OAuth client secret. An error about
+    /// it then says what was wrong and quotes nothing of the body, which can be the credential
+    /// in a form nobody can tell for one. Codegen sets it from the models that hold one.
+    pub answers_secret: bool,
 }
 
 impl Request {
@@ -348,6 +359,21 @@ impl Request {
         self.scope = Some(scope);
         self
     }
+
+    /// Say that the answer holds a credential. See [`Request::answers_secret`].
+    #[must_use]
+    pub fn answers_secret(mut self) -> Self {
+        self.answers_secret = true;
+        self
+    }
+
+    /// What an error may quote of the answer to this request.
+    pub fn quote(&self, body: &[u8]) -> String {
+        if self.answers_secret && !body.is_empty() {
+            return classify::WITHHELD.to_owned();
+        }
+        excerpt(&String::from_utf8_lossy(body))
+    }
 }
 
 /// Status, headers, and body, for `-i/--include`.
@@ -429,9 +455,12 @@ struct Inner {
     caps_gate: tokio::sync::Mutex<()>,
     on_wait: Option<WaitSink>,
     on_gone: Option<GoneSink>,
+    on_upgrade: Option<GoneSink>,
+    /// Certificate checks, the CA, the client certificate and the headers for this instance.
+    connection: Connection,
     /// The user agent for a client of another host, when `transport` must not be used for one:
-    /// it does not verify certificates, which was asked for this instance alone.
-    verify_elsewhere: Option<String>,
+    /// `connection` says something that was said of this instance alone.
+    elsewhere: Option<String>,
 }
 
 /// The API client. Cheap to clone (one `Arc`), which the paginated streams rely on.
@@ -463,8 +492,9 @@ pub struct ClientBuilder {
     probe_404: bool,
     on_wait: Option<WaitSink>,
     on_gone: Option<GoneSink>,
+    on_upgrade: Option<GoneSink>,
     on_write: Option<Signal>,
-    tls: TlsPolicy,
+    connection: Connection,
     dry_run: Option<Arc<crate::dry_run::DryRunLog>>,
 }
 
@@ -491,8 +521,9 @@ impl Client {
             probe_404: true,
             on_wait: None,
             on_gone: None,
+            on_upgrade: None,
             on_write: None,
-            tls: TlsPolicy::Verify,
+            connection: Connection::default(),
             dry_run: None,
         }
     }
@@ -583,8 +614,10 @@ impl Client {
 
     /// A streamed body plus its media type, for `zip`, `octet-stream`, and `gzip` responses.
     ///
-    /// Nothing is buffered: this is the path a multi-gigabyte release-asset download takes.
-    pub async fn bytes(&self, req: Request) -> Result<(Mime, ByteStream)> {
+    /// Nothing is buffered: this is the path a multi-gigabyte release-asset download takes. The
+    /// instance may keep the file in object storage, and redirect there.
+    pub async fn bytes(&self, mut req: Request) -> Result<(Mime, ByteStream)> {
+        req.redirects = Redirects::Anywhere;
         let resp = self.send(&req, None).await?;
         let mime = Mime::new(resp.content_type().unwrap_or("application/octet-stream"));
         Ok((mime, resp.body))
@@ -607,7 +640,8 @@ impl Client {
     /// following one blindly would let a server aim an `Authorization`-bearing client at a host
     /// of its choosing and harvest the token.
     pub async fn web_bytes(&self, url: &str) -> Result<(Mime, ByteStream)> {
-        let (req, url) = self.web_request(Method::GET, url)?;
+        let (mut req, url) = self.web_request(Method::GET, url)?;
+        req.redirects = Redirects::Anywhere;
         let resp = self.web_send(&req, &url).await?;
         let mime = Mime::new(resp.content_type().unwrap_or("application/octet-stream"));
         // Its path has no `/api/v1` in front, in a failure partway through either.
@@ -617,8 +651,9 @@ impl Client {
     /// GET a URL that is not the instance's, with none of its credentials: a release asset that
     /// is a link to somewhere else.
     ///
-    /// Certificates are verified even where they are not for the instance, and a user name or
-    /// password in `url` is not sent.
+    /// Nothing the host's settings say of the instance holds there: certificates are verified, by
+    /// the system's CAs alone, with no client certificate, and no configured header is sent. Nor
+    /// is a user name or password in `url`.
     pub async fn external_bytes(&self, url: &str) -> Result<(Mime, ByteStream)> {
         let shown = redact::url(url);
         let mut at = reqwest::Url::parse(url)
@@ -631,8 +666,10 @@ impl Client {
         let builder = Client::builder(&at.origin().ascii_serialization(), Auth::None)
             .retry(self.inner.retry)
             .probe_404(false);
-        let builder = match &self.inner.verify_elsewhere {
-            Some(user_agent) => builder.user_agent(user_agent.clone()),
+        let builder = match &self.inner.elsewhere {
+            Some(user_agent) => builder
+                .user_agent(user_agent.clone())
+                .connection(self.inner.connection.verified_elsewhere()),
             None => builder.transport(Arc::clone(&self.inner.transport)),
         };
         builder.build()?.web_bytes(at.as_str()).await.map_err(|e| match e.kind() {
@@ -641,6 +678,7 @@ impl Client {
                 "{shown} is not on this instance and asks for a login there; fjo sends no \
                      credential to it. Download it with a browser."
             )),
+            ErrorKind::Tls { .. } => transport::tls_elsewhere(e),
             _ => e,
         })
     }
@@ -716,13 +754,78 @@ impl Client {
         let (mut req, url) = self.web_request(Method::POST, url)?;
         req.accept = Accept::Json;
         req.body = Body::Form(fields);
+        // The token endpoint, which answers the tokens.
+        req.answers_secret = true;
         Ok((req, url))
     }
 
     /// Send a request whose URL is on the web root, correcting the path reported on failure
     /// ([`on_web`]).
     async fn web_send(&self, req: &Request, url: &url::Url) -> Result<Response> {
-        self.send(req, Some(url.as_str())).await.map_err(|e| on_web(req, e))
+        self.send(req, Some(url.as_str())).await.map_err(|e| {
+            let e = on_web(req, e);
+            // Asked anonymously, which is what a private repository's attachment is refused for.
+            let refused = matches!(e.ctx.status, Some(401 | 403 | 404));
+            if refused && self.inner.creds.auth.is_signed() {
+                return e.with_hint(self.unsigned_web());
+            }
+            e
+        })
+    }
+
+    /// The command that replaces the login with one by token.
+    fn token_login(&self) -> Command {
+        // The whole address: `host` is without the path an instance may have, where another is.
+        Command::new("auth login").with_host(&self.inner.web_base).flag("--with-token")
+    }
+
+    /// Why a request on the web root failed, when the login signs its requests.
+    fn unsigned_web(&self) -> String {
+        format!(
+            "this login signs its requests with an SSH key, which Forgejo accepts on its API \
+             alone: this address was asked for without a login. If it is private, log in with a \
+             token (`{}`), which replaces the SSH-key login",
+            self.token_login()
+        )
+    }
+
+    /// An error for a login that signs its requests with an SSH key: the package registries read
+    /// a token or a password and no signature (`routers/api/packages/api.go`), so what it sent
+    /// would arrive as nobody's. For a command to ask before it does anything else.
+    pub fn registry_takes_login(&self) -> Result<()> {
+        if !self.inner.creds.auth.is_signed() {
+            return Ok(());
+        }
+        let (address, token) = (&self.inner.web_base, self.token_login());
+        Err(usage(format!(
+            "the login on {address} signs its requests with an SSH key, which Forgejo's package \
+             registry does not accept: log in with a token (`{token}`), which replaces the SSH-key \
+             login"
+        )))
+    }
+
+    /// Where the instance is over `https`, if it is asked over `http` and redirects there: found
+    /// out with a request that carries nothing of the user's, since it goes out unencrypted: no
+    /// login's credential, and none of the host's configured headers, which can be the secret of an
+    /// access proxy. Anything else that comes back, a failure included, says nothing of it.
+    pub async fn https_address(&self) -> Option<String> {
+        let mut req = Request::get("/version");
+        req.redirects = Redirects::Never;
+        let connection = self.inner.connection.without_headers();
+        let nobody = self.but(Credentials::default(), None, RetryPolicy::none(), connection);
+        let asked = nobody.dispatch(&req, None).await.ok()?.resp;
+        let at = reqwest::Url::parse(&self.url_for(&req, &[])).ok()?;
+        let to = at.join(asked.header("location")?).ok()?;
+        let root = self.inner.root.follow(&to).filter(|_| asked.status.is_redirection())?;
+        let moved = at.scheme() == "http" && to.scheme() == "https" && at.path() == to.path();
+        moved.then(|| root.address().to_owned())
+    }
+
+    /// `endpoint`, an address of this instance kept from an earlier run, as it is now: over `https`
+    /// when the instance was reached over `http` then. Any other is left as it is, for the request
+    /// to refuse if it is not on the instance.
+    pub fn endpoint_now(&self, endpoint: &str) -> String {
+        self.inner.root.moved_here(endpoint).map_or_else(|| endpoint.to_owned(), String::from)
     }
 
     /// The absolute URL of a web-root path: [`Client::web_base`] followed by `path`.
@@ -746,7 +849,8 @@ impl Client {
     /// does not exist.
     ///
     /// Refused under `--sudo`: Forgejo reads the `Sudo` header only on `/api/v1`, so the registry
-    /// would act as the token's own user, a write by someone other than the one named.
+    /// would act as the token's own user, a write by someone other than the one named. And under a
+    /// login that signs its requests: see [`Client::registry_takes_login`].
     pub async fn root_empty(
         &self,
         method: Method,
@@ -762,11 +866,12 @@ impl Client {
                 path.as_str()
             )));
         }
+        self.registry_takes_login()?;
         let (mut req, url) = self.web_request(method, &self.root_url(path))?;
         req.body = body;
         req.scope = Some(scope);
-        req.no_redirects = true;
-        let once = self.once();
+        req.redirects = Redirects::Never;
+        let once = self.retrying(RetryPolicy::none());
         let resp = once.dispatch(&req, Some(url.as_str())).await.map_err(|e| on_web(&req, e))?.resp;
         let (status, headers, body) = resp.into_parts();
         let bytes = collect(body).await;
@@ -790,30 +895,6 @@ impl Client {
         })
     }
 
-    /// The same client — instance, credential, transport — that sends each request once, with
-    /// no retry: for a write that is not safe to repeat.
-    fn once(&self) -> Client {
-        Client {
-            inner: Arc::new(Inner {
-                api_base: self.inner.api_base.clone(),
-                web_base: self.inner.web_base.clone(),
-                root: self.inner.root.clone(),
-                host: self.inner.host.clone(),
-                login: self.inner.login.clone(),
-                creds: self.inner.creds.clone(),
-                transport: Arc::clone(&self.inner.transport),
-                retry: RetryPolicy::none(),
-                token_source: self.inner.token_source.clone(),
-                probe_404: self.inner.probe_404,
-                caps: Mutex::new(None),
-                caps_gate: tokio::sync::Mutex::new(()),
-                on_wait: self.inner.on_wait.clone(),
-                on_gone: self.inner.on_gone.clone(),
-                verify_elsewhere: self.inner.verify_elsewhere.clone(),
-            }),
-        }
-    }
-
     /// The same instance, same transport, same retry policy — with no credential.
     ///
     /// Cheap: the transport is shared, and the base URLs are copied already-normalised rather
@@ -823,14 +904,20 @@ impl Client {
     /// This exists so that "the token exchange must not send an Authorization header" is a
     /// property of the type rather than a rule someone has to keep in mind.
     pub fn anonymous(&self) -> Client {
-        self.but(Credentials::default(), None, self.inner.retry)
+        let connection = self.inner.connection.clone();
+        self.but(Credentials::default(), None, self.inner.retry, connection)
     }
 
     /// The same client, repeating every request as it would a `POST`, only after a `429`: for a
     /// failure that only the caller can tell from an answer.
     pub fn repeating_only_refused(&self) -> Client {
         let retry = RetryPolicy { only_refused: true, ..self.inner.retry };
-        self.but(self.inner.creds.clone(), self.inner.token_source.clone(), retry)
+        self.retrying(retry)
+    }
+
+    fn retrying(&self, retry: RetryPolicy) -> Client {
+        let (creds, source) = (self.inner.creds.clone(), self.inner.token_source.clone());
+        self.but(creds, source, retry, self.inner.connection.clone())
     }
 
     /// Whether a request that fails may be sent again.
@@ -843,6 +930,7 @@ impl Client {
         creds: Credentials,
         token_source: Option<TokenSource>,
         retry: RetryPolicy,
+        connection: Connection,
     ) -> Client {
         Client {
             inner: Arc::new(Inner {
@@ -860,7 +948,9 @@ impl Client {
                 caps_gate: tokio::sync::Mutex::new(()),
                 on_wait: self.inner.on_wait.clone(),
                 on_gone: self.inner.on_gone.clone(),
-                verify_elsewhere: self.inner.verify_elsewhere.clone(),
+                on_upgrade: self.inner.on_upgrade.clone(),
+                connection,
+                elsewhere: self.inner.elsewhere.clone(),
             }),
         }
     }
@@ -888,6 +978,8 @@ impl Client {
     /// its own `ROOT_URL` (an internal name, a tunnel) writes the other one in its links; the
     /// token goes only where the user said, so the same page is asked for there, by the link's
     /// query. `None` when the link has none, which leaves the walk to count pages.
+    ///
+    /// Never the link's address for a login that signs its requests: see [`page_of`].
     fn next_page_url(&self, req: &Request, requested: &str, link: &str) -> Option<String> {
         let requested = url::Url::parse(requested).ok()?;
         let api = InstanceRoot::parse(&self.inner.api_base).ok()?;
@@ -1023,7 +1115,16 @@ impl Client {
         }
         let (status, headers, body) = resp.into_parts();
         let bytes = collect(body).await.unwrap_or_default();
-        Err(self.error_from(req, status.as_u16(), &headers, &bytes).await)
+        let e = self.error_from(req, status.as_u16(), &headers, &bytes).await;
+        let to = headers.get(http::header::LOCATION).and_then(|to| to.to_str().ok());
+        Err(match to {
+            Some(to) if matches!(req.redirects, Redirects::Never) && status.is_redirection() => e.with_hint(format!(
+                "the server redirected this to {}, and fjo does not follow a redirect of it; use \
+                 the address the instance itself uses",
+                redact::url(to)
+            )),
+            _ => e,
+        })
     }
 
     /// Send with retry, returning whatever status came back.
@@ -1043,6 +1144,9 @@ impl Client {
 
             match self.inner.transport.execute(http).await {
                 Ok(mut resp) => {
+                    if let (Some(root), Some(tell)) = (&resp.upgraded, &self.inner.on_upgrade) {
+                        tell(root);
+                    }
                     let status = resp.status.as_u16();
                     let after = resp.header("retry-after").and_then(retry::retry_after);
                     let decision = policy.on_status(
@@ -1102,9 +1206,10 @@ impl Client {
 
     /// Announce a wait that a user would otherwise experience as a hang, then sleep.
     async fn wait(&self, attempt: u32, after: Duration, reason: retry::RetryReason) {
-        if after >= retry::NOTIFY_THRESHOLD
-            && let Some(sink) = &self.inner.on_wait
-        {
+        // A timeout is announced however short the wait: the time before it was silent too.
+        let worth_saying =
+            after >= retry::NOTIFY_THRESHOLD || matches!(reason, retry::RetryReason::TimedOut(_));
+        if worth_saying && let Some(sink) = &self.inner.on_wait {
             sink(&WaitNotice {
                 host: self.inner.host.clone(),
                 attempt,
@@ -1129,6 +1234,7 @@ impl Client {
         // Auth first, so a caller-supplied `-H 'Authorization: …'` (layer 1 allows it) wins by
         // overwriting rather than being silently ignored.
         let extra_query = self.inner.creds.apply(&mut headers)?;
+        self.inner.connection.apply_headers(&mut headers);
 
         for (name, value) in &req.extra_headers {
             let name = http::HeaderName::from_bytes(name.as_bytes())
@@ -1145,7 +1251,7 @@ impl Client {
         };
         // Whoever made the URL, a user's `..` included: nothing goes out for an address that is
         // not on the instance the headers above are for.
-        self.inner.root.confine(&url)?;
+        let url = self.inner.root.confine(&url)?;
 
         let body = match &req.body {
             Body::None => OutBody::Empty,
@@ -1173,6 +1279,17 @@ impl Client {
             }
         };
 
+        // A caller's own `Authorization` is what authenticates the request, as for a token. A URL
+        // given whole came from the server, which is not to choose what the key signs.
+        let signer = match &self.inner.creds.auth {
+            Auth::Signed(signer)
+                if url_override.is_none() && !headers.contains_key(http::header::AUTHORIZATION) =>
+            {
+                Some(Arc::clone(signer))
+            }
+            _ => None,
+        };
+
         Ok(HttpRequest {
             method: req.method.clone(),
             url,
@@ -1180,7 +1297,8 @@ impl Client {
             body,
             timeout: bound::timeout_for(started, req.timeout),
             instance: Some(self.inner.root.clone()),
-            no_redirects: req.no_redirects,
+            signer,
+            redirects: req.redirects,
         })
     }
 
@@ -1233,6 +1351,7 @@ impl Client {
             credential_kind: match self.inner.creds.auth {
                 Auth::Token(_) => Some(CredentialKind::Pat),
                 Auth::Bearer(_) => Some(CredentialKind::Oauth2),
+                Auth::Signed(_) => Some(CredentialKind::SshSignature),
                 // Basic auth and no-credential are neither, and saying "personal access token"
                 // about them would put a wrong remedy in a 401.
                 Auth::None | Auth::Basic { .. } => None,
@@ -1245,6 +1364,8 @@ impl Client {
             withheld_body: None,
             batch: None,
             unsent: false,
+            logging_in: false,
+            says_arrival: false,
             retry_after: None,
             // `req.path` is under the API root; `web_send` marks a web-root request as it leaves.
             route: crate::error::Route::Api,
@@ -1272,7 +1393,7 @@ impl Client {
             host: self.inner.host.clone(),
             method: req.method.to_string(),
             path: req.path.clone(),
-            had_token: self.inner.creds.auth.has_credential(),
+            presented: self.inner.creds.presented(),
             login: self.inner.login.clone(),
             // Filled immediately below from the operation identity the request carries.
             needed_scope: Vec::new(),
@@ -1281,6 +1402,7 @@ impl Client {
             instance: self.cached_caps().and_then(|c| c.instance_label()),
             repo_probe: RepoProbe::NotAttempted,
             uploading: None,
+            answers_secret: req.answers_secret,
         }
         // The authoritative scope, when the caller had one: generated code passes the value
         // codegen derived, layer 2 passes `OpMeta::scope`. `with_op_scope` treats `None` and a
@@ -1363,7 +1485,7 @@ impl Client {
         Err(Error::new(ErrorKind::Decode {
             pointer: "/".to_owned(),
             expected: "a JSON array of items".to_owned(),
-            body_excerpt: excerpt(&String::from_utf8_lossy(bytes)),
+            body_excerpt: req.quote(bytes),
         })
         .with_ctx(self.ctx(req, None)))
     }
@@ -1375,10 +1497,11 @@ impl Client {
         e: &serde_path_to_error::Error<E>,
         bytes: &[u8],
     ) -> Error {
+        let said = e.inner().to_string();
         Error::new(ErrorKind::Decode {
             pointer: pointer.to_owned(),
-            expected: e.inner().to_string(),
-            body_excerpt: excerpt(&String::from_utf8_lossy(bytes)),
+            expected: if req.answers_secret { redact::without_found(&said) } else { said },
+            body_excerpt: req.quote(bytes),
         })
         .with_ctx(self.ctx(req, None))
     }
@@ -1430,20 +1553,13 @@ impl ClientBuilder {
         self
     }
 
-    /// Accept invalid TLS certificates — self-signed, expired, or issued for another host.
+    /// How to reach the instance: certificate checks, extra CAs, a client certificate, headers.
+    /// All of it is for this instance alone; see [`Connection`].
     ///
-    /// **This turns off the only thing protecting the token in transit.** Anything on the
-    /// network path can read it and impersonate the instance. It exists because a freshly
-    /// stood-up self-hosted Forgejo behind a self-signed certificate is a real situation and
-    /// the alternative is people reaching for a worse tool; it is not a convenience.
-    ///
-    /// The better fix is to add the instance's CA certificate to the operating system trust
-    /// store, which the production transport reads. Say so wherever this is offered to a user.
-    ///
-    /// Ignored when a transport is supplied with [`ClientBuilder::transport`]: that transport is
-    /// the caller's, TLS policy included.
-    pub fn danger_accept_invalid_certs(mut self, yes: bool) -> Self {
-        self.tls = if yes { TlsPolicy::AcceptInvalidCerts } else { TlsPolicy::Verify };
+    /// Under a transport supplied with [`ClientBuilder::transport`] only the headers count: that
+    /// transport is the caller's, its TLS included.
+    pub fn connection(mut self, connection: Connection) -> Self {
+        self.connection = connection;
         self
     }
 
@@ -1460,6 +1576,13 @@ impl ClientBuilder {
     /// any other.
     pub fn on_gone<F: Fn(&str) + Send + Sync + 'static>(mut self, f: F) -> Self {
         self.on_gone = Some(Arc::new(f));
+        self
+    }
+
+    /// Called with the instance's `https` address for each request that went out over `http` and
+    /// was redirected there.
+    pub fn on_upgrade<F: Fn(&str) + Send + Sync + 'static>(mut self, f: F) -> Self {
+        self.on_upgrade = Some(Arc::new(f));
         self
     }
 
@@ -1485,12 +1608,13 @@ impl ClientBuilder {
         let host = crate::types::typed_url::authority_of(&web_base);
         let root = InstanceRoot::parse(&web_base)?
             .with_neighbours(self.neighbours.iter().map(String::as_str));
-        let verify_elsewhere = (self.transport.is_none()
-            && self.tls == TlsPolicy::AcceptInvalidCerts)
-            .then(|| self.user_agent.clone());
+        let own = self.transport.is_none() && !self.connection.fits_anywhere();
+        let elsewhere = own.then(|| self.user_agent.clone());
         let transport: Arc<dyn Transport> = match self.transport {
             Some(t) => t,
-            None => Arc::new(ReqwestTransport::with_tls(&self.user_agent, self.tls)?),
+            None => {
+                Arc::new(ReqwestTransport::with_connection(&self.user_agent, &self.connection)?)
+            }
         };
         let transport = transport::telling(transport, self.on_write);
         let transport: Arc<dyn Transport> = match self.dry_run {
@@ -1513,7 +1637,9 @@ impl ClientBuilder {
                 caps_gate: tokio::sync::Mutex::new(()),
                 on_wait: self.on_wait,
                 on_gone: self.on_gone,
-                verify_elsewhere,
+                on_upgrade: self.on_upgrade,
+                connection: self.connection,
+                elsewhere,
             }),
         })
     }
@@ -1781,15 +1907,29 @@ impl<T: DeserializeOwned> PageWalk<T> {
                 self.stopped = Some(reason);
             }
             paginate::Next::Url(link) => {
-                self.next = Some(match self.client.next_page_url(&self.req, &requested, &link) {
-                    Some(url) => paginate::Next::Url(url),
-                    None => paginate::Next::Page(self.paginator.pages_seen + 1),
+                let counted = self.paginator.pages_seen + 1;
+                self.next = Some(if self.client.inner.creds.auth.is_signed() {
+                    paginate::Next::Page(page_of(&link).unwrap_or(counted))
+                } else {
+                    match self.client.next_page_url(&self.req, &requested, &link) {
+                        Some(url) => paginate::Next::Url(url),
+                        None => paginate::Next::Page(counted),
+                    }
                 });
             }
             next => self.next = Some(next),
         }
         Ok(())
     }
+}
+
+/// The page number in a `Link`: all of it that a signed request takes, since a server that chose
+/// the path and query of one could use the signature on another instance that has the key.
+fn page_of(link: &str) -> Option<u32> {
+    let (_, query) = link.split_once('?')?;
+    let query = query.split('#').next().unwrap_or_default();
+    let page = url::form_urlencoded::parse(query.as_bytes()).find(|(name, _)| name == "page")?.1;
+    page.parse().ok()
 }
 
 #[cfg(test)]
@@ -1996,6 +2136,10 @@ mod tests {
     fn json_pointer_escapes_rfc_6901_specials() {
         // Exercised via the public behaviour above; this pins the escaping rule itself.
         assert_eq!(excerpt("  hi  "), "hi");
+        // A secret by its name, and before the cut that would leave half of it.
+        let long = format!(r#"{{"pad":"{}","sha1":"s3cret"#, "x".repeat(5000));
+        assert!(!excerpt(r#"{"sha1":"s3cret"#).contains("s3cret"));
+        assert!(!excerpt(&long).contains("s3c"));
     }
 
     #[tokio::test]
@@ -2082,6 +2226,132 @@ mod tests {
         assert_eq!(t.call_count(), 2);
     }
 
+    // ------------------------------------------------------------------------- signed requests
+
+    /// A signer that counts what it signs, as an ssh-agent asking for each signature would.
+    #[derive(Default)]
+    struct Counting(std::sync::atomic::AtomicUsize);
+
+    impl Counting {
+        fn signed(&self) -> usize {
+            self.0.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl sign::SshSigner for Counting {
+        fn key_id(&self) -> &sign::KeyId {
+            static ID: std::sync::OnceLock<sign::KeyId> = std::sync::OnceLock::new();
+            ID.get_or_init(|| sign::KeyId::parse("SHA256:counting").unwrap())
+        }
+        fn sign(&self, _: &[u8]) -> Result<Vec<u8>> {
+            let n = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(format!("signature {n}").into_bytes())
+        }
+    }
+
+    /// A server answering one connection with each of `statuses` in turn, and the `Signature`
+    /// header each request came with.
+    fn answering(
+        statuses: &'static [u16],
+    ) -> (String, std::thread::JoinHandle<Vec<Option<String>>>) {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let served = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            for status in statuses {
+                let (mut stream, _) = listener.accept().unwrap();
+                let head: Vec<String> = BufReader::new(stream.try_clone().unwrap())
+                    .lines()
+                    .map(|l| l.unwrap())
+                    .take_while(|l| !l.is_empty())
+                    .collect();
+                seen.push(
+                    head.iter().find_map(|l| l.strip_prefix("signature: ").map(str::to_owned)),
+                );
+                let body = r#"{"login":"x"}"#;
+                write!(
+                    stream,
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+            seen
+        });
+        (url, served)
+    }
+
+    fn quick() -> RetryPolicy {
+        RetryPolicy { base: Duration::ZERO, jitter: 0.0, ..RetryPolicy::default() }
+    }
+
+    /// Bug this prevents: a retry re-sending the first attempt's signature, which has expired by
+    /// the time a real backoff ends.
+    #[tokio::test]
+    async fn each_attempt_is_signed_anew() {
+        let (url, served) = answering(&[503, 200]);
+        let signer = Arc::new(Counting::default());
+        let c = Client::builder(&url, Auth::Signed(signer.clone())).retry(quick()).build().unwrap();
+        c.value(Request::get("/user")).await.unwrap();
+        let seen = served.join().unwrap();
+        assert!(seen[0].is_some() && seen[1].is_some() && seen[0] != seen[1], "{seen:?}");
+        assert_eq!(signer.signed(), 2);
+    }
+
+    /// Bug this prevents: a signature Forgejo ignored reported as a rejected token, with advice
+    /// to make a new one; and one sent along with the `Authorization` a caller gave, which is
+    /// who the request is then from.
+    #[tokio::test]
+    async fn a_401_to_a_signed_request_is_about_the_signature() {
+        let (url, served) = answering(&[401, 200]);
+        let c = Client::builder(&url, Auth::Signed(Arc::new(Counting::default())))
+            .login("me")
+            .retry(quick())
+            .build()
+            .unwrap();
+        let e = c.value(Request::get("/user")).await.unwrap_err();
+        let ErrorKind::SignatureNotAccepted { login, .. } = e.kind() else { panic!("{e:?}") };
+        assert_eq!(login.as_deref(), Some("me"));
+        assert_eq!(e.exit_code(), 4);
+
+        c.value(Request::get("/user").header("Authorization", "token other")).await.unwrap();
+        assert_eq!(served.join().unwrap()[1], None, "signed over the caller's credential");
+    }
+
+    /// Bug this prevents: a signature (a credential for its few seconds) in `--debug` output or a
+    /// dry-run report, and a dry run asking ssh-agent to sign a write that is never sent.
+    #[tokio::test]
+    async fn a_dry_run_signs_nothing_it_withholds() {
+        let signer = Arc::new(Counting::default());
+        let log = crate::dry_run::DryRunLog::new();
+        let auth = Auth::Signed(signer.clone());
+        assert_eq!(format!("{auth:?}"), "Signed(SHA256:counting)");
+        let c = Client::builder("http://127.0.0.1:9", auth).dry_run(log.clone()).build().unwrap();
+        let e = c.empty(Request::new(Method::DELETE, "/repos/o/r")).await.unwrap_err();
+        assert!(crate::dry_run::withheld(&e), "{e:?}");
+        assert_eq!(signer.signed(), 0);
+        let report = format!("{:?}", log.entries()).to_ascii_lowercase();
+        assert!(!report.contains("signature"), "{report}");
+    }
+
+    /// Bug this prevents: "not found" for a private release's attachment, which a signing login
+    /// can only ask for as nobody.
+    #[tokio::test]
+    async fn a_web_address_refused_to_a_signing_login_says_it_was_anonymous() {
+        for auth in [Auth::Signed(Arc::new(Counting::default())), Auth::token("t")] {
+            let signs = auth.is_signed();
+            let (url, served) = answering(&[404]);
+            let c = Client::builder(&url, auth).retry(quick()).build().unwrap();
+            let Err(e) = c.web_bytes(&format!("{url}/attachments/1")).await else {
+                panic!("a 404")
+            };
+            assert_eq!(served.join().unwrap(), [None]);
+            assert_eq!(e.ctx.hint.iter().any(|h| h.contains("without a login")), signs, "{e:?}");
+        }
+    }
+
     /// Bug this prevents: `DELETE` carried out, its answer lost, sent again and answered 404, and
     /// the command reporting that what it had just deleted was not found. Only after an attempt
     /// that may have been carried out: a 404 to the first attempt is the answer, and so is one
@@ -2125,11 +2395,8 @@ mod tests {
                     if let Some(e) = lost {
                         return Err(e);
                     }
-                    Ok(Response {
-                        status: http::StatusCode::NOT_FOUND,
-                        headers: HeaderMap::new(),
-                        body: transport::empty_stream(),
-                    })
+                    let gone = http::StatusCode::NOT_FOUND;
+                    Ok(Response::new(gone, HeaderMap::new(), transport::empty_stream()))
                 })
             }
         }
@@ -2139,7 +2406,8 @@ mod tests {
             Error::new(ErrorKind::Connect { host: host(), port: 443, cause, scheme })
         };
         let timeout = |phase| {
-            Error::new(ErrorKind::Timeout { host: host(), phase, after: Duration::from_secs(1) })
+            let after = Duration::from_secs(1);
+            Error::new(ErrorKind::Timeout { host: host(), phase, after, stalled: false })
         };
         for (lost, may_be_done) in [
             (timeout(crate::error::Phase::Headers), true),
@@ -2497,6 +2765,59 @@ mod tests {
         assert_eq!(t.call_count(), 0, "a refused URL must never reach the network");
     }
 
+    /// Bug this prevents: a server choosing the path or query of a request the user's key signs,
+    /// with the address of the next page or of a file to download. It could use the signature on
+    /// another instance that has the key.
+    #[tokio::test]
+    async fn no_address_the_server_gave_is_ever_signed() {
+        use futures::TryStreamExt;
+        let next = "<https://git.example.org/api/v1/user/emails?x=y&page=2>; rel=\"next\"";
+        let t = Arc::new(FakeTransport::new().fallback_fn(move |call| {
+            if call.query_param("page") == Some("2") {
+                return Canned::json(200, "[]");
+            }
+            Canned::json(200, "[1]").with_header("link", next)
+        }));
+        let c = Client::builder(
+            "https://git.example.org",
+            Auth::Signed(Arc::new(sign::tests::test_signer())),
+        )
+        .transport(t.clone())
+        .build()
+        .unwrap();
+        let req = Request::get("/user/repos").query("q", "mine");
+        let items: Vec<u32> = c.items::<u32>(req).try_collect().await.unwrap();
+        assert_eq!(items, [1]);
+        let last = t.calls().pop().unwrap();
+        assert_eq!((last.path.as_str(), last.signed), ("/api/v1/user/repos", true));
+        assert_eq!(last.query_param("q"), Some("mine"));
+        assert_eq!((last.query_param("page"), last.query_param("x")), (Some("2"), None));
+
+        drop(c.web_bytes("https://git.example.org/api/v1/user/emails").await.unwrap());
+        assert!(!t.calls().pop().unwrap().signed);
+    }
+
+    /// Bug this prevents: a login that signs left out of the bound a watch holds, or a retry under
+    /// one sent without its signature.
+    #[tokio::test(start_paused = true)]
+    async fn a_signed_request_is_bounded_as_any_other() {
+        let replies = vec![Canned::json(503, "{}"), Canned::json(200, "{}")];
+        let t = Arc::new(FakeTransport::new().on_sequence(Method::GET, "/api/v1/user", replies));
+        let signer = Auth::Signed(Arc::new(sign::tests::test_signer()));
+        let c = Client::builder("https://git.example.org", signer)
+            .transport(t.clone())
+            .build()
+            .unwrap();
+        let each = Duration::from_secs(30);
+        let _bounded = bound_requests(each, None);
+        c.value(Request::get("/user")).await.unwrap();
+        let calls = t.calls();
+        assert_eq!(calls.len(), 2);
+        assert!(calls.iter().all(|call| call.signed), "{calls:?}");
+        assert_eq!(calls[0].timeout, Some(each));
+        assert!(calls[1].timeout < Some(each), "a retry has what is left: {calls:?}");
+    }
+
     /// Bug this prevents: the refusal of a URL printing the password or token in it, or the one in
     /// the configured address; and that password making the instance's own URLs look foreign.
     #[tokio::test]
@@ -2709,6 +3030,50 @@ mod tests {
         );
     }
 
+    /// Bug this prevents: a token printed by the error about the answer that brought it, whatever
+    /// became of the answer: cut short, of another shape, plain text, or a success of another
+    /// kind. Forgejo shows a token once, and an error is what gets pasted.
+    #[tokio::test]
+    async fn an_answer_that_holds_a_credential_is_never_quoted() {
+        #[derive(Debug, serde::Deserialize)]
+        struct Made {
+            #[allow(dead_code)]
+            sha1: i64,
+        }
+        let ask = |status: u16, body: &'static str| async move {
+            let t = FakeTransport::new().fallback(Canned::new(status).with_body(body));
+            let req = Request::post("/users/ada/tokens").answers_secret();
+            client(t).json::<Made>(req).await.unwrap_err()
+        };
+        for (status, body) in [
+            (201, r#"{"id":7,"sha1":"s3cret"}"#),
+            (201, r#"{"id":7,"sha1":"s3cret"#),
+            (201, r#""s3cret""#),
+            (201, "s3cret"),
+            (201, "sha1=s3cret"),
+            (302, r#"{"sha1":"s3cret"}"#),
+            (302, r#"{"message":"s3cret"}"#),
+            (418, r#"{"odd":["s3cret"]}"#),
+        ] {
+            let e = ask(status, body).await;
+            let said = format!("{e:?}");
+            assert!(!said.contains("s3cret"), "{status} {body}: {said}");
+        }
+        assert!(format!("{:?}", ask(201, "{").await).contains("can hold a credential"));
+        // What the server says when it refuses is still said.
+        let e = ask(400, r#"{"message":"access token name has been used already"}"#).await;
+        assert!(format!("{e:?}").contains("used already"), "{e:?}");
+    }
+
+    /// The OAuth token endpoint answers tokens too.
+    #[tokio::test]
+    async fn a_token_endpoint_answer_is_never_quoted() {
+        let url = "https://git.example.org/login/oauth/access_token";
+        let c = client(FakeTransport::new().fallback(Canned::new(200).with_body("gto_s3cret")));
+        let e = c.web_form::<serde_json::Value>(url, Vec::new()).await.unwrap_err();
+        assert!(!format!("{e:?}").contains("s3cret"), "{e:?}");
+    }
+
     /// The host check belongs to every web-root method, not just the one it was written for.
     #[tokio::test]
     async fn the_host_check_covers_the_json_and_form_paths_too() {
@@ -2742,24 +3107,41 @@ mod tests {
     #[test]
     fn tls_verification_is_on_by_default_and_off_only_when_asked() {
         assert_eq!(TlsPolicy::default(), TlsPolicy::Verify);
-
         let b = Client::builder("https://git.example.org", Auth::None);
-        assert_eq!(b.tls, TlsPolicy::Verify);
-        assert_eq!(b.danger_accept_invalid_certs(true).tls, TlsPolicy::AcceptInvalidCerts);
+        assert_eq!(b.connection.tls(), &TlsPolicy::Verify);
+        let off = TlsPolicy::AcceptInvalidCerts(InsecureSource::Flag);
+        let b = b.connection(Connection::with_tls(off.clone()));
+        assert_eq!(b.connection.tls(), &off);
+    }
 
-        // Reversible, so a caller assembling a builder from config need not branch.
-        let b = Client::builder("https://git.example.org", Auth::None)
-            .danger_accept_invalid_certs(true)
-            .danger_accept_invalid_certs(false);
-        assert_eq!(b.tls, TlsPolicy::Verify);
+    /// Bug this prevents: a configured header (an access proxy's secret) missing from an API
+    /// request, sent in place of one the command line gave with `-H`, or dropped along with the
+    /// token by the anonymous client, whose requests the proxy would then refuse.
+    #[tokio::test]
+    async fn configured_headers_go_with_every_request_and_give_way_to_the_requests_own() {
+        let t = Arc::new(FakeTransport::new().fallback(Canned::json(200, "{}")));
+        let client = Client::builder("https://git.example.org", Auth::token("t"))
+            .connection(Connection::with_headers([("x-proxy", "s3cr3t"), ("x-other", "a")]))
+            .transport(t.clone())
+            .build()
+            .unwrap();
+        client.value(Request::get("/user").header("X-Other", "b")).await.unwrap();
+        client.anonymous().value(Request::get("/version")).await.unwrap();
+        let calls = t.calls();
+        assert_eq!(calls[0].header("x-proxy"), Some("s3cr3t"));
+        assert_eq!(calls[0].header("x-other"), Some("b"), "-H wins");
+        assert_eq!(calls[0].header("authorization"), Some("token t"));
+        assert_eq!(calls[1].header("x-proxy"), Some("s3cr3t"));
+        assert_eq!(calls[1].header("authorization"), None);
     }
 
     /// Both policies must actually build a transport; a `rustls` feature set that cannot express
     /// one of them should fail here rather than the first time a user passes the flag.
     #[test]
     fn both_tls_policies_produce_a_working_transport() {
-        for tls in [TlsPolicy::Verify, TlsPolicy::AcceptInvalidCerts] {
-            ReqwestTransport::with_tls("forgejo-core/test", tls)
+        for tls in [TlsPolicy::Verify, TlsPolicy::AcceptInvalidCerts(InsecureSource::Flag)] {
+            let connection = Connection::with_tls(tls.clone());
+            ReqwestTransport::with_connection("forgejo-core/test", &connection)
                 .unwrap_or_else(|e| panic!("{tls:?} did not build: {e}"));
         }
     }
@@ -2818,6 +3200,26 @@ mod tests {
             .unwrap_err();
         assert!(e.to_string().contains("--sudo"), "{e}");
         assert!(fake.calls().is_empty());
+    }
+
+    /// Bug this prevents: a file offered to the registry as nobody, which reads no signature, and
+    /// the 401 for it blamed on a key that is fine.
+    #[tokio::test]
+    async fn root_empty_refuses_a_login_that_signs_before_sending() {
+        let fake = Arc::new(FakeTransport::new());
+        let signer = Arc::new(Counting::default());
+        let c = Client::builder("https://git.example.org/sub", Auth::Signed(signer.clone()))
+            .transport(fake.clone())
+            .build()
+            .unwrap();
+        let path = RootPath::new(["api", "packages", "acme", "generic", "t", "1", "f"]).unwrap();
+        let e = c
+            .root_empty(Method::PUT, &path, Body::None, "write:package", CREATED)
+            .await
+            .unwrap_err();
+        let login = "`fjo auth login --host https://git.example.org/sub --with-token`";
+        assert!(e.to_string().contains(login), "{e}");
+        assert_eq!((fake.call_count(), signer.signed()), (0, 0));
     }
 
     /// The package registry is at `/api/packages/…` on the web root: the API base must not be

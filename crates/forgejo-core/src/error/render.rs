@@ -27,13 +27,15 @@ use anstyle::{AnsiColor, Style};
 
 use super::read_back::{ReadBack, read_back};
 use super::{
-    AgitRemedy, Attempt, CallbackFailure, CheckSubject, CredentialKind, Error, ErrorKind,
-    FailedCheck, FailedRun, FetchFailure, FieldError, KeyringCause, Phase, RedirectRefusal,
-    RemoteCandidate, RequestCtx, Resource, StepFailure, TargetsPhase, TlsProblem, TokenSource,
-    UpgradeProblem, WarningFix, WebAnswer,
+    AgitRemedy, Attempt, BasicRefusal, CallbackFailure, CheckSubject, CredentialKind, Error,
+    ErrorKind, FailedCheck, FailedRun, FetchFailure, FieldError, KeyringCause, NotSaved, Phase,
+    Proof, RedirectRefusal, RemoteCandidate, RequestCtx, Resource, SharedName, SignFailure,
+    StepFailure, TargetsPhase, TlsProblem, TokenSource, UpgradeProblem, WarningFix, WebAnswer,
 };
-use crate::config::HostFlag;
-use crate::types::{RepoRef, RepoSlug};
+use crate::config::{HostFlag, InstanceKey};
+use crate::context::git::RedirectsOff;
+use crate::http::InsecureSource;
+use crate::types::{HttpTimeout, RepoRef, RepoSlug};
 
 /// Whether to emit ANSI styling.
 ///
@@ -356,6 +358,10 @@ impl Advice {
     /// A line of the remedy. One that shows a masked value in a `fjo api` command (see
     /// [`Step::Api`]) brings [`masked_note`] with it, so no remedy can show the mask without
     /// saying it is not the value to send.
+    fn todos(self, lines: impl IntoIterator<Item = Line>) -> Self {
+        lines.into_iter().fold(self, Self::todo)
+    }
+
     fn todo(mut self, line: Line) -> Self {
         if line.masked && self.mask_note.is_none() {
             self.mask_note = Some(masked_note());
@@ -393,7 +399,9 @@ pub fn remedy(err: &Error) -> Remedy {
         | ErrorKind::DryRunWithheld { .. }
         // The message is all there is to say.
         | ErrorKind::Usage(_) => return Remedy::default(),
-        ErrorKind::GitFailed { unverified, .. } => git_remedy(Advice::new(), None, *unverified),
+        ErrorKind::GitFailed { redirects_off, .. } => {
+            git_remedy(Advice::new(), None, *redirects_off)
+        }
         _ => advised(err),
     };
     Remedy(advice.lines().cloned().filter_map(Line::before_again).collect())
@@ -403,7 +411,8 @@ pub fn remedy(err: &Error) -> Remedy {
 fn advised(err: &Error) -> Advice {
     let advice = advise(&err.kind, &err.ctx);
     // Only a POST does more the second time, and these two say it in words of their own.
-    let quiet = matches!(*err.kind, ErrorKind::Timeout { .. } | ErrorKind::Decode { .. });
+    let quiet = err.ctx.says_arrival
+        || matches!(*err.kind, ErrorKind::Timeout { .. } | ErrorKind::Decode { .. });
     match arrival(err, None) {
         Some(arrival) if !quiet && err.ctx.method.as_deref() == Some("POST") => {
             advice.todo(Line::note(format!("the request {arrival}.")))
@@ -512,6 +521,9 @@ pub fn headline(kind: &ErrorKind) -> String {
         Dns { host } => format!("cannot resolve hostname {host}"),
         Connect { host, .. } => format!("cannot connect to {host}"),
         Tls { host, .. } => format!("TLS connection to {host} failed"),
+        TlsElsewhere { host, .. } => {
+            format!("TLS connection to {host}, which is not the instance, failed")
+        }
         Timeout { host, .. } => format!("timed out waiting for {host}"),
         BodyCut { host, .. } => format!("the connection was lost partway through {host}'s answer"),
         Proxy { proxy, .. } => format!("proxy {proxy} rejected the request"),
@@ -541,14 +553,82 @@ pub fn headline(kind: &ErrorKind) -> String {
         TokenRejected { host, .. } => format!("{host} refused your token (HTTP 401)"),
         InsufficientScope { .. } => "token is missing a required scope (HTTP 403)".to_owned(),
         TwoFactorRequired { host } => format!("{host} requires a two-factor code"),
+        PasswordRequired { host } => {
+            format!("{host} takes a password for this, not a token (HTTP 401)")
+        }
+        BasicAuthRefused { host, reason, .. } => match reason {
+            BasicRefusal::SecurityKeyEnrolled => {
+                format!("{host} takes no password for an account with a security key (HTTP 401)")
+            }
+            BasicRefusal::InvalidOtp => {
+                format!("{host} did not accept the two-factor code (HTTP 401)")
+            }
+            BasicRefusal::Disabled => {
+                format!("{host} takes no password on its API (HTTP 401)")
+            }
+            BasicRefusal::NotAccepted => {
+                format!("{host} did not accept the login and password (HTTP 401)")
+            }
+        },
+        SignatureNotAccepted { host, .. } => {
+            format!("{host} did not accept the signature of your SSH key (HTTP 401)")
+        }
+        SignatureClock { host, ahead_secs } => {
+            let way = if *ahead_secs < 0 { "behind" } else { "ahead of" };
+            format!(
+                "the clock of {host} is {} {way} this machine's",
+                span(std::time::Duration::from_secs(ahead_secs.unsigned_abs()))
+            )
+        }
+        SshSigning { failure, .. } => match failure {
+            SignFailure::AgentUnavailable => {
+                "ssh-agent is not running or cannot be reached".to_owned()
+            }
+            SignFailure::AgentUnsupported => {
+                "ssh-agent signing is not available on this system".to_owned()
+            }
+            SignFailure::AgentRefused => "ssh-agent did not sign the request".to_owned(),
+            SignFailure::AgentNoAnswer => "ssh-agent did not answer in time".to_owned(),
+            SignFailure::AgentTooSlow => "each signature took too long to be made".to_owned(),
+            SignFailure::AgentNoRsaSha512 => {
+                "ssh-agent signed with SHA-1, which Forgejo does not accept".to_owned()
+            }
+            SignFailure::KeyNotInAgent => "ssh-agent does not hold that key".to_owned(),
+            SignFailure::AgentKeyAmbiguous(_) => {
+                "ssh-agent holds several keys; name one".to_owned()
+            }
+            SignFailure::EncryptedKeyNoPrompt => {
+                "the SSH key is encrypted and no passphrase can be asked for".to_owned()
+            }
+            SignFailure::UnsupportedKeyType(t) => {
+                format!("Forgejo cannot verify the signatures of an SSH key of type {t}")
+            }
+            SignFailure::RsaFile => "an RSA key signs requests only through ssh-agent".to_owned(),
+            SignFailure::Unreadable(_) => "the SSH key cannot be used".to_owned(),
+        },
         KeyringUnavailable { .. } => "OS keyring is unavailable".to_owned(),
+        ConfigNotSaved { path, why: NotSaved::Locked { waited, .. } } => format!(
+            "could not save {}: another fjo has been saving it for {} s",
+            path.display(),
+            waited.as_secs()
+        ),
+        ConfigNotSaved { path, why: NotSaved::Managed { target } } => format!(
+            "could not save {}: it is a link to {}, which fjo may not change",
+            path.display(),
+            target.display()
+        ),
         CredFilePermissions { .. } => "your credentials file can be read by other users".to_owned(),
         Warning { problem, .. } => problem.clone(),
         InsecureRedirectRefused { to, .. } => {
             format!("refused to follow a redirect to {to} with certificate verification off")
         }
-        RedirectedBodyRefused { .. } => {
-            "refused to send this request on to an address outside the instance".to_owned()
+        RedirectNotFollowed { write: true, .. } => {
+            "the instance redirected this change to another address, and fjo did not follow"
+                .to_owned()
+        }
+        RedirectNotFollowed { write: false, .. } => {
+            "the instance redirected this request to another address, and fjo did not follow"
+                .to_owned()
         }
         RedirectRefused { reason: RedirectRefusal::TooMany { limit }, .. } => {
             format!("gave up after {limit} redirects")
@@ -556,8 +636,23 @@ pub fn headline(kind: &ErrorKind) -> String {
         RedirectRefused { reason: RedirectRefusal::NotHttp { scheme }, .. } => {
             format!("refused to follow a redirect to a {scheme}: URL")
         }
-        TlsVerificationDisabled => {
+        RedirectRefused { reason: RedirectRefusal::SignedUpgrade { root }, .. } => {
+            format!("the instance sent this on to {root}")
+        }
+        RedirectRefused { reason: RedirectRefusal::Signed { renamed: Some(to) }, .. } => {
+            format!("the repository is now called {to}")
+        }
+        RedirectRefused { reason: RedirectRefusal::Signed { renamed: None }, .. } => {
+            "refused to sign a request to an address the server chose".to_owned()
+        }
+        TlsVerificationDisabled { source: InsecureSource::Flag } => {
             "TLS certificate verification is off for this command".to_owned()
+        }
+        TlsVerificationDisabled { source: InsecureSource::Setting { host } } => {
+            format!("TLS certificate verification is off for {host} (its insecure setting)")
+        }
+        ConnectionSetting { host, key, .. } => {
+            format!("the {key} setting for {host} cannot be used")
         }
 
         OauthNotSupported { host, .. } => format!("{host} does not offer OAuth login"),
@@ -580,7 +675,10 @@ pub fn headline(kind: &ErrorKind) -> String {
         NotAGitRepo => "not in a Git checkout; specify a repository with -R".to_owned(),
         RepoNotResolved { .. } => "could not determine the repository".to_owned(),
         AmbiguousRemote { .. } => "multiple Git remotes match; select a repository".to_owned(),
-        RemoteHostUnknown { remote, host } => {
+        RemoteOnSeveralHosts(SharedName { remote, name, hosts, .. }) => {
+            format!("remote {remote} is on {name}, which is {}", hosts.join(" and "))
+        }
+        RemoteHostUnknown { remote, host, .. } => {
             format!("remote {remote} uses unconfigured host {host}")
         }
 
@@ -835,6 +933,9 @@ fn credential_relevant(kind: &ErrorKind) -> bool {
             | InsufficientScope { .. }
             | NotAuthenticated { .. }
             | TwoFactorRequired { .. }
+            | SignatureNotAccepted { .. }
+            | BasicAuthRefused { .. }
+            | PasswordRequired { .. }
             | Forbidden { .. }
             | RepoNotFound { .. }
             | OauthStateMismatch { .. }
@@ -842,6 +943,12 @@ fn credential_relevant(kind: &ErrorKind) -> bool {
             | OauthTokenExchangeFailed { .. }
             | OauthRefreshFailed { .. }
     )
+}
+
+/// Whether the hint stands in for the general advice on a refusal: a file on the web root has no
+/// number to check and no list, and one asked for as nobody is not the account's to be let at.
+fn hint_is_the_advice(ctx: &RequestCtx) -> bool {
+    ctx.route == crate::error::Route::Web && ctx.hint.is_some()
 }
 
 /// The step that reads what the failed request was for: a `GET`, whatever its method was, of
@@ -865,6 +972,7 @@ fn api_command(ctx: &RequestCtx) -> Step {
         return Step::Prose("check the resource in the web interface".to_owned());
     };
     match read_back(ctx.method.as_deref(), rel) {
+        _ if ctx.logging_in => Step::Prose("check the account in the web interface".to_owned()),
         ReadBack::Path(rel) => Step::Api(api_words(ctx, &rel, None)),
         ReadBack::Unreadable => Step::Prose("check the resource the request acted on".to_owned()),
     }
@@ -988,6 +1096,7 @@ const INSTANCE: &[&str] = &["admin", "api", "auth", "nodeinfo", "notification"];
 /// write there, or read a branch or a commit from it.
 const CHECKOUT: &[&str] = &[
     "browse",
+    "auth setup-git --local",
     "ci",
     "pr checkout",
     "pr close",
@@ -1365,6 +1474,11 @@ pub fn command_with(
     }
 }
 
+/// The command that stops sending one configured header to `host`, leaving the others.
+fn drop_header(header: &str, host: &str) -> String {
+    command_with("config set headers", &[&format!("{header}:")], Some(host), None).to_string()
+}
+
 /// `fjo ci <verb> [target]` through [`command`]: the target when there was one (none means "the
 /// branch you are on", which must stay implicit), then the `--workflow` filter the runs were
 /// selected with (without it `ci rerun` would rerun every failed workflow of the commit), then
@@ -1411,6 +1525,16 @@ fn here(ctx: &RequestCtx, fallback: Option<&str>, words: &str, repo: Option<&Rep
     here_command(ctx, fallback, words, repo).to_string()
 }
 
+/// The command that shows whether the instance answers. An `auth login` that failed left no login
+/// a `fjo` command could run with, so there it is not one.
+fn is_up(ctx: &RequestCtx, fallback: Option<&str>) -> String {
+    if ctx.logging_in {
+        let version = format!("{}/api/v1/version", web_base(ctx, fallback));
+        return format!("curl -sS {}", crate::dry_run::shell_word(&version));
+    }
+    here(ctx, fallback, "api version", None)
+}
+
 /// [`here`] kept in parts, for a remedy that adds a flag to it.
 fn here_command(
     ctx: &RequestCtx,
@@ -1431,15 +1555,27 @@ fn login_at(address: &str) -> Command {
     Command::new("auth login").with_host(address)
 }
 
+/// The step that gives `host` a certificate file it is reached with: the setting, or for a login
+/// the flag, since an instance is not saved, and has no settings, until a login to it works.
+fn reach_with(ctx: &RequestCtx, host: &str, lead: &str, key: InstanceKey) -> Line {
+    let (setting, flag) = match key {
+        InstanceKey::ClientCert => {
+            ("config set client_cert /path/to/cert.pem", "--client-cert /path/to/cert.pem")
+        }
+        _ => ("config set ca_file /path/to/ca.pem", "--ca-file /path/to/ca.pem"),
+    };
+    let line = Line::text(lead);
+    let line = if ctx.logging_in {
+        line.and_again("run it again with ").and_cmd(flag)
+    } else {
+        line.and_cmd(here(ctx, Some(host), setting, None))
+    };
+    line.hang(3)
+}
+
 /// `n. run it again with <flag>`, for a remedy that is the user's own command and one more flag.
 fn again_with(n: usize, flag: &str) -> Line {
     Line::text(format!("{n}. ")).and_again("run it again with ").and_cmd(flag)
-}
-
-/// The root an API request to `url` was sent under: what comes before `/api/v1/` in it.
-fn served_root(url: &str) -> Option<&str> {
-    let path = &url[..url.find(['?', '#']).unwrap_or(url.len())];
-    path.find("/api/v1/").map(|at| &url[..at])
 }
 
 /// A `fjo` command a variant carries ([`ErrorKind::TargetsFailed`]'s retry,
@@ -1700,6 +1836,23 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(Line::note("check whether a firewall or VPN is blocking the connection."))
         }
 
+        TlsElsewhere { host, cause, problem } => {
+            let a = a.fact("host", host).fact("cause", cause).todo(Line::text(
+                "fjo reaches a host other than the instance with the system's CAs alone and no \
+                 client certificate: the instance's ca_file and client_cert stay with the instance.",
+            ));
+            let a = match problem {
+                TlsProblem::UntrustedIssuer => a.todo(Line::text(
+                    "add the CA that signed its certificate to the system trust store, then retry",
+                )),
+                TlsProblem::ClientCertificate => a.todo(Line::text(
+                    "it asks for a client certificate; ask its administrator to serve this \
+                     content without one",
+                )),
+                TlsProblem::Certificate | TlsProblem::Plaintext | TlsProblem::Handshake => a,
+            };
+            a.todo(Line::text("inspect what it serves: ").and_cmd(s_client_command(host)))
+        }
         Tls { host, cause, problem } => {
             let a = a.fact("host", host).fact("cause", cause);
             match problem {
@@ -1710,11 +1863,12 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                     .todo(Line::text(
                         "1. add the CA certificate to the system trust store, then retry",
                     ))
-                    .todo(
-                        Line::text("2. or set the CA file for one command: ")
-                            .and_cmd("SSL_CERT_FILE=/path/to/ca.pem fjo auth status")
-                            .hang(3),
-                    )
+                    .todo(reach_with(
+                        ctx,
+                        host,
+                        "2. or trust it for this instance only: ",
+                        InstanceKey::CaFile,
+                    ))
                     .todo(Line::note(
                         "use a trusted CA certificate. Disabling verification leaves the connection unverified.",
                     )),
@@ -1732,19 +1886,24 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                     ),
                 TlsProblem::ClientCertificate => a
                     .todo(Line::text(
-                        "the server asks for a client certificate (mutual TLS), and fjo does not present one.",
+                        "the server asks for a client certificate (mutual TLS), and was sent none it accepts.",
                     ))
                     .todo(
                         Line::text("1. see which CAs the server accepts client certificates from:")
                             .hang(3),
                     )
                     .todo(Line::text("   ").and_cmd(client_ca_command(host)))
-                    .todo(
-                        Line::text(
-                            "2. ask the server administrator to let fjo in without a client certificate, or reach the instance through a proxy that presents one",
-                        )
-                        .hang(3),
-                    ),
+                    .todo(reach_with(
+                        ctx,
+                        host,
+                        "2. have fjo present one: ",
+                        InstanceKey::ClientCert,
+                    ))
+                    .todo(Line::note(if ctx.logging_in {
+                        "if the key is not in the same file, name the one it is in with --client-key, unencrypted."
+                    } else {
+                        "if the key is not in the same file, set client_key to the one it is in, unencrypted."
+                    })),
                 // The port answered — it just answered in HTTP. Telling the reader to check the
                 // port here would send them to change the one thing that is already correct.
                 TlsProblem::Plaintext => a
@@ -1774,29 +1933,47 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             }
         }
 
-        Timeout { host, after, phase } => a
+        Timeout { host, after, phase, stalled } => a
             .fact("host", host)
             .fact(
                 "phase",
                 match phase {
                     Phase::Connect => "opening the connection",
+                    Phase::Send => "sending the request",
                     Phase::Headers => "waiting for a response",
                     Phase::Body => "reading the response body",
                 },
             )
-            .fact("waited", if after.is_zero() { String::new() } else { format!("{:.1?}", after) })
+            .fact(
+                "waited",
+                match (after.is_zero(), stalled) {
+                    (true, _) => String::new(),
+                    (false, false) => format!("{after:.1?}"),
+                    (false, true) => {
+                        format!("{}, the http_timeout set for it", HttpTimeout::after(*after))
+                    }
+                },
+            )
             .todo(Line::text("the request timed out during the phase shown above."))
-            .todo(Line::step(1, here(ctx, Some(host), "api version", None)).and_text("  (check server availability)"))
+            .todo(Line::step(1, is_up(ctx, Some(host))).and_text("  (check server availability)"))
             .todo(
                 Line::text(
                     "2. check the server status before retrying a long-running operation",
                 )
                 .hang(3),
             )
+            .todos(stalled.then(|| {
+                let longer = HttpTimeout::after(after.saturating_mul(2)).to_string();
+                let set = here_command(ctx, Some(host), "config set", None)
+                    .operand("http_timeout")
+                    .operand(&longer);
+                Line::step(3, set).and_text("  (if the server only needs longer)")
+            }))
             // What is known about the request decides whether a retry can repeat a write, so each
             // phase says exactly that and nothing more.
             .todo(Line::note(match phase {
                 Phase::Connect => "the connection never opened, so nothing was sent. Retrying is safe.",
+                Phase::Send => "part of the request was sent. Check the result before retrying a write.",
                 Phase::Headers => "the request was sent, so a write may have completed. Read-only requests are safe to retry.",
                 Phase::Body => "the response had started. Check the result before retrying a write.",
             })),
@@ -1810,7 +1987,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                  result before retrying a write.",
             ))
             .todo(
-                Line::step(1, here(ctx, Some(host), "api version", None))
+                Line::step(1, is_up(ctx, Some(host)))
                     .and_text("  (check server availability)"),
             )
             .todo(
@@ -1965,7 +2142,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                         "the server failed. Whether anything was changed is not known.",
                     ))
                     .todo(
-                        Line::step(1, here(ctx, None, "api version", None))
+                        Line::step(1, is_up(ctx, None))
                             .and_text("  (is the instance up?)"),
                     )
                     .todo(
@@ -2057,7 +2234,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 "this instance answered nothing at its OAuth2 endpoints.",
             ))
             .todo(Line::step(1, sign_in(ctx, host)))
-            .todo(Line::step(2, here(ctx, Some(host), "api version", None)))
+            .todo(Line::step(2, is_up(ctx, Some(host))))
             .todo(Line::note(
                 "an administrator can switch the built-in OAuth applications off with [oauth2] DEFAULT_APPLICATIONS.",
             )),
@@ -2171,6 +2348,156 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 "Forgejo scopes use read:<area> and write:<area>.",
             )),
 
+        // A newer Forgejo asks it of other routes too (adding an SSH key), which fjo has no
+        // password for.
+        PasswordRequired { host } if ctx.path.as_deref().is_some_and(|p| !p.contains("/tokens")) => {
+            a.fact("host", host).todo(Line::text(
+                "your login is fine. Forgejo takes only the account's password for this, and fjo \
+                 has a token: make the change in the account's settings on the web.",
+            ))
+            .todo(Line::text("address: ").and_url(format!("{}/user/settings", web_base(ctx, Some(host)))))
+            .todo(Line::text("account: ").and_cmd(here(ctx, Some(host), "auth status", None)))
+        }
+
+        PasswordRequired { host } => a.fact("host", host).todo(Line::text(
+            "your login is fine. Forgejo takes only the account's password for access tokens; \
+             the user token commands ask for it:",
+        ))
+        .todo(Line::step(1, "fjo user token --help")),
+
+        BasicAuthRefused { host, reason, server_message } => {
+            let a = a
+                .fact("host", host)
+                .fact("server says", server_message.as_deref().unwrap_or_default());
+            let (first, a) = match reason {
+                BasicRefusal::InvalidOtp => {
+                    return a.todo(Line::text(
+                        "a code lasts 30 seconds: run it again with the current one in --otp.",
+                    ));
+                }
+                BasicRefusal::NotAccepted => (
+                    2,
+                    a.todo(Line::text(
+                        "1. check the login (or the account's email address) and the password",
+                    ).hang(3)),
+                ),
+                BasicRefusal::SecurityKeyEnrolled | BasicRefusal::Disabled => {
+                    (1, a.todo(Line::text("log in another way:")))
+                }
+            };
+            a.todo(
+                Line::step(first, sign_in(ctx, host).flag("--web")).and_text("  (in your browser)"),
+            )
+            .todo(
+                Line::text(format!("{}. or create a token at ", first + 1))
+                    .and_url(settings_hint(ctx))
+                    .hang(3),
+            )
+        }
+
+        SignatureNotAccepted { host, login } => a
+            .fact("host", host)
+            .fact("login", login.as_deref().unwrap_or_default())
+            .todo(Line::text(
+                "the key is not on an account there, this machine's clock is more than a few \
+                 seconds off, or a proxy in front of the server changes the Host header or the path.",
+            ))
+            .todo(
+                Line::text("1. check that the public key is listed at ")
+                    .and_url(format!("{}/user/settings/keys", web_base(ctx, Some(host))))
+                    .hang(3),
+            )
+            .todo(
+                Line::step(2, sign_in(ctx, host).flag("--with-token"))
+                    .and_text("  (use a token instead)"),
+            ),
+
+        SshSigning { host, key, failure } => {
+            let a = a.fact("host", host).fact("key", key);
+            let key_login = |key: &str| sign_in(ctx, host).flag_value("--ssh-agent-key", key);
+            let file_login = || sign_in(ctx, host).flag("--ssh-key ~/.ssh/id_ed25519");
+            let add = format!("ssh-add {}", crate::dry_run::shell_word(key));
+            match failure {
+                SignFailure::AgentUnavailable => a
+                    .todo(Line::text("start ssh-agent and add the key, then retry:"))
+                    .todo(Line::step(1, "eval \"$(ssh-agent)\""))
+                    .todo(Line::step(2, "ssh-add")),
+                SignFailure::AgentUnsupported => a
+                    .todo(Line::text("sign with an ed25519 key file instead:"))
+                    .todo(Line::step(1, file_login())),
+                SignFailure::AgentRefused => a
+                    .todo(Line::text("check that the agent is unlocked and still holds the key:"))
+                    .todo(Line::step(1, "ssh-add -l")),
+                SignFailure::AgentNoAnswer => a
+                    .todo(Line::text(
+                        "a key added with ssh-add -c waits for you to confirm each signature; \
+                         confirm it when asked, or check the agent answers at all:",
+                    ))
+                    .todo(Line::step(1, "ssh-add -l")),
+                SignFailure::AgentTooSlow => a
+                    .todo(Line::text(
+                        "a signature is good for a few seconds. A key added with ssh-add -c waits \
+                         for you to confirm each one; confirm it at once, or add the key without -c:",
+                    ))
+                    .todo(Line::step(1, "ssh-add -l")),
+                SignFailure::AgentNoRsaSha512 => a
+                    .todo(Line::text(
+                        "the agent cannot sign RSA with SHA-512; upgrade it (OpenSSH 7.2 or later), or use an ed25519 key:",
+                    ))
+                    .todo(Line::step(1, file_login())),
+                SignFailure::KeyNotInAgent => a
+                    .todo(Line::text("add the key to the agent, or log in with one it holds:"))
+                    .todo(Line::step(1, "ssh-add -l").and_text("  (the keys it holds)"))
+                    .todo(Line::step(2, "ssh-add FILE")),
+                SignFailure::AgentKeyAmbiguous(ids) => {
+                    let mut a = a;
+                    for (i, id) in ids.iter().enumerate() {
+                        a = if i == 0 { a.fact("agent keys", id) } else { a.cont(id.clone()) };
+                    }
+                    let first = ids.first().map_or("SHA256:", String::as_str);
+                    a.todo(Line::text("name the key to sign with, for example:"))
+                        .todo(Line::step(1, key_login(first)))
+                }
+                SignFailure::EncryptedKeyNoPrompt | SignFailure::RsaFile => a
+                    .todo(Line::text("let ssh-agent hold the key, and sign through it:"))
+                    .todo(Line::step(1, add))
+                    .todo(Line::step(2, sign_in(ctx, host).flag("--ssh-agent-key"))),
+                SignFailure::UnsupportedKeyType(_) => a.todo(Line::text(
+                    "Forgejo verifies only ed25519 and RSA signatures; log in with an ed25519 key, \
+                     or with an RSA key through ssh-agent.",
+                )),
+                SignFailure::Unreadable(reason) => a
+                    .fact("reason", reason)
+                    .todo(Line::text("check the file, or log in again with another key:"))
+                    .todo(Line::step(1, file_login())),
+            }
+        }
+
+        SignatureClock { host, .. } => {
+            let write = ctx.method.as_deref().is_some_and(|m| !matches!(m, "GET" | "HEAD"));
+            let a = a
+                .fact("host", host)
+                .todo(Line::text(
+                    "Forgejo takes a request signed with an SSH key for about twenty seconds, and \
+                     answers any other as if there were no login, so its answer was not used. \
+                     Set the clock that is wrong, this machine's or the server's, then retry:",
+                ))
+                .todo(Line::step(1, "date -u").and_text("  (what this machine thinks)"))
+                .todo(Line::step(2, here(ctx, Some(host), "auth status", None)))
+                .todo(
+                    Line::step(3, sign_in(ctx, host).flag("--with-token"))
+                        .and_text("  (a token does not depend on the clock)"),
+                );
+            if write {
+                a.todo(Line::note(
+                    "the server may have carried this request out, or refused it as nobody's. \
+                     Check before you repeat it.",
+                ))
+            } else {
+                a
+            }
+        }
+
         TwoFactorRequired { host } => a
             .fact("host", host)
             .todo(Line::text(
@@ -2183,6 +2510,26 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             )
             .todo(Line::step(2, sign_in(ctx, host)).and_text("  (store a token instead)"))
             .todo(Line::note("API tokens do not require a two-factor code.")),
+
+        ConfigNotSaved { why: NotSaved::Locked { by, .. }, .. } => {
+            let a = a.todo(Line::text(
+                "nothing was saved. Find the other one, stop it if it hangs, and run this again:",
+            ));
+            match by {
+                Some(pid) => a.todo(Line::step(1, format!("ps -p {pid}"))),
+                None => a.todo(Line::step(1, "ps -C fjo")),
+            }
+        }
+
+        ConfigNotSaved { path, why: NotSaved::Managed { .. } } => a
+            .todo(Line::text(
+                "nothing was saved, and the link was left as it is. Something else writes this \
+                 file (a secrets or dotfiles manager): make the change there.",
+            ))
+            .todo(Line::step(
+                1,
+                format!("ls -lL {}", crate::dry_run::shell_word(&path.display().to_string())),
+            ).and_text("  (who may write it)")),
 
         KeyringUnavailable { cause } => a
             .fact(
@@ -2272,12 +2619,19 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                     .and_cmd(command_with("alias import", &[file], None, None).to_string())
             })
         }
-        Warning { fix: WarningFix::LogInAs { asked, host }, .. } => a
-            .todo(Line::text(format!("to save a token as {asked}, log in with one {asked} created:")))
-            .todo(
-                Line::text("")
-                    .and_cmd(command("auth login", Some(host), None)),
-            ),
+        Warning { fix: WarningFix::LogInAs { asked, host, with }, .. } => {
+            let login = Command::new("auth login").with_host(host);
+            match with {
+                Proof::Token => a
+                    .todo(Line::text(format!(
+                        "to save a token as {asked}, log in with one {asked} created:"
+                    )))
+                    .todo(Line::text("").and_cmd(login)),
+                Proof::SshKey => a
+                    .todo(Line::text(format!("to log in as {asked}, sign with a key on {asked}'s account:")))
+                    .todo(Line::text("").and_cmd(login.flag("--ssh-key FILE"))),
+            }
+        }
         Warning { fix: WarningFix::Unset(vars), .. } => a.todo(
             Line::text("only the shell that set it can clear it: ")
                 .and_cmd(format!("unset {}", vars.join(" "))),
@@ -2299,6 +2653,52 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                     .and_literal(path.display().to_string()),
             )
         }
+        Warning { fix: WarningFix::SetAgain { key, host }, .. } => {
+            let set = Line::text("set it again, if you want it: ")
+                .and_cmd(command(&format!("config set {key} VALUE"), Some(host), None));
+            a.todo(set).todo(Line::text("or remove it: ").and_cmd(command(
+                &format!("config unset {key}"),
+                Some(host),
+                None,
+            )))
+        }
+        Warning { fix: WarningFix::SetPref { edit: Some(path), .. }, .. } => a.todo(
+            Line::text("correct it in, or delete it from, ")
+                .and_literal(path.display().to_string()),
+        ),
+        Warning { fix: WarningFix::SetPref { key, host, edit: None }, .. } => a
+            .todo(Line::text("set it again: ").and_cmd(command(
+                &format!("config set {key} VALUE"),
+                host.as_deref(),
+                None,
+            )))
+            .todo(Line::text("or remove it: ").and_cmd(command(
+                &format!("config unset {key}"),
+                host.as_deref(),
+                None,
+            ))),
+        Warning { fix: WarningFix::SetCertFirst { host }, .. } => a
+            .todo(Line::text("set the certificate first, then its key, if you want them:"))
+            .todo(Line::step(1, command("config set client_cert FILE", Some(host), None)))
+            .todo(Line::step(2, command("config set client_key FILE", Some(host), None))),
+        // `unset headers` would take the working ones too.
+        Warning { fix: WarningFix::RemoveHeader { header, host, again }, .. } => a
+            .todos(again.then(|| {
+                let set = command_with(
+                    "config set headers",
+                    &[&format!("{header}: VALUE")],
+                    Some(host),
+                    None,
+                );
+                Line::text("set it again, if you want it: ").and_cmd(set.to_string())
+            }))
+            .todo(
+                Line::text(if *again { "or remove it: " } else { "it cannot be configured. Remove it: " })
+                    .and_cmd(drop_header(header, host)),
+            ),
+        Warning { fix: WarningFix::SetOrDropHeader { var, header, host }, .. } => a
+            .todo(Line::text(format!("export {var} before running fjo, or stop sending the header:")))
+            .todo(Line::text("").and_cmd(drop_header(header, host))),
         InsecureRedirectRefused { from, to } => a
             .fact("from", from)
             .fact("to", to)
@@ -2318,18 +2718,24 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                  instance before using it: this answer was not verified.",
             )),
 
-        RedirectedBodyRefused { from, to } => a
+        RedirectNotFollowed { from, to, write } => a
             .fact("from", from)
             .fact("to", to)
+            .todo(Line::text(if *write {
+                "fjo sends a change on only to the same place on the instance. This was a redirect, not a \
+                 result, so nothing says that the change was made."
+            } else {
+                "an answer from another server is not the instance's, so fjo does not use it."
+            }))
             .todo(Line::text(
-                "the server answered with a redirect that asks for the request's contents to be \
-                 sent to another address. If that address is the instance itself, log in to it by \
-                 that name:",
+                "if the instance has moved, log in there. If not, whoever runs it can say why it, \
+                 or a proxy in front of it, sends requests to that address. What it answers \
+                 without a login:",
             ))
-            .todo(match served_root(to) {
-                Some(root) => Line::step(1, login_at(root)),
-                None => Line::text("1. ").and_cmd("fjo auth login").and_text(", with --host naming it"),
-            }),
+            .todo(
+                Line::text("1. ")
+                    .and_cmd(format!("curl -sSI {}", crate::dry_run::shell_word(from))),
+            ),
 
         RedirectRefused { reason: RedirectRefusal::TooMany { limit }, location } => a
             .fact("last to", location)
@@ -2366,7 +2772,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 .hang(3),
             )
             .todo(
-                Line::step(2, here(ctx, None, "api version", None))
+                Line::step(2, is_up(ctx, None))
                     .and_text("  (check the instance answers without one)"),
             )
             .todo(Line::note(
@@ -2374,13 +2780,89 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                  administrator can say why.",
             )),
 
-        TlsVerificationDisabled => a
+        RedirectRefused { reason: RedirectRefusal::SignedUpgrade { root }, .. } => a
+            .todo(Line::text(
+                "nothing was done: this login signs its requests with an SSH key, for the address \
+                 it was made at. Log in at the new one:",
+            ))
+            .todo(Line::step(1, login_at(root))),
+
+        RedirectRefused { reason: RedirectRefusal::Signed { renamed: Some(to) }, location } => a
+            .fact("redirected to", location)
+            .todo(Line::text(
+                "nothing was done: this login signs its requests with an SSH key, and fjo signs \
+                 only for the address you gave. Use the new name:",
+            ))
+            .todo(Line::step(1, here(ctx, None, "repo view", Some(to))))
+            .todo(
+                Line::text("2. in a checkout, change the remote's address with ")
+                    .and_cmd("git remote set-url")
+                    .hang(3),
+            ),
+
+        RedirectRefused { reason: RedirectRefusal::Signed { renamed: None }, location } => a
+            .fact("redirected to", location)
+            .todo(Line::text(
+                "this login signs its requests with an SSH key. A server that chose what is \
+                 signed could use the signature on another instance that has the same key, so fjo \
+                 follows a redirect only to the same path.",
+            ))
+            .todo(
+                Line::step(1, is_up(ctx, None))
+                    .and_text("  (check the instance answers without one)"),
+            )
+            .todo(
+                Line::text(
+                    "2. if the address is the instance's own, for something renamed or moved, \
+                     run the command again for the new name",
+                )
+                .hang(3),
+            ),
+
+        TlsVerificationDisabled { source: InsecureSource::Setting { host } } => a
+            .fact("host", host.to_string())
             .fact("risk", "anything on the network path can read your token")
+            .todo(Line::text("trust the instance's CA certificate instead, then turn the setting off:"))
+            .todo(Line::step(1, command("config set ca_file /path/to/ca.pem", Some(host.as_str()), None)))
+            .todo(Line::step(2, command("config unset insecure", Some(host.as_str()), None))),
+
+        ConnectionSetting { host, key, header, path, reason } => {
+            let a = a.fact("host", host).fact("setting", key.as_str());
+            let a = match header {
+                Some(h) => a.fact("header", h),
+                None => a,
+            };
+            let a = match path {
+                Some(p) => a.fact("file", p.display().to_string()),
+                None => a,
+            };
+            let a = a.fact("reason", reason);
+            match (key, header) {
+                // `unset headers` would take every header with it, the working ones too.
+                (InstanceKey::Headers, Some(header)) => a.todo(
+                    Line::text("fix its value, or stop sending it: ")
+                        .and_cmd(drop_header(header, host)),
+                ),
+                (InstanceKey::Headers
+                | InstanceKey::CaFile
+                | InstanceKey::ClientCert
+                | InstanceKey::ClientKey
+                | InstanceKey::Insecure
+                | InstanceKey::SshHost, _) => a.todo(
+                    Line::text("fix the file, or remove the setting: ")
+                        .and_cmd(command(&format!("config unset {key}"), Some(host), None)),
+                ),
+            }
+        }
+
+        TlsVerificationDisabled { source: InsecureSource::Flag } => a
+            .fact("risk", "anything on the network path can read your token")
+            .fact("covers", "the instance, and a proxy with an https:// address")
             .todo(Line::text(
                 "add the instance's CA certificate to your operating system's trust store, then \
                  drop --insecure-skip-tls-verify.",
             ))
-            .todo(Line::step(1, here(ctx, None, "api version", None)).and_text("  (check it connects without the flag)"))
+            .todo(Line::step(1, is_up(ctx, None)).and_text("  (check it connects without the flag)"))
             .todo(Line::note("fjo reads the operating system's trust store.")),
 
         // ------------------------------------------------------------------ git context
@@ -2411,14 +2893,45 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(again_with(2, "-R OWNER/NAME").and_text("  (choose for one command)"))
         }
 
-        RemoteHostUnknown { remote, host } => a
+        RemoteOnSeveralHosts(SharedName { remote, name, hosts, aliased, settle }) => {
+            let a = a.fact("remote", remote).fact("host", name);
+            let first = hosts.first().map_or("HOST", String::as_str);
+            let a = a
+                .todo(Line::text("say which one is meant:"))
+                .todo(again_with(1, &format!("--host {}", crate::dry_run::shell_word(first)))
+                    .and_text("  (for one command)"));
+            let lead = if *aliased {
+                "or take the name from one of them, with one of these:"
+            } else {
+                "or say for good whose SSH remotes these are, with one of these:"
+            };
+            a.todo(Line::text(lead))
+                .todos(settle.iter().enumerate().map(|(i, cmd)| Line::step(i + 2, cmd.clone())))
+        }
+
+        RemoteHostUnknown { remote, host, ssh_alias_for: Some(configured) } => a
+            .fact("remote", remote)
+            .fact("host", host)
+            .todo(Line::text("name the SSH alias, log in to the remote host, or select another repository."))
+            .todo(
+                Line::step(
+                    1,
+                    Command::new("config set ssh_host").operand(host).with_host(configured),
+                )
+                .and_text(format!("  (if {host} is an SSH alias for {configured})")),
+            )
+            .todo(Line::step(2, login_at(host)))
+            .todo(Line::step(3, "fjo repo set-default").and_text("  (select a repository explicitly)"))
+            .todo(Line::note("~/.ssh/config is not read; ssh_host names an alias for fjo.")),
+
+        RemoteHostUnknown { remote, host, ssh_alias_for: None } => a
             .fact("remote", remote)
             .fact("host", host)
             .todo(Line::text("log in to the remote host, or select another repository."))
             .todo(Line::step(1, login_at(host)))
             .todo(Line::step(2, "fjo repo set-default").and_text("  (select a repository explicitly)"))
             .todo(Line::note(
-                "SSH Host aliases are not supported. Use fjo repo set-default instead.",
+                "an SSH alias resolves once the instance's ssh_host setting names it; see `fjo config --help`.",
             )),
 
         // --------------------------------------------------------------- API semantics
@@ -2441,7 +2954,23 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(Line::text("   branch, tag, or user names")),
 
         // A 404 really is ambiguous. Naming one cause would send most people down the wrong path.
-        RepoNotFound { slug, host, login, server_message, .. } => a
+        RepoNotFound { slug, host, login, server_message, .. } => {
+            let private = if ctx.credential_kind == Some(CredentialKind::SshSignature) {
+                // Forgejo answers a signature it does not accept as if there were none.
+                [
+                    Line::text("2. for a private repository, check account access, and that your SSH key").hang(3),
+                    Line::text("   is still accepted: ").and_cmd("fjo auth status"),
+                ]
+                .to_vec()
+            } else {
+                [
+                    Line::text("2. for a private repository, check account access and read:repository.").hang(3),
+                    Line::text("   if the scope is missing, create a new token at"),
+                    Line::text("   ").and_url(settings_hint(ctx)),
+                ]
+                .to_vec()
+            };
+            let a = a
             .fact("repository", slug)
             .fact("host", host)
             .fact("logged in as", login.clone().unwrap_or_else(|| "(not logged in)".to_owned()))
@@ -2453,12 +2982,13 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 Line::text("1. check the owner and repository name; the repository may have been")
                     .hang(3),
             )
-            .todo(Line::text("   renamed, transferred, or deleted"))
-            .todo(Line::text("2. for a private repository, check account access and read:repository.").hang(3))
-            .todo(Line::text("   if the scope is missing, create a new token at"))
-            .todo(Line::text("   ").and_url(settings_hint(ctx)))
-            .todo(Line::text("3. check the configured server: ").and_cmd("fjo auth status").hang(3))
-            .todo(Line::text("check repository access: ").and_cmd(here(ctx, Some(host), &format!("api repos/{slug}"), None))),
+            .todo(Line::text("   renamed, transferred, or deleted"));
+            private
+                .into_iter()
+                .fold(a, Advice::todo)
+                .todo(Line::text("3. check the configured server: ").and_cmd("fjo auth status").hang(3))
+                .todo(Line::text("check repository access: ").and_cmd(here(ctx, Some(host), &format!("api repos/{slug}"), None)))
+        }
 
         // The collection case: the path ended on `…/pulls`, with no identifier after it. See
         // `headline` above — and note that neither remedy below is the other's with a word
@@ -2508,6 +3038,9 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 .fact("organization", org.clone().unwrap_or_default())
                 .fact(kind.name(), id)
                 .fact("server says", server_message.as_deref().unwrap_or_default());
+            if hint_is_the_advice(ctx) {
+                return a;
+            }
             let list = |kind| list_command(kind, slug.as_ref(), org.as_deref(), ctx);
             let a = a.todo(Line::text(format!(
                 "check the {kind} identifier and list the available resources:"
@@ -2874,12 +3407,21 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 .hang(3),
             ),
 
+        Forbidden { server_message } if hint_is_the_advice(ctx) => {
+            a.fact("server says", quoted(server_message))
+        }
+
         Forbidden { server_message } => a
             .fact("server says", quoted(server_message))
             .todo(Line::text(
                 "the server denied this action. Check the message and your account permissions.",
             ))
-            .todo(Line::step(1, here(ctx, None, "api user --jq .login", None)).and_text("  (confirm who you are)"))
+            .todo(if ctx.logging_in {
+                Line::text("1. check what the account may do on this instance")
+            } else {
+                Line::step(1, here(ctx, None, "api user --jq .login", None))
+                    .and_text("  (confirm who you are)")
+            })
             .todo(
                 Line::text("2. ask for the access you need, or, as an instance admin, act as")
                     .hang(3),
@@ -2890,7 +3432,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .fact("status", status.to_string())
             .fact("server says", quoted(server_message))
             .todo(Line::text("the server returned an error. Check its availability and logs."))
-            .todo(Line::step(1, here(ctx, None, "api version", None)).and_text("  (is the instance up?)"))
+            .todo(Line::step(1, is_up(ctx, None)).and_text("  (is the instance up?)"))
             .todo(
                 Line::text(
                     "2. if the error persists, ask the server administrator to check the logs",
@@ -2925,7 +3467,9 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             ))
             .todo(Line::step(1, api_command(ctx)).and_text("  (read what the server holds now)"))
             .todo(Line::text("2. report the error with the field path shown above"))
-            .todo(Line::note("a write may have succeeded before response decoding failed. Check before retrying.")),
+            .todos((!ctx.says_arrival).then(|| {
+                Line::note("a write may have succeeded before response decoding failed. Check before retrying.")
+            })),
 
         // No `problem` fact: the message is already the headline, and repeating it verbatim two
         // lines later reads like a bug. And no "that is not a shape fjo accepts" either — it is
@@ -2983,7 +3527,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
         // git's stderr goes in whole, one physical line per physical line, rather than being
         // summarised. It is the only account of what happened, and the same rule that forbids
         // discarding a server message forbids discarding this.
-        GitFailed { command, stderr, status, unverified } => {
+        GitFailed { command, stderr, status, redirects_off } => {
             let mut a = a.fact("ran", command).fact(
                 "exit",
                 status.map(|s| s.to_string()).unwrap_or_else(|| "killed by a signal".to_owned()),
@@ -2993,7 +3537,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             {
                 a = if i == 0 { a.fact("git says", line) } else { a.cont(line) };
             }
-            git_remedy(a, Some(command), *unverified)
+            git_remedy(a, Some(command), *redirects_off)
         }
 
         // git worked; the *server* declined. Which is why the remedy is not git advice, and why
@@ -3096,31 +3640,32 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 let dashed = whole.iter().any(|target| target.starts_with('-'));
                 format!("{}{}", if dashed { "-- " } else { "" }, quoted.join(" "))
             };
+            let steps = |a: Advice| {
+                a.todos(retry.iter().enumerate().map(|(i, c)| Line::step(i + 1, reaching(ctx, c))))
+            };
             let finish = |a: Advice| {
                 let left = failed.iter().flat_map(|(_, why)| &why.finish).enumerate();
                 left.fold(a, |a, (i, cmd)| a.todo(Line::step(i + 1, reaching_carried(ctx, cmd))))
             };
-            match (phase, retry) {
-                (TargetsPhase::Check, Some(cmd)) => a
-                    .todo(Line::text(
-                        "nothing was changed. Fix what each failure names, then run the whole \
-                         command again:",
-                    ))
-                    .todo(Line::step(1, reaching(ctx, cmd))),
-                (TargetsPhase::Check, None) => a.todo(Line::text(
+            match phase {
+                TargetsPhase::Check if !retry.is_empty() => steps(a.todo(Line::text(
+                    "nothing was changed. Fix what each failure names, then run the whole \
+                     command again:",
+                ))),
+                TargetsPhase::Check => a.todo(Line::text(
                     "nothing was changed. Fix what each failure names, then run the whole \
                      command again, every target included.",
                 )),
                 // The caller's retry: only the failed targets, or a command that redoes only
                 // what is still undone (`fjo ci rerun` for the same commit), so the wording
                 // promises neither.
-                (TargetsPhase::Act, Some(cmd)) => a
-                    .todo(Line::text(format!("{fix}:")))
-                    .todo(Line::step(1, reaching(ctx, cmd))),
-                (TargetsPhase::Act, None) if whole.is_empty() => {
+                TargetsPhase::Act if !retry.is_empty() => {
+                    steps(a.todo(Line::text(format!("{fix}:"))))
+                }
+                TargetsPhase::Act if whole.is_empty() => {
                     finish(a.todo(Line::text(format!("{fix}:"))))
                 }
-                (TargetsPhase::Act, None) => {
+                TargetsPhase::Act => {
                     let a = a
                         .todo(Line::text(format!(
                             "{fix} the command again naming only these targets:"
@@ -3185,7 +3730,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
 }
 
 /// What to do about a failed git command, with `command` itself as the first step.
-fn git_remedy(a: Advice, command: Option<&str>, unverified: bool) -> Advice {
+fn git_remedy(a: Advice, command: Option<&str>, redirects_off: Option<RedirectsOff>) -> Advice {
     let a = a.todo(Line::text(
         "check Git's error above. Your Git configuration and credential helpers apply.",
     ));
@@ -3197,14 +3742,18 @@ fn git_remedy(a: Advice, command: Option<&str>, unverified: bool) -> Advice {
         None => a.todo(Line::text(credentials)),
     }
     .todo(Line::note("fjo auth setup-git makes git use the same credential fjo does."));
-    if !unverified {
-        return a;
-    }
-    a.todo(Line::note(
-        "certificate checks are off, so git follows no redirects: if the repository moved, use \
-         its current address.",
-    ))
-    .todo(Line::note("git remote set-url changes a remote's address."))
+    let why = match redirects_off {
+        None => return a,
+        Some(RedirectsOff::Unverified) => {
+            "certificate checks are off, so git follows no redirects: if the repository moved, use \
+             its current address."
+        }
+        Some(RedirectsOff::OwnTls) => {
+            "the instance's ca_file and client_cert are for it alone, so git follows no redirects: \
+             if the repository moved, use its current address."
+        }
+    };
+    a.todo(Line::note(why)).todo(Line::note("git remote set-url changes a remote's address."))
     .todo(Line::note(
         "a host other than the instance's is still verified; add its CA certificate to the system \
          trust store.",
@@ -3516,6 +4065,8 @@ mod tests {
             withheld_body: None,
             batch: None,
             unsent: false,
+            logging_in: false,
+            says_arrival: false,
             retry_after: None,
             route: crate::error::Route::Api,
         }
@@ -3539,13 +4090,13 @@ mod tests {
     /// failed.
     #[test]
     fn the_other_targets_are_done_only_when_there_are_others() {
-        let text = |total, retry: Option<Command>| {
+        let text = |total, retry: Vec<Command>| {
             let failed = vec![("4".to_owned(), "gone".into()), ("5".to_owned(), "gone".into())];
             let phase = TargetsPhase::Act;
             let kind = ErrorKind::TargetsFailed { phase, failed, total, retry };
             render(&Error::new(kind), Color::Never)
         };
-        for retry in [None, Some(Command::new("ci rerun"))] {
+        for retry in [vec![], vec![Command::new("ci rerun")]] {
             let some = text(3, retry.clone());
             assert!(some.contains("the other targets are done"), "{some}");
             let all = text(2, retry);
@@ -3577,6 +4128,7 @@ mod tests {
             Dns { .. } => "Dns",
             Connect { .. } => "Connect",
             Tls { .. } => "Tls",
+            TlsElsewhere { .. } => "TlsElsewhere",
             Timeout { .. } => "Timeout",
             BodyCut { .. } => "BodyCut",
             Proxy { .. } => "Proxy",
@@ -3599,16 +4151,24 @@ mod tests {
             OauthEntropyUnavailable { .. } => "OauthEntropyUnavailable",
             InsufficientScope { .. } => "InsufficientScope",
             TwoFactorRequired { .. } => "TwoFactorRequired",
+            BasicAuthRefused { .. } => "BasicAuthRefused",
+            PasswordRequired { .. } => "PasswordRequired",
+            SignatureNotAccepted { .. } => "SignatureNotAccepted",
+            SshSigning { .. } => "SshSigning",
+            SignatureClock { .. } => "SignatureClock",
             KeyringUnavailable { .. } => "KeyringUnavailable",
+            ConfigNotSaved { .. } => "ConfigNotSaved",
             CredFilePermissions { .. } => "CredFilePermissions",
             Warning { .. } => "Warning",
-            TlsVerificationDisabled => "TlsVerificationDisabled",
+            TlsVerificationDisabled { .. } => "TlsVerificationDisabled",
+            ConnectionSetting { .. } => "ConnectionSetting",
             InsecureRedirectRefused { .. } => "InsecureRedirectRefused",
-            RedirectedBodyRefused { .. } => "RedirectedBodyRefused",
+            RedirectNotFollowed { .. } => "RedirectNotFollowed",
             RedirectRefused { .. } => "RedirectRefused",
             NotAGitRepo => "NotAGitRepo",
             RepoNotResolved { .. } => "RepoNotResolved",
             AmbiguousRemote { .. } => "AmbiguousRemote",
+            RemoteOnSeveralHosts(_) => "RemoteOnSeveralHosts",
             RemoteHostUnknown { .. } => "RemoteHostUnknown",
             RepoNotFound { .. } => "RepoNotFound",
             ResourceNotFound { .. } => "ResourceNotFound",
@@ -3776,10 +4336,21 @@ mod tests {
                 cause: "received fatal alert: ProtocolVersion".into(),
                 problem: TlsProblem::Handshake,
             },
+            TlsElsewhere {
+                host: "objects.example.org".into(),
+                cause: "invalid peer certificate: UnknownIssuer".into(),
+                problem: TlsProblem::UntrustedIssuer,
+            },
+            TlsElsewhere {
+                host: "objects.example.org".into(),
+                cause: "received fatal alert: CertificateRequired".into(),
+                problem: TlsProblem::ClientCertificate,
+            },
             Timeout {
                 host: "git.example.org".into(),
                 after: Duration::from_secs(30),
                 phase: Phase::Headers,
+                stalled: false,
             },
             BodyCut {
                 host: "git.example.org".into(),
@@ -3913,20 +4484,59 @@ mod tests {
                 settings_url: "https://git.example.org/user/settings/applications".into(),
             },
             TwoFactorRequired { host: "git.example.org".into() },
+            BasicAuthRefused {
+                host: "git.example.org".into(),
+                reason: BasicRefusal::NotAccepted,
+                server_message: None,
+            },
+            PasswordRequired { host: "git.example.org".into() },
+            SignatureNotAccepted { host: "git.example.org".into(), login: Some("perf3ct".into()) },
+            SshSigning {
+                host: "git.example.org".into(),
+                key: "/home/me/.ssh/id_rsa".into(),
+                failure: SignFailure::RsaFile,
+            },
+            SshSigning {
+                host: "git.example.org".into(),
+                key: "SHA256:abc".into(),
+                failure: SignFailure::AgentNoAnswer,
+            },
+            SignatureClock { host: "git.example.org".into(), ahead_secs: 3_725 },
             KeyringUnavailable { cause: KeyringCause::NoBackend },
             KeyringUnavailable { cause: KeyringCause::Timeout },
+            ConfigNotSaved {
+                path: "/home/me/.config/fjo/hosts.toml".into(),
+                why: NotSaved::Locked { by: Some(4711), waited: Duration::from_secs(5) },
+            },
+            ConfigNotSaved {
+                path: "/home/me/.config/fjo/hosts.toml".into(),
+                why: NotSaved::Managed { target: "/run/secrets/fjo/hosts.toml".into() },
+            },
             CredFilePermissions {
                 path: PathBuf::from("/home/u/.config/fjo/hosts.toml"),
                 mode: 0o644,
             },
-            TlsVerificationDisabled,
+            TlsVerificationDisabled { source: InsecureSource::Flag },
+            TlsVerificationDisabled {
+                source: InsecureSource::Setting {
+                    host: crate::config::HostKey::parse("git.example.org").unwrap(),
+                },
+            },
+            ConnectionSetting {
+                host: "git.example.org".into(),
+                key: InstanceKey::CaFile,
+                header: None,
+                path: Some(PathBuf::from("/etc/ca.pem")),
+                reason: "cannot read it: No such file or directory (os error 2)".into(),
+            },
             InsecureRedirectRefused {
                 from: "https://git.example.org:443".into(),
                 to: "https://elsewhere.example:443".into(),
             },
-            RedirectedBodyRefused {
-                from: "https://git.example.org/api/v1/repos/o/r/issues".into(),
+            RedirectNotFollowed {
+                from: "https://git.example.org/sub/api/v1/repos/o/r/issues".into(),
                 to: "https://elsewhere.example/api/v1/repos/o/r/issues".into(),
+                write: true,
             },
             RedirectRefused {
                 reason: RedirectRefusal::TooMany { limit: 10 },
@@ -3935,6 +4545,18 @@ mod tests {
             RedirectRefused {
                 reason: RedirectRefusal::NotHttp { scheme: "file".into() },
                 location: "file:///etc/forgejo/app.ini".into(),
+            },
+            RedirectRefused {
+                reason: RedirectRefusal::SignedUpgrade { root: "https://git.example.org/sub".into() },
+                location: "https://git.example.org/sub/api/v1/user/emails".into(),
+            },
+            RedirectRefused {
+                reason: RedirectRefusal::Signed { renamed: None },
+                location: "https://git.example.org/api/v1/user/emails".into(),
+            },
+            RedirectRefused {
+                reason: RedirectRefusal::Signed { renamed: Some("perf3ct/new".parse().unwrap()) },
+                location: "https://git.example.org/api/v1/repos/perf3ct/new".into(),
             },
             NotAGitRepo,
             RepoNotResolved {
@@ -3958,7 +4580,38 @@ mod tests {
                     },
                 ],
             },
-            RemoteHostUnknown { remote: "origin".into(), host: "work-forge".into() },
+            RemoteOnSeveralHosts(SharedName {
+                remote: "origin".into(),
+                name: "git.example.org".into(),
+                hosts: vec!["git.example.org:3000".into(), "git.example.org:4000".into()],
+                aliased: false,
+                settle: vec![
+                    Command::new("config set ssh_host git.example.org")
+                        .with_host("git.example.org:3000"),
+                    Command::new("config set ssh_host git.example.org")
+                        .with_host("git.example.org:4000"),
+                ],
+            }),
+            RemoteOnSeveralHosts(SharedName {
+                remote: "origin".into(),
+                name: "work-forge".into(),
+                hosts: vec!["git.example.org".into(), "other.example".into()],
+                aliased: true,
+                settle: vec![
+                    Command::new("config unset ssh_host").with_host("git.example.org"),
+                    Command::new("config unset ssh_host").with_host("other.example"),
+                ],
+            }),
+            RemoteHostUnknown {
+                remote: "origin".into(),
+                host: "work-forge".into(),
+                ssh_alias_for: None,
+            },
+            RemoteHostUnknown {
+                remote: "origin".into(),
+                host: "work-forge".into(),
+                ssh_alias_for: Some("git.example.org".into()),
+            },
             RepoNotFound {
                 slug: "perf3ct/fjo".into(),
                 host: "git.example.org".into(),
@@ -4177,13 +4830,13 @@ mod tests {
                 stderr: "remote: Permission to perf3ct/fjo.git denied.\nfatal: unable to access 'https://git.example.org/perf3ct/fjo.git/': The requested URL returned error: 403"
                     .into(),
                 status: Some(128),
-                unverified: false,
+                redirects_off: None,
             },
             GitFailed {
                 command: "git rev-parse --abbrev-ref HEAD".into(),
                 stderr: String::new(),
                 status: None,
-                unverified: false,
+                redirects_off: None,
             },
             AgitRefused {
                 refspec: "HEAD:refs/for/main/fix-parser".into(),
@@ -4215,13 +4868,13 @@ mod tests {
                     ("7".into(), crate::error::StepFailure::from("the server answered 403: permission denied")),
                 ],
                 total: 3,
-                retry: None,
+                retry: vec![],
             },
             TargetsFailed {
                 phase: TargetsPhase::Check,
                 failed: vec![("4".into(), crate::error::StepFailure::from("issue #4 was not found in perf3ct/fjo"))],
                 total: 3,
-                retry: Some(Command::new("issue delete 1 4 7")),
+                retry: vec![Command::new("issue delete 1 4 7")],
             },
             PartlyDone {
                 what: "acme/x was created".into(),
@@ -4257,6 +4910,11 @@ mod tests {
             Unset(_) => "Unset",
             SetOneOf { .. } => "SetOneOf",
             UpgradeOrDelete { .. } => "UpgradeOrDelete",
+            SetOrDropHeader { .. } => "SetOrDropHeader",
+            SetAgain { .. } => "SetAgain",
+            SetPref { .. } => "SetPref",
+            SetCertFirst { .. } => "SetCertFirst",
+            RemoveHeader { .. } => "RemoveHeader",
             SetForHost { .. } => "SetForHost",
         }
     }
@@ -4282,13 +4940,30 @@ mod tests {
             },
             ReplaceAlias { file: "my aliases.toml".into() },
             CorrectAlias { name: "co".into(), file: "-".into() },
-            LogInAs { asked: "alice".into(), host: "git.example.org".into() },
+            LogInAs { asked: "alice".into(), host: "git.example.org".into(), with: Proof::Token },
             Unset(vec!["FJO_TOKEN".into(), "FORGEJO_TOKEN".into()]),
             SetOneOf {
                 var: "FJO_CREDENTIAL_STORE".into(),
                 values: vec!["keyring".into(), "file".into(), "env".into()],
             },
             UpgradeOrDelete { path: PathBuf::from("/home/u/.config/fjo/config.toml") },
+            SetAgain { key: InstanceKey::CaFile, host: "git.example.org".into() },
+            SetPref {
+                key: crate::config::PrefKey::HttpTimeout,
+                host: Some("git.example.org".into()),
+                edit: None,
+            },
+            SetCertFirst { host: "git.example.org".into() },
+            RemoveHeader {
+                header: "authorization".into(),
+                host: "git.example.org".into(),
+                again: false,
+            },
+            SetOrDropHeader {
+                var: "PROXY_TOKEN".into(),
+                header: "x-proxy".into(),
+                host: "git.example.org".into(),
+            },
             SetForHost {
                 section: "http://git.example.org".into(),
                 commands: vec!["fjo config set pager cat --host git.example.org".into()],
@@ -4303,7 +4978,7 @@ mod tests {
     fn every_warning_fix_is_put_in_front_of_the_remedy_test() {
         let named: std::collections::BTreeSet<&str> =
             all_warning_fixes().iter().map(fix_name).collect();
-        assert_eq!(named.len(), 10, "a fix has no fixture in all_warning_fixes: {named:?}");
+        assert_eq!(named.len(), 15, "a fix has no fixture in all_warning_fixes: {named:?}");
     }
 
     /// Bug this prevents: a problem whose remedy is the generic `fjo --help`, which names no fix.
@@ -4388,6 +5063,24 @@ mod tests {
         let e = ErrorKind::CredFilePermissions { path, mode: 0o644 };
         let text = snap(e, RequestCtx::default());
         assert!(text.contains(r"chmod 600 '/home/u/my dir'\''s/hosts.toml'"), "{text}");
+    }
+
+    /// With one host configured, an unknown SSH host is most likely an alias for it, and the
+    /// first remedy is the line that names it.
+    #[test]
+    fn remote_host_unknown_suggests_ssh_host_with_one_host() {
+        let text = snap(
+            ErrorKind::RemoteHostUnknown {
+                remote: "origin".into(),
+                host: "work-forge".into(),
+                ssh_alias_for: Some("git.example.org".into()),
+            },
+            RequestCtx::default(),
+        );
+        let ssh_host = text.find("fjo config set ssh_host work-forge --host git.example.org");
+        let set_default = text.find("fjo repo set-default");
+        assert!(ssh_host.is_some() && ssh_host < set_default, "{text}");
+        insta::assert_snapshot!(text);
     }
 
     #[test]
@@ -4494,15 +5187,14 @@ mod tests {
             // So too a listing that never ended with no request to name: its remedy is the
             // user's own command with --limit.
             // So too a command cancelled before it sent anything.
-            // And several targets' failure when the command could not be named: its remedy is
+            // So too several targets' failure when the command could not be named: its remedy is
             // the user's own command, whole or with only the failed targets, said in words.
             let own_command = matches!(
                 kind,
-                ErrorKind::DryRunWithheld { .. }
-                    | ErrorKind::TargetsFailed { retry: None, .. }
-                    | ErrorKind::Cancelled { after_write: false }
-            ) || (ctx.path.is_none()
-                && matches!(kind, ErrorKind::PaginationDidNotTerminate { .. }));
+                ErrorKind::DryRunWithheld { .. } | ErrorKind::Cancelled { after_write: false }
+            ) || matches!(&kind, ErrorKind::TargetsFailed { retry, .. } if retry.is_empty())
+                || (ctx.path.is_none()
+                    && matches!(kind, ErrorKind::PaginationDidNotTerminate { .. }));
             if !own_command {
                 assert!(
                     advice.todo.iter().any(Line::has_command),
@@ -4610,7 +5302,11 @@ mod tests {
             "  correct co, then pipe the aliases to fjo alias import -",
         );
         ends(
-            WarningFix::LogInAs { asked: "alice".into(), host: "git.example.org".into() },
+            WarningFix::LogInAs {
+                asked: "alice".into(),
+                host: "git.example.org".into(),
+                with: Proof::Token,
+            },
             "  to save a token as alice, log in with one alice created:\n  \
              fjo auth login --host git.example.org",
         );
@@ -4619,9 +5315,19 @@ mod tests {
             WarningFix::LogInAs {
                 asked: "alice".into(),
                 host: "git.example.org/my forgejo".into(),
+                with: Proof::Token,
             },
             "  to save a token as alice, log in with one alice created:\n  \
              fjo auth login --host 'git.example.org/my forgejo'",
+        );
+        ends(
+            WarningFix::LogInAs {
+                asked: "alice".into(),
+                host: "git.example.org".into(),
+                with: Proof::SshKey,
+            },
+            "  to log in as alice, sign with a key on alice's account:\n  \
+             fjo auth login --host git.example.org --ssh-key FILE",
         );
         ends(
             WarningFix::Unset(vec!["FJO_TOKEN".into(), "FORGEJO_TOKEN".into()]),
@@ -4651,6 +5357,95 @@ mod tests {
              and fjo config set pager more --host h.example\n  \
              then delete the section `http://h.example` from /home/u/config.toml",
         );
+        ends(
+            WarningFix::SetOrDropHeader {
+                var: "PROXY_TOKEN".into(),
+                header: "x-proxy".into(),
+                host: "git.example.org".into(),
+            },
+            "  export PROXY_TOKEN before running fjo, or stop sending the header:\n  \
+             fjo config set headers x-proxy: --host git.example.org",
+        );
+        ends(
+            WarningFix::SetCertFirst { host: "git.example.org".into() },
+            "  set the certificate first, then its key, if you want them:\n  \
+             1. fjo config set client_cert FILE --host git.example.org\n  \
+             2. fjo config set client_key FILE --host git.example.org",
+        );
+        ends(
+            WarningFix::RemoveHeader {
+                header: "x-ok".into(),
+                host: "git.example.org".into(),
+                again: true,
+            },
+            "  set it again, if you want it: fjo config set headers 'x-ok: VALUE' --host git.example.org\n  \
+             or remove it: fjo config set headers x-ok: --host git.example.org",
+        );
+        ends(
+            WarningFix::RemoveHeader {
+                header: "authorization".into(),
+                host: "git.example.org".into(),
+                again: false,
+            },
+            "  it cannot be configured. Remove it: fjo config set headers authorization: --host git.example.org",
+        );
+    }
+
+    /// Bug this prevents: one broken header answered with `config unset headers`, which takes
+    /// the working ones (an access proxy's id and secret) with it.
+    #[test]
+    fn a_broken_header_is_removed_alone() {
+        let kind = ErrorKind::ConnectionSetting {
+            host: "git.example.org".into(),
+            key: InstanceKey::Headers,
+            header: Some("x-bad".into()),
+            path: None,
+            reason: "its value is not a valid header value".into(),
+        };
+        let text = snap(kind, ctx());
+        assert!(!text.contains("config unset headers"), "{text}");
+        assert!(text.contains("fjo config set headers x-bad: --host git.example.org"), "{text}");
+    }
+
+    /// Bug this prevents: a TLS failure on the host a redirect led to (object storage) blaming
+    /// the instance and offering its `ca_file`/`client_cert`, which never reach that host.
+    #[test]
+    fn a_tls_failure_off_the_instance_names_that_host_and_not_the_instance_settings() {
+        for problem in [TlsProblem::UntrustedIssuer, TlsProblem::ClientCertificate] {
+            let kind = ErrorKind::TlsElsewhere {
+                host: "objects.example.org".into(),
+                cause: "x".into(),
+                problem,
+            };
+            let text = snap(kind, ctx());
+            assert!(text.contains("objects.example.org"), "{text}");
+            assert!(!text.contains("fjo config set"), "{text}");
+        }
+    }
+
+    #[test]
+    fn snapshot_tls_verification_disabled_by_setting() {
+        let host = crate::config::HostKey::parse("git.example.org").unwrap();
+        insta::assert_snapshot!(snap(
+            ErrorKind::TlsVerificationDisabled { source: InsecureSource::Setting { host } },
+            RequestCtx::default()
+        ));
+    }
+
+    #[test]
+    fn snapshot_connection_setting() {
+        insta::assert_snapshot!(snap(
+            ErrorKind::ConnectionSetting {
+                host: "git.example.org".into(),
+                key: InstanceKey::ClientKey,
+                header: None,
+                path: Some(PathBuf::from("/home/u/key.pem")),
+                reason: "the key is encrypted, and rustls needs an unencrypted PEM key; convert \
+                         it with: openssl pkey -in key.pem -out key-plain.pem"
+                    .into(),
+            },
+            RequestCtx::default()
+        ));
     }
 
     /// Bug this prevents: an expired OAuth session rendering the personal-access-token advice,
@@ -4798,11 +5593,12 @@ mod tests {
     #[test]
     fn timeout_advice_matches_the_phase() {
         let mut report = String::new();
-        for phase in [Phase::Connect, Phase::Headers, Phase::Body] {
+        for phase in [Phase::Connect, Phase::Send, Phase::Headers, Phase::Body] {
             let kind = ErrorKind::Timeout {
                 host: "git.example.org".into(),
                 after: Duration::from_secs(30),
                 phase,
+                stalled: false,
             };
             let text = snap(kind, ctx());
             if phase == Phase::Connect {
@@ -4810,6 +5606,13 @@ mod tests {
             }
             report.push_str(&format!("== {phase:?}\n{text}\n"));
         }
+        let kind = ErrorKind::Timeout {
+            host: "git.example.org".into(),
+            after: Duration::from_secs(30),
+            phase: Phase::Headers,
+            stalled: true,
+        };
+        report.push_str(&format!("== http_timeout\n{}\n", snap(kind, ctx())));
         insta::assert_snapshot!(report);
     }
 
@@ -5278,7 +6081,7 @@ mod tests {
                 phase: TargetsPhase::Act,
                 failed: vec![("-x".into(), why()), ("b c".into(), why())],
                 total: 3,
-                retry: None,
+                retry: vec![],
             },
             RequestCtx::default(),
         );
@@ -5311,7 +6114,7 @@ mod tests {
                     ),
                 ],
                 total: 3,
-                retry: None,
+                retry: vec![],
             },
             RequestCtx::default()
         ));
@@ -5327,7 +6130,7 @@ mod tests {
                         )
                     )],
                     total: 3,
-                    retry: Some(Command::new("issue delete 4")),
+                    retry: vec![Command::new("issue delete 4")],
                 },
                 RequestCtx { instance: Some("git.example.org".into()), ..RequestCtx::default() }
             )
@@ -5349,7 +6152,7 @@ mod tests {
         let whole = |tag: &str| (tag.to_owned(), "HTTP 409".into());
         let said = |failed| {
             let phase = TargetsPhase::Act;
-            let kind = ErrorKind::TargetsFailed { phase, failed, total: 4, retry: None };
+            let kind = ErrorKind::TargetsFailed { phase, failed, total: 4, retry: vec![] };
             let text = render(&Error::new(kind), Color::Never);
             text.split_once("what to do:\n").expect("advice").1.to_owned()
         };
@@ -5379,7 +6182,7 @@ mod tests {
                     crate::error::StepFailure::from("issue #2 was not found in perf3ct/fjo")
                 )],
                 total: 3,
-                retry: Some(Command::new("issue delete 1 2 3")),
+                retry: vec![Command::new("issue delete 1 2 3")],
             },
             RequestCtx { instance: Some("git.example.org".into()), ..RequestCtx::default() }
         ));
@@ -5393,7 +6196,7 @@ mod tests {
                         crate::error::StepFailure::from("issue #2 was not found in perf3ct/fjo")
                     )],
                     total: 3,
-                    retry: None,
+                    retry: vec![],
                 },
                 RequestCtx::default()
             )
@@ -5464,7 +6267,7 @@ mod tests {
             command: "git push -u origin HEAD".into(),
             stderr: "fatal: Authentication failed".into(),
             status: Some(128),
-            unverified: false,
+            redirects_off: None,
         };
         for (kind, says) in [
             (
@@ -5473,6 +6276,7 @@ mod tests {
             ),
             (git, "fjo auth setup-git"),
             (ErrorKind::TwoFactorRequired { host: host() }, "fjo auth login"),
+            (ErrorKind::SignatureNotAccepted { host: host(), login: None }, "fjo auth login"),
             (ErrorKind::RateLimited { host: host(), retry_after: None }, "sleep 60"),
             (ErrorKind::Archived { slug: "o/r".into(), host: host() }, "1. unarchive it at"),
         ] {
@@ -5482,6 +6286,86 @@ mod tests {
             assert!(retry.contains("1. fjo api -X DELETE"), "{out}");
             assert!(!out.contains("again") && !remedy.contains("run Git directly"), "{out}");
         }
+    }
+
+    /// Each refusal of a password with its own way out, none of them a new password or token when
+    /// the account can have neither.
+    #[test]
+    fn a_refused_password_says_what_to_do_instead() {
+        let host = || "git.example.org".to_owned();
+        let refused = |reason, says: Option<&str>| ErrorKind::BasicAuthRefused {
+            host: host(),
+            reason,
+            server_message: says.map(str::to_owned),
+        };
+        let kinds = [
+            refused(BasicRefusal::NotAccepted, Some("user is not allowed login [name: ada]")),
+            refused(BasicRefusal::InvalidOtp, None),
+            refused(BasicRefusal::SecurityKeyEnrolled, None),
+            refused(BasicRefusal::Disabled, None),
+            ErrorKind::PasswordRequired { host: host() },
+        ];
+        let ctx = || RequestCtx {
+            web_root: Some("https://git.example.org".into()),
+            ..RequestCtx::default()
+        };
+        let mut out: Vec<String> = kinds
+            .into_iter()
+            .map(|k| render(&Error { kind: Box::new(k), ctx: Box::new(ctx()) }, Color::Never))
+            .collect();
+        let ctx = RequestCtx { path: Some("/api/v1/user/keys".into()), ..ctx() };
+        let keys = ErrorKind::PasswordRequired { host: host() };
+        let e = Error { kind: Box::new(keys), ctx: Box::new(ctx) };
+        out.push(render(&e, Color::Never));
+        insta::assert_snapshot!(out.join("\n"));
+    }
+
+    /// Bug this prevents: a signing login told to make a token, or to give one a scope, or a
+    /// remedy that does not paste.
+    #[test]
+    fn a_signing_login_is_told_about_its_key() {
+        let host = || "git.example.org".to_owned();
+        let failures = [
+            SignFailure::AgentUnavailable,
+            SignFailure::AgentUnsupported,
+            SignFailure::AgentRefused,
+            SignFailure::AgentNoAnswer,
+            SignFailure::AgentTooSlow,
+            SignFailure::AgentNoRsaSha512,
+            SignFailure::KeyNotInAgent,
+            SignFailure::AgentKeyAmbiguous(vec!["SHA256:first".into(), "SHA256:second".into()]),
+            SignFailure::EncryptedKeyNoPrompt,
+            SignFailure::UnsupportedKeyType("ecdsa-sha2-nistp256".into()),
+            SignFailure::RsaFile,
+            SignFailure::Unreadable("the passphrase is wrong".into()),
+        ];
+        let mut kinds: Vec<ErrorKind> = failures
+            .into_iter()
+            .map(|failure| ErrorKind::SshSigning {
+                host: host(),
+                key: "/home/me/my keys/id".into(),
+                failure,
+            })
+            .collect();
+        kinds.push(ErrorKind::SignatureClock { host: host(), ahead_secs: -45 });
+        kinds.push(ErrorKind::SignatureNotAccepted { host: host(), login: Some("me".into()) });
+        kinds.push(ErrorKind::RepoNotFound {
+            slug: "o/r".into(),
+            host: host(),
+            login: Some("me".into()),
+            server_message: None,
+            probed: true,
+        });
+        let ctx = || RequestCtx {
+            credential_kind: Some(CredentialKind::SshSignature),
+            web_root: Some("https://git.example.org".into()),
+            ..RequestCtx::default()
+        };
+        let out: Vec<String> = kinds
+            .into_iter()
+            .map(|k| render(&Error { kind: Box::new(k), ctx: Box::new(ctx()) }, Color::Never))
+            .collect();
+        insta::assert_snapshot!(out.join("\n"));
     }
 
     /// The refusal nothing on the client side can fix, which is exactly why exit 2 was wrong:
@@ -5753,7 +6637,7 @@ mod tests {
                 stderr: "remote: Permission to perf3ct/fjo.git denied.\nfatal: unable to access 'https://git.example.org/perf3ct/fjo.git/': The requested URL returned error: 403"
                     .into(),
                 status: Some(128),
-                unverified: false,
+                redirects_off: None,
             },
             RequestCtx::default()
         ));
@@ -5767,10 +6651,25 @@ mod tests {
                 command: "git fetch origin".into(),
                 stderr: String::new(),
                 status: Some(128),
-                unverified: true,
+                redirects_off: Some(RedirectsOff::Unverified),
             },
             RequestCtx::default()
         ));
+    }
+
+    /// With a CA or client certificate of the instance's own, the reason is another one, and it is
+    /// not that checks are off.
+    #[test]
+    fn a_git_failure_under_the_instances_own_tls_says_why_redirects_are_refused() {
+        let kind = ErrorKind::GitFailed {
+            command: "git fetch origin".into(),
+            stderr: String::new(),
+            status: Some(128),
+            redirects_off: Some(RedirectsOff::OwnTls),
+        };
+        let text = snap(kind, RequestCtx::default());
+        assert!(text.contains("ca_file and client_cert are for it alone"), "{text}");
+        assert!(!text.contains("checks are off"), "{text}");
     }
 
     /// The wording here is a contract with `http::paginate`'s rule-(f) test, which asserts on
@@ -5826,6 +6725,27 @@ mod tests {
         // Bug this prevents: steps that read "see which authorities the server takes client
         // certificates from" and "a proxy that presents it", with no "it" to present.
         insta::assert_snapshot!(out);
+    }
+
+    /// Bug this prevents: a first login to an instance behind a private CA told to run
+    /// `config set ca_file … --host H`, which refuses a host that has no login yet.
+    #[test]
+    fn a_login_is_told_the_flag_not_the_setting() {
+        for (problem, flag, setting) in [
+            (TlsProblem::UntrustedIssuer, "--ca-file /path/to/ca.pem", "config set ca_file"),
+            (
+                TlsProblem::ClientCertificate,
+                "--client-cert /path/to/cert.pem",
+                "config set client_cert",
+            ),
+        ] {
+            let kind = || ErrorKind::Tls { host: "h.test".into(), cause: "x".into(), problem };
+            let said = snap(kind(), RequestCtx::default());
+            assert!(said.contains(setting) && !said.contains(flag), "{said}");
+            let logging_in = RequestCtx { logging_in: true, ..RequestCtx::default() };
+            let said = snap(kind(), logging_in);
+            assert!(said.contains(flag) && !said.contains(setting), "{said}");
+        }
     }
 
     /// The two branches must not converge: telling someone to check the port when the port is
@@ -6076,14 +6996,30 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_redirected_body_refused() {
-        insta::assert_snapshot!(snap(
-            ErrorKind::RedirectedBodyRefused {
-                from: "https://git.example.org/api/v1/repos/o/r/issues".into(),
-                to: "https://elsewhere.example/api/v1/repos/o/r/issues".into(),
-            },
-            RequestCtx::default()
+    fn snapshot_config_not_saved() {
+        let path = PathBuf::from("/home/me/.config/fjo/hosts.toml");
+        let said = |why| {
+            let path = path.clone();
+            snap(ErrorKind::ConfigNotSaved { path, why }, RequestCtx::default())
+        };
+        insta::assert_snapshot!(format!(
+            "{}\n{}",
+            said(NotSaved::Locked { by: Some(4711), waited: Duration::from_secs(5) }),
+            said(NotSaved::Managed { target: "/run/secrets/fjo/hosts.toml".into() }),
         ));
+    }
+
+    #[test]
+    fn snapshot_redirect_not_followed() {
+        let left = |method: &str| {
+            let kind = ErrorKind::RedirectNotFollowed {
+                from: "https://git.example.org/api/v1/repos/perf3ct/example/issues".into(),
+                to: "https://elsewhere.example/api/v1/repos/perf3ct/example/issues".into(),
+                write: method != "GET",
+            };
+            snap(kind, RequestCtx { method: Some(method.into()), ..ctx() })
+        };
+        insta::assert_snapshot!(format!("{}\n{}", left("POST"), left("GET")));
     }
 
     #[test]
@@ -6094,6 +7030,23 @@ mod tests {
                 location: "https://git.example.org/user/login?redirect_to=%2F".into(),
             },
             ctx()
+        ));
+    }
+
+    #[test]
+    fn snapshot_redirect_refused_signed() {
+        let refused = |renamed: Option<&str>, to: &str| {
+            let reason = RedirectRefusal::Signed { renamed: renamed.map(|r| r.parse().unwrap()) };
+            let location = format!("https://git.example.org/api/v1/{to}");
+            snap(ErrorKind::RedirectRefused { reason, location }, ctx())
+        };
+        let upgrade = RedirectRefusal::SignedUpgrade { root: "https://git.example.org".into() };
+        let location = "https://git.example.org/api/v1/repos/perf3ct/new/issues".to_owned();
+        insta::assert_snapshot!(format!(
+            "{}\n{}\n{}",
+            refused(None, "user/emails"),
+            refused(Some("perf3ct/new"), "repos/perf3ct/new/issues"),
+            snap(ErrorKind::RedirectRefused { reason: upgrade, location }, ctx()),
         ));
     }
 
@@ -6110,7 +7063,10 @@ mod tests {
 
     #[test]
     fn snapshot_tls_verification_disabled() {
-        insta::assert_snapshot!(snap(ErrorKind::TlsVerificationDisabled, RequestCtx::default()));
+        insta::assert_snapshot!(snap(
+            ErrorKind::TlsVerificationDisabled { source: InsecureSource::Flag },
+            RequestCtx::default()
+        ));
     }
 
     #[test]
@@ -6394,6 +7350,7 @@ mod tests {
     const HOST_FREE: &[&str] = &[
         "fjo auth ",
         "fjo --help",
+        "fjo user token --help",
         "fjo raw search",
         "fjo repo set-default",
         "fjo alias ",
@@ -6460,6 +7417,8 @@ mod tests {
                 (Command::new("api").operand("user"), true),
                 (on("notification read").operand("1"), false),
                 (on("auth login"), false),
+                (on("auth setup-git"), false),
+                (on("auth setup-git --local"), true),
                 (Command::new("alias list"), false),
                 (on("pr checkout").operand("5").for_another(), false),
             ]

@@ -56,6 +56,7 @@ pub(super) const OP_LIST_ACTIONS_SECRETS: OpMeta = OpMeta {
     pagination: Pagination::Paged,
     produces: Produces::Json,
     scope: Some("read:organization"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_LIST_ACTIVITY_FEEDS: OpMeta = OpMeta {
@@ -120,6 +121,7 @@ pub(super) const OP_LIST_ACTIVITY_FEEDS: OpMeta = OpMeta {
     pagination: Pagination::Paged,
     produces: Produces::Json,
     scope: Some("read:organization"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_LIST_BLOCKED_USERS: OpMeta = OpMeta {
@@ -172,6 +174,7 @@ pub(super) const OP_LIST_BLOCKED_USERS: OpMeta = OpMeta {
     pagination: Pagination::Paged,
     produces: Produces::Json,
     scope: Some("read:organization"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_LIST_CURRENT_USER_ORGS: OpMeta = OpMeta {
@@ -212,6 +215,7 @@ pub(super) const OP_LIST_CURRENT_USER_ORGS: OpMeta = OpMeta {
     pagination: Pagination::Paged,
     produces: Produces::Json,
     scope: Some("read:organization"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_LIST_HOOKS: OpMeta = OpMeta {
@@ -264,6 +268,7 @@ pub(super) const OP_LIST_HOOKS: OpMeta = OpMeta {
     pagination: Pagination::Paged,
     produces: Produces::Json,
     scope: Some("read:organization"),
+    answers_secret: true,
     deprecated: None,
 };
 pub(super) const OP_LIST_LABELS: OpMeta = OpMeta {
@@ -328,6 +333,7 @@ pub(super) const OP_LIST_LABELS: OpMeta = OpMeta {
     pagination: Pagination::Paged,
     produces: Produces::Json,
     scope: Some("read:organization"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_LIST_MEMBERS: OpMeta = OpMeta {
@@ -380,6 +386,7 @@ pub(super) const OP_LIST_MEMBERS: OpMeta = OpMeta {
     pagination: Pagination::Paged,
     produces: Produces::Json,
     scope: Some("read:organization"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_LIST_PUBLIC_MEMBERS: OpMeta = OpMeta {
@@ -432,6 +439,7 @@ pub(super) const OP_LIST_PUBLIC_MEMBERS: OpMeta = OpMeta {
     pagination: Pagination::Paged,
     produces: Produces::Json,
     scope: Some("read:organization"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_LIST_QUOTA_ARTIFACTS: OpMeta = OpMeta {
@@ -484,6 +492,7 @@ pub(super) const OP_LIST_QUOTA_ARTIFACTS: OpMeta = OpMeta {
     pagination: Pagination::Paged,
     produces: Produces::Json,
     scope: Some("read:organization"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_LIST_QUOTA_ATTACHMENTS: OpMeta = OpMeta {
@@ -536,6 +545,7 @@ pub(super) const OP_LIST_QUOTA_ATTACHMENTS: OpMeta = OpMeta {
     pagination: Pagination::Paged,
     produces: Produces::Json,
     scope: Some("read:organization"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_LIST_QUOTA_PACKAGES: OpMeta = OpMeta {
@@ -588,6 +598,7 @@ pub(super) const OP_LIST_QUOTA_PACKAGES: OpMeta = OpMeta {
     pagination: Pagination::Paged,
     produces: Produces::Json,
     scope: Some("read:organization"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_LIST_REPOS: OpMeta = OpMeta {
@@ -640,6 +651,7 @@ pub(super) const OP_LIST_REPOS: OpMeta = OpMeta {
     pagination: Pagination::Paged,
     produces: Produces::Json,
     scope: Some("read:organization"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_LIST_TEAM_ACTIVITY_FEEDS: OpMeta = OpMeta {
@@ -704,6 +716,7 @@ pub(super) const OP_LIST_TEAM_ACTIVITY_FEEDS: OpMeta = OpMeta {
     pagination: Pagination::Paged,
     produces: Produces::Json,
     scope: Some("read:organization"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_LIST_TEAM_MEMBER: OpMeta = OpMeta {
@@ -744,6 +757,7 @@ pub(super) const OP_LIST_TEAM_MEMBER: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:organization"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_LIST_TEAM_MEMBERS: OpMeta = OpMeta {
@@ -796,6 +810,7 @@ pub(super) const OP_LIST_TEAM_MEMBERS: OpMeta = OpMeta {
     pagination: Pagination::Paged,
     produces: Produces::Json,
     scope: Some("read:organization"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_LIST_TEAM_REPO: OpMeta = OpMeta {
@@ -848,6 +863,7 @@ pub(super) const OP_LIST_TEAM_REPO: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:organization"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_LIST_TEAM_REPOS: OpMeta = OpMeta {
@@ -900,6 +916,7 @@ pub(super) const OP_LIST_TEAM_REPOS: OpMeta = OpMeta {
     pagination: Pagination::Paged,
     produces: Produces::Json,
     scope: Some("read:organization"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_LIST_TEAMS: OpMeta = OpMeta {
@@ -952,6 +969,7 @@ pub(super) const OP_LIST_TEAMS: OpMeta = OpMeta {
     pagination: Pagination::Paged,
     produces: Produces::Json,
     scope: Some("read:organization"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_LIST_USER_ORGS: OpMeta = OpMeta {
@@ -1004,5 +1022,6 @@ pub(super) const OP_LIST_USER_ORGS: OpMeta = OpMeta {
     pagination: Pagination::Paged,
     produces: Produces::Json,
     scope: Some("read:organization"),
+    answers_secret: false,
     deprecated: None,
 };

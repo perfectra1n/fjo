@@ -65,6 +65,11 @@ pub struct Overrides {
     #[serde(default)]
     pub demote_required: Vec<String>,
 
+    /// `Model.field` entries of response models that hold a credential. An operation whose answer
+    /// contains one never has that answer quoted in an error.
+    #[serde(default)]
+    pub secret_fields: Vec<String>,
+
     /// Group name → one-line description, for `fjo raw --help`.
     #[serde(default)]
     pub group_doc: BTreeMap<String, String>,

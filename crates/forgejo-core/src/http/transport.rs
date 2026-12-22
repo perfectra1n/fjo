@@ -18,7 +18,7 @@
 //! [`ReqwestTransport`] follows redirects itself (`next_hop`), with reqwest's own following turned
 //! off: reqwest can only follow, stop or fail, not change what the next request carries, and it
 //! drops only `Authorization` and `Cookie` on its way to another host. Every rule about a
-//! redirect lives there, for both TLS policies; [`ReqwestTransport::from_client`] leaves them to
+//! redirect lives there, for every connection; [`ReqwestTransport::from_client`] leaves them to
 //! the client it wraps.
 //!
 //! - **How far.** At most `MAX_REDIRECTS`, reqwest's default, and only to `http` and `https`
@@ -26,27 +26,38 @@
 //! - **What goes along.** On the instance ([`InstanceRoot`]), everything. Off it, only the
 //!   content-negotiation and transport headers in `PORTABLE_HEADERS`, and no `sudo` the instance
 //!   echoed into the URL; any other query parameter is kept byte for byte, since a signed
-//!   download URL is signed over them.
-//! - **A body** never leaves the instance ([`ErrorKind::RedirectedBodyRefused`]).
+//!   download URL is signed over them. Nor do the instance's CA and client certificate: such a
+//!   hop, and any after it, goes over a connection of its own.
+//!   A signature ([`super::sign`]) is made only for what fjo asked itself: a signed request goes on
+//!   to the same path and query over `https` or with a slash more or less, and off the instance
+//!   unsigned. Any other redirect of one is refused.
+//! - **What leaves.** Only a download, or a read whose caller says so aloud: see [`Redirects`]. A
+//!   write, and an answer fjo would read as the instance's own, never comes from anywhere else
+//!   ([`ErrorKind::RedirectNotFollowed`]).
 
 use std::fmt;
 use std::pin::Pin;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use futures::future::BoxFuture;
 use futures::{Stream, StreamExt, TryStreamExt};
 use http::{HeaderMap, Method, StatusCode};
+use reqwest::Url;
 
 use super::auth::SUDO_QUERY;
+use super::connection::Connection;
 use super::instance::{InstanceRoot, is_upgrade, origin_of};
 use super::multipart::{self, Part, Progress};
-use super::{Source, encode, redact};
+use super::proxy::ProxyGuard;
+use super::sign::{self, SshSigner};
+use super::{Source, encode, redact, stall};
 use crate::config::hosts;
 use crate::error::{
     Error, ErrorKind, Phase, RedirectRefusal, Result, TlsProblem, local_failure, usage,
 };
+use crate::types::RepoSlug;
 
 /// A stream of response body chunks.
 ///
@@ -77,18 +88,40 @@ pub fn empty_stream() -> ByteStream {
 #[derive(Clone)]
 pub struct HttpRequest {
     pub method: Method,
-    /// Absolute. Built by the client, or taken verbatim from a `Link: rel="next"` header.
-    pub url: String,
+    /// Absolute, and parsed once: what decides over a request (the instance it is on, the proxy it
+    /// would take, what is signed) and what sends it read the same value, so no spelling can pass
+    /// a check as one address and go out as another.
+    pub url: Url,
     pub headers: HeaderMap,
     pub body: OutBody,
     /// Whole-request deadline. `None` means "use the transport's default", which is what
     /// downloads want, since a 2 GB asset legitimately takes minutes.
     pub timeout: Option<Duration>,
-    /// The instance the headers are for. A redirect that leaves it is followed without them and
-    /// never with the body. `None` means the whole origin of `url`.
+    /// The instance the headers are for: `redirects` says whether one that leaves it is followed.
+    /// `None` means the whole origin of `url`.
     pub instance: Option<InstanceRoot>,
-    /// Take a redirect as the answer rather than follow it.
-    pub no_redirects: bool,
+    /// Signs the request for the API of `instance`: see [`super::sign`]. The signature is made
+    /// here, for what is really sent, and is in no [`HttpRequest`]: a write a dry run withholds is
+    /// never signed, a retry and each redirect on the instance are signed afresh, and a request
+    /// that left the instance is not signed at all.
+    pub signer: Option<Arc<dyn SshSigner>>,
+    pub redirects: Redirects,
+}
+
+/// Which redirects a request follows, decided where it is made. One that leaves the instance goes
+/// on without anything of the user's, and only for a `GET` or a `HEAD`, whatever is said here.
+#[derive(Debug, Clone, Copy, Default)]
+pub enum Redirects {
+    /// Those that stay on the instance. For everything the instance itself has to answer: from
+    /// another server, a list of issues would be printed, and scripted with, as the instance's.
+    #[default]
+    Within,
+    /// Those to other servers as well: a download, which an instance may keep in object storage.
+    Anywhere,
+    /// As [`Redirects::Anywhere`], calling this with the masked address of each that leaves.
+    Announced(fn(&str)),
+    /// None: the redirect is the answer.
+    Never,
 }
 
 impl fmt::Debug for HttpRequest {
@@ -96,7 +129,7 @@ impl fmt::Debug for HttpRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("HttpRequest")
             .field("method", &self.method.as_str())
-            .field("url", &redact::url(&self.url))
+            .field("url", &redact::url(self.url.as_str()))
             .field("headers", &redact::header_map(&self.headers))
             .field("body", &self.body)
             .finish()
@@ -176,6 +209,8 @@ pub struct Response {
     pub status: StatusCode,
     pub headers: HeaderMap,
     pub body: ByteStream,
+    /// The instance's address over `https`, when it was asked over `http` and answered there.
+    pub upgraded: Option<String>,
 }
 
 impl fmt::Debug for Response {
@@ -189,13 +224,13 @@ impl fmt::Debug for Response {
 
 impl Response {
     pub fn new(status: StatusCode, headers: HeaderMap, body: ByteStream) -> Self {
-        Self { status, headers, body }
+        Self { status, headers, body, upgraded: None }
     }
 
     /// Build a fully-buffered response. Used by fakes and by anything that has already read
     /// the body.
     pub fn from_bytes(status: StatusCode, headers: HeaderMap, body: Bytes) -> Self {
-        Self { status, headers, body: once_stream(body) }
+        Self::new(status, headers, once_stream(body))
     }
 
     pub fn header(&self, name: &str) -> Option<&str> {
@@ -264,7 +299,7 @@ struct Telling {
 
 impl Transport for Telling {
     fn execute(&self, req: HttpRequest) -> BoxFuture<'_, Result<Response>> {
-        if !crate::dry_run::is_read(&req.method, &req.url) {
+        if !crate::dry_run::is_read(&req.method, req.url.as_str()) {
             (self.on_write)();
         }
         self.inner.execute(req)
@@ -277,36 +312,6 @@ impl Transport for Telling {
 
 // ---------------------------------------------------------------------------------- reqwest
 
-/// Whether the production transport verifies TLS certificates.
-///
-/// # Why this exists at all
-///
-/// The honest answer to a self-signed certificate is to put the instance's CA in the operating
-/// system trust store, which `reqwest` is configured to read (`rustls-native-certs`), and that
-/// stays the advice. But "I am standing up a Forgejo instance on my laptop behind a certificate
-/// I generated ten seconds ago" is a real first-five-minutes experience, and a client that
-/// cannot be talked into connecting sends people to `curl` — or, worse, to a build with
-/// verification hard-wired off.
-///
-/// # Why it is not a `bool`
-///
-/// Two reasons, both about the call site. A named variant is greppable: `AcceptInvalidCerts`
-/// appears in a diff and in a search; `true` does not. And it removes the class of bug where
-/// the meaning of the flag is inverted — `new(ua, false)` reads as "not dangerous" to one
-/// author and "do not verify" to the next.
-///
-/// This disables verification **entirely**, including hostname checking: anything on the path
-/// can read the token. It is never a default and never inferred.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[non_exhaustive]
-pub enum TlsPolicy {
-    /// Verify certificates against the OS trust store. Always the default.
-    #[default]
-    Verify,
-    /// Accept any certificate, valid or not. See the warning above.
-    AcceptInvalidCerts,
-}
-
 /// Production transport.
 ///
 /// Redirects are followed here rather than by reqwest, which drops credentials only when the
@@ -316,8 +321,51 @@ pub enum TlsPolicy {
 pub struct ReqwestTransport {
     /// Follows no redirect itself.
     inner: reqwest::Client,
-    /// The policy redirects are followed under, or `None` to hand every one back.
-    follow: Option<TlsPolicy>,
+    /// How redirects are followed, or `None` to hand every one back.
+    follow: Option<Follow>,
+    /// How long a request may go without moving: see [`super::stall`].
+    stall: Option<Duration>,
+    /// Keeps the instance's own TLS settings from a proxy, when it has any.
+    proxy: Option<ProxyGuard>,
+}
+
+/// How [`ReqwestTransport`] follows a redirect.
+struct Follow {
+    /// Certificate checks are off, which holds for the instance alone.
+    insecure: bool,
+    /// The client for a hop that left the instance, where the instance's CA and client
+    /// certificate have no business; `None` when it has neither, and one client does for both.
+    elsewhere: Option<Elsewhere>,
+}
+
+/// [`Follow::elsewhere`], built when the first hop needs it.
+struct Elsewhere {
+    user_agent: String,
+    connection: Connection,
+    client: OnceLock<reqwest::Client>,
+}
+
+impl Elsewhere {
+    fn client(&self) -> Result<&reqwest::Client> {
+        if let Some(client) = self.client.get() {
+            return Ok(client);
+        }
+        let client = reqwest_client(&self.user_agent, &self.connection)?;
+        Ok(self.client.get_or_init(|| client))
+    }
+}
+
+/// A client that follows no redirect itself, reaching the instance as `connection` says.
+fn reqwest_client(user_agent: &str, connection: &Connection) -> Result<reqwest::Client> {
+    let builder = reqwest::Client::builder()
+        .user_agent(user_agent)
+        .connect_timeout(Duration::from_secs(10))
+        .pool_idle_timeout(Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none());
+    connection
+        .configure(stall::telling(builder))
+        .build()
+        .map_err(|e| local_failure("could not initialise the HTTP client", e))
 }
 
 impl fmt::Debug for ReqwestTransport {
@@ -332,36 +380,65 @@ impl ReqwestTransport {
     /// repository migration legitimately runs for minutes. Per-request deadlines are set by the
     /// caller through [`HttpRequest::timeout`].
     pub fn new(user_agent: &str) -> Result<Self> {
-        Self::with_tls(user_agent, TlsPolicy::Verify)
+        Self::with_connection(user_agent, &Connection::default())
     }
 
-    /// As [`ReqwestTransport::new`], with an explicit TLS verification policy.
-    ///
-    /// Separate from `new` so that turning verification off is a thing a reader of the call site
-    /// can *see*. A boolean parameter on `new` would put `false` at every ordinary call site and
-    /// make the dangerous case the one that looks like a typo.
-    pub fn with_tls(user_agent: &str, tls: TlsPolicy) -> Result<Self> {
-        let inner = reqwest::Client::builder()
-            .user_agent(user_agent)
-            .connect_timeout(Duration::from_secs(10))
-            .pool_idle_timeout(Duration::from_secs(30))
-            .danger_accept_invalid_certs(tls == TlsPolicy::AcceptInvalidCerts)
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|e| local_failure("could not initialise the HTTP client", e))?;
-        Ok(Self { inner, follow: Some(tls) })
+    /// As [`ReqwestTransport::new`], reaching the instance as `connection` says. Its configured
+    /// headers are not added here: they are for the instance, and [`HttpRequest::headers`] is
+    /// where every header for it is.
+    pub fn with_connection(user_agent: &str, connection: &Connection) -> Result<Self> {
+        let elsewhere = connection.for_instance_only().then(|| Elsewhere {
+            user_agent: user_agent.to_owned(),
+            connection: connection.elsewhere(),
+            client: OnceLock::new(),
+        });
+        let insecure = connection.tls().accepts_invalid_certs();
+        Ok(Self {
+            inner: reqwest_client(user_agent, connection)?,
+            follow: Some(Follow { insecure, elsewhere }),
+            stall: connection.stall_timeout(),
+            proxy: ProxyGuard::of(connection),
+        })
     }
 
     /// A transport over a client of the caller's own making, under whose redirect policy it is.
     pub fn from_client(inner: reqwest::Client) -> Self {
-        Self { inner, follow: None }
+        Self { inner, follow: None, stall: None, proxy: None }
     }
 
-    /// Send one request and take whatever comes back, a redirect included.
-    async fn send(&self, req: HttpRequest) -> Result<Response> {
-        let host = host_of(&req.url);
-        let scheme = scheme_of(&req.url);
-        let mut rb = self.inner.request(req.method.clone(), &req.url).headers(req.headers);
+    /// Refuse to take `connection`'s own TLS settings to a proxy: what the client given to
+    /// [`ReqwestTransport::from_client`] was configured with.
+    #[must_use]
+    pub(crate) fn guarding(mut self, connection: &Connection) -> Self {
+        self.proxy = ProxyGuard::of(connection);
+        self
+    }
+
+    /// Give up on a request once nothing of it has moved, in either direction, for `limit`.
+    #[must_use]
+    pub(crate) fn stalling(mut self, limit: Option<Duration>) -> Self {
+        self.stall = limit;
+        self
+    }
+
+    /// Send one request and take whatever comes back, a redirect included. `left` says a redirect
+    /// led it off the instance: it goes without the instance's CA and client certificate, and a
+    /// TLS failure there is about that host.
+    async fn send(&self, req: HttpRequest, left: bool) -> Result<Response> {
+        if let Some(proxy) = self.proxy.as_ref().filter(|_| !left) {
+            proxy.check(&req.url)?;
+        }
+        let client = match &self.follow {
+            Some(Follow { elsewhere: Some(elsewhere), .. }) if left => elsewhere.client()?,
+            _ => &self.inner,
+        };
+        let host = host_of(req.url.as_str());
+        let scheme = req.url.scheme().to_owned();
+        let (headers, signed_at) = match &req.signer {
+            Some(signer) if !left => sign::signed_headers(signer, &req).await?,
+            _ => (req.headers, None),
+        };
+        let mut rb = client.request(req.method.clone(), req.url.clone()).headers(headers);
         if let Some(t) = req.timeout {
             rb = rb.timeout(t);
         }
@@ -381,19 +458,57 @@ impl ReqwestTransport {
             }
         };
 
-        let resp = rb.send().await.map_err(|e| {
+        let failed = |e: reqwest::Error| {
             let error = classify_reqwest(&e, &host, &scheme);
+            let error = if left { tls_elsewhere(error) } else { error };
             if e.is_connect() { error.unsent() } else { error }
-        })?;
+        };
+        let request = rb.build().map_err(&failed)?;
+        let resp = match self.stall {
+            Some(limit) => stall::execute(client, request, limit)
+                .await
+                .map_err(|phase| stalled(&host, limit, phase))?,
+            None => client.execute(request).await,
+        }
+        .map_err(failed)?;
         let status = resp.status();
         let headers = resp.headers().clone();
+        if let Some(created) = signed_at {
+            let date = headers.get(http::header::DATE);
+            sign::check_clock(&host, date, created, jiff::Timestamp::now())?;
+        }
         // `bytes_stream` keeps large downloads out of RAM. A mid-body failure becomes a
         // `Timeout { phase: Body }` rather than a connect error, which matters because the
         // retry policy treats them differently: bytes already delivered means the request
         // *was* processed.
-        let body = resp.bytes_stream().map_err(move |e| classify_reqwest_body(&e, &host)).boxed();
+        let chunks = resp.bytes_stream();
+        let body = match self.stall {
+            // Timed from when the next chunk is asked for, so a slow reader of the body (a pager)
+            // is no stall.
+            Some(limit) => futures::stream::unfold(Some(chunks), move |chunks| {
+                let host = host.clone();
+                async move {
+                    let mut chunks = chunks?;
+                    match tokio::time::timeout(limit, chunks.next()).await {
+                        Ok(chunk) => {
+                            let chunk = chunk?.map_err(|e| classify_reqwest_body(&e, &host));
+                            Some((chunk, Some(chunks)))
+                        }
+                        Err(_) => Some((Err(stalled(&host, limit, Phase::Body)), None)),
+                    }
+                }
+            })
+            .boxed(),
+            None => chunks.map_err(move |e| classify_reqwest_body(&e, &host)).boxed(),
+        };
         Ok(Response::new(status, headers, body))
     }
+}
+
+/// Nothing moved for `limit`, the stall timeout.
+fn stalled(host: &str, limit: Duration, phase: Phase) -> Error {
+    let host = host.to_owned();
+    Error::new(ErrorKind::Timeout { host, after: limit, phase, stalled: true })
 }
 
 /// How many redirects one request follows, the same as reqwest's own default.
@@ -422,33 +537,60 @@ const PAYLOAD_HEADERS: [http::HeaderName; 4] = [
     http::header::TRANSFER_ENCODING,
 ];
 
+/// A request a redirect leads to.
+struct Hop {
+    req: HttpRequest,
+    /// It is off the instance the request before it was on.
+    leaves: bool,
+    /// The instance's address over `https`, when that is what it leads to from `http`.
+    upgraded: Option<String>,
+}
+
+/// A TLS failure on a host that is not the instance, said as one: the instance's settings are no
+/// remedy for it.
+pub(super) fn tls_elsewhere(e: Error) -> Error {
+    match e.kind() {
+        ErrorKind::Tls { host, cause, problem } => {
+            let (host, cause, problem) = (host.clone(), cause.clone(), *problem);
+            let mut elsewhere = Error::new(ErrorKind::TlsElsewhere { host, cause, problem });
+            elsewhere.ctx = e.ctx;
+            elsewhere
+        }
+        _ => e,
+    }
+}
+
 /// The request that follows `req`'s redirect, or `None` when the response is the answer.
 ///
 /// Within the instance the request goes on as it was: a renamed repository, an upgrade to
-/// `https`. Anywhere else it goes on with nothing of the user's but what it accepts — a release
-/// asset served by object storage is downloaded, and object storage learns no token. A body is
-/// never sent there.
+/// `https`. Anywhere else a download goes on with nothing of the user's but what it accepts — a
+/// release asset served by object storage is downloaded, and object storage learns no token — and
+/// anything else is refused ([`Redirects`]).
 ///
 /// With verification off, a redirect is followed only where [`may_follow`] allows.
 /// `--insecure-skip-tls-verify` is a statement about one instance's certificate; following a
 /// redirect elsewhere with checks still off would extend it to a host nobody vouched for.
+///
+/// `asked` is the method and address the chain started with.
 fn next_hop(
     req: &HttpRequest,
-    start: &reqwest::Url,
+    (asked, start): (&Method, &Url),
     status: StatusCode,
     location: Option<&http::HeaderValue>,
-    tls: TlsPolicy,
-) -> Result<Option<HttpRequest>> {
-    // Which requests go on as a GET without a body, as browsers have it. A 301 or 302 does that to
-    // a POST only: Forgejo answers one for a renamed repository, and a DELETE that arrived there
-    // as a GET would report a success that never happened.
+    insecure: bool,
+) -> Result<Option<Hop>> {
+    // Only a 303 says that the request was carried out and what to read is somewhere else. For any
+    // other the request itself goes on, a POST too, which browsers make a GET: Forgejo answers a
+    // 301 for a renamed repository, and the GET would report a success that never happened.
     let as_get = match status {
-        StatusCode::MOVED_PERMANENTLY | StatusCode::FOUND => req.method == Method::POST,
         StatusCode::SEE_OTHER => req.method != Method::HEAD,
-        StatusCode::TEMPORARY_REDIRECT | StatusCode::PERMANENT_REDIRECT => false,
+        StatusCode::MOVED_PERMANENTLY
+        | StatusCode::FOUND
+        | StatusCode::TEMPORARY_REDIRECT
+        | StatusCode::PERMANENT_REDIRECT => false,
         _ => return Ok(None),
     };
-    let Ok(current) = reqwest::Url::parse(&req.url) else { return Ok(None) };
+    let current = &req.url;
     let Some(mut next) = location.and_then(|v| v.to_str().ok()).and_then(|l| current.join(l).ok())
     else {
         return Ok(None);
@@ -457,13 +599,35 @@ fn next_hop(
         let scheme = next.scheme().to_owned();
         return Err(redirect_refused(RedirectRefusal::NotHttp { scheme }, next.as_str()));
     }
-    if tls == TlsPolicy::AcceptInvalidCerts && !may_follow(start, &next) {
+    if insecure && !may_follow(start, &next) {
         return Err(Error::new(ErrorKind::InsecureRedirectRefused {
             from: origin_of(start),
             to: origin_of(&next),
         }));
     }
 
+    let on = req.instance.clone().unwrap_or_else(|| InstanceRoot::of_origin(current));
+    let followed = on.follow(&next);
+    let upgraded = followed.as_ref().filter(|_| current.scheme() != next.scheme());
+    let upgraded = upgraded.map(|root| root.address().to_owned());
+    let renamed = || renamed(&on, current, &next);
+    if req.signer.is_some() && followed.is_some() && !same_request(req, current, &next) {
+        let reason = match (&upgraded, renamed()) {
+            (Some(root), _) if current.path() == next.path() => {
+                RedirectRefusal::SignedUpgrade { root: root.clone() }
+            }
+            (_, renamed) => RedirectRefusal::Signed { renamed },
+        };
+        return Err(redirect_refused(reason, next.as_str()));
+    }
+    // A write that is sent on to a login page was not done. A 307 or 308 asks for the same again.
+    let ambiguous = matches!(status, StatusCode::MOVED_PERMANENTLY | StatusCode::FOUND);
+    let itself = || {
+        renamed().is_some() || (current.path() == next.path() && current.query() == next.query())
+    };
+    if followed.is_some() && req.method == Method::POST && ambiguous && !itself() {
+        return Err(not_followed(current, &next, true));
+    }
     let (method, body) =
         if as_get { (Method::GET, OutBody::Empty) } else { (req.method.clone(), req.body.clone()) };
     // The bytes are gone: the redirect itself is all there is to report.
@@ -471,8 +635,7 @@ fn next_hop(
         return Ok(None);
     }
 
-    let on = req.instance.clone().unwrap_or_else(|| InstanceRoot::of_origin(&current));
-    let (headers, instance) = match on.follow(&next) {
+    let (headers, instance, signer, leaves) = match followed {
         Some(on) => {
             let mut headers = req.headers.clone();
             if as_get {
@@ -480,36 +643,71 @@ fn next_hop(
                     headers.remove(name);
                 }
             }
-            (headers, on)
-        }
-        None if !matches!(body, OutBody::Empty) => {
-            return Err(Error::new(ErrorKind::RedirectedBodyRefused {
-                from: redact::url(&req.url).into_owned(),
-                to: redact::url(next.as_str()).into_owned(),
-            }));
+            (headers, on, req.signer.clone(), false)
         }
         // Once out, nothing comes back, even if the chain returns.
         None => {
-            next = without_echoed_sudo(next, &current);
-            (portable(&req.headers), InstanceRoot::of_origin(&next))
+            let to = redact::url(next.as_str()).into_owned();
+            let read = matches!(*asked, Method::GET | Method::HEAD);
+            match req.redirects {
+                Redirects::Anywhere if read => {}
+                Redirects::Announced(tell) if read => tell(&to),
+                _ => return Err(not_followed(current, &next, !read)),
+            }
+            next = without_echoed_sudo(next, current);
+            (portable(&req.headers), InstanceRoot::of_origin(&next), None, true)
         }
     };
-    Ok(Some(HttpRequest {
+    let req = HttpRequest {
         method,
-        url: next.into(),
+        url: next,
         headers,
         body,
         timeout: req.timeout,
         instance: Some(instance),
-        no_redirects: req.no_redirects,
-    }))
+        signer,
+        redirects: req.redirects,
+    };
+    Ok(Some(Hop { req, leaves, upgraded }))
 }
 
-/// `headers` reduced to [`PORTABLE_HEADERS`].
+/// Whether `next`, on the instance `req` was sent to at `current`, is `req` again, so that signing
+/// it says nothing the server chose: a read of the same path and query, over `https` instead of
+/// `http`, or with or without a slash at its end.
+fn same_request(req: &HttpRequest, current: &Url, next: &Url) -> bool {
+    matches!(req.method, Method::GET | Method::HEAD)
+        && current.query() == next.query()
+        && if origin_of(current) == origin_of(next) {
+            let bare = |url: &Url| url.path().strip_suffix('/').map(str::to_owned);
+            bare(current).as_deref() == Some(next.path())
+                || bare(next).as_deref() == Some(current.path())
+        } else {
+            current.path() == next.path()
+        }
+}
+
+/// The repository's name in `next`, when it is `current` with another one: what Forgejo answers
+/// for a renamed or transferred repository (`RedirectToRepo` in `services/context/repo.go`).
+fn renamed(on: &InstanceRoot, current: &Url, next: &Url) -> Option<RepoSlug> {
+    let moved_to = on.follow(next)?;
+    let (asked, answered) = (on.path_below(current), moved_to.path_below(next));
+    let split = |path: &str| {
+        let mut parts = path.strip_prefix("/api/v1/repos/")?.splitn(3, '/');
+        let (owner, name) = (parts.next()?.to_owned(), parts.next()?);
+        let end = name.find('?').unwrap_or(name.len());
+        let rest = format!("{}/{}", &name[end..], parts.next().unwrap_or_default());
+        Some((format!("{owner}/{}", &name[..end]), rest))
+    };
+    let ((from, rest), (to, same)) = (split(&asked)?, split(&answered)?);
+    (from != to && rest == same).then(|| to.parse().ok())?
+}
+
+/// `headers` reduced to [`PORTABLE_HEADERS`], and of those the ones that hold no secret: a header
+/// the host's settings add is marked as one, and may have any name.
 fn portable(headers: &HeaderMap) -> HeaderMap {
     let mut kept = HeaderMap::new();
     for name in &PORTABLE_HEADERS {
-        for value in headers.get_all(name) {
+        for value in headers.get_all(name).iter().filter(|v| !v.is_sensitive()) {
             kept.append(name.clone(), value.clone());
         }
     }
@@ -517,7 +715,7 @@ fn portable(headers: &HeaderMap) -> HeaderMap {
 }
 
 /// `next` without the `sudo` its server copied from the query of `asked`.
-fn without_echoed_sudo(mut next: reqwest::Url, asked: &reqwest::Url) -> reqwest::Url {
+fn without_echoed_sudo(mut next: Url, asked: &Url) -> Url {
     if let Some(query) = next.query()
         && asked.query_pairs().any(|(name, _)| name == SUDO_QUERY)
     {
@@ -533,32 +731,56 @@ fn redirect_refused(reason: RedirectRefusal, next: &str) -> Error {
     Error::new(ErrorKind::RedirectRefused { reason, location })
 }
 
+/// The refusal of a redirect from `from` to `to`, for a `write` or a read.
+fn not_followed(from: &Url, to: &Url, write: bool) -> Error {
+    let [from, to] = [from, to].map(|url| redact::url(url.as_str()).into_owned());
+    Error::new(ErrorKind::RedirectNotFollowed { from, to, write })
+}
+
 /// Whether a redirect from `start` to `next` stays on the host whose certificate is not checked:
 /// the same origin, or the same host moving from `http` to `https`.
-fn may_follow(start: &reqwest::Url, next: &reqwest::Url) -> bool {
+fn may_follow(start: &Url, next: &Url) -> bool {
     origin_of(start) == origin_of(next) || is_upgrade(start, next)
 }
 
 impl Transport for ReqwestTransport {
     fn execute(&self, req: HttpRequest) -> BoxFuture<'_, Result<Response>> {
         Box::pin(async move {
-            let Some(tls) = self.follow.filter(|_| !req.no_redirects) else {
-                return self.send(req).await;
+            let follow = self.follow.as_ref();
+            let Some(follow) = follow.filter(|_| !matches!(req.redirects, Redirects::Never)) else {
+                return self.send(req, false).await;
             };
-            // An unusable URL is reqwest's to report.
-            let Ok(start) = reqwest::Url::parse(&req.url) else { return self.send(req).await };
+            let asked = (req.method.clone(), req.url.clone());
             let deadline = req.timeout.map(|t| Instant::now() + t);
             let mut req = req;
+            // Once out, nothing comes back, even if the chain returns.
+            let mut left = false;
+            let mut upgraded = None;
             for _ in 0..=MAX_REDIRECTS {
                 req.timeout = deadline.map(|d| d.saturating_duration_since(Instant::now()));
-                let resp = self.send(req.clone()).await?;
+                let mut resp = self.send(req.clone(), left).await?;
                 let location = resp.headers.get(http::header::LOCATION);
-                match next_hop(&req, &start, resp.status, location, tls)? {
-                    Some(next) => req = next,
-                    None => return Ok(resp),
+                match next_hop(&req, (&asked.0, &asked.1), resp.status, location, follow.insecure)?
+                {
+                    Some(hop) => {
+                        // What another server does with its own address says nothing of the
+                        // instance's.
+                        if !left {
+                            upgraded = upgraded.or(hop.upgraded);
+                        }
+                        left |= hop.leaves;
+                        req = hop.req;
+                    }
+                    None => {
+                        resp.upgraded = upgraded;
+                        return Ok(resp);
+                    }
                 }
             }
-            Err(redirect_refused(RedirectRefusal::TooMany { limit: MAX_REDIRECTS }, &req.url))
+            Err(redirect_refused(
+                RedirectRefusal::TooMany { limit: MAX_REDIRECTS },
+                req.url.as_str(),
+            ))
         })
     }
 
@@ -569,15 +791,6 @@ impl Transport for ReqwestTransport {
 
 /// Best-effort authority extraction, for error messages only. Never used for routing, so a
 /// malformed URL yielding a slightly odd host string is harmless.
-fn scheme_of(url: &str) -> String {
-    match url.split_once("://") {
-        Some((scheme, _)) if !scheme.is_empty() => scheme.to_ascii_lowercase(),
-        // A URL we cannot read a scheme from is https as far as advice is concerned, which is
-        // what the client would have used anyway.
-        _ => "https".to_owned(),
-    }
-}
-
 fn host_of(url: &str) -> String {
     crate::types::typed_url::authority_of(url)
 }
@@ -605,6 +818,7 @@ fn classify_reqwest(e: &reqwest::Error, host: &str, scheme: &str) -> Error {
             host: host.to_owned(),
             after: Duration::ZERO,
             phase,
+            stalled: false,
         });
     }
 
@@ -649,6 +863,7 @@ fn classify_reqwest_body(e: &reqwest::Error, host: &str) -> Error {
             host: host.to_owned(),
             after: Duration::ZERO,
             phase: Phase::Body,
+            stalled: false,
         });
     }
     Error::new(ErrorKind::BodyCut { host: host.to_owned(), cause: masked_chain(e) })
@@ -840,6 +1055,8 @@ pub struct RecordedCall {
     pub headers: Vec<(String, String)>,
     /// Present for buffered bodies; `None` for streamed ones, which the fake does not read.
     pub body: Option<Bytes>,
+    /// Whether the real transport would have signed it: see [`HttpRequest::signer`].
+    pub signed: bool,
     /// The time it was given, as [`HttpRequest::timeout`].
     pub timeout: Option<Duration>,
 }
@@ -972,10 +1189,10 @@ fn reads_as_plaintext(lower: &str) -> bool {
 
 impl Transport for FakeTransport {
     fn execute(&self, req: HttpRequest) -> BoxFuture<'_, Result<Response>> {
-        let (path, query) = split_path_query(&req.url);
+        let (path, query) = split_path_query(req.url.as_str());
         let call = RecordedCall {
             method: req.method.clone(),
-            url: req.url.clone(),
+            url: req.url.to_string(),
             path: path.clone(),
             query,
             headers: req
@@ -989,6 +1206,7 @@ impl Transport for FakeTransport {
                 OutBody::Bytes { data, .. } => Some(data.clone()),
                 _ => None,
             },
+            signed: req.signer.is_some(),
             timeout: req.timeout,
         };
         self.calls.lock().expect("fake transport call log").push(call.clone());
@@ -1011,7 +1229,7 @@ impl Transport for FakeTransport {
                 )));
             };
             if reply.lost {
-                let (scheme, rest) = req.url.split_once("://").unwrap_or_default();
+                let (scheme, rest) = req.url.as_str().split_once("://").unwrap_or_default();
                 let (host, port) = split_port(rest.split('/').next().unwrap_or_default());
                 let cause = "connection closed before message completed".to_owned();
                 let scheme = scheme.to_owned();
@@ -1026,7 +1244,7 @@ impl Transport for FakeTransport {
             }
             if reply.cut_off {
                 let rest = Err(Error::new(ErrorKind::BodyCut {
-                    host: host_of(&req.url),
+                    host: host_of(req.url.as_str()),
                     cause: "end of file before message length reached".to_owned(),
                 }));
                 let body = futures::stream::iter([Ok(reply.body), rest]).boxed();
@@ -1055,6 +1273,20 @@ fn split_path_query(url: &str) -> (String, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::http::connection::{InsecureSource, TlsPolicy};
+
+    fn u(text: &str) -> Url {
+        Url::parse(text).expect("a url")
+    }
+
+    /// Certificate checks off, as the flag has them.
+    fn off() -> TlsPolicy {
+        TlsPolicy::AcceptInvalidCerts(InsecureSource::Flag)
+    }
+
+    fn transport(tls: &TlsPolicy) -> Result<ReqwestTransport> {
+        ReqwestTransport::with_connection("forgejo-core/test", &Connection::with_tls(tls.clone()))
+    }
 
     /// A plain-HTTP server on `127.0.0.1` that redirects `/start` to `location` (with `{port}`
     /// filled in) and answers anything else `200 ok`. Plain HTTP is enough: the redirect policy
@@ -1128,9 +1360,9 @@ mod tests {
     async fn both_policies_follow_the_same_number_of_redirects() {
         use std::sync::atomic::Ordering;
         let mut counts = Vec::new();
-        for tls in [TlsPolicy::Verify, TlsPolicy::AcceptInvalidCerts] {
+        for tls in [TlsPolicy::Verify, off()] {
             let (port, served) = endless_redirects();
-            let t = ReqwestTransport::with_tls("forgejo-core/test", tls).expect("transport");
+            let t = transport(&tls).expect("transport");
             t.execute(get(&format!("http://127.0.0.1:{port}/0"))).await.expect_err("endless");
             counts.push(served.load(Ordering::SeqCst));
         }
@@ -1144,7 +1376,7 @@ mod tests {
     #[tokio::test]
     async fn a_redirect_chain_fjo_will_not_follow_is_its_own_refusal() {
         let (port, _) = endless_redirects();
-        let t = ReqwestTransport::with_tls("forgejo-core/test", TlsPolicy::Verify).expect("t");
+        let t = ReqwestTransport::new("forgejo-core/test").expect("t");
         let err = t.execute(get(&format!("http://127.0.0.1:{port}/0"))).await.expect_err("loop");
         let ErrorKind::RedirectRefused { reason, location } = err.kind() else {
             panic!("{:?}", err.kind())
@@ -1164,8 +1396,8 @@ mod tests {
         assert_eq!(seen.lock().expect("log").len(), 1);
     }
 
-    async fn fetch(tls: TlsPolicy, port: u16) -> Result<Response> {
-        let t = ReqwestTransport::with_tls("forgejo-core/test", tls).expect("transport");
+    async fn fetch(tls: &TlsPolicy, port: u16) -> Result<Response> {
+        let t = transport(tls).expect("transport");
         t.execute(get(&format!("http://127.0.0.1:{port}/start"))).await
     }
 
@@ -1232,8 +1464,7 @@ mod tests {
                 let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n");
             }
         });
-        let t =
-            ReqwestTransport::with_tls("forgejo-core/test", TlsPolicy::Verify).expect("transport");
+        let t = ReqwestTransport::new("forgejo-core/test").expect("transport");
         let err = t.execute(get(&format!("https://127.0.0.1:{port}/"))).await.expect_err("plain");
         let ErrorKind::Tls { problem, host, .. } = err.kind() else { panic!("{:?}", err.kind()) };
         assert_eq!(
@@ -1250,8 +1481,7 @@ mod tests {
     #[tokio::test]
     async fn only_a_connection_that_never_opened_sent_nothing() {
         use std::io::Read;
-        let t =
-            ReqwestTransport::with_tls("forgejo-core/test", TlsPolicy::Verify).expect("transport");
+        let t = ReqwestTransport::new("forgejo-core/test").expect("transport");
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let port = listener.local_addr().expect("addr").port();
         let server = std::thread::spawn(move || {
@@ -1272,8 +1502,7 @@ mod tests {
     #[tokio::test]
     async fn a_body_that_stops_partway_is_a_network_failure() {
         use std::io::{Read, Write};
-        let t =
-            ReqwestTransport::with_tls("forgejo-core/test", TlsPolicy::Verify).expect("transport");
+        let t = ReqwestTransport::new("forgejo-core/test").expect("transport");
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let port = listener.local_addr().expect("addr").port();
         std::thread::spawn(move || {
@@ -1332,8 +1561,7 @@ mod tests {
                 drop(stream);
             }
         });
-        let t =
-            ReqwestTransport::with_tls("forgejo-core/test", TlsPolicy::Verify).expect("transport");
+        let t = ReqwestTransport::new("forgejo-core/test").expect("transport");
         let err = t.execute(get(&format!("https://127.0.0.1:{port}/"))).await.expect_err("closed");
         assert!(matches!(err.kind(), ErrorKind::Connect { .. }), "{:?}", err.kind());
         let policy = crate::http::retry::RetryPolicy::default();
@@ -1354,8 +1582,7 @@ mod tests {
                 drop(stream);
             }
         });
-        let t =
-            ReqwestTransport::with_tls("forgejo-core/test", TlsPolicy::Verify).expect("transport");
+        let t = ReqwestTransport::new("forgejo-core/test").expect("transport");
         for path in [
             "api/v1/repos/o/certificate-manager",
             "api/v1/repos/o/unknownissuer-self-signed",
@@ -1372,10 +1599,9 @@ mod tests {
 
     #[test]
     fn only_the_same_origin_or_an_https_upgrade_of_the_host_is_followed() {
-        let u = |s: &str| reqwest::Url::parse(s).expect("a url");
         assert!(may_follow(&u("https://git.example.org/a"), &u("https://git.example.org:443/b")));
         assert!(may_follow(&u("http://git.example.org/a"), &u("https://git.example.org/b")));
-        assert!(may_follow(&u("http://git.example.org:8080/a"), &u("https://git.example.org/b")));
+        assert!(!may_follow(&u("http://git.example.org:8080/a"), &u("https://git.example.org/b")));
         assert!(may_follow(
             &u("http://git.example.org:8080/a"),
             &u("https://git.example.org:8080/")
@@ -1393,7 +1619,7 @@ mod tests {
     #[tokio::test]
     async fn with_verification_off_a_redirect_to_another_origin_is_refused() {
         let port = redirecting_server("http://localhost:{port}/next");
-        let err = fetch(TlsPolicy::AcceptInvalidCerts, port).await.expect_err("refused");
+        let err = fetch(&off(), port).await.expect_err("refused");
         let ErrorKind::InsecureRedirectRefused { from, to } = err.kind() else {
             panic!("{:?}", err.kind())
         };
@@ -1401,14 +1627,14 @@ mod tests {
         assert_eq!(to, &format!("http://localhost:{port}"));
 
         // With verification on, the same redirect is followed as before.
-        let ok = fetch(TlsPolicy::Verify, port).await.expect("followed");
+        let ok = fetch(&TlsPolicy::Verify, port).await.expect("followed");
         assert_eq!(ok.status, 200);
     }
 
     #[tokio::test]
     async fn with_verification_off_a_redirect_within_the_instance_is_followed() {
         let port = redirecting_server("http://127.0.0.1:{port}/next");
-        let ok = fetch(TlsPolicy::AcceptInvalidCerts, port).await.expect("same origin");
+        let ok = fetch(&off(), port).await.expect("same origin");
         assert_eq!(ok.status, 200);
     }
 
@@ -1501,21 +1727,22 @@ mod tests {
         }
         HttpRequest {
             method,
-            url: format!("http://127.0.0.1:{port}/start?sudo=bob&page=2"),
+            url: u(&format!("http://127.0.0.1:{port}/start?sudo=bob&page=2")),
             headers,
             body,
             timeout: None,
             instance: None,
-            no_redirects: false,
+            signer: None,
+            redirects: Redirects::Anywhere,
         }
     }
 
     async fn follow(
-        tls: TlsPolicy,
+        tls: &TlsPolicy,
         req: HttpRequest,
         seen: &std::sync::Mutex<Vec<Seen>>,
     ) -> (Response, Seen) {
-        let t = ReqwestTransport::with_tls("forgejo-core/test", tls).expect("transport");
+        let t = transport(tls).expect("transport");
         let resp = t.execute(req).await.expect("followed");
         let last = seen.lock().expect("log").last().cloned().expect("a request reached it");
         (resp, last)
@@ -1559,7 +1786,7 @@ mod tests {
         seen: &std::sync::Mutex<Vec<Seen>>,
     ) -> (Result<Response>, Vec<Seen>) {
         req.instance = root(port, base);
-        let t = ReqwestTransport::with_tls("forgejo-core/test", TlsPolicy::Verify).expect("t");
+        let t = ReqwestTransport::new("forgejo-core/test").expect("t");
         let resp = t.execute(req).await;
         (resp, seen.lock().expect("log").clone())
     }
@@ -1576,7 +1803,7 @@ mod tests {
         ] {
             let (port, seen) = recording_server(302, location);
             let mut req = credentialed(Method::GET, port, OutBody::Empty);
-            req.url = format!("http://127.0.0.1:{port}/forgejo/start?sudo=bob");
+            req.url = u(&format!("http://127.0.0.1:{port}/forgejo/start?sudo=bob"));
             let (resp, seen) = send_in("/forgejo", req, port, &seen).await;
             let hop = seen.last().expect("followed");
 
@@ -1604,10 +1831,10 @@ mod tests {
     /// The same redirect within the instance keeps everything, under both TLS policies.
     #[tokio::test]
     async fn a_redirect_within_the_origin_keeps_every_credential() {
-        for tls in [TlsPolicy::Verify, TlsPolicy::AcceptInvalidCerts] {
+        for tls in [TlsPolicy::Verify, off()] {
             let (port, seen) = recording_server(302, "/next?sudo=bob&page=2");
             let req = credentialed(Method::GET, port, OutBody::Empty);
-            let (resp, hop) = follow(tls, req, &seen).await;
+            let (resp, hop) = follow(&tls, req, &seen).await;
 
             assert_eq!(resp.status, 200, "{tls:?}");
             for (name, value) in [
@@ -1622,9 +1849,8 @@ mod tests {
         }
     }
 
-    /// Method and body across a redirect, as reqwest treated them: `303` becomes a `GET` without
-    /// the body, `307` repeats the method and the body, and a `POST` answered `301` or `302`
-    /// becomes a `GET` too, which off the instance is followed like any download.
+    /// Method and body across a redirect: `303` becomes a `GET` without the body, and any other
+    /// repeats the method and the body.
     #[tokio::test]
     async fn a_redirect_keeps_or_drops_the_method_and_body_by_status() {
         let json = || OutBody::Bytes {
@@ -1634,12 +1860,10 @@ mod tests {
         for (status, location, line, body, content_type) in [
             (303, "/next", "GET /next", "", None),
             (307, "/next", "POST /next", r#"{"a":1}"#, Some("application/json")),
-            (303, "http://localhost:{port}/next", "GET /next", "", None),
-            (301, "http://localhost:{port}/next", "GET /next", "", None),
         ] {
             let (port, seen) = recording_server(status, location);
             let req = credentialed(Method::POST, port, json());
-            let (resp, hop) = follow(TlsPolicy::Verify, req, &seen).await;
+            let (resp, hop) = follow(&TlsPolicy::Verify, req, &seen).await;
 
             assert_eq!(resp.status, 200, "{status} {location}");
             assert_eq!(hop.line, line, "{status} {location}");
@@ -1648,6 +1872,182 @@ mod tests {
                 assert_eq!(hop.header("content-type"), Some(mime), "{status} {location}");
             }
         }
+    }
+
+    /// The request of a login that signs, to the API of the instance at `base`.
+    fn signing(method: Method, port: u16, base: &str, body: OutBody) -> HttpRequest {
+        let mut req = credentialed(method, port, body);
+        req.headers.remove("authorization");
+        req.url = u(&format!("http://127.0.0.1:{port}{base}/api/v1/start?page=2"));
+        req.signer = Some(Arc::new(sign::tests::test_signer()));
+        req
+    }
+
+    /// Bug this prevents: a signature sent on to wherever a redirect leads. It goes to the
+    /// instance's API and nowhere else: not another host, not another application or instance on
+    /// the same address.
+    #[tokio::test]
+    async fn a_redirect_off_the_instance_goes_on_unsigned() {
+        for location in
+            ["/forgejo2/api/v1/next", "/api/v1/next", "http://localhost:{port}/forgejo/api/v1/next"]
+        {
+            let (port, seen) = recording_server(302, location);
+            let req = signing(Method::GET, port, "/forgejo", OutBody::Empty);
+            let (resp, seen) = send_in("/forgejo", req, port, &seen).await;
+
+            assert_eq!(resp.expect("followed").status, 200, "{location}");
+            assert_eq!(seen.len(), 2, "{location}");
+            sign::tests::verify("get /api/v1/start?page=2", |n| seen[0].header(n));
+            assert_eq!(seen[1].header("signature"), None, "{location}");
+            assert_eq!(seen[1].header("digest"), None, "{location}");
+        }
+    }
+
+    /// Bug this prevents: a server choosing, with a redirect, what the user's key signs. It can
+    /// pass a signature on to another Forgejo that has the same key, which reads the same path,
+    /// query and `Host` from it.
+    #[tokio::test]
+    async fn a_signed_request_is_never_signed_again_for_what_the_server_chose() {
+        let json = || OutBody::Bytes {
+            mime: "application/json".to_owned(),
+            data: Bytes::from_static(b"{}"),
+        };
+        for (method, status, location) in [
+            (Method::GET, 302, "/api/v1/user/emails"),
+            (Method::GET, 302, "/api/v1/start?page=3"),
+            (Method::GET, 302, "/api/v1/start"),
+            (Method::GET, 302, "/attachments/next"),
+            (Method::POST, 303, "/api/v1/next"),
+            (Method::POST, 307, "/api/v1/next"),
+            (Method::POST, 307, "/api/v1/start/?page=2"),
+            (Method::DELETE, 307, "/api/v1/start/?page=2"),
+        ] {
+            let (port, seen) = recording_server(status, location);
+            let body = if method == Method::POST { json() } else { OutBody::Empty };
+            let req = signing(method.clone(), port, "", body);
+            let (resp, seen) = send_in("", req, port, &seen).await;
+
+            let e = resp.expect_err(location);
+            let ErrorKind::RedirectRefused { reason, location: to } = e.kind() else {
+                panic!("{location}: {e:?}")
+            };
+            assert_eq!(reason, &RedirectRefusal::Signed { renamed: None }, "{location}");
+            assert!(to.ends_with(location), "{to}");
+            assert_eq!(seen.len(), 1, "{method} {location}");
+        }
+    }
+
+    /// The two redirects that ask for the same thing again are still followed, and signed for
+    /// where they lead.
+    #[tokio::test]
+    async fn a_signed_read_follows_a_slash_and_an_upgrade_to_https() {
+        let (port, seen) = recording_server(301, "/api/v1/start?page=2");
+        let mut req = signing(Method::GET, port, "", OutBody::Empty);
+        req.url = u(&format!("http://127.0.0.1:{port}/api/v1/start/?page=2"));
+        let e = send_in("", req, port, &seen).await.0.expect_err("the server never stops");
+        assert!(matches!(
+            e.kind(),
+            ErrorKind::RedirectRefused { reason: RedirectRefusal::Signed { .. }, .. }
+        ));
+        let log = seen.lock().expect("log").clone();
+        assert_eq!(log.len(), 2, "{log:?}");
+        sign::tests::verify("get /api/v1/start/?page=2", |n| log[0].header(n));
+        sign::tests::verify("get /api/v1/start?page=2", |n| log[1].header(n));
+
+        let req = signing(Method::GET, 1, "", OutBody::Empty);
+        for (from, to, same) in [
+            ("http://h/api/v1/a?x=1", "https://h/api/v1/a?x=1", true),
+            ("http://h/api/v1/a?x=1", "https://h/api/v1/b?x=1", false),
+            ("http://h/api/v1/a?x=1", "https://h/api/v1/a?x=2", false),
+            ("https://h/api/v1/a", "https://h/api/v1/a/", true),
+            ("https://h/api/v1/a", "https://h/api/v1/a//", false),
+            ("https://h/api/v1/a", "https://h/api/v1/a", false),
+        ] {
+            assert_eq!(same_request(&req, &u(from), &u(to)), same, "{from} {to}");
+        }
+    }
+
+    /// A renamed repository is told from any other redirect, and by its new name alone.
+    #[test]
+    fn a_renamed_repository_is_known_by_its_new_name() {
+        let on = InstanceRoot::parse("https://h/f").expect("a root");
+        let new = |from: &str, to: &str| {
+            let at = |p: &str| u(&format!("https://h/f/api/v1{p}"));
+            renamed(&on, &at(from), &at(to)).map(|slug| slug.to_string())
+        };
+        assert_eq!(new("/repos/o/r", "/repos/o/new").as_deref(), Some("o/new"));
+        assert_eq!(new("/repos/o/r?a=1", "/repos/p/new?a=1").as_deref(), Some("p/new"));
+        assert_eq!(new("/repos/o/r/pulls/3?a=1", "/repos/p/r/pulls/3?a=1").as_deref(), Some("p/r"));
+        for (from, to) in [
+            ("/repos/o/r/pulls/3", "/repos/o/new/issues/3"),
+            ("/repos/o/r?a=1", "/repos/o/new"),
+            ("/repos/o/r", "/repos/o/r/keys"),
+            ("/users/o", "/users/p"),
+        ] {
+            assert_eq!(new(from, to), None, "{from} {to}");
+        }
+    }
+
+    /// Bug this prevents: a request that takes a redirect as its answer sent on all the same,
+    /// signed again or stripped, because the instance has settings of its own.
+    #[tokio::test]
+    async fn a_request_that_follows_no_redirect_is_signed_and_sent_once() {
+        for location in ["/api/v1/next", "http://localhost:{port}/next"] {
+            let (port, seen) = recording_server(303, location);
+            let mut req = signing(Method::PUT, port, "", OutBody::Empty);
+            req.redirects = Redirects::Never;
+            let (resp, seen) = send_in("", req, port, &seen).await;
+
+            assert_eq!(resp.expect("the redirect").status, 303, "{location}");
+            assert_eq!(seen.len(), 1, "{location}");
+            sign::tests::verify("put /api/v1/start?page=2", |n| seen[0].header(n));
+        }
+    }
+
+    /// Bug this prevents: the answer to a signed request used although the server's clock shows
+    /// that the signature did not count, a write's as much as a read's. An unsigned request has
+    /// nothing to do with the clock.
+    #[tokio::test]
+    async fn an_answer_from_another_time_is_no_answer_to_a_signed_request() {
+        for (method, signed) in [(Method::GET, true), (Method::POST, true), (Method::GET, false)] {
+            // The answer's headers follow the location: a date in them is one the server gave.
+            let (port, seen) = recording_server(200, "x\r\nDate: Wed, 21 Oct 2015 07:28:00 GMT");
+            let mut req = signing(method.clone(), port, "", OutBody::Empty);
+            if !signed {
+                req.signer = None;
+            }
+            let (resp, seen) = send_in("", req, port, &seen).await;
+            assert_eq!(seen.len(), 1, "{method}");
+            match resp {
+                Ok(_) => assert!(!signed, "{method}"),
+                Err(e) => {
+                    assert!(signed, "{method}: {e:?}");
+                    let ErrorKind::SignatureClock { ahead_secs, .. } = e.kind() else {
+                        panic!("{e:?}")
+                    };
+                    assert!(*ahead_secs < -300_000_000, "{ahead_secs}");
+                }
+            }
+        }
+    }
+
+    /// Bug this prevents: `Sudo` or a one-time code added to a signed request without the
+    /// signature covering it, and a file name with a space signed as it is written in the URL,
+    /// not as Forgejo routes it.
+    #[tokio::test]
+    async fn a_signature_covers_who_the_request_acts_as_and_the_decoded_path() {
+        let (port, seen) = recording_server(302, "/unused");
+        let mut req = signing(Method::GET, port, "", OutBody::Empty);
+        req.url =
+            u(&format!("http://127.0.0.1:{port}/api/v1/repos/o/r/contents/a%20b%2Fc?ref=x%20y"));
+        let (resp, seen) = send_in("", req, port, &seen).await;
+
+        assert_eq!(resp.expect("answered").status, 200);
+        let value = seen[0].header("signature").expect("signed");
+        assert!(value.contains("host sudo x-forgejo-otp\""), "{value}");
+        sign::tests::verify("get /api/v1/repos/o/r/contents/a b/c?ref=x%20y", |n| {
+            seen[0].header(n)
+        });
     }
 
     /// Bug this prevents: a write answered with a redirect to another host repeating its body
@@ -1667,7 +2067,7 @@ mod tests {
             let (resp, seen) = send_in("", req, port, &seen).await;
 
             let e = resp.expect_err("refused");
-            assert!(matches!(e.kind(), ErrorKind::RedirectedBodyRefused { .. }), "{e:?}");
+            assert!(matches!(e.kind(), ErrorKind::RedirectNotFollowed { .. }), "{e:?}");
             assert_eq!(seen.len(), 1, "{status} {method}: followed to {:?}", seen.last());
             assert!(seen[0].body.contains("hunter2"), "the instance got the body");
         }
@@ -1676,12 +2076,13 @@ mod tests {
     fn get(url: &str) -> HttpRequest {
         HttpRequest {
             method: Method::GET,
-            url: url.to_owned(),
+            url: u(url),
             headers: HeaderMap::new(),
             body: OutBody::Empty,
             timeout: None,
             instance: None,
-            no_redirects: false,
+            signer: None,
+            redirects: Redirects::Anywhere,
         }
     }
 
@@ -1740,7 +2141,7 @@ mod tests {
         headers.insert(http::header::AUTHORIZATION, "token s3cret-value-here".parse().unwrap());
         let req = HttpRequest {
             method: Method::GET,
-            url: "https://h/api/v1/user?token=s3cret-value-here".into(),
+            url: u("https://h/api/v1/user?token=s3cret-value-here"),
             headers,
             body: OutBody::Bytes {
                 mime: "application/json".into(),
@@ -1748,7 +2149,8 @@ mod tests {
             },
             timeout: None,
             instance: None,
-            no_redirects: false,
+            signer: None,
+            redirects: Redirects::Anywhere,
         };
         let d = format!("{req:?}");
         assert!(!d.contains("s3cret"), "{d}");

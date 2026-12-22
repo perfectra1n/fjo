@@ -69,6 +69,7 @@ pub(super) const OP_ADD_COLLABORATOR: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_ADD_TEAM: OpMeta = OpMeta {
@@ -121,6 +122,7 @@ pub(super) const OP_ADD_TEAM: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_ADD_TOPIC: OpMeta = OpMeta {
@@ -173,6 +175,7 @@ pub(super) const OP_ADD_TOPIC: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_CHECK_COLLABORATOR: OpMeta = OpMeta {
@@ -225,6 +228,7 @@ pub(super) const OP_CHECK_COLLABORATOR: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("read:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_CHECK_TEAM: OpMeta = OpMeta {
@@ -277,6 +281,7 @@ pub(super) const OP_CHECK_TEAM: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_DELETE_COLLABORATOR: OpMeta = OpMeta {
@@ -329,6 +334,7 @@ pub(super) const OP_DELETE_COLLABORATOR: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_DELETE_TEAM: OpMeta = OpMeta {
@@ -381,6 +387,7 @@ pub(super) const OP_DELETE_TEAM: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_DELETE_TOPIC: OpMeta = OpMeta {
@@ -433,6 +440,7 @@ pub(super) const OP_DELETE_TOPIC: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_GET_ASSIGNEES: OpMeta = OpMeta {
@@ -473,6 +481,7 @@ pub(super) const OP_GET_ASSIGNEES: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_GET_REPO_PERMISSIONS: OpMeta = OpMeta {
@@ -525,6 +534,7 @@ pub(super) const OP_GET_REPO_PERMISSIONS: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_GET_REVIEWERS: OpMeta = OpMeta {
@@ -565,6 +575,7 @@ pub(super) const OP_GET_REVIEWERS: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_LIST_COLLABORATORS: OpMeta = OpMeta {
@@ -629,6 +640,7 @@ pub(super) const OP_LIST_COLLABORATORS: OpMeta = OpMeta {
     pagination: Pagination::Paged,
     produces: Produces::Json,
     scope: Some("read:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_LIST_SUBSCRIBERS: OpMeta = OpMeta {
@@ -693,6 +705,7 @@ pub(super) const OP_LIST_SUBSCRIBERS: OpMeta = OpMeta {
     pagination: Pagination::Paged,
     produces: Produces::Json,
     scope: Some("read:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_LIST_TEAMS: OpMeta = OpMeta {
@@ -733,6 +746,7 @@ pub(super) const OP_LIST_TEAMS: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_LIST_TOPICS: OpMeta = OpMeta {
@@ -797,6 +811,7 @@ pub(super) const OP_LIST_TOPICS: OpMeta = OpMeta {
     pagination: Pagination::Paged,
     produces: Produces::Json,
     scope: Some("read:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_UPDATE_TOPICS: OpMeta = OpMeta {
@@ -850,5 +865,6 @@ pub(super) const OP_UPDATE_TOPICS: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:repository"),
+    answers_secret: false,
     deprecated: None,
 };

@@ -23,7 +23,7 @@ use forgejo_client::Api;
 use forgejo_core::context::RepoContext;
 use forgejo_core::error::render::Command;
 use forgejo_core::error::{Error, Resource, Result};
-use forgejo_core::http::{Accept, RawResponse, Request, encode};
+use forgejo_core::http::{Accept, RawResponse, Redirects, Request, encode};
 use forgejo_core::types::RepoSlug;
 use forgejo_core::types::ids::{JobId, RunId};
 use forgejo_model::{ActionRun, ActionRunJob};
@@ -349,7 +349,9 @@ struct LogPart {
 async fn log_from(api: &Api, slug: &RepoSlug, job: JobId, from: u64) -> Result<LogPart> {
     let (owner, name) = (encode::seg(&slug.owner)?, encode::seg(&slug.name)?);
     let path = format!("/repos/{owner}/{name}/actions/jobs/{job}/logs");
-    let whole = Request::get(path).scope("read:repository").accept(Accept::Text);
+    let mut whole = Request::get(path).scope("read:repository").accept(Accept::Text);
+    // A download, as it is for `run logs` without `--follow`.
+    whole.redirects = Redirects::Anywhere;
     if from > 0 {
         // A range of the compressed log would be another part of it.
         let rest = whole

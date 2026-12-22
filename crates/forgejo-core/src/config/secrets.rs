@@ -1009,8 +1009,10 @@ impl<'a> Credentials<'a> {
             let wrote = self.set_in(CredentialStore::Keyring, host, login, slot, token, hosts);
             match wrote {
                 Ok(source) => {
+                    // An older one in the file would be used again once the keyring is locked.
+                    self.delete_in(CredentialStore::File, host, login, slot, hosts)?;
                     hosts.set_cached_store(host, CredentialStore::Keyring);
-                    hosts.save_if_dirty()?;
+                    hosts.save_in_passing()?;
                     return Ok(source);
                 }
                 // Fall through to the file store. Losing the login entirely because the
@@ -1031,7 +1033,7 @@ impl<'a> Credentials<'a> {
         };
         let source = self.set_in(kind, host, login, slot, token, hosts)?;
         hosts.set_cached_store(host, kind);
-        hosts.save_if_dirty()?;
+        hosts.save_in_passing()?;
         Ok(source)
     }
 
@@ -1044,20 +1046,26 @@ impl<'a> Credentials<'a> {
     /// the orphaning risk that made a second keyring entry unattractive; this is the answer to
     /// it.
     pub fn forget(&mut self, hosts: &mut Hosts, host: &HostKey, login: &str) -> Result<()> {
+        // Asked once: the next slot would wait as long for the same answer.
+        let mut no_keyring = false;
         for (kind, slot) in [CredentialStore::Keyring, CredentialStore::File, CredentialStore::Env]
             .into_iter()
             .flat_map(|k| Slot::ALL.map(move |s| (k, s)))
         {
+            if no_keyring && kind == CredentialStore::Keyring {
+                continue;
+            }
             let r = self.delete_in(kind, host, login, slot, hosts);
             if let Err(e) = r {
                 if matches!(*e.kind, ErrorKind::KeyringUnavailable { .. }) {
+                    no_keyring = true;
                     self.warnings.push(*e.kind);
                 } else {
                     return Err(e);
                 }
             }
         }
-        hosts.save_if_dirty()
+        hosts.save_in_passing()
     }
 }
 
@@ -1183,7 +1191,7 @@ mod tests {
                  active_login = \"me\"\ncredential_store = \"keyring\"\n\n[[hosts.logins]]\n\
                  user = \"me\"\n"
             );
-            crate::config::write_atomic(&path, &text, Some(0o600)).unwrap();
+            crate::config::save::write_atomic(&path, &text, Some(0o600)).unwrap();
             let mut hosts = Hosts::load_at(&path).unwrap();
             let env = MapEnv::new();
             let key = hosts.resolve_host(Some(typed), &env).expect(typed);
@@ -1198,6 +1206,40 @@ mod tests {
             hosts.save_if_dirty().unwrap();
             assert_eq!(std::fs::read_to_string(&path).unwrap(), text, "{typed}: nothing renamed");
         }
+    }
+
+    /// Bug this prevents: every renewal of a session in the keyring said not to be saved, though it
+    /// was, because `hosts.toml` is a link to a file that is not fjo's to change. It says the same
+    /// as before, so nothing is written there; nor is a lock left beside it.
+    #[cfg(unix)]
+    #[test]
+    fn a_keyring_takes_a_renewed_session_beside_a_read_only_hosts_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_d, mut hosts, key) = fixture();
+        let env = MapEnv::new();
+        let store = |hosts: &mut Hosts, token: &str| {
+            Credentials::new(&env).with_keyring(Box::new(FakeKeyring::new())).store(
+                hosts,
+                &key,
+                "perf3ct",
+                &token.into(),
+                Grant::OAUTH2,
+            )
+        };
+        store(&mut hosts, "first").unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let (target, link) = (elsewhere.path().join("rendered"), hosts.path().to_owned());
+        std::fs::rename(&link, &target).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o400)).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let mut hosts = Hosts::load_at(&link).unwrap();
+        let source = store(&mut hosts, "renewed").expect("the keyring has it");
+        assert!(matches!(source, TokenSource::Keyring { .. }));
+        assert_eq!(std::fs::read_dir(elsewhere.path()).unwrap().count(), 1);
+        // One that does change the file is still refused.
+        hosts.add_host("https://other.example").unwrap();
+        assert!(matches!(hosts.save().unwrap_err().kind(), ErrorKind::ConfigNotSaved { .. }));
     }
 
     #[test]
@@ -1496,6 +1538,26 @@ mod tests {
             .with_keyring(Box::new(FakeKeyring::unavailable(KeyringCause::Denied)));
         creds.forget(&mut hosts, &key, "perf3ct").unwrap();
         assert!(hosts.get(&key).unwrap().login("perf3ct").unwrap().token.is_none());
-        assert!(!creds.warnings().is_empty());
+        assert_eq!(creds.warnings().len(), 1, "one keyring, asked once");
+    }
+
+    /// Bug this prevents: a login that moved to the keyring leaving its older token in
+    /// `hosts.toml`, for whoever reads the file, and for fjo itself once the keyring is locked.
+    #[test]
+    fn a_token_stored_in_the_keyring_leaves_none_in_the_file() {
+        let (_d, mut hosts, key) = fixture();
+        let env = MapEnv::new();
+        let old: SecretString = "old".into();
+        let mut plain = Credentials::new(&env).insecure_storage(true);
+        for slot in Slot::ALL {
+            plain.store_in(&mut hosts, &key, "perf3ct", slot, &old, Grant::default()).unwrap();
+        }
+        let mut creds = Credentials::new(&env).with_keyring(Box::new(FakeKeyring::new()));
+        let new = "new".into();
+        creds.store(&mut hosts, &key, "perf3ct", &new, Grant::default()).unwrap();
+        let text = std::fs::read_to_string(hosts.path()).unwrap();
+        assert!(!text.contains("token = "), "{text}");
+        assert!(text.contains("web_session = \"old\""), "the other credential stays: {text}");
+        assert_eq!(creds.token(&mut hosts, &key, "perf3ct").unwrap().unwrap().expose(), "new");
     }
 }

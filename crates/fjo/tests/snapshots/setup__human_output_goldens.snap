@@ -14,24 +14,34 @@ git.example.org (https://git.example.org)
   - Token scopes: read:repository, write:issue
 
 == fjo config list
-KEY               VALUE    SOURCE
-browser                    default
-color             auto     default
-credential_store  keyring  default
-editor            hx       config
-oauth_client_id            default
-pager                      default
-prompt            enabled  default
+KEY               VALUE     SOURCE
+browser                     default
+color             never     env NO_COLOR
+credential_store  file      env FJO_CREDENTIAL_STORE
+editor            hx        config
+git_protocol      https     default
+http_timeout      0         default
+oauth_client_id             default
+pager                       default
+prompt            disabled  env FJO_PROMPT_DISABLED
 
 == fjo config list --host git.example.org
-KEY               VALUE    SOURCE
-browser                    default
-color             auto     default
-credential_store  keyring  default
-editor            hx       config
-oauth_client_id            default
-pager             cat      host
-prompt            enabled  default
+KEY               VALUE     SOURCE
+browser                     default
+color             never     env NO_COLOR
+credential_store  file      env FJO_CREDENTIAL_STORE
+editor            hx        config
+git_protocol      https     default
+http_timeout      0         default
+oauth_client_id             default
+pager             cat       host
+prompt            disabled  env FJO_PROMPT_DISABLED
+ca_file                     default
+client_cert                 default
+client_key                  default
+headers                     default
+insecure                    default
+ssh_host                    default
 
 == fjo alias list
 NAME  EXPANSION

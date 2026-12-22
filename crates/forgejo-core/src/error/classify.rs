@@ -78,7 +78,7 @@ use std::borrow::Cow;
 
 use http::HeaderMap;
 
-use super::{ErrorKind, FieldError, Resource};
+use super::{BasicRefusal, ErrorKind, FieldError, Resource};
 use crate::http::redact;
 use crate::types::RepoSlug;
 use crate::types::scope::{Access, Scope};
@@ -104,6 +104,42 @@ pub enum RepoProbe {
     Missing,
 }
 
+/// What a request presented to say who it is from, as a `401` to it is read.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Presented {
+    /// Nothing: a `401` asks to log in.
+    #[default]
+    Nothing,
+    /// A token, or an OAuth session: a `401` rejects it.
+    Token,
+    /// The signature of an SSH key. Forgejo treats one it does not accept as nothing, so a `401`
+    /// is all that says so.
+    Signature,
+    /// A login and password, with a two-factor code or without. A `401` is about them, never
+    /// about a token.
+    Password { with_otp: bool },
+}
+
+/// What Forgejo's 401 to a login and password is about, by its message
+/// (`services/auth/method/basic.go`). One 401 can join the refusals of several methods, so the
+/// words are looked for anywhere in it.
+fn password_refused(msg: &str, with_otp: bool, host: String) -> ErrorKind {
+    let m = msg.to_ascii_lowercase();
+    let reason = if m.contains("basic authorization is not allowed while") {
+        BasicRefusal::SecurityKeyEnrolled
+    } else if m.contains("invalid provided otp") {
+        if !with_otp {
+            return ErrorKind::TwoFactorRequired { host };
+        }
+        BasicRefusal::InvalidOtp
+    } else if m.contains("basic authentication by username & password is disabled") {
+        BasicRefusal::Disabled
+    } else {
+        BasicRefusal::NotAccepted
+    };
+    ErrorKind::BasicAuthRefused { host, reason, server_message: non_empty(msg) }
+}
+
 /// Everything classification needs that is not in the response itself.
 #[derive(Debug, Clone, Default)]
 pub struct ClassifyCtx {
@@ -113,9 +149,9 @@ pub struct ClassifyCtx {
     /// path an instance may be served under, which only the client can tell from the rest. A
     /// repository or a file may be called `api/v1` too.
     pub path: String,
-    /// Whether we actually presented a credential. Decides `401` → `TokenRejected` versus
-    /// `NotAuthenticated`, which have completely different remedies.
-    pub had_token: bool,
+    /// What the request presented. Decides what a `401` is: `NotAuthenticated`, `TokenRejected`
+    /// or `SignatureNotAccepted`, which have completely different remedies.
+    pub presented: Presented,
     pub login: Option<String>,
     /// The scope the operation is documented to need — `OpMeta::scope` from the generated
     /// client, which codegen derives from the spec's `tags[0]` plus the HTTP method. Set it with
@@ -136,6 +172,9 @@ pub struct ClassifyCtx {
     pub repo_probe: RepoProbe,
     /// What was being uploaded, for a `413`.
     pub uploading: Option<String>,
+    /// The answer can hold a credential: see [`crate::http::Request::answers_secret`]. A refusal
+    /// then says what its known fields say, and any other body stays unquoted.
+    pub answers_secret: bool,
 }
 
 impl ClassifyCtx {
@@ -350,11 +389,18 @@ fn as_message(v: &serde_json::Value) -> Option<String> {
     }
 }
 
-/// The start of a body, for an error that quotes it. Its URLs lose their credentials, and its JSON
-/// the values of its secrets, before it is cut: in half a userinfo nothing says that it is one.
+/// What an error says for the body of an answer that can hold a credential.
+pub const WITHHELD: &str = "(not shown: this answer can hold a credential)";
+
+/// The whole answer of a router that has no such route: Go's own words.
+const NO_ROUTE: &str = "404 page not found";
+
+/// The start of a body, for an error that quotes it. Its URLs lose their credentials, and its
+/// fields named for a secret their values, before it is cut: in half a userinfo nothing says that
+/// it is one.
 pub fn excerpt(body: &str) -> String {
-    let s = redact::secrets_in_json_text(body.trim());
-    let s = &*redact::urls_in_text(&s);
+    let s = redact::urls_in_text(body.trim());
+    let s = &*redact::secrets_in_json(&s);
     if s.chars().count() <= EXCERPT {
         return s.to_owned();
     }
@@ -364,7 +410,10 @@ pub fn excerpt(body: &str) -> String {
 
 /// Classify a non-2xx response.
 pub fn classify(status: u16, headers: &HeaderMap, body: &[u8], ctx: &ClassifyCtx) -> ErrorKind {
-    let sb = parse_body(headers, body);
+    let mut sb = parse_body(headers, body);
+    if ctx.answers_secret && !sb.raw.is_empty() && sb.raw != NO_ROUTE {
+        sb.raw = WITHHELD.to_owned();
+    }
     let msg = sb.best_message();
     let path = route_of(&ctx.path);
 
@@ -379,19 +428,31 @@ pub fn classify(status: u16, headers: &HeaderMap, body: &[u8], ctx: &ClassifyCtx
         },
 
         401 => {
+            if let Presented::Password { with_otp } = ctx.presented {
+                return password_refused(&msg, with_otp, ctx.host.clone());
+            }
+            // `reqBasicAuth`: said to a token however good it is.
+            if ctx.presented != Presented::Nothing
+                && msg.eq_ignore_ascii_case("auth method not allowed")
+            {
+                return ErrorKind::PasswordRequired { host: ctx.host.clone() };
+            }
             // A 2FA-enabled account using basic auth gets a 401 that says so. Treating it as a
             // rejected token would send the user to regenerate a perfectly good credential.
             if mentions_two_factor(&msg) {
                 return ErrorKind::TwoFactorRequired { host: ctx.host.clone() };
             }
-            if ctx.had_token {
-                ErrorKind::TokenRejected {
-                    host: ctx.host.clone(),
+            let host = ctx.host.clone();
+            match ctx.presented {
+                Presented::Nothing => ErrorKind::NotAuthenticated { host },
+                Presented::Token | Presented::Password { .. } => ErrorKind::TokenRejected {
+                    host,
                     login: ctx.login.clone(),
                     settings_url: ctx.settings_url.clone(),
+                },
+                Presented::Signature => {
+                    ErrorKind::SignatureNotAccepted { host, login: ctx.login.clone() }
                 }
-            } else {
-                ErrorKind::NotAuthenticated { host: ctx.host.clone() }
             }
         }
 
@@ -481,7 +542,14 @@ pub fn classify(status: u16, headers: &HeaderMap, body: &[u8], ctx: &ClassifyCtx
 
         _ => ErrorKind::UnexpectedStatus {
             status,
-            body_excerpt: if msg.is_empty() { sb.raw.clone() } else { msg },
+            // No complaint is read out of the fields of an answer that is no refusal: they are
+            // the answer, a token's `sha1` among them.
+            body_excerpt: match &sb.message {
+                None if status < 400 || ctx.answers_secret => sb.raw.clone(),
+                Some(_) if status < 400 && ctx.answers_secret => sb.raw.clone(),
+                _ if msg.is_empty() => sb.raw.clone(),
+                _ => msg,
+            },
         },
     }
 }
@@ -574,8 +642,10 @@ fn restates_the_status(msg: &str) -> bool {
 fn classify_404(sb: &ServerBody, path: &str, ctx: &ClassifyCtx) -> ErrorKind {
     // An HTML body means we hit the web router, not the API router: this instance has no such
     // endpoint. That is an *older Forgejo*, not a missing object, and the remedy is completely
-    // different — which is why it must not be reported as a missing resource.
-    if sb.is_html {
+    // different — which is why it must not be reported as a missing resource. The API router says
+    // the same of a route it does not have, an optional feature's among them, in Go's own words
+    // and in plain text; Forgejo's handlers answer in JSON, or with nothing.
+    if sb.is_html || sb.raw == NO_ROUTE {
         return ErrorKind::RouteNotFound {
             method: ctx.method.clone(),
             path: redact::url(path).into_owned(),
@@ -1012,7 +1082,7 @@ mod tests {
             host: "git.example.org".into(),
             method: "GET".into(),
             path: "/repos/perf3ct/fjo/pulls/4212".into(),
-            had_token: true,
+            presented: Presented::Token,
             settings_url: "https://git.example.org/user/settings/applications".into(),
             ..ClassifyCtx::default()
         }
@@ -1157,15 +1227,21 @@ mod tests {
     #[test]
     fn a_401_distinguishes_no_credential_from_a_rejected_one() {
         let mut c = ctx();
-        c.had_token = true;
+        c.presented = Presented::Token;
         assert!(matches!(
             classify(401, &json(), br#"{"message":"unauthorized"}"#, &c),
             ErrorKind::TokenRejected { .. }
         ));
-        c.had_token = false;
+        c.presented = Presented::Nothing;
         assert!(matches!(
             classify(401, &json(), br#"{"message":"unauthorized"}"#, &c),
             ErrorKind::NotAuthenticated { .. }
+        ));
+        // There is no token to make anew.
+        c.presented = Presented::Signature;
+        assert!(matches!(
+            classify(401, &json(), br#"{"message":"unauthorized"}"#, &c),
+            ErrorKind::SignatureNotAccepted { .. }
         ));
     }
 
@@ -1178,6 +1254,51 @@ mod tests {
             classify(401, &json(), body, &ctx()),
             ErrorKind::TwoFactorRequired { .. }
         ));
+    }
+
+    /// Bug this prevents: a password that is refused reported as a rejected token, whose advice
+    /// (make a new one) is no way out; a code being asked for reported as one refused, or the
+    /// other way round, since Forgejo says the same of both; and a login that holds "otp"
+    /// (`hotpink`) told that it needs a code.
+    #[test]
+    fn a_refused_password_says_what_was_refused() {
+        use BasicRefusal::*;
+        let refused = |with_otp, message: &str| {
+            let c = ClassifyCtx { presented: Presented::Password { with_otp }, ..ctx() };
+            let body = serde_json::json!({ "message": message }).to_string();
+            classify(401, &json(), body.as_bytes(), &c)
+        };
+        for (message, want) in [
+            (
+                "Basic authorization is not allowed while having security keys enrolled",
+                SecurityKeyEnrolled,
+            ),
+            ("invalid provided OTP", InvalidOtp),
+            ("basic authentication by username & password is disabled", Disabled),
+            ("user's password is invalid [uid: 3, name: hotpink]", NotAccepted),
+            // Several methods' refusals joined, each on its line.
+            ("access token does not exist\ninvalid provided OTP", InvalidOtp),
+        ] {
+            let kind = refused(true, message);
+            let ErrorKind::BasicAuthRefused { reason, server_message, .. } = kind else {
+                panic!("{message}: {kind:?}")
+            };
+            assert_eq!(reason, want, "{message}");
+            assert_eq!(server_message.as_deref(), Some(message));
+        }
+        let asked = refused(false, "invalid provided OTP");
+        assert!(matches!(asked, ErrorKind::TwoFactorRequired { .. }), "{asked:?}");
+    }
+
+    /// Bug this prevents: a good token called rejected because the route (`/users/{u}/tokens`)
+    /// takes a password alone. `reqBasicAuth` answers it 401, like a token that is wrong.
+    #[test]
+    fn a_route_that_takes_a_password_does_not_reject_the_token() {
+        for presented in [Presented::Token, Presented::Signature] {
+            let c = ClassifyCtx { presented, ..ctx() };
+            let kind = classify(401, &json(), br#"{"message":"auth method not allowed"}"#, &c);
+            assert!(matches!(kind, ErrorKind::PasswordRequired { .. }), "{kind:?}");
+        }
     }
 
     /// When the server names the scope, use its answer rather than our inference.
@@ -1416,6 +1537,64 @@ mod tests {
             panic!("expected RouteNotFound");
         };
         assert_eq!(instance.as_deref(), Some("forgejo 7.0.0"));
+    }
+
+    /// Bug this prevents: "that pull request does not exist" for a route a disabled feature left
+    /// out, which Go's router answers itself.
+    #[test]
+    fn a_404_from_the_router_is_a_missing_endpoint() {
+        let mut c = ctx();
+        c.repo_probe = RepoProbe::Exists;
+        let plain = headers(&[("content-type", "text/plain; charset=utf-8")]);
+        for answers_secret in [false, true] {
+            c.answers_secret = answers_secret;
+            let kind = classify(404, &plain, b"404 page not found\n", &c);
+            assert!(matches!(kind, ErrorKind::RouteNotFound { .. }), "{kind:?}");
+        }
+    }
+
+    /// Bug this prevents: only `{"message":…}` read as Forgejo's 404. It also answers with the
+    /// reasons alone, `null`, an `error` where the message belongs, or nothing at all, and each
+    /// says as much that the object is not there.
+    #[test]
+    fn every_form_of_forgejos_own_404_is_about_the_object() {
+        use crate::error::{Error, NotFound};
+        for (body, said) in [
+            (
+                r#"{"message":"The target couldn't be found.","url":"/api/swagger","errors":[]}"#,
+                None,
+            ),
+            (r#"{"errors":["user is blocked by me"]}"#, Some("user is blocked by me")),
+            (
+                r#"{"message":"","url":"/api/swagger","errors":["no such pull"]}"#,
+                Some("no such pull"),
+            ),
+            (r#"{"error":"request owner `x` does not exist"}"#, Some("request owner `x`")),
+            ("null", None),
+            ("", None),
+        ] {
+            for (probe, path, means) in [
+                (RepoProbe::Exists, "/repos/o/r/pulls/5", NotFound::Object),
+                (RepoProbe::NotAttempted, "/repos/o/r/pulls/5", NotFound::Unprobed),
+                (RepoProbe::NotAttempted, "/users/ada", NotFound::Object),
+            ] {
+                let mut c = ctx();
+                (c.repo_probe, c.path) = (probe, path.into());
+                let kind = classify(404, &json(), body.as_bytes(), &c);
+                let (ErrorKind::ResourceNotFound { server_message, .. }
+                | ErrorKind::RepoNotFound { server_message, .. }) = &kind
+                else {
+                    panic!("{body} on {path}: {kind:?}")
+                };
+                match said {
+                    Some(said) => {
+                        assert!(server_message.as_ref().unwrap().contains(said), "{body}")
+                    }
+                    None => assert_eq!(*server_message, None, "{body}"),
+                }
+                assert_eq!(Error::new(kind).not_found(), Some(means), "{body} on {path}");
+            }
+        }
     }
 
     #[test]

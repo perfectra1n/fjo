@@ -8,12 +8,16 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::sync::{Arc, Mutex};
 
 use forgejo_core::ErrorKind;
-use forgejo_core::http::{Auth, Client, Credentials, Request, RetryPolicy};
+use forgejo_core::config::{InstanceSettings, MapEnv};
+use forgejo_core::http::{
+    Auth, Client, Connection, ConnectionSpec, Credentials, Redirects, Request, RetryPolicy,
+};
 use forgejo_core::oauth::Endpoints;
 use serde_json::json;
 
 /// The words a request may carry that no other instance may see.
-const SECRETS: [&str; 5] = ["the-token", "123456", "sudoer", "a-cookie", "x-secret"];
+const SECRETS: [&str; 7] =
+    ["the-token", "123456", "sudoer", "a-cookie", "x-secret", "for-the-proxy", "in-my-language"];
 
 #[derive(Debug, Clone)]
 struct Seen {
@@ -32,7 +36,8 @@ struct Server {
 type Route = (&'static str, u16, &'static str);
 
 impl Server {
-    fn start(routes: &'static [Route]) -> Self {
+    fn start(routes: &[Route]) -> Self {
+        let routes = routes.to_vec();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
         let port = listener.local_addr().expect("an address").port();
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -67,6 +72,7 @@ impl Server {
         let creds =
             Credentials::new(Auth::token("the-token")).with_otp("123456").with_sudo("sudoer");
         Client::builder(&self.url("/f1"), creds)
+            .connection(connection())
             .retry(RetryPolicy::none())
             .probe_404(false)
             .build()
@@ -80,6 +86,16 @@ impl Server {
     fn url(&self, path: &str) -> String {
         format!("http://127.0.0.1:{}{path}", self.port)
     }
+}
+
+/// The host's settings add two headers: a proxy's secret, and one whose name fjo sends anywhere.
+fn connection() -> Connection {
+    let mut settings = InstanceSettings::default();
+    for header in ["X-Proxy: for-the-proxy", "Accept-Language: in-my-language"] {
+        settings.headers.set(header.parse().expect("a header"));
+    }
+    let spec = ConnectionSpec { settings: Some(&settings), ..ConnectionSpec::default() };
+    Connection::resolve(spec, &MapEnv::new()).expect("a connection").0
 }
 
 fn read(stream: &std::net::TcpStream) -> Seen {
@@ -116,6 +132,7 @@ async fn the_root_instance_keeps_its_credentials_from_one_below_it() {
         let creds =
             Credentials::new(Auth::token("the-token")).with_otp("123456").with_sudo("sudoer");
         Client::builder(&root, creds)
+            .connection(connection())
             .neighbours([root.as_str(), below.as_str()])
             .retry(RetryPolicy::none())
             .probe_404(false)
@@ -123,14 +140,18 @@ async fn the_root_instance_keeps_its_credentials_from_one_below_it() {
             .expect("a client")
     };
     for path in ["found", "kept"] {
-        client().value(with_headers(Request::get(format!("/{path}")))).await.expect("followed");
+        let req = with_headers(Request::get(format!("/{path}")));
+        let e = client().value(req.clone()).await.expect_err("not the instance's answer");
+        assert!(matches!(e.kind(), ErrorKind::RedirectNotFollowed { write: false, .. }), "{e:?}");
+        assert_eq!(server.take().len(), 1, "{path}");
+        drop(client().bytes(req).await.expect("a download is followed"));
         let seen = server.take();
         assert_eq!(seen.len(), 2, "{path}: {seen:?}");
         assert_eq!(leaks(&seen[1]), [""; 0], "{path}: {seen:?}");
     }
     let body = Request::post("/kept").json_body(&json!({"title": "x-secret"})).expect("a body");
     let e = client().value(body).await.expect_err("nothing the user wrote goes there");
-    assert!(matches!(e.kind(), ErrorKind::RedirectedBodyRefused { .. }), "{e:?}");
+    assert!(matches!(e.kind(), ErrorKind::RedirectNotFollowed { .. }), "{e:?}");
     server.take();
     assert!(client().web_bytes(&server.url("/f1/attachments/1")).await.is_err());
     assert!(client().web_bytes(&server.url("/x/../f1/attachments/1")).await.is_err());
@@ -186,7 +207,7 @@ async fn a_redirect_out_of_the_instance_carries_no_credential() {
     ]);
     for path in ["same-host", "climb", "hidden-climb", "other-host", "there-and-back"] {
         let req = with_headers(Request::get(format!("/{path}")));
-        server.client().value(req).await.expect("followed all the same");
+        drop(server.client().bytes(req).await.expect("followed all the same"));
         let seen = server.take();
         assert_eq!(leaks(&seen[0]), SECRETS, "{path}: the instance itself is sent them");
         assert!(seen.len() > 1, "{path}");
@@ -224,26 +245,54 @@ async fn a_body_is_never_sent_on_out_of_the_instance() {
         ("/f1/api/v1/same-host", 307, "/f2/steal"),
         ("/f1/api/v1/other-host", 308, "http://localhost:{port}/f1/api/v1/x"),
         ("/f1/login/oauth/access_token", 307, "http://localhost:{port}/login"),
-        ("/f1/api/v1/as-a-get", 302, "/f2/get"),
     ]);
     for path in ["same-host", "other-host"] {
         let req = Request::post(format!("/{path}")).json_body(&json!({"body": "x-secret"}));
         let e = server.client().value(req.expect("json")).await.expect_err("refused");
-        assert!(matches!(e.kind(), ErrorKind::RedirectedBodyRefused { .. }), "{e:?}");
+        assert!(matches!(e.kind(), ErrorKind::RedirectNotFollowed { .. }), "{e:?}");
         assert_eq!(server.take().len(), 1, "{path}");
     }
     let form = vec![("code".to_owned(), "x-secret".to_owned())];
     let url = server.url("/f1/login/oauth/access_token");
     let e = server.client().anonymous().web_form_raw(&url, form).await.expect_err("refused");
-    assert!(matches!(e.kind(), ErrorKind::RedirectedBodyRefused { .. }), "{e:?}");
+    assert!(matches!(e.kind(), ErrorKind::RedirectNotFollowed { .. }), "{e:?}");
     assert_eq!(server.take().len(), 1);
+}
 
-    // A 302 asks for a GET, which has no body to send.
-    let req = Request::post("/as-a-get").json_body(&json!({"body": "x-secret"}));
-    server.client().value(req.expect("json")).await.expect("followed");
-    let seen = server.take();
-    assert!(seen[1].line.starts_with("GET /f2/get"), "{seen:?}");
-    assert!(leaks(&seen[1]).is_empty(), "{seen:?}");
+/// Bug this prevents: what another server answered reported as the instance's: a write answered
+/// `302`, followed with a `GET` whose 200 said that it was done, and a list read from anywhere the
+/// redirect led. Neither is asked of another server, however the request was made.
+#[tokio::test]
+async fn only_a_download_is_answered_from_outside_the_instance() {
+    let server = Server::start(&[
+        ("/f1/api/v1/away", 302, "/f2/there"),
+        ("/f1/api/v1/gone", 303, "http://localhost:{port}/f2/there"),
+        ("/f1/api/v1/first", 307, "/f1/api/v1/away"),
+    ]);
+    for path in ["/away", "/gone", "/first"] {
+        let post = || Request::post(path).json_body(&json!({"a": 1})).expect("json");
+        let mut said_so = Request::delete(path);
+        said_so.redirects = Redirects::Anywhere;
+        let client = server.client();
+        for (e, write) in [
+            (client.empty(post()).await.expect_err("a write"), true),
+            (client.value(post()).await.expect_err("a write"), true),
+            (client.empty(said_so).await.expect_err("a write"), true),
+            (client.value(Request::get(path)).await.expect_err("a read"), false),
+            (client.json::<Vec<u8>>(Request::get(path)).await.expect_err("a read"), false),
+            (client.raw(Request::get(path)).await.expect_err("a read"), false),
+        ] {
+            let ErrorKind::RedirectNotFollowed { to, write: said, .. } = e.kind() else {
+                panic!("{path}: {e:?}")
+            };
+            assert!(*said == write && to.ends_with("/f2/there"), "{path}: {e:?}");
+            assert_eq!(e.may_have_arrived(), write, "{path}");
+        }
+        let seen = server.take();
+        assert!(seen.iter().all(|s| !s.line.contains("/f2/")), "{seen:?}");
+        drop(server.client().bytes(Request::get(path)).await.expect("a download"));
+        assert!(server.take().last().is_some_and(|s| s.line.contains("/f2/there")), "{path}");
+    }
 }
 
 /// Bug this prevents: a release asset whose `browser_download_url` starts with the instance's
@@ -277,6 +326,53 @@ async fn a_url_the_server_hands_out_has_to_be_on_the_instance() {
     let seen = server.take();
     assert!(seen[1].line.starts_with("GET /bucket/1?signature=ok"), "{seen:?}");
     assert!(leaks(&seen[1]).is_empty(), "{seen:?}");
+}
+
+/// Bug this prevents: a write answered with a 301 or 302 asked for again as a `GET`, whose 200 was
+/// reported as the write's success. Forgejo answers one for a renamed repository
+/// (`RedirectToRepo`), where the write itself goes on; to anywhere else on the instance, such as a
+/// login page a proxy shows, it is not followed.
+#[tokio::test]
+async fn a_write_is_never_answered_by_a_read() {
+    let server = Server::start(&[
+        ("/f1/api/v1/repos/o/old/issues", 301, "/f1/api/v1/repos/o/new/issues"),
+        ("/f1/api/v1/repos/o/new/issues", 200, "{}"),
+        ("/f1/api/v1/walled", 302, "/f1/login?to=walled"),
+    ]);
+    let post = |path: &str| Request::post(path).json_body(&json!({"title": "t"})).expect("json");
+    server.client().value(post("/repos/o/old/issues")).await.expect("made");
+    let seen = server.take();
+    assert_eq!(seen[1].line, "POST /f1/api/v1/repos/o/new/issues HTTP/1.1");
+    assert_eq!((seen.len(), seen[1].body.as_str()), (2, r#"{"title":"t"}"#));
+
+    let e = server.client().empty(post("/walled")).await.expect_err("nothing was made");
+    assert!(matches!(e.kind(), ErrorKind::RedirectNotFollowed { write: true, .. }), "{e:?}");
+    assert_eq!(server.take().len(), 1);
+}
+
+/// Where an instance asked over `http` is over `https` is found out with nothing of the user's, and
+/// is nowhere but the same instance. Bug this prevents: a configured header, which an access proxy
+/// takes for a password, sent unencrypted by the request that is there to avoid just that.
+#[tokio::test]
+async fn an_instance_that_moved_to_https_says_so() {
+    for (location, https) in [
+        ("https://127.0.0.1:{port}/f1/api/v1/version", true),
+        ("https://127.0.0.1/f1/api/v1/version", false),
+        ("https://127.0.0.1:{port}/f1/login", false),
+        ("https://127.0.0.1:{port}/api/v1/version", false),
+        ("https://localhost:{port}/f1/api/v1/version", false),
+        ("/f1/api/v1/version", false),
+    ] {
+        let server = Server::start(&[("/f1/api/v1/version", 308, location)]);
+        let found = server.client().https_address().await;
+        let want = https.then(|| format!("https://127.0.0.1:{}/f1", server.port));
+        assert_eq!(found, want, "{location}");
+        let seen = server.take();
+        assert_eq!(seen.len(), 1);
+        assert!(!seen[0].head.contains("authorization"), "{seen:?}");
+        let secret = SECRETS.iter().find(|s| seen[0].head.contains(**s));
+        assert_eq!(secret, None, "{seen:?}");
+    }
 }
 
 #[tokio::test]

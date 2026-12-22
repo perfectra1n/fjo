@@ -366,7 +366,7 @@ fn unmarked(
     let total = failed.len();
     let failed = failed.into_iter().map(|(l, e)| (l, StepFailure::from(&e))).collect();
     let phase = TargetsPhase::Act;
-    Error::new(ErrorKind::TargetsFailed { phase, failed, total, retry: Some(retry) })
+    Error::new(ErrorKind::TargetsFailed { phase, failed, total, retry: vec![retry] })
 }
 
 async fn mark(

@@ -87,6 +87,7 @@ pub(super) const OP_SEARCH: OpMeta = OpMeta {
     pagination: Pagination::Paged,
     produces: Produces::Json,
     scope: Some("read:user"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_SEARCH_RUN_JOBS: OpMeta = OpMeta {
@@ -113,5 +114,6 @@ pub(super) const OP_SEARCH_RUN_JOBS: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:user"),
+    answers_secret: false,
     deprecated: None,
 };

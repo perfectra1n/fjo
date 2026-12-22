@@ -78,8 +78,12 @@ pub enum RetryReason {
     RateLimited,
     /// `5xx`. Idempotent methods only.
     ServerError(u16),
-    /// Connect, TLS, DNS, or a timeout before any response bytes. Idempotent methods only.
+    /// No connection, or one that broke before any response bytes. Idempotent methods only.
     Transport,
+    /// Nothing for as long as this, before any response bytes; zero when only the transport knows
+    /// how long. Idempotent methods only. Always announced: every attempt may take that long
+    /// again.
+    TimedOut(Duration),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -208,7 +212,10 @@ impl RetryPolicy {
         if transport_retryable(kind) {
             Decision::Retry {
                 after: self.backoff(attempt, jitter_sample),
-                reason: RetryReason::Transport,
+                reason: match kind {
+                    ErrorKind::Timeout { after, .. } => RetryReason::TimedOut(*after),
+                    _ => RetryReason::Transport,
+                },
             }
         } else {
             Decision::Fail
@@ -239,19 +246,21 @@ fn transport_retryable(kind: &ErrorKind) -> bool {
         Dns { .. } | Connect { .. } => true,
         // No response bytes yet, so the request was not answered. A body timeout was: the
         // server accepted and replied, and repeating it would repeat the side effect.
-        Timeout { phase, .. } => matches!(phase, Phase::Connect | Phase::Headers),
+        Timeout { phase, .. } => !matches!(phase, Phase::Body),
         // Answered as well: the request was carried out, and only the rest of the answer was lost.
         BodyCut { .. } => false,
         // The certificate or the proxy configuration: neither changes between attempts, so a
         // retry only delays the same answer. Every other handshake failure is not one of these:
         // the transport classifies it as `Connect`.
-        Tls { .. } | Proxy { .. } => false,
+        Tls { .. } | TlsElsewhere { .. } | Proxy { .. } => false,
         // A refused redirect is refused again on every attempt; the warning is not a transport
         // failure at all.
         InsecureRedirectRefused { .. }
-        | RedirectedBodyRefused { .. }
+        | RedirectNotFollowed { .. }
         | RedirectRefused { .. }
-        | TlsVerificationDisabled => false,
+        | TlsVerificationDisabled { .. }
+        // A setting that cannot be used: nothing was sent.
+        | ConnectionSetting { .. } => false,
 
         // HTTP answers. `on_status` decides these from the status code, before they are
         // classified; once classified, the server's answer is settled.
@@ -284,7 +293,13 @@ fn transport_retryable(kind: &ErrorKind) -> bool {
         | TokenRejected { .. }
         | InsufficientScope { .. }
         | TwoFactorRequired { .. }
+        | SignatureNotAccepted { .. }
+        | SshSigning { .. }
+        | SignatureClock { .. }
+        | BasicAuthRefused { .. }
+        | PasswordRequired { .. }
         | KeyringUnavailable { .. }
+        | ConfigNotSaved { .. }
         | CredFilePermissions { .. }
         | Warning { .. }
         | OauthNotSupported { .. }
@@ -300,6 +315,7 @@ fn transport_retryable(kind: &ErrorKind) -> bool {
         NotAGitRepo
         | RepoNotResolved { .. }
         | AmbiguousRemote { .. }
+        | RemoteOnSeveralHosts(_)
         | RemoteHostUnknown { .. }
         | ChecksPending { .. }
         | ChecksFailed { .. }
@@ -354,13 +370,19 @@ pub fn retry_after(value: &str) -> Option<Duration> {
 
 /// The HTTP-date branch, with `now` injected so the test does not depend on the wall clock.
 fn http_date_delay(v: &str, now: jiff::Timestamp) -> Option<Duration> {
-    // HTTP-date's `GMT` is an obsolete RFC 2822 zone name. jiff accepts it, but a numeric
-    // offset is the safer parse, so try the rewrite as a fallback rather than relying on it.
-    let parsed = jiff::fmt::rfc2822::parse(v)
-        .or_else(|_| jiff::fmt::rfc2822::parse(&v.replace(" GMT", " +0000")))
-        .ok()?;
-    let delta_ms = parsed.timestamp().as_millisecond() - now.as_millisecond();
+    let delta_ms = http_date(v)?.as_millisecond() - now.as_millisecond();
     Some(Duration::from_millis(delta_ms.max(0) as u64))
+}
+
+/// An HTTP date: `Wed, 21 Oct 2015 07:28:30 GMT`.
+pub(super) fn http_date(value: &str) -> Option<jiff::Timestamp> {
+    // `GMT` is an obsolete RFC 2822 zone name. jiff accepts it, but a numeric offset is the
+    // safer parse, so try the rewrite as a fallback rather than relying on it.
+    let v = value.trim();
+    jiff::fmt::rfc2822::parse(v)
+        .or_else(|_| jiff::fmt::rfc2822::parse(&v.replace(" GMT", " +0000")))
+        .ok()
+        .map(|at| at.timestamp())
 }
 
 /// A jitter source that does not cost a `rand` dependency.
@@ -426,6 +448,7 @@ mod tests {
                 host: "h".into(),
                 after: Duration::ZERO,
                 phase: Phase::Headers,
+                stalled: false,
             };
             assert_eq!(p.on_transport(&m, &kind, 1, true, MID), Decision::Fail, "{m} timeout");
         }
@@ -488,8 +511,12 @@ mod tests {
     #[test]
     fn a_failure_after_response_bytes_is_not_retried() {
         let p = RetryPolicy::default();
-        let kind =
-            ErrorKind::Timeout { host: "h".into(), after: Duration::ZERO, phase: Phase::Body };
+        let kind = ErrorKind::Timeout {
+            host: "h".into(),
+            after: Duration::ZERO,
+            phase: Phase::Body,
+            stalled: false,
+        };
         assert_eq!(p.on_transport(&Method::GET, &kind, 1, true, MID), Decision::Fail);
         let kind = ErrorKind::BodyCut { host: "h".into(), cause: "eof".into() };
         assert_eq!(p.on_transport(&Method::GET, &kind, 1, true, MID), Decision::Fail);

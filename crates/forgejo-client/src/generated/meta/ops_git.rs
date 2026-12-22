@@ -56,6 +56,7 @@ pub(super) const OP_ANNOTATED_TAG: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_BLOB: OpMeta = OpMeta {
@@ -108,6 +109,7 @@ pub(super) const OP_BLOB: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_BLOBS: OpMeta = OpMeta {
@@ -160,6 +162,7 @@ pub(super) const OP_BLOBS: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_TREE: OpMeta = OpMeta {
@@ -248,5 +251,6 @@ pub(super) const OP_TREE: OpMeta = OpMeta {
     pagination: Pagination::Paged,
     produces: Produces::Json,
     scope: Some("read:repository"),
+    answers_secret: false,
     deprecated: None,
 };

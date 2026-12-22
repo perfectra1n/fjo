@@ -311,7 +311,8 @@ impl super::Repo<'_> {
             encode::seg(owner)?,
             encode::seg(repo)?
         ))
-        .scope("read:repository");
+        .scope("read:repository")
+        .answers_secret();
         self.client.json(req).await
     }
     /// List an repo's actions secrets
@@ -384,6 +385,7 @@ impl super::Repo<'_> {
             encode::seg(repo)?
         ))
         .scope("write:repository")
+        .answers_secret()
         .json_body(body)?;
         self.client.json(req).await
     }

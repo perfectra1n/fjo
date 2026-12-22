@@ -44,6 +44,7 @@ pub(super) const OP_LIST_PINNED_PULL_REQUESTS: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_LIST_PULL_REQUESTS: OpMeta = OpMeta {
@@ -200,6 +201,7 @@ pub(super) const OP_LIST_PULL_REQUESTS: OpMeta = OpMeta {
     pagination: Pagination::Paged,
     produces: Produces::Json,
     scope: Some("read:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_LIST_PULL_REVIEWS: OpMeta = OpMeta {
@@ -276,5 +278,6 @@ pub(super) const OP_LIST_PULL_REVIEWS: OpMeta = OpMeta {
     pagination: Pagination::Paged,
     produces: Produces::Json,
     scope: Some("read:repository"),
+    answers_secret: false,
     deprecated: None,
 };

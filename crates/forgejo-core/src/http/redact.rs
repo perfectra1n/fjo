@@ -50,13 +50,16 @@ pub const SENSITIVE_HEADERS: &[&str] = &[
     "x-gitea-otp",
     "cookie",
     "set-cookie",
+    // An HTTP signature authenticates its request until it expires; its digest goes with it.
+    "signature",
+    "digest",
 ];
 
 /// Query parameter names whose values must never be printed, beside every name a request body
 /// would have masked ([`is_sensitive_body_key`]): `?password=` is as leaky as a form field, and
 /// `-f` puts a field in the query when `--input` carries the body. See [`is_sensitive_query`].
 ///
-/// The last four are the OAuth2 flow's. `code` is the non-obvious one and the reason this list
+/// Four are the OAuth2 flow's. `code` is the non-obvious one and the reason this list
 /// is not just "things called token": an authorization code is single-use, but until it is spent
 /// it is a bearer credential that anyone can exchange for a real token, and `--debug` prints the
 /// URL of the very request that spends it. `client_secret` is here defensively — fjo is a public
@@ -68,6 +71,12 @@ pub const SENSITIVE_QUERY: &[&str] = &[
     "private_token",
     "code",
     "refresh_token",
+    // A presigned storage URL, which a download is redirected to: whoever has one may fetch it.
+    "sig",
+    "signature",
+    "x-amz-security-token",
+    "x-amz-signature",
+    "x-goog-signature",
     "client_secret",
     "code_verifier",
 ];
@@ -107,8 +116,8 @@ pub const SENSITIVE_BODY_WORDS: &[&str] = &[
 pub const SENSITIVE_BODY_SEGMENTS: &[&str] = &["otp", "totp"];
 
 /// Keys that are a secret only as they stand: an OAuth authorization `code`, where a
-/// `status_code` is nothing of the kind.
-pub const SENSITIVE_BODY_KEYS: &[&str] = &["code"];
+/// `status_code` is nothing of the kind, and `sha1`, Forgejo's name for a token's value.
+pub const SENSITIVE_BODY_KEYS: &[&str] = &["code", "sha1"];
 
 /// Last segments that make a key say something *about* a secret: `token_scope`, `token_type`.
 const ABOUT_A_SECRET: &[&str] = &["scope", "scopes", "type"];
@@ -140,6 +149,86 @@ pub fn is_sensitive_body_key(key: &str, value: Option<&str>) -> bool {
             matches!(v, "on" | "off" | "true" | "false" | "yes" | "no") || v.parse::<u32>().is_ok()
         });
     !(about || setting)
+}
+
+/// `text` with the value of every JSON field named for a secret masked, for an answer that is
+/// quoted in an error: [`is_sensitive_body_key`], but for `code`, which an answer has for a number.
+///
+/// Read off the text, since the answers that are quoted are the ones that do not parse. A value
+/// runs to its closing quote, or to the end of the text where that is missing; one that is no
+/// string to the next `,`, `}` or `]`; a list to its `]`. The fields of an object are read on
+/// their own.
+pub fn secrets_in_json(text: &str) -> Cow<'_, str> {
+    let mut out = String::new();
+    let mut kept = 0;
+    let mut at = 0;
+    while let Some(open) = text[at..].find('"').map(|i| at + i) {
+        let key_end = string_end(text, open);
+        at = key_end;
+        let key = text[open + 1..key_end].trim_end_matches('"');
+        let rest = text[key_end..].trim_start();
+        let Some(value) = rest.strip_prefix(':').map(str::trim_start) else { continue };
+        let start = text.len() - value.len();
+        let end = match value.as_bytes().first() {
+            Some(b'"') => string_end(text, start),
+            Some(b'[') => list_end(text, start),
+            Some(b'{') | None => continue,
+            Some(_) => text[start..].find([',', '}', ']']).map_or(text.len(), |i| start + i),
+        };
+        let bare = text[start..end].trim().trim_matches('"');
+        let secret = !key.eq_ignore_ascii_case("code") && is_sensitive_body_key(key, Some(bare));
+        if !secret || bare.is_empty() || bare == "null" {
+            continue;
+        }
+        out.push_str(&text[kept..start]);
+        out.push_str(MASK);
+        kept = end;
+        at = end;
+    }
+    if kept == 0 {
+        return Cow::Borrowed(text);
+    }
+    out.push_str(&text[kept..]);
+    Cow::Owned(out)
+}
+
+/// The end of the JSON list that opens at `open`: past its closing bracket, or the end of the text.
+fn list_end(text: &str, open: usize) -> usize {
+    let (mut at, mut depth) = (open, 0usize);
+    while let Some(i) = text[at..].find(['[', ']', '"']).map(|i| at + i) {
+        at = i + 1;
+        match text.as_bytes()[i] {
+            b'"' => at = string_end(text, i),
+            b'[' => depth += 1,
+            _ if depth <= 1 => return at,
+            _ => depth -= 1,
+        }
+    }
+    text.len()
+}
+
+/// The end of the JSON string whose opening quote is at `open`: past its closing quote, or the
+/// end of the text.
+fn string_end(text: &str, open: usize) -> usize {
+    let mut escaped = false;
+    for (i, c) in text[open + 1..].char_indices() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' => escaped = true,
+            '"' => return open + 1 + i + 1,
+            _ => {}
+        }
+    }
+    text.len()
+}
+
+/// A `serde_json` complaint without the value it found: `invalid type: string "…", expected i64`
+/// is `expected i64`.
+pub(crate) fn without_found(complaint: &str) -> String {
+    match complaint.rsplit_once(", expected ") {
+        Some((_, expected)) => format!("expected {expected}"),
+        None => complaint.to_owned(),
+    }
 }
 
 /// Where a request body is going: what [`body_value`] needs beyond a key and a value.
@@ -276,53 +365,6 @@ pub fn argument(s: &str) -> Cow<'_, str> {
 /// `bare_userinfo_masked`.
 pub fn urls_in_text(s: &str) -> Cow<'_, str> {
     then(schemed_urls_masked(s), bare_userinfo_masked)
-}
-
-/// `s` with every string masked that JSON in it holds under a secret's key, for an error that
-/// quotes an answer it could not read: Forgejo answers with secrets too, such as a new runner's
-/// `token` or a new access token's `sha1`.
-///
-/// Read as text rather than parsed, since what is quoted is often not whole: the value of a body
-/// that was cut short is masked up to where it ends.
-pub fn secrets_in_json_text(s: &str) -> Cow<'_, str> {
-    let mut spans = Vec::new();
-    // The key the next value is under, kept through a list: `"tokens": ["…", "…"]`.
-    let mut key = "";
-    let mut listed = false;
-    let mut at = 0;
-    while let Some(open) = s[at..].find('"').map(|i| at + i) {
-        for b in s[at..open].bytes() {
-            match b {
-                b'[' => listed = true,
-                b'{' | b'}' | b']' => (key, listed) = ("", false),
-                b',' if !listed => key = "",
-                _ => {}
-            }
-        }
-        let start = open + 1;
-        let end = string_end(s, start);
-        let text = &s[start..end];
-        at = (end + 1).min(s.len());
-        if s[at..].trim_start().starts_with(':') {
-            (key, listed) = (text, false);
-        } else if !text.is_empty()
-            && (key.eq_ignore_ascii_case("sha1") || is_sensitive_body_key(key, Some(text)))
-        {
-            spans.push(start..end);
-        }
-    }
-    masked(s, spans)
-}
-
-/// Where the JSON string that starts at `start` ends: its closing quote, or the end of `s`.
-fn string_end(s: &str, start: usize) -> usize {
-    let mut escaped = false;
-    let end = s[start..].bytes().position(|b| {
-        let closes = b == b'"' && !escaped;
-        escaped = b == b'\\' && !escaped;
-        closes
-    });
-    end.map_or(s.len(), |i| start + i)
 }
 
 fn schemed_urls_masked(s: &str) -> Cow<'_, str> {
@@ -612,12 +654,18 @@ where
 /// Redact a `http::HeaderMap`, preserving order and repeated headers.
 ///
 /// Values that are not valid UTF-8 render as `<non-utf8>` rather than being lossily decoded:
-/// a lossy decode of a binary value could in principle expose bytes we meant to hide.
+/// a lossy decode of a binary value could in principle expose bytes we meant to hide. A value
+/// marked sensitive where it was made (`HeaderValue::set_sensitive`, as every configured header
+/// is) is masked whatever its name.
 pub fn header_map(map: &http::HeaderMap) -> Vec<(String, String)> {
     map.iter()
         .map(|(n, v)| {
             let name = n.as_str();
-            let value = v.to_str().map_or(Cow::Borrowed("<non-utf8>"), |s| header_value(name, s));
+            let value = if v.is_sensitive() && !is_sensitive_header(name) {
+                Cow::Borrowed(MASK)
+            } else {
+                v.to_str().map_or(Cow::Borrowed("<non-utf8>"), |s| header_value(name, s))
+            };
             (name.to_owned(), value.into_owned())
         })
         .collect()
@@ -1106,25 +1154,54 @@ pub fn text<'a>(s: &'a str, secrets: &[&str]) -> Cow<'a, str> {
 mod tests {
     use super::*;
 
+    /// Bug this prevents: a token in an answer that broke off, or that is not JSON throughout,
+    /// quoted because nothing could parse it.
+    #[test]
+    fn the_secrets_of_an_answer_are_masked_however_it_is_broken() {
+        for (text, masked) in [
+            (
+                r#"{"id":1,"sha1":"s3cret","name":"ci"}"#,
+                r#"{"id":1,"sha1":<redacted>,"name":"ci"}"#,
+            ),
+            (r#"{"sha1" : "s3c\"ret"}"#, r#"{"sha1" : <redacted>}"#),
+            (r#"{"token":"s3cr"#, r#"{"token":<redacted>"#),
+            (r#"{"token":"s3cret\"#, r#"{"token":<redacted>"#),
+            (r#"[{"client_secret":"s3cret""#, r#"[{"client_secret":<redacted>"#),
+            (r#"{"token":s3cret,"a":1}"#, r#"{"token":<redacted>,"a":1}"#),
+            (r#"{"tokens":["s3cret","s3cret"],"a":1}"#, r#"{"tokens":<redacted>,"a":1}"#),
+            (r#"{"tokens":[["s3]cret"],"s3cret"],"a":1}"#, r#"{"tokens":<redacted>,"a":1}"#),
+            (r#"{"tokens":["s3]cret","s3c"#, r#"{"tokens":<redacted>"#),
+            (r#"{"token":{"sha1":"s3cret","a":1}}"#, r#"{"token":{"sha1":<redacted>,"a":1}}"#),
+        ] {
+            assert_eq!(secrets_in_json(text), masked);
+        }
+        for kept in [
+            r#"{"code":"E1","token":null,"sha1":"","sha":"abc","a":"sha1"}"#,
+            r#"{"has_token":true,"a":"b"#,
+            r#""token" is missing"#,
+            "\"",
+            "",
+        ] {
+            assert!(matches!(secrets_in_json(kept), Cow::Borrowed(same) if same == kept), "{kept}");
+        }
+    }
+
     /// Bug this prevents: the token of a runner just created printed in the error about its answer,
     /// which is what gets pasted into an issue.
     #[test]
     fn a_quoted_answer_loses_the_secrets_in_it() {
         for (body, want) in [
-            (r#"{"id":"x","token":"abc"}"#, r#"{"id":"x","token":"<redacted>"}"#),
-            (r#"{"token" : "a\"b", "name":"n"}"#, r#"{"token" : "<redacted>", "name":"n"}"#),
-            (r#"[{"sha1":"abc","sha":"def"}]"#, r#"[{"sha1":"<redacted>","sha":"def"}]"#),
-            (
-                r#"{"tokens":["a","b"],"n":"c"}"#,
-                r#"{"tokens":["<redacted>","<redacted>"],"n":"c"}"#,
-            ),
+            (r#"{"id":"x","token":"abc"}"#, r#"{"id":"x","token":<redacted>}"#),
+            (r#"{"token" : "a\"b", "name":"n"}"#, r#"{"token" : <redacted>, "name":"n"}"#),
+            (r#"[{"sha1":"abc","sha":"def"}]"#, r#"[{"sha1":<redacted>,"sha":"def"}]"#),
+            (r#"{"tokens":["a","b"],"n":"c"}"#, r#"{"tokens":<redacted>,"n":"c"}"#),
             // Cut short in the middle of it.
-            (r#"{"token":"abc"#, r#"{"token":"<redacted>"#),
+            (r#"{"token":"abc"#, r#"{"token":<redacted>"#),
             (r#"{"token":null,"name":"n","code":404}"#, r#"{"token":null,"name":"n","code":404}"#),
             (r#"{"message":"token is \"expired\""}"#, r#"{"message":"token is \"expired\""}"#),
             ("say \"token\" or \"x\"", "say \"token\" or \"x\""),
         ] {
-            assert_eq!(secrets_in_json_text(body), want);
+            assert_eq!(secrets_in_json(body), want);
         }
     }
 
@@ -1140,8 +1217,9 @@ mod tests {
         let try_all = |s: &str| {
             let _ = (url(s), name(s), typed(s), userinfo(s), urls_in_text(s), argument(s));
             let _ = (
-                secrets_in_json_text(s),
-                secrets_in_json_text(&format!("{{\"token\":\"{s}")).len(),
+                secrets_in_json(s),
+                secrets_in_json(&format!("{{\"token\":\"{s}")).len(),
+                secrets_in_json(&format!("{{\"token\":[\"{s}")).len(),
             );
             let _ = (without_credentials(s), without_userinfo(s), text(s, &["é"]));
             let _ = (header_value("location", s), is_actions_secret_route(s), is_single_url(s));
@@ -1625,6 +1703,7 @@ mod tests {
         assert_eq!(json, serde_json::json!({"max_tokens": 4096, "code": MASK}));
         for (key, value) in [
             ("code", "LEAK"),
+            ("sha1", "LEAK"),
             ("Code", "LEAK"),
             // Not a setting's value, whatever the key starts with.
             ("enable_password", "LEAK"),
@@ -1859,6 +1938,7 @@ mod tests {
             "pass%77ord",
             "PASSWORD",
             "code",
+            "sha1",
         ] {
             assert_eq!(
                 url(&format!("o/r?a=1&{name}=LEAK&b=2")),
@@ -1954,5 +2034,20 @@ mod tests {
             let input = |n| format!("{} end", unit.repeat(n));
             assert_linear(unit, 50_000, input, |s| drop(text(s, &[])));
         }
+    }
+
+    /// Bug this prevents: a configured header's value (an access proxy's secret) printed by
+    /// `--debug` because its name is not one fjo knows to be sensitive.
+    #[test]
+    fn a_value_marked_sensitive_is_masked_whatever_its_name() {
+        let mut map = http::HeaderMap::new();
+        let mut secret = http::HeaderValue::from_static("hunter2");
+        secret.set_sensitive(true);
+        map.insert("cf-access-client-secret", secret);
+        map.insert("x-plain", http::HeaderValue::from_static("visible"));
+        let shown = header_map(&map);
+        let masked = ("cf-access-client-secret".to_owned(), MASK.to_owned());
+        assert!(shown.contains(&masked), "{shown:?}");
+        assert!(shown.contains(&("x-plain".to_owned(), "visible".to_owned())), "{shown:?}");
     }
 }

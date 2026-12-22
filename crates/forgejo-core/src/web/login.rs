@@ -30,6 +30,7 @@ use jiff::Timestamp;
 use secrecy::SecretString;
 
 use crate::error::{Error, ErrorKind, Result};
+use crate::http::redact;
 use crate::web::SESSION_COOKIE;
 use crate::web::client::{Cookie, SecondFactor, WebBody, WebClient, WebResponse};
 use crate::web::session::{host_of, remember_from};
@@ -77,8 +78,9 @@ pub async fn password(
         // See the module comment: without this there is nothing storable to keep.
         ("remember".to_owned(), "on".to_owned()),
     ]);
-    let resp = client.send(Method::POST, "/user/login", form, &[]).await?;
-    classify(client, user, resp, now)
+    let path = "/user/login";
+    let resp = client.send(Method::POST, path, form, &[]).await?;
+    classify(client, path, user, resp, now)
 }
 
 /// Second leg: the TOTP code, carrying the session the first leg established.
@@ -91,9 +93,9 @@ pub async fn totp(
 ) -> Result<LoginStep> {
     let form = WebBody::Form(vec![("passcode".to_owned(), code.to_owned())]);
     let cookie = Cookie::new(SESSION_COOKIE, state.clone());
-    let resp =
-        client.send(Method::POST, "/user/two_factor", form, std::slice::from_ref(&cookie)).await?;
-    match classify(client, user, resp, now)? {
+    let path = "/user/two_factor";
+    let resp = client.send(Method::POST, path, form, std::slice::from_ref(&cookie)).await?;
+    match classify(client, path, user, resp, now)? {
         // A second TOTP prompt means the code was wrong. Reporting it as "enter your code"
         // again would loop; it is a refused credential.
         LoginStep::TotpRequired { .. } => Err(Error::new(ErrorKind::WebLoginFailed {
@@ -106,6 +108,7 @@ pub async fn totp(
 
 fn classify(
     client: &WebClient,
+    path: &str,
     user: &str,
     resp: WebResponse,
     now: Timestamp,
@@ -142,8 +145,14 @@ fn classify(
         return Ok(LoginStep::Done(Box::new(cred)));
     }
 
-    // Anything else is a refusal. A redirect with no `persistent` cookie means the sign-in did
-    // not take; a 200 means the form came back with a message in it.
+    // Forgejo answers a refusal with the form again, never with a redirect. So one that signs
+    // nobody in is another's: the instance has moved, or a proxy has a login page of its own.
+    if let Some(to) = resp.location().filter(|_| resp.status.is_redirection()) {
+        let from = client.url_for(path)?;
+        let to = redact::urls_in_text(to).into_owned();
+        return Err(Error::new(ErrorKind::RedirectNotFollowed { from, to, write: false }));
+    }
+    // A 200 means the form came back with a message in it.
     Err(Error::new(ErrorKind::WebLoginFailed { host, reason: flash_error(&resp.text()) }))
 }
 
@@ -270,6 +279,21 @@ mod tests {
                 assert_eq!(reason.as_deref(), Some("Username or password is incorrect."));
             }
             ref other => panic!("wrong kind: {other:?}"),
+        }
+    }
+
+    /// Bug this prevents: "wrong password" for an instance that moved, or one behind a proxy that
+    /// sends everybody to its own login page.
+    #[tokio::test]
+    async fn a_redirect_elsewhere_is_no_wrong_password() {
+        for (status, at) in [(308, "https://new.test/user/login"), (302, "/portal?next=x")] {
+            let away = Canned::new(status).with_header("location", at);
+            let t = FakeTransport::new().on(Method::POST, "/user/login", away);
+            let err = password(&client(t), "perf3ct", "pw", now()).await.expect_err("elsewhere");
+            let ErrorKind::RedirectNotFollowed { from, to, .. } = err.kind() else {
+                panic!("{err:?}")
+            };
+            assert_eq!((&**from, &**to), ("https://forge.test/user/login", at));
         }
     }
 

@@ -44,6 +44,7 @@ pub(super) const OP_ADD_TEAM_MEMBER: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:organization"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_ADD_TEAM_REPOSITORY: OpMeta = OpMeta {
@@ -96,5 +97,6 @@ pub(super) const OP_ADD_TEAM_REPOSITORY: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:organization"),
+    answers_secret: false,
     deprecated: None,
 };

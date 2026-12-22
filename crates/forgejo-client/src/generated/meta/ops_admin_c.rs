@@ -86,6 +86,7 @@ pub(super) const OP_CREATE_HOOK: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("write:admin"),
+    answers_secret: true,
     deprecated: None,
 };
 pub(super) const OP_CREATE_ORG: OpMeta = OpMeta {
@@ -183,6 +184,7 @@ pub(super) const OP_CREATE_ORG: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("write:admin"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_CREATE_PUBLIC_KEY: OpMeta = OpMeta {
@@ -240,6 +242,7 @@ pub(super) const OP_CREATE_PUBLIC_KEY: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("write:admin"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_CREATE_QUOTA_GROUP: OpMeta = OpMeta {
@@ -268,6 +271,7 @@ pub(super) const OP_CREATE_QUOTA_GROUP: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("write:admin"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_CREATE_QUOTA_RULE: OpMeta = OpMeta {
@@ -314,6 +318,7 @@ pub(super) const OP_CREATE_QUOTA_RULE: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("write:admin"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_CREATE_REPO: OpMeta = OpMeta {
@@ -443,6 +448,7 @@ pub(super) const OP_CREATE_REPO: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("write:admin"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_CREATE_USER: OpMeta = OpMeta {
@@ -553,6 +559,7 @@ pub(super) const OP_CREATE_USER: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("write:admin"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_CREATE_USER_ACCESS_TOKEN: OpMeta = OpMeta {
@@ -602,6 +609,7 @@ pub(super) const OP_CREATE_USER_ACCESS_TOKEN: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("write:admin"),
+    answers_secret: true,
     deprecated: None,
 };
 pub(super) const OP_CRON_LIST: OpMeta = OpMeta {
@@ -642,6 +650,7 @@ pub(super) const OP_CRON_LIST: OpMeta = OpMeta {
     pagination: Pagination::Paged,
     produces: Produces::Json,
     scope: Some("read:admin"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_CRON_RUN: OpMeta = OpMeta {
@@ -668,5 +677,6 @@ pub(super) const OP_CRON_RUN: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:admin"),
+    answers_secret: false,
     deprecated: None,
 };

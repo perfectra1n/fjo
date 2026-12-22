@@ -1,0 +1,34 @@
+---
+source: crates/forgejo-core/src/error/render.rs
+expression: "format!(\"{}\\n{}\\n{}\", refused(None, \"user/emails\"),\nrefused(Some(\"perf3ct/new\"), \"repos/perf3ct/new/issues\"),\nsnap(ErrorKind::RedirectRefused { reason: upgrade, location }, ctx()),)"
+---
+error: refused to sign a request to an address the server chose
+
+  request:       POST /api/v1/repos/perf3ct/fjo/issues
+  redirected to: https://git.example.org/api/v1/user/emails
+
+what to do:
+  this login signs its requests with an SSH key. A server that chose what is
+  signed could use the signature on another instance that has the same key, so
+  fjo follows a redirect only to the same path.
+  1. fjo api version  (check the instance answers without one)
+  2. if the address is the instance's own, for something renamed or moved,
+     run the command again for the new name
+error: the repository is now called perf3ct/new
+
+  request:       POST /api/v1/repos/perf3ct/fjo/issues
+  redirected to: https://git.example.org/api/v1/repos/perf3ct/new/issues
+
+what to do:
+  nothing was done: this login signs its requests with an SSH key, and fjo signs
+  only for the address you gave. Use the new name:
+  1. fjo repo view -R perf3ct/new
+  2. in a checkout, change the remote's address with git remote set-url
+error: the instance sent this on to https://git.example.org
+
+  request: POST /api/v1/repos/perf3ct/fjo/issues
+
+what to do:
+  nothing was done: this login signs its requests with an SSH key, for the
+  address it was made at. Log in at the new one:
+  1. fjo auth login --host https://git.example.org

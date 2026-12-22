@@ -73,6 +73,7 @@ pub mod tags;
 pub mod targets;
 #[cfg(test)]
 pub mod testing;
+pub mod token;
 pub mod transfer;
 pub mod unzip;
 pub mod value_file;
@@ -540,7 +541,6 @@ mod tests {
         ("cmd/auth/status.rs", "project"),
         ("error/render.rs", "pr checks does"),
         // To be given the address the message names.
-        ("error/render.rs", "auth login"),
     ];
 
     /// The commands a line of source names, each without its `fjo`: what follows it in backticks,

@@ -1,0 +1,15 @@
+---
+source: crates/forgejo-core/src/error/render.rs
+expression: text
+---
+error: remote origin uses unconfigured host work-forge
+
+  remote: origin
+  host:   work-forge
+
+what to do:
+  name the SSH alias, log in to the remote host, or select another repository.
+  1. fjo config set ssh_host work-forge --host git.example.org  (if work-forge is an SSH alias for git.example.org)
+  2. fjo auth login --host work-forge
+  3. fjo repo set-default  (select a repository explicitly)
+  note: ~/.ssh/config is not read; ssh_host names an alias for fjo.

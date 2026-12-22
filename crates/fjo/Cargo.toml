@@ -30,6 +30,7 @@ indicatif.workspace = true
 inquire.workspace = true
 open.workspace = true
 
+secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 jiff.workspace = true
@@ -59,4 +60,7 @@ fjo-testenv.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 insta.workspace = true
 assert_cmd.workspace = true
+# An instance over TLS for the tests of what moves to `https`. Both features are what reqwest already
+# builds rustls with.
+tokio-rustls = { workspace = true, features = ["aws_lc_rs", "tls12"] }
 predicates.workspace = true

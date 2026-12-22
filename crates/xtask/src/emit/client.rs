@@ -671,6 +671,9 @@ impl<'a> Ctx<'a> {
         if let Some(scope) = op.scope.as_deref() {
             req = quote! { #req.scope(#scope) };
         }
+        if op.answers_secret {
+            req = quote! { #req.answers_secret() };
+        }
 
         if let Some(accept) = self.accept(op)? {
             needs.http.insert("Accept");

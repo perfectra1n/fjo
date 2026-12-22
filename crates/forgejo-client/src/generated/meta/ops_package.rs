@@ -68,6 +68,7 @@ pub(super) const OP_DELETE_PACKAGE: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:package"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_GET_PACKAGE: OpMeta = OpMeta {
@@ -132,6 +133,7 @@ pub(super) const OP_GET_PACKAGE: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:package"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_LINK_PACKAGE: OpMeta = OpMeta {
@@ -196,6 +198,7 @@ pub(super) const OP_LINK_PACKAGE: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:package"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_LIST_PACKAGE_FILES: OpMeta = OpMeta {
@@ -260,6 +263,7 @@ pub(super) const OP_LIST_PACKAGE_FILES: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:package"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_LIST_PACKAGES: OpMeta = OpMeta {
@@ -358,6 +362,7 @@ pub(super) const OP_LIST_PACKAGES: OpMeta = OpMeta {
     pagination: Pagination::Paged,
     produces: Produces::Json,
     scope: Some("read:package"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_UNLINK_PACKAGE: OpMeta = OpMeta {
@@ -410,5 +415,6 @@ pub(super) const OP_UNLINK_PACKAGE: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:package"),
+    answers_secret: false,
     deprecated: None,
 };
