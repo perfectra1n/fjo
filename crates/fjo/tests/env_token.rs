@@ -706,6 +706,20 @@ fn a_repository_on_another_instance_than_the_named_one_is_refused_before_any_req
         c.current_dir(world.checkout.path());
         refused(c, "fjo-resolved");
     }
+    // A checkout alone, whose repository is on the other instance too.
+    tell_git("remote.origin.url", &format!("{named}.git"));
+    for pin in ["base", "p/q"] {
+        tell_git("remote.origin.fjo-resolved", pin);
+        for args in commands {
+            let mut c = command(args);
+            c.current_dir(world.checkout.path());
+            refused(c, "origin");
+        }
+    }
+    // One that needs no repository does not mind where it is run.
+    let mut c = command(&["raw", "repo", "get", "o", "r"]);
+    c.current_dir(world.checkout.path()).assert().success();
+    assert_eq!(world.receivers(), [On::Active]);
     // Given in full, the operation does not ask which repository this is about.
     let mut c = command(&["raw", "repo", "get", "o", "r"]);
     c.env("FJO_REPO", &named).assert().success();

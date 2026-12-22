@@ -46,7 +46,9 @@ so `--no-input` refuses it.
 
 The first of these that says:
 
-1. `--host`, then `FJO_HOST`, then `FORGEJO_HOST`.
+1. `--host`, then `FJO_HOST`, then `FORGEJO_HOST`. In a checkout whose remote is on
+   another instance, a command that needs a repository then stops and asks for
+   `-R owner/name`: the checkout's repository is not one on the instance you named.
 2. The host in `-R host/owner/name`, or in `FJO_REPO` or `FORGEJO_REPO`.
 3. In a Forgejo Actions job (`FORGEJO_ACTIONS=true`) with a token in the environment:
    `FORGEJO_SERVER_URL`, the instance the job runs on. In a checkout whose remote is

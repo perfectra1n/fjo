@@ -67,6 +67,11 @@ impl RemoteUrl {
         }
     }
 
+    /// Whether it is fetched over HTTP(S), so that its authority is the instance's own.
+    pub fn is_http(&self) -> bool {
+        matches!(self.scheme.as_deref(), Some("http" | "https"))
+    }
+
     /// Whether `key` is this remote's host, read as every host is read
     /// ([`HostKey::same_host`]), so an scp-style remote's Unicode or IP-address spelling matches
     /// the saved one.
