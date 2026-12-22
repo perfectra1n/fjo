@@ -18,6 +18,39 @@ const FORK: &str = r#"{"name":"n","full_name":"me/n","fork":true,"parent":{"full
 const ISSUE: &str =
     r#"{"id":70,"number":7,"title":"T","html_url":"https://forge.test/o/r/issues/7"}"#;
 const COMMENT: &str = r#"{"id":12,"html_url":"https://forge.test/o/r/issues/7#issuecomment-12"}"#;
+/// Pull request 8 of `o/r`. Review 9 has a thread, and review 12 is the caller's and pending.
+const PR: &str = r#"{"id":80,"number":8,"title":"T","state":"open","html_url":"https://forge.test/o/r/pulls/8",
+    "head":{"ref":"fix","label":"fix","sha":"abc1234000000000000000000000000000000000"},
+    "base":{"ref":"main","label":"main","sha":"def"}}"#;
+const REVIEWS: &str = r#"[{"id":9,"state":"APPROVED","comments_count":1,"user":{"login":"ada"}},
+    {"id":12,"state":"PENDING","body":"nits","user":{"login":"o"}}]"#;
+const THREAD: &str = r#"[{"id":31,"pull_request_review_id":9,"path":"a.rs","position":1,"body":"why","user":{"login":"ada"},
+    "html_url":"https://forge.test/o/r/pulls/8#issuecomment-31"}]"#;
+
+/// What [`forge`] answers for pull requests: 8, and 6, which has no review.
+const PULLS: &[(&str, &str, u16, &str)] = &[
+    ("POST", "pulls", 201, PR),
+    ("GET", "pulls/8", 200, PR),
+    ("GET", "pulls/6", 200, r#"{"id":60,"number":6,"title":"T","state":"open"}"#),
+    ("PATCH", "pulls/8", 201, PR),
+    ("GET", "branches/main", 200, r#"{"name":"main"}"#),
+    ("GET", "issues/8", 200, r#"{"id":80,"number":8,"title":"T"}"#),
+    ("POST", "issues/8/labels", 200, "[]"),
+    ("POST", "pulls/8/requested_reviewers", 201, "[]"),
+    (
+        "GET",
+        "git/refs/pull/8/head",
+        200,
+        r#"[{"ref":"refs/pull/8/head","object":{"sha":"abc1234000000000000000000000000000000000"}}]"#,
+    ),
+    ("GET", "pulls/8/reviews/9", 200, r#"{"id":9,"state":"APPROVED"}"#),
+    ("GET", "pulls/8/reviews/9/comments", 200, THREAD),
+    ("POST", "pulls/8/reviews/9/comments", 201, COMMENT),
+    ("POST", "pulls/8/reviews/9/dismissals", 200, r#"{"id":9,"state":"APPROVED"}"#),
+    ("GET", "pulls/8/reviews/12", 200, r#"{"id":12,"state":"PENDING","user":{"login":"o"}}"#),
+    ("POST", "pulls/8/reviews/12", 200, r#"{"id":13,"state":"COMMENT"}"#),
+    ("POST", "pulls/6/reviews", 200, r#"{"id":14,"state":"PENDING"}"#),
+];
 
 /// An instance that does the first step of each command below and not the rest.
 fn forge() -> Arc<forgejo_core::http::FakeTransport> {
@@ -50,7 +83,14 @@ fn forge() -> Arc<forgejo_core::http::FakeTransport> {
     let fake = fake.into_iter().fold(t::transport(), |fake, (method, path, status, body)| {
         t::on(fake, method, path, Canned::json(status, body))
     });
+    let fake = PULLS.iter().fold(fake, |fake, (method, path, status, body)| {
+        t::on(fake, method, &format!("/api/v1/repos/o/r/{path}"), Canned::json(*status, *body))
+    });
+    let web = "/o/r/issues/resolve_conversation";
+    let fake = t::on(fake, "POST", web, Canned::html(500, "<p>disk</p>"));
     let lists = [
+        ("pulls/8/reviews", REVIEWS),
+        ("pulls/6/reviews", "[]"),
         ("milestones", r#"[{"id":3,"title":"M","state":"open"}]"#),
         ("labels", r#"[{"id":5,"name":"bug"}]"#),
         ("tags", r#"[{"name":"v1"}]"#),
@@ -72,6 +112,9 @@ fn git() -> FakeGit {
     FakeGit::repo()
         .with_response(forgejo_core::context::git::GitOutput::failure(128, "fatal: no space"))
 }
+
+const NEW_PR: [&str; 11] =
+    ["pr", "create", "--title", "T", "-b", "x", "-B", "main", "-Hfix", "-R", "o/r"];
 
 /// Bug this prevents: a filter that fails on what a command made taking the place of what the
 /// command could not do: "the command itself succeeded", and for a server's refusal exit 1.
@@ -103,13 +146,22 @@ fn a_failed_print_does_not_take_the_place_of_a_failed_step() {
         ),
         (&["issue", "comment", "7", "-b", "x", "--attachment", &two, "-R", "o/r"], 7, "attach"),
         (&["issue", "attachment", "upload", "7", &one, &two, "-R", "o/r"], 7, "attach"),
+        (&[&NEW_PR[..], &["--reviewer", "ada"]].concat(), 1, "ask ada to review"),
+        (&["pr", "reply", "8", "--to", "31", "--resolve", "-b", "x", "-R", "o/r"], 7, "resolve"),
+        (&["pr", "review", "6", "--approve", "-R", "o/r"], 1, "review 14 on #6 as PENDING"),
+        (&["pr", "review", "submit", "8", "--approve", "-R", "o/r"], 1, "review 13 as COMMENT"),
     ];
+    crate::runtime::testing::web_session_of(Some("o"));
     for (argv, code, step) in cases {
         let argv = [argv, &["--jq", r#"error("bad")"#][..]].concat();
         let said = t::run_both(&argv, &forge(), git);
         let e = said.result.expect_err("a step failed");
-        let ErrorKind::PartlyDone { failed, .. } = e.kind() else { panic!("{argv:?}: {e:?}") };
-        assert!(failed[0].0.contains(step), "{argv:?}: {failed:?}");
+        let failed = match e.kind() {
+            ErrorKind::PartlyDone { failed, .. } => &failed[0].0,
+            ErrorKind::NotMade { message, .. } => message,
+            _ => panic!("{argv:?}: {e:?}"),
+        };
+        assert!(failed.contains(step), "{argv:?}: {failed}");
         assert_eq!(e.exit_code(), *code, "{argv:?}: {e:?}");
         assert!(said.err.contains("could not print what was done: "), "{argv:?}: {}", said.err);
     }
@@ -121,7 +173,21 @@ fn a_failed_print_does_not_take_the_place_of_a_failed_step() {
 fn what_forgejo_left_out_names_the_command_that_shows_it() {
     let hook = "https://h.test/x";
     let issue = "fjo issue view 7 --host forge.test -R o/r";
+    let pr = "fjo pr view 8 --host forge.test -R o/r";
+    let review = "fjo pr review view 8 --host forge.test -R o/r --review";
+    let [nine, twelve] = ["9", "12"].map(|id| format!("{review} {id}"));
     let cases: &[(&[&str], &str)] = &[
+        (&[&NEW_PR[..], &["--reviewer", "ada"]].concat(), pr),
+        (&["pr", "edit", "8", "--milestone", "M", "-R", "o/r"], pr),
+        (&["pr", "edit", "8", "--add-assignee", "ada", "-R", "o/r"], pr),
+        (&["pr", "edit", "8", "--add-reviewer", "ada", "-R", "o/r"], pr),
+        (&["pr", "edit", "8", "--maintainer-edit", "-R", "o/r"], pr),
+        (&["pr", "review", "submit", "8", "--approve", "-R", "o/r"], &twelve),
+        (&["pr", "review", "dismiss", "8", "--review", "9", "-b", "x", "-R", "o/r"], &nine),
+        (
+            &["pr", "review", "6", "--approve", "-R", "o/r"],
+            "fjo pr review view 6 --host forge.test -R o/r --review 14",
+        ),
         (&["issue", "edit", "7", "--milestone", "M", "-R", "o/r"], issue),
         (&["issue", "edit", "7", "--add-assignee", "ada", "-R", "o/r"], issue),
         (&["issue", "edit", "7", "--add-label", "bug", "-R", "o/r"], issue),
@@ -145,7 +211,7 @@ fn what_forgejo_left_out_names_the_command_that_shows_it() {
         ),
     ];
     for (argv, look) in cases {
-        let e = t::run_argv(argv, forge(), git).expect_err("a change was left out");
+        let e = t::run_argv(argv, forge(), git).expect_err(&argv.join(" "));
         assert_eq!(e.exit_code(), 1, "{argv:?}: {e:?}");
         let text = render(&e, Color::Never);
         assert!(text.contains(look), "{argv:?}: {text}");

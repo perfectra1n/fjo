@@ -72,7 +72,7 @@ const PR_FILES: &str = "/api/v1/repos/o/r/issues/7/assets";
 /// How the verb of a command starts that takes something away or changes its name, so that the same
 /// command finds something else the next time.
 const VERBS: &[&str] =
-    &["delete", "edit", "rename", "remove", "un", "logout", "reset", "clean", "cancel"];
+    &["delete", "edit", "rename", "remove", "un", "logout", "reset", "clean", "cancel", "dismiss"];
 
 /// The others that delete, edit or rename, and what keeps each from taking a twin.
 const CANNOT_MISTAKE_A_TWIN: &[(&str, &[&str])] = &[
@@ -94,6 +94,7 @@ const CANNOT_MISTAKE_A_TWIN: &[(&str, &[&str])] = &[
             "pr delete",
             "pr edit",
             "pr review delete",
+            "pr review dismiss",
             "pr review undismiss",
             "pr unlock",
             "pr unpin",

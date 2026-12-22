@@ -221,9 +221,8 @@ pub async fn run(
             }
         }
     }
-    // It is there whatever failed after it, so it is printed before the error.
-    emit.one_text(&pr, |_| format!("{}\n", pr.html_url))?;
-    rest.finish()
+    // It is there whatever failed after it, so it is printed all the same.
+    support::print_and_end(rest.finish(), || emit.one_text(&pr, |_| format!("{}\n", pr.html_url)))
 }
 
 /// Everything `pr create` does but its board, which is `board`, for a report that names it.

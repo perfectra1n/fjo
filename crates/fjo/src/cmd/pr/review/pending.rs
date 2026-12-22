@@ -309,7 +309,11 @@ async fn start_aloud(
         commit_id: shown.commit.clone(),
     };
     look(api, found, Goes::Alone).await?;
-    let review = create::post(api, found, &options, comments).await?;
+    let (review, ended) = create::post(api, found, &options, comments).await?;
+    if emit.machine() {
+        return support::print_and_end(ended, || emit.json(&review));
+    }
+    ended?;
     said(rt, found, &review, "started", emit)
 }
 
@@ -387,7 +391,9 @@ mod tests {
     use forgejo_core::http::FakeTransport;
     use forgejo_core::http::transport::Canned;
 
-    use super::super::testing::{DIFF, DRAFT, HEAD, OWN_REF, PR, PULL, REVIEWS, own_ref, review};
+    use super::super::testing::{
+        DIFF, DRAFT, HEAD, OWN_REF, PR, PULL, REVIEWS, own_ref, review, taken,
+    };
     use crate::cmd::support::testing;
     use crate::runtime::testing::web_session_of;
 
@@ -427,8 +433,7 @@ mod tests {
         let nth = AtomicUsize::new(0);
         let f =
             testing::on_fn(f, "POST", OF_9, move |_| comments(nth.fetch_add(1, Ordering::SeqCst)));
-        let sent = r#"{"id":9,"state":"PENDING","comments_count":0}"#;
-        Arc::new(testing::on(f, "POST", REVIEWS, Canned::json(200, sent)))
+        Arc::new(testing::on_fn(f, "POST", REVIEWS, taken))
     }
 
     /// Review 9 on its own.

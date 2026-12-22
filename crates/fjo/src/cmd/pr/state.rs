@@ -781,8 +781,8 @@ pub async fn allow_maintainers(
             return Ok(now);
         }
         Ok(_) => {
-            let e = usage("Forgejo accepted it and left it as it was");
-            rest.failed_apart(&step, e, None)?;
+            let e = support::not_made("Forgejo accepted it and left it as it was");
+            rest.failed_apart(&step, e.look_with(view(slug, number)), None)?;
         }
         Err(e) => {
             let e = match e.ctx.status {
@@ -879,13 +879,20 @@ fn came_of(
     if text || asked.made_any(left.as_ref(), moved.is_some()) {
         rest.done(format!("#{} was updated", now.number));
     }
+    let look = view(slug, now.number);
     if let Some(e) = moved {
-        rest.failed("change the milestone".to_owned(), e, |cmd| {
+        rest.failed("change the milestone".to_owned(), e.look_with(look.clone()), |cmd| {
             args.milestone.iter().fold(cmd, |cmd, title| cmd.flag_value("--milestone", title))
         })?;
     }
     let Some(left) = left else { return Ok(()) };
-    rest.failed_apart(&format!("change the {left}"), not_made(&left, slug), None)
+    let e = not_made(&left, slug).look_with(look);
+    rest.failed_apart(&format!("change the {left}"), e, None)
+}
+
+/// The command that shows pull request `number` of `slug`.
+fn view(slug: &RepoSlug, number: IssueIndex) -> Command {
+    support::command("pr view").with_repo(slug).operand(&number.to_string())
 }
 
 /// `cmd`, a `pr edit`, with the flags that ask for `body` again.
