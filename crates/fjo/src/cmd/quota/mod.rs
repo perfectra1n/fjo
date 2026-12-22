@@ -74,9 +74,13 @@ Subjects:
   size:assets:packages:all          packages
   size:assets:wiki                  wiki changes; every wiki counts as 0 bytes
 
+The limit of a rule on several subjects is on their sum. Usage has to stay below
+it: at the limit, Forgejo refuses already.
+
 An account in a quota group may store only what a rule of its groups covers: a
 group without rules refuses its members every push and upload. So give each group
-a rule on size:all. An account in no group has the instance's default limit.
+a rule on size:all. Within a group every rule that covers something has to have
+room for it; of several groups, one that allows it is enough. An account in no group has the instance's default limit.
 
   fjo quota status                    # your usage against the rules that apply to you
   fjo quota status --org acme         # an organization's
@@ -127,7 +131,8 @@ fn for_admins(list: clap::Command, about: &'static str) -> clap::Command {
 #[command(long_about = "\
 Show usage against the quota rules for a user or organization.
 
-No checkout is required. The USED column totals the usage covered by each rule.")]
+No checkout is required. A rule on several subjects limits their sum, which is what the USED
+column has. Below the rules it says what Forgejo refuses the account, if anything.")]
 pub struct StatusArgs {
     /// An organization's quota instead of your own
     #[arg(long, value_name = "ORG", value_parser = crate::args::account_name)]
@@ -204,6 +209,8 @@ pub struct RuleCreateArgs {
     pub limit: ByteLimit,
 
     /// What it covers, e.g. size:all or size:git:lfs; repeatable. `fjo quota --help` lists them
+    ///
+    /// The limit is on the sum of all of them. For a limit on each, make a rule for each.
     ///
     /// A group in which no rule has a subject refuses its users every push and upload.
     #[arg(long, value_name = "SUBJECT")]
@@ -405,8 +412,8 @@ async fn status(rt: &Runtime, api: &Api, args: &StatusArgs, emit: &mut Emit) -> 
         _ => ("you".to_owned(), api.user().get_quota().await.map_err(explain)?),
     };
 
-    if let Some(refused) = refused(&info).filter(|_| !emit.term().tty && !emit.machine()) {
-        support::warn(&refused);
+    if !emit.term().tty && !emit.machine() {
+        verdict(&info).iter().for_each(|said| support::warn(said));
     }
     let host = rt.host().to_string();
     emit.one_text(&info, |term| render_status(term, &host, &who, &info))
@@ -432,7 +439,7 @@ pub(crate) fn render_status(term: &Term, host: &str, who: &str, info: &QuotaInfo
             let _ = writeln!(
                 o,
                 "{}\t{}\t{}\t{}\t{}",
-                r.subject,
+                r.subjects.join(","),
                 r.limit,
                 r.used.map(|u| u.to_string()).unwrap_or_default(),
                 r.percent.map(|p| format!("{p:.0}")).unwrap_or_default(),
@@ -451,7 +458,7 @@ pub(crate) fn render_status(term: &Term, host: &str, who: &str, info: &QuotaInfo
     let _ = writeln!(o, "  {:<24}{}", "total", bytes::human(used.all()));
     let _ = writeln!(o);
     let _ = writeln!(o, "  Quotas include Git data, LFS objects, packages, and release assets.");
-    let _ = writeln!(o, "  Each rule applies to the storage categories listed under SUBJECT.");
+    let _ = writeln!(o, "  Each rule is one limit on the sum of what is listed under SUBJECT.");
     let _ = writeln!(o);
 
     if info.groups.is_empty() {
@@ -462,10 +469,10 @@ pub(crate) fn render_status(term: &Term, host: &str, who: &str, info: &QuotaInfo
         );
         return o;
     }
-    let refused = refused(info);
+    let verdict = verdict(info);
     if rows.is_empty() {
         let _ = writeln!(o, "No rule of the quota groups of {who} has a subject.");
-        let _ = writeln!(o, "{}", refused.unwrap_or_default());
+        let _ = writeln!(o, "{}", verdict.join("\n"));
         return o;
     }
 
@@ -475,7 +482,7 @@ pub(crate) fn render_status(term: &Term, host: &str, who: &str, info: &QuotaInfo
     for r in &rows {
         t.row([
             dash(&r.rule),
-            r.subject.clone(),
+            r.subjects.join(", "),
             bytes::human(r.limit),
             r.used.map(bytes::human).unwrap_or_else(|| "?".to_owned()),
             usage_cell(term, r),
@@ -492,29 +499,48 @@ pub(crate) fn render_status(term: &Term, host: &str, who: &str, info: &QuotaInfo
         let _ = writeln!(o);
         let _ = writeln!(o, "groups  {}", groups.join(", "));
     }
-    if let Some(refused) = refused {
+    for said in verdict {
         let _ = writeln!(o);
-        let _ = writeln!(o, "{refused}");
-    }
-    if rows.iter().filter_map(|r| r.percent).any(|p| p >= 100.0) {
-        let _ = writeln!(o);
-        let _ = writeln!(
-            o,
-            "Over quota. Uploads and pushes may fail with HTTP 413.\n\
-             Reduce usage in the affected category or ask an administrator to increase the limit."
-        );
+        let _ = writeln!(o, "{said}");
     }
     o
 }
 
-/// What Forgejo refuses this account because no rule of its groups covers it.
-fn refused(info: &QuotaInfo) -> Option<String> {
-    let rules = info.groups.iter().flat_map(|g| &g.rules);
-    let what = left_out(rules).filter(|_| !info.groups.is_empty())?;
-    Some(format!(
-        "Forgejo refuses this account what no rule of its quota groups covers: {what}. An \
-         administrator can add a rule on size:all to one of the groups."
-    ))
+/// What Forgejo refuses this account, and what only looks refused, a sentence or two for each.
+/// Nothing for an account in no group: no route tells its limit.
+fn verdict(info: &QuotaInfo) -> Vec<String> {
+    if info.groups.is_empty() {
+        return Vec::new();
+    }
+    let used = info.used.as_ref().map(subject::Used::from).unwrap_or_default();
+    let subject::Verdict { uncovered, full, spared, unknown } =
+        subject::Verdict::of(&info.groups, used);
+    let full = full.map(|what| {
+        format!(
+            "Forgejo refuses this account what a rule has no room left for: {what}. Pushes and \
+             uploads fail with \"Quota exceeded\" or HTTP 413. Unless the limit is 0, less usage \
+             under SUBJECT makes room; an administrator can raise the limit."
+        )
+    });
+    let uncovered = uncovered.map(|what| {
+        format!(
+            "Forgejo refuses this account what no rule of its quota groups covers: {what}. An \
+             administrator can add a rule on size:all to one of the groups."
+        )
+    });
+    let spared = spared.map(|what| {
+        format!(
+            "A rule has no room left, but another quota group of this account allows it all the \
+             same: {what}. One group that does is enough."
+        )
+    });
+    let unknown = unknown.map(|what| {
+        format!(
+            "A rule has a subject this fjo does not know, so it cannot tell whether Forgejo allows \
+             this account: {what}."
+        )
+    });
+    [full, uncovered, spared, unknown].into_iter().flatten().collect()
 }
 
 fn left_out<'a>(rules: impl IntoIterator<Item = &'a QuotaRuleInfo>) -> Option<String> {
@@ -526,41 +552,32 @@ fn left_out<'a>(rules: impl IntoIterator<Item = &'a QuotaRuleInfo>) -> Option<St
 #[derive(Debug)]
 struct Row {
     rule: String,
-    subject: String,
+    subjects: Vec<String>,
     limit: i64,
-    /// `None` when the subject is one this build does not know — see [`subject::Used::for_subject`].
+    /// `None` when a subject is one this build does not know: see [`subject::Used::counted_by`].
     used: Option<i64>,
     percent: Option<f64>,
 }
 
-/// Flatten the groups-of-rules-of-subjects tree into one row per (rule, subject).
+/// The rules of all groups that cover something, each once and as one limit on the sum of its
+/// subjects.
 ///
-/// One row per *subject*, not per rule: a rule covering both `size:git:lfs` and
-/// `size:assets:packages:all` applies its limit to each separately, and collapsing them into one
-/// row would have to invent a combined usage number that means nothing.
-///
-/// Duplicates are dropped. The same rule commonly arrives through two groups, and printing it
-/// twice makes a user think they have two limits.
+/// The same rule commonly arrives through two groups, and printing it twice makes a user think
+/// they have two limits.
 fn rule_rows(info: &QuotaInfo, used: subject::Used) -> Vec<Row> {
-    let mut rows: Vec<Row> = Vec::new();
-    for group in &info.groups {
-        for rule in &group.rules {
-            for subj in &rule.subjects {
-                if rows.iter().any(|r| r.rule == rule.name && r.subject == *subj) {
-                    continue;
-                }
-                let bytes = used.for_subject(subj);
-                rows.push(Row {
-                    rule: rule.name.clone(),
-                    subject: subj.clone(),
-                    limit: rule.limit,
-                    used: bytes,
-                    percent: bytes.and_then(|u| size::percent(u, rule.limit)),
-                });
+    let covering = own_rules(info).into_iter().filter(|rule| !rule.subjects.is_empty());
+    covering
+        .map(|rule| {
+            let counted = used.counted_by(&rule);
+            Row {
+                used: counted,
+                percent: counted.and_then(|u| size::percent(u, rule.limit)),
+                rule: rule.name,
+                subjects: rule.subjects,
+                limit: rule.limit,
             }
-        }
-    }
-    rows
+        })
+        .collect()
 }
 
 fn usage_cell(term: &Term, row: &Row) -> String {
@@ -571,10 +588,11 @@ fn usage_cell(term: &Term, row: &Row) -> String {
         (Some(_), Some(pct)) => {
             let bar = size::bar(row.used.unwrap_or(0), row.limit, 10);
             if pct >= 100.0 {
+                let over = if row.used > Some(row.limit) { "OVER" } else { "FULL" };
                 crate::output::color::paint(
                     term,
                     anstyle::Style::new().fg_color(Some(anstyle::AnsiColor::Red.into())),
-                    &format!("{bar} OVER"),
+                    &format!("{bar} {over}"),
                 )
             } else if pct >= 90.0 {
                 crate::output::color::paint(
@@ -1017,7 +1035,7 @@ fn summary(info: &QuotaInfo) -> serde_json::Value {
             .iter()
             .map(|r| serde_json::json!({
                 "rule": r.rule,
-                "subject": r.subject,
+                "subjects": r.subjects,
                 "limit": r.limit,
                 "used": r.used,
             }))
@@ -1150,7 +1168,7 @@ mod tests {
                     rules: vec![QuotaRuleInfo {
                         limit: 1_024,
                         name: "small".to_owned(),
-                        subjects: vec!["size:all".to_owned()],
+                        subjects: vec!["size:all".to_owned(), "size:git:lfs".to_owned()],
                     }],
                 },
             ],
@@ -1170,25 +1188,60 @@ mod tests {
     #[test]
     fn a_rule_reached_through_two_groups_is_reported_once() {
         let rows = rule_rows(&info(), subject::Used::from(info().used.as_ref().unwrap()));
-        assert_eq!(rows.len(), 2, "one row per subject, not per group: {rows:?}");
-        assert_eq!(rows[0].subject, "size:all");
-        assert_eq!(rows[1].subject, "size:git:lfs");
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].subjects, ["size:all", "size:git:lfs"]);
+
+        // Without names, which only an administrator is shown, two rules are told apart by the
+        // rest of them.
+        let mut unnamed = info();
+        unnamed.groups.iter_mut().flat_map(|g| &mut g.rules).for_each(|r| r.name.clear());
+        unnamed.groups[1].rules[0].limit = 2_048;
+        assert_eq!(rule_rows(&unnamed, subject::Used::default()).len(), 2);
     }
 
-    /// Bug this prevents: comparing a `size:all` limit against the repository size alone. Here
-    /// 512 bytes of repository plus 1024 of LFS is 1536 against a 1024 limit — over quota — and
-    /// a reader looking only at the repository would see 50% and be reassured.
+    /// Bug this prevents: comparing a `size:all` limit against the repository size alone, or the
+    /// limit of a rule on several subjects against each of them. Here 512 bytes of repository and
+    /// 1024 of LFS are 1536 for `size:all`, and Forgejo adds the 1024 of `size:git:lfs`.
     #[test]
     fn usage_is_summed_across_categories_so_over_quota_is_visible() {
         let i = info();
         let used = subject::Used::from(i.used.as_ref().unwrap());
         let rows = rule_rows(&i, used);
-        let all = rows.iter().find(|r| r.subject == "size:all").unwrap();
-        assert_eq!(all.used, Some(1_536));
-        assert!(all.percent.unwrap() > 100.0, "{:?}", all.percent);
+        assert_eq!(rows[0].used, Some(2_560));
+        assert!(rows[0].percent.unwrap() > 100.0, "{:?}", rows[0].percent);
+    }
 
-        let lfs = rows.iter().find(|r| r.subject == "size:git:lfs").unwrap();
-        assert_eq!(lfs.used, Some(1_024));
+    /// Bug this prevents: an account told that it is over its quota when another of its groups
+    /// allows it all, or that it has room at the limit, where Forgejo refuses already.
+    #[test]
+    fn the_status_says_what_forgejo_decides_and_not_what_one_rule_does() {
+        let with = |groups: &str| -> QuotaInfo {
+            let used = r#"{"size":{"repos":{"public":60},"assets":{"packages":{"all":40}}}}"#;
+            serde_json::from_str(&format!(r#"{{"used":{used},"groups":[{groups}]}}"#)).unwrap()
+        };
+        let sum = |limit: i64| {
+            format!(
+                r#"{{"rules":[{{"limit":{limit},"subjects":["size:git:all","size:assets:all"]}}]}}"#
+            )
+        };
+        let render = |groups: &str| render_status(&testing::term(), "h", "ada", &with(groups));
+        let full = render(&sum(100));
+        assert!(full.contains("[##########] 100% FULL"), "{full}");
+        assert!(full.contains("no room left for: everything that takes storage"), "{full}");
+        insta::assert_snapshot!("quota_status_full", full);
+        assert!(!render(&sum(101)).contains("refuses"));
+
+        let two = format!(r#"{},{{"rules":[{{"limit":-1,"subjects":["size:all"]}}]}}"#, sum(99));
+        let spared = render(&two);
+        assert!(spared.contains("OVER"), "{spared}");
+        assert!(!spared.contains("refuses"), "{spared}");
+        assert!(spared.contains("another quota group of this account allows it"), "{spared}");
+
+        let body = serde_json::to_string(&with(&sum(100))).unwrap();
+        let fake = t::on(t::transport(), "GET", "/api/v1/user/quota", Canned::json(200, body));
+        let said = t::run_both(&["quota", "status"], &Arc::new(fake), t::checkout);
+        assert_eq!(said.out, "size:git:all,size:assets:all\t100\t100\t100\t\n");
+        assert!(said.err.contains("no room left for: everything"), "{}", said.err);
     }
 
     /// Bug this prevents: `status` reaching for the wrong endpoint. Three accounts, three paths,
@@ -1251,7 +1304,7 @@ mod tests {
             serde_json::from_str(&format!(r#"{{"groups":[{{"rules":[{rules}]}}]}}"#)).unwrap()
         };
         let render = |rules| render_status(&testing::term(), "h", "ada", &in_groups(rules));
-        for none in ["", r#"{"limit":0,"subjects":[]}"#] {
+        for none in ["", r#"{"limit":-1,"subjects":[]}"#] {
             let out = render(none);
             assert!(out.contains("covers: everything that takes storage"), "{out}");
             assert!(!out.contains("unlimited"), "{out}");

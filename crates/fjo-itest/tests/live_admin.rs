@@ -1219,6 +1219,68 @@ fn a_group_refuses_its_members_what_none_of_its_rules_covers() {
     assert_eq!(upload("whole"), 201);
     let removed = inst.fjo(["quota", "rules", "delete", &whole.name, "--yes"]);
     removed.assert_ok("delete").assert_says(&format!("group {}", group.name));
+
+    // A rule on two subjects is one limit on their sum, which has to stay below it. Without LFS
+    // objects these two are the same bytes, counted twice.
+    let subjects = ["size:repos:all", "size:git:all"];
+    let sum = QuotaRule::reserve(inst, "q-sum");
+    let create = ["quota", "rules", "create", &sum.name, "--bytes", "unlimited"];
+    let on = ["--subject", subjects[0], "--subject", subjects[1]];
+    inst.fjo([&create[..], &on].concat()).assert_ok("create");
+    inst.fjo(["quota", "groups", "add-rule", &group.name, &sum.name]).assert_ok("add-rule");
+    let stored = || {
+        let status = inst.fjo_as(&user.token, ["quota", "status", "--json", "used"]);
+        let repos = &status.json()["used"]["size"]["repos"];
+        let size = |of: &str| repos[of].as_i64().unwrap_or_default();
+        size("public") + size("private")
+    };
+    // The size is updated some time after a push.
+    let settled = || {
+        let mut last = stored();
+        for _ in 0..30 {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            let now = stored();
+            if now > 0 && now == last {
+                return now;
+            }
+            last = now;
+        }
+        panic!("the size of the repository does not settle: {last}");
+    };
+    let once = settled();
+    let limit = |bytes: i64, once: i64| {
+        let bytes = bytes.to_string();
+        inst.fjo(["quota", "rules", "edit", &sum.name, "--bytes", &bytes]).assert_ok("edit");
+        let status = inst.fjo_as(&user.token, ["quota", "status"]);
+        status.assert_ok("status");
+        let row = format!("{}\t{bytes}\t{}\t", subjects.join(","), once * 2);
+        assert!(status.stdout.contains(&row), "{row}: {}", status.stdout);
+        status.stderr
+    };
+    let full = "no room left for: pushes and new repositories, merges";
+    for refusing in [once * 3 / 2, once * 2] {
+        let said = limit(refusing, once);
+        assert!(said.contains(full), "{refusing} of {}: {said}", once * 2);
+        assert_eq!(upload("sum"), 413, "{refusing} of {}", once * 2);
+    }
+
+    // Another group that allows it is enough.
+    let free = QuotaRule::reserve(inst, "q-free");
+    let other = QuotaGroup::reserve(inst, "q-other");
+    let create = ["quota", "rules", "create", &free.name, "--bytes", "unlimited"];
+    inst.fjo([&create[..], &["--subject", "size:git:all"]].concat()).assert_ok("create");
+    inst.fjo(["quota", "groups", "create", &other.name, "--rule", &free.name]).assert_ok("create");
+    inst.fjo(["quota", "groups", "add-user", &other.name, me]).assert_ok("add-user");
+    let said = limit(once * 2, once);
+    assert!(!said.contains(full) && said.contains("allows it all the same"), "{said}");
+    assert_eq!(upload("spared"), 201);
+
+    // And without it, one byte below the limit is room.
+    inst.fjo(["quota", "groups", "remove-user", &other.name, me]).assert_ok("remove-user");
+    let once = settled();
+    let said = limit(once * 2 + 1, once);
+    assert!(!said.contains(full), "{said}");
+    assert_eq!(upload("below"), 201);
 }
 
 /// `admin quota rule edit` promises to change "a rule's limit or subjects, leaving the other

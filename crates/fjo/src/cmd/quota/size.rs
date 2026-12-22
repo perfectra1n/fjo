@@ -1,12 +1,14 @@
 //! How much of a quota is used, as a fraction and as a bar. The sizes themselves are
 //! [`crate::args::bytes`]'s.
 
-/// `used / limit` as a percentage, or `None` when there is no limit to be a fraction of.
+/// `used / limit` as a percentage, or `None` when there is no limit to be a fraction of. No more
+/// than 99 below the limit, so that no rounding makes it look used up.
 pub fn percent(used: i64, limit: i64) -> Option<f64> {
     if limit <= 0 {
         return None;
     }
-    Some(used as f64 / limit as f64 * 100.0)
+    let percent = used as f64 / limit as f64 * 100.0;
+    Some(if used < limit { percent.min(99.0) } else { percent })
 }
 
 /// A short usage bar, for the terminal view: `[####------]  42%`.
@@ -40,6 +42,7 @@ mod tests {
     fn the_bar_fills_in_proportion_and_never_overflows() {
         assert_eq!(bar(0, 100, 10), "[----------]   0%");
         assert_eq!(bar(50, 100, 10), "[#####-----]  50%");
+        assert_eq!(bar(999, 1_000, 10), "[##########]  99%");
         assert_eq!(bar(100, 100, 10), "[##########] 100%");
         // Over quota is the state someone runs this command *in*, so it must render rather than
         // panic on a filled count larger than the width.
