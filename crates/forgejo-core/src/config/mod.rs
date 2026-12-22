@@ -597,10 +597,13 @@ impl Config {
     pub fn save(&mut self) -> Result<()> {
         let _lock = save::lock(&self.path, save::PATIENCE)?;
         let on_disk = Self::read(&self.path)?;
-        let (table, _) = save::merged(&self.loaded, &self.table, on_disk);
-        let text = toml::to_string_pretty(&table)
-            .map_err(|e| local_failure("cannot serialize config", e))?;
-        save::write_atomic(&self.path, &text, None)?;
+        let (table, _) = save::merged(&self.loaded, &self.table, on_disk.clone());
+        // Nothing to write is nothing to be refused, for a file that is not fjo's to change.
+        if table != on_disk {
+            let text = toml::to_string_pretty(&table)
+                .map_err(|e| local_failure("cannot serialize config", e))?;
+            save::write_atomic(&self.path, &text, None)?;
+        }
         self.loaded = self.table.clone();
         Ok(())
     }

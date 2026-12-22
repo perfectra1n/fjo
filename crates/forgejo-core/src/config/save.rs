@@ -162,10 +162,13 @@ pub(super) struct Lock(#[allow(dead_code, reason = "held, never read")] Option<F
 /// It is on a file beside the real one: that one is replaced by every save, and a lock on it would
 /// be one on a file that is gone. Where it cannot be taken at all (no locks on this file system, a
 /// directory that cannot be written) the save goes on without it: reading the file again still
-/// leaves only the moment of the save itself for another to fall in.
+/// leaves only the moment of the save itself for another to fall in. Nor is one taken for a file
+/// that is not fjo's to change: the save writes nothing, or is refused by [`write_atomic`].
 pub(super) fn lock(path: &Path, patience: Duration) -> Result<Lock> {
     let place = Place::of(path)?;
-    place.may_change()?;
+    if place.may_change().is_err() {
+        return Ok(Lock(None));
+    }
     std::fs::create_dir_all(place.dir()).map_err(|e| place.failed(e))?;
     let mut options = File::options();
     options.read(true).write(true).create(true).truncate(false);

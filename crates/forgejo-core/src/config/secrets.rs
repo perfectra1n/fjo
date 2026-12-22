@@ -1208,6 +1208,40 @@ mod tests {
         }
     }
 
+    /// Bug this prevents: every renewal of a session in the keyring said not to be saved, though it
+    /// was, because `hosts.toml` is a link to a file that is not fjo's to change. It says the same
+    /// as before, so nothing is written there; nor is a lock left beside it.
+    #[cfg(unix)]
+    #[test]
+    fn a_keyring_takes_a_renewed_session_beside_a_read_only_hosts_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_d, mut hosts, key) = fixture();
+        let env = MapEnv::new();
+        let store = |hosts: &mut Hosts, token: &str| {
+            Credentials::new(&env).with_keyring(Box::new(FakeKeyring::new())).store(
+                hosts,
+                &key,
+                "perf3ct",
+                &token.into(),
+                Grant::OAUTH2,
+            )
+        };
+        store(&mut hosts, "first").unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let (target, link) = (elsewhere.path().join("rendered"), hosts.path().to_owned());
+        std::fs::rename(&link, &target).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o400)).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let mut hosts = Hosts::load_at(&link).unwrap();
+        let source = store(&mut hosts, "renewed").expect("the keyring has it");
+        assert!(matches!(source, TokenSource::Keyring { .. }));
+        assert_eq!(std::fs::read_dir(elsewhere.path()).unwrap().count(), 1);
+        // One that does change the file is still refused.
+        hosts.add_host("https://other.example").unwrap();
+        assert!(matches!(hosts.save().unwrap_err().kind(), ErrorKind::ConfigNotSaved { .. }));
+    }
+
     #[test]
     fn keyring_round_trip() {
         let (_d, mut hosts, key) = fixture();
