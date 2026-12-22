@@ -293,9 +293,9 @@ impl Forge {
 
             ("GET", ["repos", "o", "r", "commits", ..]) => (200, json!({"sha": SHA})),
             ("GET", ["repos", "o", "r", "actions", "runs"]) => {
-                (200, json!({"total_count": 2, "workflow_runs": [run(7), run(8)]}))
+                (200, json!({"total_count": 2, "workflow_runs": [run(s, 7), run(s, 8)]}))
             }
-            ("GET", ["repos", "o", "r", "actions", "runs", id]) => (200, run(id.parse().ok()?)),
+            ("GET", ["repos", "o", "r", "actions", "runs", id]) => (200, run(s, id.parse().ok()?)),
             ("GET", ["repos", "o", "r", "actions", "runs", id, "jobs"]) => {
                 let jobs = s["jobs"].as_object()?.values();
                 (200, jobs.filter(|j| is_id(&j["run_id"], id)).cloned().collect())
@@ -351,8 +351,12 @@ fn job(id: i64, run: i64) -> Value {
     json!({"id": id, "run_id": run, "name": format!("job-{id}"), "status": "failure", "attempt": 1})
 }
 
-fn run(id: i64) -> Value {
-    json!({"id": id, "index_in_repo": id, "status": "failure", "commit_sha": SHA,
+/// A run, which is as far as its jobs are: one with a job waiting again has failed no longer.
+fn run(s: &Value, id: i64) -> Value {
+    let jobs = s["jobs"].as_object().into_iter().flat_map(|jobs| jobs.values());
+    let mut its = jobs.filter(|j| j["run_id"] == id);
+    let status = if its.any(|j| j["status"] == "waiting") { "waiting" } else { "failure" };
+    json!({"id": id, "index_in_repo": id, "status": status, "commit_sha": SHA,
         "workflow_id": format!("w{id}.yml")})
 }
 
