@@ -1068,8 +1068,8 @@ fn searching_finds_a_repository_by_owner_and_an_issue_by_title() {
     let inst = instance_or_skip!();
     let repo = TestRepo::create_initialized(inst, "searchable");
     cover!(
-        porcelain: ["search repos", "search issues"],
-        hits: ["repoSearch", "issueSearchIssues", "userGet"]
+        porcelain: ["search repos", "search issues", "search prs"],
+        hits: ["repoSearch", "issueSearchIssues", "userGet", "issueListIssues"]
     );
 
     let needle = format!("needle{}", std::process::id());
@@ -1097,6 +1097,75 @@ fn searching_finds_a_repository_by_owner_and_an_issue_by_title() {
         wait_until(60, found_issue),
         "the issue never became searchable, so `search issues` could not be tested"
     );
+
+    // A second account opens a second issue, so -A can tell them apart.
+    let other = inst.scoped_user("searchauthor", &["all"]).expect("a second account");
+    repo.api("PATCH", "", Some(r#"{"private":false}"#));
+    let theirs = format!("{needle}-theirs");
+    let (code, body) = inst.api_as(
+        &other.token,
+        "POST",
+        &format!("repos/{}/issues", repo.slug()),
+        Some(&format!(r#"{{"title":"{theirs}"}}"#)),
+    );
+    assert!((200..300).contains(&code), "seeding the second issue failed: HTTP {code}: {body}");
+    let slug = repo.slug();
+    let titles = |extra: &[&str]| -> Vec<String> {
+        let mut args = vec!["search", "issues", "-R", &slug, "--json", "title"];
+        args.extend(extra);
+        let run = inst.fjo(&args);
+        run.assert_ok(&format!("fjo {}", args.join(" ")));
+        let mut got: Vec<String> = run
+            .json()
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|i| i["title"].as_str().map(str::to_owned))
+            .collect();
+        got.sort();
+        got
+    };
+    assert!(
+        wait_until(60, || titles(&["-A", &other.name]) == std::slice::from_ref(&theirs)),
+        "-R -A never listed that author's issue alone: {:?}",
+        titles(&["-A", &other.name])
+    );
+    assert_eq!(titles(&["--since", "1h"]), [needle.clone(), theirs.clone()], "--since 1h");
+    assert!(titles(&["--until", "2000-01-01"]).is_empty(), "--until 2000-01-01 matched");
+
+    // Instance-wide the server has no parameter for an author, only a word of its query language;
+    // `-A @me` is the switch it does have.
+    let anywhere = |author: &str| -> String {
+        let run = inst.fjo(["search", "issues", &needle, "-A", author, "--json", "title"]);
+        run.assert_ok(&format!("fjo search issues -A {author}"));
+        run.stdout
+    };
+    assert!(wait_until(60, || anywhere(&other.name).contains(&theirs)), "-A lost their issue");
+    let both = format!("\"{needle}\"");
+    assert!(!anywhere(&other.name).contains(&both), "-A {} kept another's issue", other.name);
+    assert!(
+        anywhere("@me").contains(&both) && !anywhere("@me").contains(&theirs),
+        "-A @me: {}",
+        anywhere("@me")
+    );
+
+    // Forgejo ignores an author, a label or a milestone nobody has, and answers with everything.
+    let ghost = format!("ghost-{}", std::process::id());
+    let one = ["-R", slug.as_str()];
+    for place in [&[][..], &one[..]] {
+        for (flag, code) in [("-A", 5), ("-l", 2), ("-m", 2)] {
+            let mut args = vec!["search", "issues", flag, &ghost];
+            args.extend(place);
+            let run = inst.fjo(&args);
+            run.assert_code(code, &format!("fjo {}", args.join(" ")));
+            run.assert_says(&ghost);
+        }
+    }
+
+    // The review filters exist only instance-wide, and -R refuses them before any request.
+    let refused = inst.fjo(["search", "prs", "-R", &slug, "--reviewed"]);
+    refused.assert_code(2, "fjo search prs -R --reviewed");
+    refused.assert_says("instance-wide");
 }
 
 // --------------------------------------------------------------------------- actions surface
