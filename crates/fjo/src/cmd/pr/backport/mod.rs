@@ -324,7 +324,9 @@ impl Backport<'_> {
 /// `git cherry-pick -x` of `picks`, passing over those that change nothing any more.
 fn cherry_pick(tree: &dyn GitCtx, picks: &[String]) -> Result<(), Stopped> {
     // A commit that was made empty is kept; one that the target has already stops the pick.
-    let mut argv = vec!["cherry-pick", "-x", "--allow-empty"];
+    // What rerere resolves from memory has to be looked at like any other conflict: staged, it would
+    // pass for a commit that changes nothing here.
+    let mut argv = vec!["cherry-pick", "-x", "--allow-empty", "--no-rerere-autoupdate"];
     argv.extend(picks.iter().map(String::as_str));
     pick_with(tree, &argv)
 }

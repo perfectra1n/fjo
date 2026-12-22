@@ -419,6 +419,28 @@ async fn going_on_picks_the_commits_that_are_left() {
     assert_eq!(there(&["log", "--format=%s", &range]), "add a");
 }
 
+/// Bug this prevents: a commit left out of the backport as one that changes nothing, because git had
+/// resolved its conflict as it was once before, in favour of the target.
+#[tokio::test]
+async fn a_conflict_that_git_remembers_is_still_a_conflict() {
+    let scene = merged();
+    let clone = &scene.0;
+    clone.sh(&["config", "rerere.enabled", "true"]);
+    clone.sh(&["config", "rerere.autoupdate", "true"]);
+    conflicting(clone, "release/1");
+    clone.sh(&["checkout", "-q", "other"]);
+    let picked = clone.git().try_run(&["cherry-pick", &scene.2[1]]).unwrap();
+    assert!(!picked.ok, "a conflict");
+    std::fs::write(clone.here().join("b"), "other\n").unwrap();
+    clone.sh(&["add", "b"]);
+    clone.sh(&["commit", "-q", "--allow-empty", "-m", "nothing of it"]);
+    clone.sh(&["checkout", "-q", "main"]);
+
+    let e = backport(&scene, "release/1", false, &accepting()).await.unwrap_err();
+    assert!(format!("{e:?}").contains("conflicts in b"), "{e:?}");
+    clone.assert_nothing_left();
+}
+
 /// Bug this prevents: a backport whose push failed picked again by the next try, or its commits
 /// lost, when all that is left is to push it.
 #[tokio::test]
