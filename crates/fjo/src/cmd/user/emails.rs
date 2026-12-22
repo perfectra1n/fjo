@@ -1,8 +1,8 @@
 //! `fjo user email` and `fjo admin user email`: the addresses of an account.
 //!
-//! Forgejo's delete routes answer `204` for an address that is not on the account, and refuse the
-//! primary one, on the route of your own with a `500` that has no reason but for administrators. So `delete` looks each address up
-//! first. An address is one whatever its case, to Forgejo as here.
+//! Forgejo's delete routes answer `204` for an address that is not on the account. The primary one
+//! they refuse, on the route of your own with a `500` whose reason only an administrator is told.
+//! So `delete` looks each address up first. An address is one whatever its case, to Forgejo as here.
 //!
 //! Forgejo has no administrator's route that adds an address, but the route of your own acts on the
 //! account `--sudo` names: `fjo user email add EMAIL --sudo USERNAME`. `admin user edit --email`
@@ -270,7 +270,7 @@ mod tests {
     }
 
     /// Bug this prevents: Forgejo's `204` for an address that is not on the account reported as
-    /// a deletion, and its bare `500` for the primary one as a broken server. Every address is
+    /// a deletion, and its `500` for the primary one as a broken server. Every address is
     /// looked at before the first is deleted.
     #[test]
     fn an_address_that_is_not_there_or_is_primary_deletes_nothing() {
