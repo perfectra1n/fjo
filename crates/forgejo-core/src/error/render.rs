@@ -3652,7 +3652,10 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 "an available update returns exit code 3; 0 means this is the newest release.",
             )),
 
-        AnsweredNo => a.todo(Line::note("0 means yes, and 1 means no.")),
+        AnsweredNo => a.todo(
+            Line::text("0 means yes, and 1 means no; every exit code: ")
+                .and_cmd("fjo help exit-codes".to_owned()),
+        ),
 
         Upgrade(problem) => advise_upgrade(a, problem),
 
