@@ -350,8 +350,9 @@ async fn a_write_is_never_answered_by_a_read() {
     assert_eq!(server.take().len(), 1);
 }
 
-/// Where an instance asked over `http` is over `https` is found out without a credential, and is
-/// nowhere but the same instance.
+/// Where an instance asked over `http` is over `https` is found out with nothing of the user's, and
+/// is nowhere but the same instance. Bug this prevents: a configured header, which an access proxy
+/// takes for a password, sent unencrypted by the request that is there to avoid just that.
 #[tokio::test]
 async fn an_instance_that_moved_to_https_says_so() {
     for (location, https) in [
@@ -369,6 +370,8 @@ async fn an_instance_that_moved_to_https_says_so() {
         let seen = server.take();
         assert_eq!(seen.len(), 1);
         assert!(!seen[0].head.contains("authorization"), "{seen:?}");
+        let secret = SECRETS.iter().find(|s| seen[0].head.contains(**s));
+        assert_eq!(secret, None, "{seen:?}");
     }
 }
 

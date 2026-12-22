@@ -282,6 +282,11 @@ impl Connection {
         Self { tls: self.tls.clone(), stall: self.stall, ..Self::default() }
     }
 
+    /// This connection to the same instance, without the configured headers.
+    pub(crate) fn without_headers(&self) -> Self {
+        Self { headers: Arc::default(), ..self.clone() }
+    }
+
     /// [`Connection::elsewhere`] for a host of its own, named in a URL: certificates verified.
     pub(crate) fn verified_elsewhere(&self) -> Self {
         Self { stall: self.stall, ..Self::default() }

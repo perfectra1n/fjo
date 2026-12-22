@@ -791,12 +791,15 @@ impl Client {
     }
 
     /// Where the instance is over `https`, if it is asked over `http` and redirects there: found
-    /// out with a request that carries no login's credential. Anything else that comes back, a failure
-    /// included, says nothing of it.
+    /// out with a request that carries nothing of the user's, since it goes out unencrypted: no
+    /// login's credential, and none of the host's configured headers, which can be the secret of an
+    /// access proxy. Anything else that comes back, a failure included, says nothing of it.
     pub async fn https_address(&self) -> Option<String> {
         let mut req = Request::get("/version");
         req.redirects = Redirects::Never;
-        let asked = self.without_retries().anonymous().dispatch(&req, None).await.ok()?.resp;
+        let connection = self.inner.connection.without_headers();
+        let nobody = self.but(Credentials::default(), None, RetryPolicy::none(), connection);
+        let asked = nobody.dispatch(&req, None).await.ok()?.resp;
         let at = reqwest::Url::parse(&self.url_for(&req, &[])).ok()?;
         let to = at.join(asked.header("location")?).ok()?;
         let root = self.inner.root.follow(&to).filter(|_| asked.status.is_redirection())?;
@@ -880,13 +883,15 @@ impl Client {
     /// This exists so that "the token exchange must not send an Authorization header" is a
     /// property of the type rather than a rule someone has to keep in mind.
     pub fn anonymous(&self) -> Client {
-        self.but(Credentials::default(), None, self.inner.retry)
+        let connection = self.inner.connection.clone();
+        self.but(Credentials::default(), None, self.inner.retry, connection)
     }
 
     /// The same client, sending each request once: for a failure that only the caller can tell
     /// from an answer.
     pub fn without_retries(&self) -> Client {
-        self.but(self.inner.creds.clone(), self.inner.token_source.clone(), RetryPolicy::none())
+        let (creds, source) = (self.inner.creds.clone(), self.inner.token_source.clone());
+        self.but(creds, source, RetryPolicy::none(), self.inner.connection.clone())
     }
 
     /// Whether a request that fails may be sent again.
@@ -899,6 +904,7 @@ impl Client {
         creds: Credentials,
         token_source: Option<TokenSource>,
         retry: RetryPolicy,
+        connection: Connection,
     ) -> Client {
         Client {
             inner: Arc::new(Inner {
@@ -917,7 +923,7 @@ impl Client {
                 on_wait: self.inner.on_wait.clone(),
                 on_gone: self.inner.on_gone.clone(),
                 on_upgrade: self.inner.on_upgrade.clone(),
-                connection: self.inner.connection.clone(),
+                connection,
                 elsewhere: self.inner.elsewhere.clone(),
             }),
         }
