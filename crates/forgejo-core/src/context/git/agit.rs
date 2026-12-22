@@ -29,11 +29,12 @@
 //!    [`AgitRemedy::ForcePush`](crate::error::AgitRemedy::ForcePush) names it when git's own
 //!    words match.
 //!
-//! A refused push therefore produces [`ErrorKind::AgitRefused`](crate::error::ErrorKind::AgitRefused), carrying the refspec, the
-//! remedy [`AgitRemedy::from_stderr`](crate::error::AgitRemedy::from_stderr) classified, and
-//! git's own words. This module deliberately owns **no** advice text of its own: a second
-//! renderer building `"{advice}\n\ngit said:\n{said}"` next to the three-part shape
-//! `error::render` owns is how the two silently stop agreeing.
+//! A refused push therefore produces
+//! [`ErrorKind::AgitRefused`](crate::error::ErrorKind::AgitRefused), carrying the refspec, the
+//! remedy [`AgitRemedy::from_stderr`](crate::error::AgitRemedy::from_stderr) classified, and git's
+//! own words. This module deliberately owns **no** advice text of its own: a second renderer
+//! building `"{advice}\n\ngit said:\n{said}"` next to the three-part shape `error::render` owns is
+//! how the two silently stop agreeing.
 //!
 //! Reference: <https://forgejo.org/docs/latest/user/agit-support/>.
 

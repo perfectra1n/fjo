@@ -104,10 +104,10 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 ///
 /// Named by [`Hosts::config_key`](forgejo_core::config::Hosts::config_key) rather than as typed:
 /// a saved host's section is under its name as saved, and any other host's under its shortest
-/// spelling, which keeps a scheme fjo would not assume, so `--host https://Git.Example.ORG/` addresses the same override table as
-/// `--host git.example.org`, and a host saved under an earlier spelling keeps one section. An
-/// override written under one spelling and read under another is a setting that silently does
-/// nothing.
+/// spelling, which keeps a scheme fjo would not assume, so `--host https://Git.Example.ORG/`
+/// addresses the same override table as `--host git.example.org`, and a host saved under an earlier
+/// spelling keeps one section. An override written under one spelling and read under another is a
+/// setting that silently does nothing.
 ///
 /// `hosts.toml` is read only for `--host`: without it, `config.toml` is all a command here reads
 /// or writes, and a `hosts.toml` that does not load does not stand in its way.

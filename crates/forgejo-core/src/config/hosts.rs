@@ -906,8 +906,9 @@ impl Hosts {
     }
 
     /// Non-fatal problems found while loading: [`ErrorKind::CredFilePermissions`], and an
-    /// [`ErrorKind::Warning`] for each saved name fjo can use only in part. The caller renders these as warnings; failing
-    /// would lock a user out of their own tool over a file mode they can fix in one command.
+    /// [`ErrorKind::Warning`] for each saved name fjo can use only in part. The caller renders
+    /// these as warnings; failing would lock a user out of their own tool over a file mode they can
+    /// fix in one command.
     pub fn warnings(&self) -> &[ErrorKind] {
         &self.warnings
     }

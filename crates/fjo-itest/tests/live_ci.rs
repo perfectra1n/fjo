@@ -90,9 +90,9 @@ impl Pushed {
 
     /// Wait for what finished runs leave behind after the runs themselves are finished,
     /// which Forgejo writes from queues: the pushed commit's statuses, one per job, all settled
-    /// (not `pending`), which `pr checks` reads, and every one of `markers` in one of `runs`' job logs,
-    /// which `ci logs` and `run logs` print. Panics with what it last saw, and the runner's logs,
-    /// when either never comes.
+    /// (not `pending`), which `pr checks` reads, and every one of `markers` in one of `runs`' job
+    /// logs, which `ci logs` and `run logs` print. Panics with what it last saw, and the runner's
+    /// logs, when either never comes.
     fn settled(
         &self,
         runs: &[Value],

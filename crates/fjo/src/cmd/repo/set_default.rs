@@ -1,9 +1,9 @@
 //! `fjo repo set-default` — write down which remote is *the* repository.
 //!
 //! Repository resolution scores remote names (`upstream` 3, `forgejo`/`codeberg` 2, `origin` 1) and
-//! a tie at the top is [`ErrorKind::AmbiguousRemote`](forgejo_core::ErrorKind::AmbiguousRemote), which names the candidates and stops. This
-//! command is the answer to that error, and to its opposite: a checkout where the *highest*-scoring
-//! remote is not the one you mean.
+//! a tie at the top is [`ErrorKind::AmbiguousRemote`](forgejo_core::ErrorKind::AmbiguousRemote),
+//! which names the candidates and stops. This command is the answer to that error, and to its
+//! opposite: a checkout where the *highest*-scoring remote is not the one you mean.
 //!
 //! What it writes is git config `remote.<name>.fjo-resolved`, namespaced per remote exactly as
 //! `gh` namespaces `gh-resolved`, so both tools live in one clone without fighting. Three values:

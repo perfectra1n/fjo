@@ -28,7 +28,6 @@ use clap::{Args as ClapArgs, Subcommand};
 use forgejo_client::query::RepoCompareDiffQuery;
 use forgejo_core::error::{Error, Result};
 use forgejo_core::http::{Part, Progress};
-
 use forgejo_core::types::sha::abbreviate;
 use forgejo_core::types::{CommitSha, RepoSlug};
 use forgejo_model::{Attachment, AttachmentType, Release};

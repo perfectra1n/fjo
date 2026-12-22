@@ -983,10 +983,10 @@ impl Identity {
 /// `--host`, the repository as `-R`, who it acts as (this run's `--login` and `--sudo`, see
 /// [`act_as`]), flags added afterwards, and the operands: data the user named, which are
 /// shell-quoted when printed. Printed, it reads
-/// `fjo <words> [operands] [--host h] [-R o/r] [--cwd d] [--login l] [--sudo u] [flags]`, or, when an
-/// operand starts with `-` and would be read as a flag, the same with `-- <operands>` last. So a
-/// flag added with [`Command::flag`] or a host with [`Command::with_host`] always lands before
-/// the `--`, never among the operands, and an operand containing ` -- ` stays one quoted word.
+/// `fjo <words> [operands] [--host h] [-R o/r] [--cwd d] [--login l] [--sudo u] [flags]`, or, when
+/// an operand starts with `-` and would be read as a flag, the same with `-- <operands>` last. So a
+/// flag added with [`Command::flag`] or a host with [`Command::with_host`] always lands before the
+/// `--`, never among the operands, and an operand containing ` -- ` stays one quoted word.
 ///
 /// [`command_with`] and [`ci_command`] build one; [`command`] prints one with no operands.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1385,10 +1385,11 @@ fn served_root(url: &str) -> Option<&str> {
     path.find("/api/v1/").map(|at| &url[..at])
 }
 
-/// A `fjo` command a variant carries ([`ErrorKind::TargetsFailed`]'s retry), on the instance the command ran against: one that names
-/// no host gets `--host <instance>`, as every command [`command`] builds does, through
-/// [`Command::with_host`], which spells the host as [`command`] does ([`spell_host_as`]) and keeps
-/// it before any `--` that ends the flags. One that names a host keeps it.
+/// A `fjo` command a variant carries ([`ErrorKind::TargetsFailed`]'s retry), on the instance the
+/// command ran against: one that names no host gets `--host <instance>`, as every command
+/// [`command`] builds does, through [`Command::with_host`], which spells the host as [`command`]
+/// does ([`spell_host_as`]) and keeps it before any `--` that ends the flags. One that names a host
+/// keeps it.
 fn reaching(ctx: &RequestCtx, cmd: &Command) -> Command {
     match ctx.instance.as_deref() {
         Some(h) if !cmd.has_host() => cmd.clone().with_host(h),
@@ -1403,8 +1404,8 @@ fn reaching_carried(ctx: &RequestCtx, cmd: &Carried) -> Step {
 }
 
 /// The `failed:` fact of [`ErrorKind::TargetsFailed`] and [`ErrorKind::PartlyDone`]: each target
-/// or step, `name: reason`, with what the server said, the request and the hint of the error that stopped it beneath,
-/// as that error alone would have shown them.
+/// or step, `name: reason`, with what the server said, the request and the hint of the error that
+/// stopped it beneath, as that error alone would have shown them.
 fn failures(mut a: Advice, failed: &[(String, StepFailure)]) -> Advice {
     for (i, (name, why)) in failed.iter().enumerate() {
         let line = format!("{name}: {}", why.reason);

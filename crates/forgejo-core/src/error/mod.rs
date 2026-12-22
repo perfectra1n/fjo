@@ -548,11 +548,11 @@ pub enum WarningFix {
     /// the entry, one per login and the last taking the entry with it, or the one that removes
     /// an entry with no login.
     LogOut(Vec<String>),
-    /// A saved host name carries credentials and is kept as written (without them it names an instance
-    /// another entry is saved for, or it does not read as a host): remove them from the name,
-    /// shown `masked`, in the file at `path`, or remove the entry with the `fjo auth logout`
-    /// commands in `logout` (as [`WarningFix::LogOut`]'s). `logout` is empty when another
-    /// entry is printed alike, so no command can select this one.
+    /// A saved host name carries credentials and is kept as written (without them it names an
+    /// instance another entry is saved for, or it does not read as a host): remove them from the
+    /// name, shown `masked`, in the file at `path`, or remove the entry with the `fjo auth logout`
+    /// commands in `logout` (as [`WarningFix::LogOut`]'s). `logout` is empty when another entry is
+    /// printed alike, so no command can select this one.
     RemoveCredentialsOrEntry { masked: String, path: PathBuf, logout: Vec<String> },
     /// An imported alias was skipped because one by that name exists: importing `file` again
     /// with `--clobber` replaces it. `file` is as given, `-` for stdin, which is read once and so
@@ -1379,10 +1379,10 @@ pub enum ErrorKind {
     /// command that runs it again (the whole command after a failed check; after a failed act,
     /// the failed targets, or a command that redoes only what is still undone, as `fjo ci rerun`
     /// for the same commit does), when the caller can build one; without it the advice says
-    /// which in words. With a single target the command returns that target's own error instead, so its
-    /// exit code (5 for a not-found, 2 for a refusal) is what a script already branches on; with
-    /// several, the exit code is the one their failures share (every target missing is still 5),
-    /// or 1 when they differ.
+    /// which in words. With a single target the command returns that target's own error instead, so
+    /// its exit code (5 for a not-found, 2 for a refusal) is what a script already branches on;
+    /// with several, the exit code is the one their failures share (every target missing is still
+    /// 5), or 1 when they differ.
     TargetsFailed {
         phase: TargetsPhase,
         failed: Vec<(String, StepFailure)>,

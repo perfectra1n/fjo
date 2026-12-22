@@ -618,11 +618,11 @@ fn remote_elsewhere(
         Some((host, label)) => (redact::typed(host), *label),
         None => (String::new(), ""),
     };
-    Error::new(ErrorKind::Usage(format!(
+    usage(format!(
         "this checkout's remote {remote} is on {there}, but {label} says {from_host}; pass \
          -R owner/name to name a repository there, or add a remote for it and choose it with \
          `fjo repo set-default`"
-    )))
+    ))
 }
 
 /// The host to use when the repository itself did not name one: the `--host`/env preference if

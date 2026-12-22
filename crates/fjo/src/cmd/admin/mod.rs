@@ -20,9 +20,9 @@
 //!
 //! # Everything here works outside a checkout
 //!
-//! No command in this group touches [`Runtime::repo`], so `fjo admin user create` works from
-//! `/tmp`. That is not incidental — an operator is usually not standing in a clone of the
-//! repository they are fixing.
+//! No command in this group touches [`Runtime::repo`](crate::runtime::Runtime::repo), so
+//! `fjo admin user create` works from `/tmp`. That is not incidental — an operator is usually not
+//! standing in a clone of the repository they are fixing.
 //!
 //! # Where `admin` stops and `fjo quota` starts
 //!

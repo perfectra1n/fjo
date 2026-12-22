@@ -723,7 +723,8 @@ async fn request_reviews(
 // ------------------------------------------------------------------------------------------ AGit
 
 impl Opening<'_> {
-    /// Where an AGit push goes: checked before the text is written, since none of it needs the text.
+    /// Where an AGit push goes: checked before the text is written, since none of it needs the
+    /// text.
     fn agit_route(&self, remote: Option<String>) -> Result<Route> {
         let topic = topic_for(self.rt, self.args)?;
         let remote = remote.ok_or_else(|| {

@@ -622,8 +622,8 @@ fn open(dest: &mut Dest) -> Result<&mut dyn Write> {
     }
 }
 
-/// What [`Emit::whole`] writes to stdout with: the destination, borrowed for one write at a time, so a
-/// caller may wait for its next piece in between.
+/// What [`Emit::whole`] writes to stdout with: the destination, borrowed for one write at a time,
+/// so a caller may wait for its next piece in between.
 struct Pieces(Rc<RefCell<Dest>>);
 
 impl Pieces {

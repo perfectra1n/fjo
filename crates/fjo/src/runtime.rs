@@ -409,10 +409,10 @@ impl Runtime {
         if let Some((by, named)) = named_repo(globals, SYS_ENV)? {
             let slug = self.host.slug_of(&format!("{by} {named}"), &named)?;
             if !slug.same_repo(&page.slug) {
-                return Err(Error::new(ErrorKind::Usage(format!(
+                return Err(usage(format!(
                     "{url} is in {}, but {by} names {slug}; drop one of them",
                     page.slug
-                ))));
+                )));
             }
         }
         self.named_by_url.set(true);
@@ -721,13 +721,11 @@ fn repo_for(
 fn unless_unsaid<T>(found: Result<T>, globals: &GlobalOpts, env: &dyn Env) -> Result<Option<T>> {
     match found {
         Ok(repo) => Ok(Some(repo)),
-        Err(e)
-            if matches!(e.kind(), ErrorKind::Usage(_))
-                || !matches!(named_repo(globals, env), Ok(None)) =>
-        {
-            Err(e)
-        }
-        Err(_) => Ok(None),
+        Err(e) => match e.kind() {
+            ErrorKind::Usage(_) => Err(e),
+            _ if matches!(named_repo(globals, env), Ok(None)) => Ok(None),
+            _ => Err(e),
+        },
     }
 }
 
@@ -1014,9 +1012,8 @@ fn named_repo(globals: &GlobalOpts, env: &dyn Env) -> Result<Option<(&'static st
     for (var, label) in [("FJO_REPO", "$FJO_REPO"), ("FORGEJO_REPO", "$FORGEJO_REPO")] {
         // The first that is set decides, whatever it says.
         if let Some(value) = env.get(var) {
-            let repo = value.parse().map_err(|e| {
-                Error::new(ErrorKind::Usage(format!("{label} is not a repository: {e}")))
-            })?;
+            let repo =
+                value.parse().map_err(|e| usage(format!("{label} is not a repository: {e}")))?;
             return Ok(Some((label, repo)));
         }
     }

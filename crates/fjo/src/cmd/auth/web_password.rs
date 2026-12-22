@@ -124,7 +124,8 @@ fn ask_user(ctx: &Ctx<'_>) -> Result<String> {
 /// Hidden on a terminal, a line from stdin otherwise, so CI can pipe one in.
 ///
 /// Signing in sends the password for real (the leaves that do it refuse a dry run as a whole), so
-/// it is read even in a dry run ([`InDryRun::Read`](crate::cmd::support::interact::InDryRun::Read)) rather than masked.
+/// it is read even in a dry run ([`InDryRun::Read`](crate::cmd::support::interact::InDryRun::Read))
+/// rather than masked.
 fn read_password(ctx: &Ctx<'_>) -> Result<String> {
     use crate::cmd::support::interact::{Ask, InDryRun, Needed, SecretAsk, read_secret};
     read_secret(
