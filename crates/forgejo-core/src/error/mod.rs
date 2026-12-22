@@ -1360,7 +1360,7 @@ pub enum ErrorKind {
     /// for is partly in place, so that (and an unknown cause) is 1. The rendering adds `--host`
     /// for the instance the command ran against to each `fjo` retry that names none
     /// ([`render::Carried::Fjo`]); another program's ([`render::Carried::Other`]) prints as
-    /// written.
+    /// written, and those that each need the one before ([`render::Carried::Then`]) are one line.
     PartlyDone {
         what: String,
         done: Vec<String>,

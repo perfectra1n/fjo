@@ -1074,6 +1074,29 @@ pub enum Carried {
     Fjo(Command),
     /// Another program's command, as the user would type it.
     Other(String),
+    /// Commands that each need the one before: one line joined by `&&`, so that pasting it
+    /// stops where one fails.
+    Then(Vec<Carried>),
+}
+
+impl Carried {
+    /// `steps` as one command, each of which needs the one before it.
+    pub fn in_turn(steps: impl IntoIterator<Item = Carried>) -> Self {
+        let mut steps: Vec<Carried> = steps.into_iter().collect();
+        match steps.len() {
+            1 => steps.remove(0),
+            _ => Carried::Then(steps),
+        }
+    }
+
+    /// This command, with `on` applied to each `fjo` one in it.
+    fn map_fjo(&self, on: &impl Fn(&Command) -> Command) -> Self {
+        match self {
+            Carried::Fjo(cmd) => Carried::Fjo(on(cmd)),
+            Carried::Other(cmd) => Carried::Other(cmd.clone()),
+            Carried::Then(steps) => Carried::Then(steps.iter().map(|s| s.map_fjo(on)).collect()),
+        }
+    }
 }
 
 impl From<Command> for Carried {
@@ -1087,6 +1110,10 @@ impl std::fmt::Display for Carried {
         match self {
             Carried::Fjo(cmd) => cmd.fmt(f),
             Carried::Other(cmd) => f.write_str(cmd),
+            Carried::Then(steps) => steps.iter().enumerate().try_for_each(|(i, step)| {
+                f.write_str(if i == 0 { "" } else { " && " })?;
+                step.fmt(f)
+            }),
         }
     }
 }
@@ -1262,10 +1289,7 @@ fn reaching(ctx: &RequestCtx, cmd: &Command) -> Command {
 /// [`reaching`] for a command that may be another program's ([`ErrorKind::PartlyDone`]'s
 /// retries): a `fjo` one names the instance, anything else (`git …`) is left as it is.
 fn reaching_carried(ctx: &RequestCtx, cmd: &Carried) -> Step {
-    match cmd {
-        Carried::Fjo(cmd) => Step::Fjo(reaching(ctx, cmd)),
-        Carried::Other(cmd) => Step::Cmd(cmd.clone()),
-    }
+    Step::Cmd(cmd.map_fjo(&|cmd| reaching(ctx, cmd)).to_string())
 }
 
 /// The `failed:` fact of [`ErrorKind::TargetsFailed`] and [`ErrorKind::PartlyDone`]: each target

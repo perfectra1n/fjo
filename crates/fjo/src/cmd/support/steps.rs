@@ -63,13 +63,13 @@ pub struct Local<'a> {
 
 impl Steps {
     /// Take the steps of `plan` in order. The first that fails ends the command, with its own
-    /// command and those of the steps after it to finish with.
+    /// command and those of the steps after it, which need it, as one line to finish with.
     pub fn take(mut self, plan: Vec<Local<'_>>) -> Result<()> {
         let mut left = plan.into_iter();
         while let Some(Local { doing, done, by, act }) = left.next() {
             if let Err(e) = act() {
                 let retry = std::iter::once(by).chain(left.map(|step| step.by));
-                return Err(self.failed(doing, e, retry));
+                return Err(self.failed(doing, e, [Carried::in_turn(retry)]));
             }
             self.done(done);
         }
@@ -413,11 +413,9 @@ mod tests {
                 &[("GET repos/o/r", 200, REPO), ("POST repos/o/r/forks", 202, FORK)],
                 &["fork me/r was created (https://forge.test/me/r)"],
                 "clone it",
-                &[
-                    "git clone https://forge.test/me/r.git r",
-                    "git -C r remote add upstream https://forge.test/o/r.git",
-                    "git -C r config --local remote.upstream.fjo-resolved base",
-                ],
+                &["git clone https://forge.test/me/r.git r && \
+                     git -C r remote add upstream https://forge.test/o/r.git && \
+                     git -C r config --local remote.upstream.fjo-resolved base"],
             ),
             (
                 &["project", "card", "add", "5", "--project", "Board", "--column", "To do"],
@@ -456,7 +454,8 @@ mod tests {
     }
 
     /// Bug this prevents: a checkout half rewired, with nothing to say which half. The failed
-    /// step's command comes first, then those of the steps after it.
+    /// step's command comes first, then those of the steps after it, which run only once it has
+    /// worked: they build on it.
     #[test]
     fn a_failed_step_leaves_the_commands_of_the_steps_after_it() {
         let step = |name: &str, ok: bool| Local {
@@ -474,7 +473,7 @@ mod tests {
         let ErrorKind::PartlyDone { what, failed, retry, .. } = e.kind() else { panic!("{e:?}") };
         assert_eq!((what.as_str(), failed[0].0.as_str()), ("one was taken", "take two"));
         let retry: Vec<String> = retry.iter().map(ToString::to_string).collect();
-        assert_eq!(retry, ["git take two", "git take 'a third'"]);
+        assert_eq!(retry, ["git take two && git take 'a third'"]);
     }
 
     /// Several threads, or several jobs, are several requests: the ones before the refusal are
@@ -525,10 +524,13 @@ mod tests {
     fn a_mistake_found_on_this_side_stops_a_command_before_its_first_write() {
         let nowhere: Checkout = FakeGit::not_a_repo;
         let taken = || testing::checkout().with_remote("upstream", "https://forge.test/z/z.git");
+        let elsewhere = || FakeGit::repo().with_remote("upstream", "https://forge.test/z/z.git");
         let cases: &[(&[&str], Checkout)] = &[
             (&["repo", "create", "r", "--private", "--source", "."], nowhere),
             (&["repo", "fork", "o/r", "--remote"], nowhere),
             (&["repo", "fork", "o/r", "--remote"], taken),
+            // No remote is o/r, and the name it would be added under is another repository's.
+            (&["repo", "fork", "o/r", "--remote"], elsewhere),
             (
                 &["release", "upload", "v1", "src/lib.rs", "Cargo.toml", "-R", "o/r"],
                 testing::checkout,

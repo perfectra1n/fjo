@@ -252,7 +252,14 @@ fn base_is<'a>(
 /// `origin` because they happened to type `fjo repo fork other/thing` in an unrelated checkout
 /// would be a genuinely destructive surprise, and `git remote rename` also rewrites every
 /// `branch.*.remote` that referred to it.
-enum Rewiring {
+struct Rewiring {
+    upstream: Upstream,
+    /// Whether another remote has `--remote-name` already, or will, and so keeps it.
+    taken: bool,
+}
+
+/// How the repository being forked comes to be `--upstream-name`.
+enum Upstream {
     /// It has that name already.
     Named,
     /// This remote points at it.
@@ -265,19 +272,30 @@ impl Rewiring {
     fn plan(rt: &Runtime, args: &Args, source: &RepoSlug) -> Result<Self> {
         forgejo_core::context::require_git_repo(rt.git())?;
         let upstream = &args.upstream_name;
-        match super::remote_for(rt, source)? {
-            Some(existing) if existing == *upstream => Ok(Self::Named),
-            Some(existing) if rt.git().remote_exists(upstream)? => Err(usage(format!(
-                "remote {existing} points at {source} and should become {upstream}, but a \
-                 remote called {upstream} already exists; sort the remotes out by hand, or \
-                 pass --upstream-name"
-            ))),
-            Some(existing) => Ok(Self::Rename(existing)),
+        let existing = super::remote_for(rt, source)?;
+        if existing.as_ref() != Some(upstream) && rt.git().remote_exists(upstream)? {
+            let wanted = match existing {
+                Some(existing) => format!("remote {existing} points at {source} and should become"),
+                None => format!("the remote for {source} is to be"),
+            };
+            return Err(usage(format!(
+                "{wanted} {upstream}, but a remote called {upstream} already exists and is \
+                 another repository; sort the remotes out by hand, or pass --upstream-name"
+            )));
+        }
+        let upstream = match existing {
+            Some(existing) if existing == *upstream => Upstream::Named,
+            Some(existing) => Upstream::Rename(existing),
             None => {
                 let url = source_url(rt, source, args.ssh)?;
-                Ok(Self::Add { source: source.clone(), url })
+                Upstream::Add { source: source.clone(), url }
             }
-        }
+        };
+        // A rename frees the name it takes.
+        let name = &args.remote_name;
+        let freed = matches!(&upstream, Upstream::Rename(existing) if existing == name);
+        let taken = *name == args.upstream_name || !freed && rt.git().remote_exists(name)?;
+        Ok(Self { upstream, taken })
     }
 }
 
@@ -295,9 +313,9 @@ fn rewire_here(
     let url = clone_url(fork, args.ssh);
     let done = format!("remote {upstream} is there");
     let mut plan: Vec<Local<'_>> = Vec::new();
-    match rewiring {
-        Rewiring::Named => {}
-        Rewiring::Rename(existing) => plan.push(Local {
+    match &rewiring.upstream {
+        Upstream::Named => {}
+        Upstream::Rename(existing) => plan.push(Local {
             doing: format!("rename remote {existing} to {upstream}"),
             done,
             by: steps::git(None, &["remote", "rename", existing, upstream]),
@@ -307,7 +325,7 @@ fn rewire_here(
                 Ok(())
             }),
         }),
-        Rewiring::Add { source, url } => plan.push(Local {
+        Upstream::Add { source, url } => plan.push(Local {
             doing: format!("add remote {upstream}"),
             done,
             by: steps::git(None, &["remote", "add", upstream, url]),
@@ -320,21 +338,22 @@ fn rewire_here(
             }),
         }),
     }
-    plan.push(Local {
-        doing: format!("add remote {name}"),
-        done: format!("remote {name} is there"),
-        by: steps::git(None, &["remote", "add", name, &url]),
-        act: Box::new(|| {
-            let said = if git.remote_exists(name)? {
-                format!("remote {name} already exists; leaving it alone")
-            } else {
+    // No step at all, so that the commands left by one that fails do not add a remote that is
+    // there.
+    if rewiring.taken {
+        support::note(rt.term(), &format!("remote {name} already exists; leaving it alone"));
+    } else {
+        plan.push(Local {
+            doing: format!("add remote {name}"),
+            done: format!("remote {name} is there"),
+            by: steps::git(None, &["remote", "add", name, &url]),
+            act: Box::new(|| {
                 git.remote_add(name, &url)?;
-                format!("added remote {name} -> {url}")
-            };
-            support::note(rt.term(), &said);
-            Ok(())
-        }),
-    });
+                support::note(rt.term(), &format!("added remote {name} -> {url}"));
+                Ok(())
+            }),
+        });
+    }
     plan.push(base_is(None, upstream, || {
         git.config_set_local(&resolved_key(upstream), RESOLVED_BASE)
     }));

@@ -18,6 +18,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::OsString;
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use crate::error::Result;
 
@@ -44,18 +45,21 @@ impl GitAction {
 }
 
 /// A programmable [`GitCtx`].
-#[derive(Debug, Default)]
+///
+/// A clone is another handle on the same repository: a remote added through one is there for the
+/// other, and what one runs the other lists.
+#[derive(Debug, Default, Clone)]
 pub struct FakeGit {
     git_dir: Option<PathBuf>,
-    remotes: RefCell<Vec<Remote>>,
-    config: RefCell<BTreeMap<String, String>>,
+    remotes: Rc<RefCell<Vec<Remote>>>,
+    config: Rc<RefCell<BTreeMap<String, String>>>,
     branch: Option<String>,
     /// What `git rev-parse --show-prefix` prints in a repository.
     prefix: String,
     remote_heads: BTreeMap<String, String>,
     /// What `git ls-remote <remote> <ref>` advertises, by ref: one id per call, in order, the
     /// last repeated — so a test can stage a ref that moves between two calls.
-    advertised: RefCell<BTreeMap<String, VecDeque<String>>>,
+    advertised: Rc<RefCell<BTreeMap<String, VecDeque<String>>>>,
 
     // ---- canned answers for the derived reads
     revs: BTreeSet<String>,
@@ -65,12 +69,12 @@ pub struct FakeGit {
     ff_only_succeeds: bool,
 
     // ---- what an unrecognised invocation returns
-    responses: RefCell<VecDeque<GitOutput>>,
+    responses: Rc<RefCell<VecDeque<GitOutput>>>,
 
     /// What `git version` says; `None` is a current git.
     version: Option<String>,
 
-    actions: RefCell<Vec<GitAction>>,
+    actions: Rc<RefCell<Vec<GitAction>>>,
 }
 
 impl FakeGit {
@@ -301,6 +305,10 @@ impl GitCtx for FakeGit {
             // Kept in sync with the fake's own remote list, so a test can add a remote and
             // then resolve against it.
             ["remote", "add", name, url] => {
+                if self.remotes.borrow().iter().any(|r| r.name == *name) {
+                    let said = format!("error: remote {name} already exists.");
+                    return Ok(GitOutput::failure(3, said));
+                }
                 self.remotes.borrow_mut().push(Remote {
                     name: (*name).to_owned(),
                     fetch: Some((*url).to_owned()),
@@ -319,6 +327,10 @@ impl GitCtx for FakeGit {
                         ));
                     }
                 }
+                return Ok(GitOutput::success());
+            }
+            ["config", "--local", key, value] => {
+                self.config.borrow_mut().insert((*key).to_owned(), (*value).to_owned());
                 return Ok(GitOutput::success());
             }
             _ => {}
