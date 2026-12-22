@@ -453,10 +453,16 @@ async fn rerun(
     let reruns = rerun_failed(api, &resolved.slug, &selected, support::warn).await;
     // The reruns that went through are worth watching even when another was refused, or the
     // token or the connection failed on a later one.
-    if reruns.reran > 0 {
-        emit.line(&format!("next: {}", hint("watch", &resolved, globals, workflow)))?;
-    }
-    if reruns.into_result()? == 0 {
+    let printed = if reruns.reran > 0 {
+        emit.line(&format!("next: {}", hint("watch", &resolved, globals, workflow)))
+    } else {
+        Ok(())
+    };
+    // What stopped a rerun comes before a line that could not be printed: that error says the
+    // command itself succeeded.
+    let reran = reruns.into_result()?;
+    printed?;
+    if reran == 0 {
         // Nothing printed, but `--output`'s file must still hold this run's empty answer.
         emit.nothing()?;
         support::warn(&format!(

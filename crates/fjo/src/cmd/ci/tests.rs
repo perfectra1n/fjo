@@ -1237,3 +1237,29 @@ fn rerun_with_nothing_to_rerun_replaces_an_old_output_file() {
         );
     }
 }
+
+/// Bug this prevents: `fjo ci rerun`, with one run refused by the server and nowhere to print the
+/// `next:` line, saying "the command itself succeeded". The refusal is the answer.
+#[test]
+fn a_refused_rerun_is_the_answer_even_when_nothing_can_be_printed() {
+    if !std::path::Path::new("/dev/full").exists() {
+        return;
+    }
+    let runs = runs_body(&[run(6442, "ci.yml", "failure"), run(6445, "docs.yml", "failure")]);
+    let build = job(11, "build", "failure");
+    let fake = on_fn(testing::transport(), "GET", RUNS, move |call| testing::paged(call, &runs));
+    let jobs = Canned::json(200, jobs_body(std::slice::from_ref(&build)));
+    let fake = on(fake, "GET", &jobs_path(6442), jobs);
+    let one = Canned::json(200, json!(build).to_string());
+    let fake = on(fake, "GET", "/api/v1/repos/o/r/actions/jobs/11", one);
+    let fake = on(fake, "POST", "/api/v1/repos/o/r/actions/jobs/11/rerun", testing::empty());
+    let refused = Canned::json(409, r#"{"message":"workflow is disabled"}"#);
+    let fake = Arc::new(on(fake, "GET", &jobs_path(6445), refused));
+
+    let argv = ["ci", "rerun", SHA, "--output", "/dev/full"];
+    let e = testing::run_argv(&argv, Arc::clone(&fake), testing::checkout).unwrap_err();
+    let said = forgejo_core::error::render::render(&e, forgejo_core::error::render::Color::Never);
+    assert_eq!(testing::calls(&fake, "POST", "/api/v1/repos/o/r/actions/jobs/11/rerun").len(), 1);
+    assert!(said.contains("workflow is disabled"), "{said}");
+    assert!(!said.contains("succeeded"), "{said}");
+}
