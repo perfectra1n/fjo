@@ -9,7 +9,7 @@
 
 use std::collections::BTreeSet;
 use std::fs::File;
-use std::io::{Seek as _, SeekFrom, Write as _};
+use std::io::{BufReader, Read, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 
 use forgejo_core::error::{Error, Result};
@@ -52,9 +52,10 @@ impl Unpack {
     /// Place every entry of `file` below `dir`, and settle what becomes of each file already
     /// there. One that cannot be written refuses the archive.
     pub fn plan(file: File, dir: &Path, save: &Save, term: &Term) -> Result<Self> {
+        let names = file.try_clone()?;
         let mut archive = ZipArchive::new(file).map_err(unreadable)?;
-        // The crate keeps only the last entry of a name.
-        if archive.has_duplicate_names() {
+        // The crate keeps only the last entry of a name, which for a directory loses nothing.
+        if archive.has_duplicate_names() && !only_directories_repeat(names, &archive)? {
             return Err(usage(
                 "the archive holds two entries of one name; nothing was unpacked. --zip keeps it \
                  as it is",
@@ -68,12 +69,18 @@ impl Unpack {
             // The crate knows more of what Windows cannot write, and elsewhere drops the `a:` of a
             // file named `a:b`.
             let writable = !cfg!(windows) || entry.enclosed_name().is_some();
-            let Some(inside) = inside(&name, cfg!(windows)).filter(|_| writable) else {
+            // Many archivers put the directory they packed in as an entry of its own (`./`).
+            let placed_at = inside(&name, cfg!(windows))
+                .filter(|at| writable && (entry.is_dir() || !at.as_os_str().is_empty()));
+            let Some(inside) = placed_at else {
                 return Err(usage(format!(
                     "the archive holds {name:?}, which is no path below {}; nothing was unpacked",
                     dir.display()
                 )));
             };
+            if inside.as_os_str().is_empty() {
+                continue;
+            }
             let path = dir.join(inside);
             if entry.is_dir() { dirs.push(path) } else { placed.push((i, path)) }
         }
@@ -124,8 +131,43 @@ impl Unpack {
     }
 }
 
-/// The path an entry's name gives below a directory, or `None` when it gives none: it is absolute,
-/// climbs out, or ends at the directory itself. `\` separates as `/` does, as in an archive made
+/// Whether each name the archive holds twice is that of a directory.
+///
+/// The crate tells only how many entries it dropped, so the names are read from the central
+/// directory itself: 46 bytes with the lengths of what follows, then the name, more fields and a
+/// comment. What does not add up to the entries the crate kept is not of directories alone.
+fn only_directories_repeat(mut file: File, archive: &ZipArchive<File>) -> Result<bool> {
+    const ENTRY: &[u8] = b"PK\x01\x02";
+    file.seek(SeekFrom::Start(archive.central_directory_start()))?;
+    let mut central = BufReader::new(file);
+    let mut names = BTreeSet::new();
+    let mut entries = 0usize;
+    let mut again = 0usize;
+    loop {
+        let mut fixed = Vec::new();
+        central.by_ref().take(46).read_to_end(&mut fixed)?;
+        let length = |at: usize| {
+            fixed
+                .get(at..at + 2)
+                .map_or(0, |b| b.iter().rev().fold(0, |n, b| n << 8 | u64::from(*b)))
+        };
+        if fixed.len() < 46 || !fixed.starts_with(ENTRY) {
+            break;
+        }
+        let mut name = Vec::new();
+        central.by_ref().take(length(28)).read_to_end(&mut name)?;
+        std::io::copy(&mut central.by_ref().take(length(30) + length(32)), &mut std::io::sink())?;
+        entries += 1;
+        let directory = name.ends_with(b"/") || name.ends_with(b"\\");
+        if !names.insert(name) && directory {
+            again += 1;
+        }
+    }
+    Ok(entries - again == archive.len())
+}
+
+/// The path an entry's name gives below a directory, empty when it is the directory itself, or
+/// `None` when it gives none: it is absolute or climbs out. `\` separates as `/` does, as in an archive made
 /// on Windows, where a `:` is refused too: it begins a drive or a stream of another file.
 fn inside(name: &str, windows: bool) -> Option<PathBuf> {
     if name.starts_with(['/', '\\']) || name.contains('\0') || (windows && name.contains(':')) {
@@ -141,7 +183,7 @@ fn inside(name: &str, windows: bool) -> Option<PathBuf> {
             part => parts.push(part),
         }
     }
-    (!parts.is_empty()).then(|| parts.iter().collect())
+    Some(parts.iter().collect())
 }
 
 fn unreadable(e: zip::result::ZipError) -> Error {
@@ -330,17 +372,65 @@ pub(crate) mod tests {
     /// reported as whole.
     #[test]
     fn two_entries_of_one_name_are_refused() {
-        // The writer refuses to make one, so the second is renamed after it was written.
-        let mut bytes = archive(&[("a.txt", "first"), ("b.txt", "second")]);
-        for at in 0..bytes.len() - 4 {
-            if &bytes[at..at + 5] == b"b.txt" {
-                bytes[at] = b'a';
-            }
+        let with_a_directory = renamed(
+            archive(&[("a.txt", "first"), ("b.txt", "second"), ("c/", ""), ("d/", "")]),
+            &[("b.txt", "a.txt"), ("d/", "c/")],
+        );
+        let alone =
+            renamed(archive(&[("a.txt", "first"), ("b.txt", "second")]), &[("b.txt", "a.txt")]);
+        for bytes in [with_a_directory, alone] {
+            let tmp = tempfile::tempdir().unwrap();
+            let e = unpack(&bytes, tmp.path(), &Save::default()).unwrap_err();
+            assert!(e.to_string().contains("two entries of one name; nothing was unpacked"), "{e}");
+            assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
         }
+    }
+
+    /// `bytes` with entries under another name of the same length: the writer refuses to make two
+    /// of one name.
+    fn renamed(mut bytes: Vec<u8>, names: &[(&str, &str)]) -> Vec<u8> {
+        for (from, to) in names {
+            assert_eq!(from.len(), to.len());
+            let mut found = 0;
+            for at in 0..=bytes.len() - from.len() {
+                if bytes[at..].starts_with(from.as_bytes()) {
+                    bytes[at..at + to.len()].copy_from_slice(to.as_bytes());
+                    found += 1;
+                }
+            }
+            assert_eq!(found, 2, "{from}: in its own header and in the central directory");
+        }
+        bytes
+    }
+
+    /// Bug this prevents: an archive refused for naming one of its directories twice, or the
+    /// directory that was packed, as archivers do. A file cannot be that directory.
+    #[test]
+    fn a_directory_may_be_named_twice_or_be_the_one_packed() {
+        let entries = [
+            ("./", ""),
+            ("sub/", ""),
+            ("sub/a", "a"),
+            ("bus/", ""),
+            ("bus/b", "b"),
+            ("x/..//", ""),
+        ];
+        let bytes = archive(&entries);
         let tmp = tempfile::tempdir().unwrap();
-        let e = unpack(&bytes, tmp.path(), &Save::default()).unwrap_err();
-        assert!(e.to_string().contains("two entries of one name; nothing was unpacked"), "{e}");
-        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+        unpack(&bytes, tmp.path(), &Save::default()).unwrap();
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 2);
+
+        let twice = archive(&[("sub/", ""), ("sub/a", "a"), ("bus/", ""), ("sub/b", "b")]);
+        let twice = renamed(twice, &[("bus/", "sub/")]);
+        let tmp = tempfile::tempdir().unwrap();
+        unpack(&twice, tmp.path(), &Save::default()).unwrap();
+        assert_eq!(read(tmp.path().join("sub/a")) + &read(tmp.path().join("sub/b")), "ab");
+
+        for file in [".", "a/.."] {
+            let tmp = tempfile::tempdir().unwrap();
+            let e = unpack(&archive(&[(file, "x")]), tmp.path(), &Save::default()).unwrap_err();
+            assert!(e.to_string().contains("which is no path below"), "{e}");
+        }
     }
 
     /// Bug this prevents: `a:b` written as `b`, where a colon is a letter like any other; and
@@ -356,9 +446,13 @@ pub(crate) mod tests {
             assert_eq!(inside(name, false), unix.map(PathBuf::from), "{name}");
             assert_eq!(inside(name, true), None, "{name}");
         }
-        for (name, to) in
-            [("sub\\x", Some("sub/x")), ("./a//b/", Some("a/b")), ("a/..", None), ("/a", None)]
-        {
+        for (name, to) in [
+            ("sub\\x", Some("sub/x")),
+            ("./a//b/", Some("a/b")),
+            ("a/..", Some("")),
+            ("./", Some("")),
+            ("/a", None),
+        ] {
             for windows in [false, true] {
                 assert_eq!(inside(name, windows), to.map(PathBuf::from), "{name}");
             }
