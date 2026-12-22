@@ -1323,6 +1323,7 @@ dependencies = [
  "tempfile",
  "terminal_size",
  "tokio",
+ "tokio-rustls",
  "unicode-width",
  "zip",
 ]

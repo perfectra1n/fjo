@@ -807,6 +807,13 @@ impl Client {
         moved.then(|| root.address().to_owned())
     }
 
+    /// `endpoint`, an address of this instance kept from an earlier run, as it is now: over `https`
+    /// when the instance was reached over `http` then. Any other is left as it is, for the request
+    /// to refuse if it is not on the instance.
+    pub fn endpoint_now(&self, endpoint: &str) -> String {
+        self.inner.root.moved_here(endpoint).map_or_else(|| endpoint.to_owned(), String::from)
+    }
+
     /// The absolute URL of a web-root path: [`Client::web_base`] followed by `path`.
     pub fn root_url(&self, path: &RootPath) -> String {
         format!("{}{}", self.inner.web_base, path.as_str())

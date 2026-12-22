@@ -12,6 +12,13 @@
 //! A fresh thread carries no tokio thread-local, so it is correct from either side. This is the
 //! same shape, and the same reasoning, as `forgejo_core::config::secrets`'s keyring timeout.
 //!
+//! # When the instance moved to `https`
+//!
+//! A session keeps the address it was renewed at. One made over `http` is renewed, and from then on
+//! kept, at the same path of the instance's `https` address: the refresh token goes to the instance
+//! it came from, and no longer unencrypted. Here and not at a login, so that every login of a host
+//! is covered, and a host whose `url` was edited too.
+//!
 //! # When the new session cannot be saved
 //!
 //! It is saved before it is used, so that a command stopped partway loses nothing. If that fails
@@ -54,7 +61,7 @@ pub fn refresh_blocking(
     let base_url = base_url.to_owned();
     let known = &*hosts;
 
-    let tokens = std::thread::scope(|s| {
+    let (tokens, token_endpoint) = std::thread::scope(|s| {
         s.spawn(move || {
             // Credential upkeep, sent even under `--dry-run`: the dry run's own reads need a
             // live token, and any read-only command would refresh it just the same.
@@ -65,12 +72,9 @@ pub fn refresh_blocking(
                 conn,
             )
             .build()?;
-            crate::runtime::block_on_value(oauth::refresh(
-                &client,
-                &token_endpoint,
-                &client_id,
-                &refresh_token,
-            ))
+            let endpoint = client.endpoint_now(&token_endpoint);
+            let asked = oauth::refresh(&client, &endpoint, &client_id, &refresh_token);
+            Ok((crate::runtime::block_on_value(asked)?, endpoint))
         })
         .join()
         // A panic in that thread is our bug, and the join error carries nothing useful. Report
@@ -87,7 +91,7 @@ pub fn refresh_blocking(
     let fresh = StoredOauth::from_response(
         &tokens,
         &stored.client_id,
-        &stored.token_endpoint,
+        &token_endpoint,
         jiff::Timestamp::now(),
     );
     let doc = fresh.to_json()?;

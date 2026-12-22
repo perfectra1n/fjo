@@ -131,6 +131,22 @@ impl InstanceRoot {
         upgraded.contains(next).then_some(upgraded)
     }
 
+    /// Where `saved` is now, a URL of this instance from when it was reached over `http`: the same
+    /// path over `https`. `None` when this instance is not that one moved, or `saved` was not on it.
+    pub(crate) fn moved_here(&self, saved: &str) -> Option<Url> {
+        let saved = Url::parse(saved).ok()?;
+        let mut before = saved.clone();
+        before.set_path(self.url.path());
+        before.set_query(None);
+        before.set_fragment(None);
+        if !is_upgrade(&before, &self.url) {
+            return None;
+        }
+        let before = Self { url: before, ..self.clone() };
+        let below = before.contains(&saved).then(|| before.path_below(&saved))?;
+        self.admit(&format!("{}{below}", self.address()))
+    }
+
     /// Whether `url` is on an instance below this one, by the longest prefix as everywhere. The
     /// path is read the way whatever routes it may: decoded, and over `http` and `https` alike,
     /// since one usually redirects to the other.
@@ -223,6 +239,35 @@ pub(crate) fn origin_of(url: &Url) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: a session that was made over `http` never renewed again once its instance
+    /// is reached over `https`; or, for that, one sent to where its instance never was.
+    #[test]
+    fn an_address_from_before_https_is_the_one_there_now() {
+        let near = ["https://h/f1/other"];
+        let on = |root: &str| InstanceRoot::parse(root).unwrap().with_neighbours(near);
+        let moved = |root: &str, saved: &str| on(root).moved_here(saved).map(String::from);
+        for (root, saved, now) in [
+            ("https://h/f1", "http://h/f1/login/t?a=b", "https://h/f1/login/t?a=b"),
+            ("https://h/f1", "http://H:80/f1/login/t", "https://h/f1/login/t"),
+            ("https://h:3000/f1", "http://h:3000/f1/login/t", "https://h:3000/f1/login/t"),
+        ] {
+            assert_eq!(moved(root, saved).as_deref(), Some(now), "{root} {saved}");
+        }
+        for (root, saved) in [
+            ("https://h/f1", "http://h:3000/f1/login/t"),
+            ("https://h/f1", "http://other/f1/login/t"),
+            ("https://h/f1", "http://h/f2/login/t"),
+            ("https://h/f1", "http://h/f1/../f2/login/t"),
+            ("https://h/f1", "http://h/f1/other/login/t"),
+            ("https://h/f1", "http://me:pw@h/f1/login/t"),
+            ("https://h/f1", "https://h/f1/login/t"),
+            ("http://h/f1", "http://h/f1/login/t"),
+            ("https://h/f1", "/login/t"),
+        ] {
+            assert_eq!(moved(root, saved), None, "{root} {saved}");
+        }
+    }
 
     /// Bug this prevents: another instance under the same host collecting this one's token,
     /// through a URL that starts with this one's address and climbs out of it.
