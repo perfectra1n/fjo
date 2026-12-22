@@ -12,7 +12,7 @@ use std::str::FromStr;
 use clap::Args as ClapArgs;
 use forgejo_client::Api;
 use forgejo_core::error::render::{Carried, Command};
-use forgejo_core::error::{Error, Result};
+use forgejo_core::error::{Error, ErrorKind, Result, TargetsPhase};
 use forgejo_core::types::ids::{IssueIndex, LabelId};
 use forgejo_core::types::{RepoSlug, Timestamp, same_name_ci};
 use forgejo_model::{Issue, IssueMeta, PullRequest};
@@ -22,7 +22,7 @@ use serde::ser::SerializeMap;
 use serde::{Serialize, Serializer};
 
 use crate::args::{DueDay, Refusal};
-use crate::cmd::support::steps::Steps;
+use crate::cmd::support::steps::{self, Steps};
 use crate::cmd::support::{self, Compare, SetEdit};
 use crate::output::Term;
 
@@ -515,7 +515,7 @@ pub async fn explained(api: &Api, slug: &RepoSlug, e: Error) -> Error {
         return e;
     }
     match dependencies_are_on(api, slug).await {
-        Err(off) if matches!(off.kind(), forgejo_core::error::ErrorKind::Usage(_)) => off,
+        Err(off) if matches!(off.kind(), ErrorKind::Usage(_)) => off,
         _ => e,
     }
 }
@@ -610,8 +610,8 @@ impl Rest {
 
     /// `step` failed with `e`; `flags` adds to the `edit` command what asks for it again.
     ///
-    /// The error itself, at once, when nothing at all was done: running the command again repeats
-    /// nothing. A write that a dry run withheld is no failure, and the next one is shown too.
+    /// The error itself, at once, when nothing at all was done or tried before it: running the
+    /// command again repeats nothing. A write that a dry run withheld is no failure, and the next one is shown too.
     pub fn failed(
         &mut self,
         step: String,
@@ -661,7 +661,8 @@ impl Rest {
             self.withheld.get_or_insert(e);
             return Ok(false);
         }
-        if !self.steps.reports(&e) {
+        // After another failure the rest is tried too, so that the report leaves none out.
+        if self.failed.is_empty() && !self.steps.reports(&e) {
             return Err(e);
         }
         self.failed.push((step, e));
@@ -673,11 +674,19 @@ impl Rest {
         if self.failed.is_empty() {
             return self.withheld.map_or(Ok(()), Err);
         }
-        let again = self.asked.then(|| self.again.into());
-        match self.steps.several(self.failed, again.into_iter().chain(self.others)) {
-            Ok(e) => Err(e),
-            Err(failed) => failed.into_iter().next().map_or(Ok(()), |(_, e)| Err(e)),
+        let again = self.asked.then_some(self.again);
+        let retry = again.clone().map(Carried::from).into_iter().chain(self.others);
+        let mut failed = match self.steps.several(self.failed, retry) {
+            Ok(e) => return Err(e),
+            Err(failed) => failed,
+        };
+        // Nothing was done. The commands besides `again` only show what was.
+        if failed.len() == 1 {
+            return failed.pop().map_or(Ok(()), |(_, e)| Err(e));
         }
+        let failed = steps::failures(failed);
+        let (phase, total) = (TargetsPhase::Act, failed.len());
+        Err(Error::new(ErrorKind::TargetsFailed { phase, failed, total, retry: again }))
     }
 }
 
@@ -833,7 +842,6 @@ pub fn not_made(what: impl fmt::Display, slug: &RepoSlug) -> Error {
 mod tests {
     use std::sync::Arc;
 
-    use forgejo_core::error::ErrorKind;
     use forgejo_core::http::FakeTransport;
     use forgejo_core::http::transport::{Canned, RecordedCall};
     use serde_json::json;
@@ -1267,6 +1275,40 @@ mod tests {
                 assert_eq!((failed.len(), retry.len()), (1, 1), "{e:?}");
                 let retry = retry[0].to_string();
                 assert!(retry.ends_with(&String::from("-R o/r --add-label bug")), "{retry}");
+            }
+        }
+    }
+
+    /// Bug this prevents: of several steps that failed only one named, the last to be tried or the
+    /// first, where none of them had gone through.
+    #[test]
+    fn every_failure_is_listed_though_nothing_was_done() {
+        for (command, number) in [("pr", "6"), ("issue", "5")] {
+            let there = json!({"id": 60, "number": 6, "title": "T", "state": "open",
+                "labels": [{"id": 3, "name": "old"}, {"id": 4, "name": "older"}]});
+            let no = || Canned::json(403, r#"{"message":"no"}"#);
+            let labels = format!("{}/labels", at(number));
+            let own = if command == "pr" { PULL.to_owned() } else { at("5") };
+            let fake = t::on(t::transport(), "GET", &own, Canned::json(200, there.to_string()));
+            let fake = t::on(fake, "PATCH", &own, no());
+            let fake = t::on(fake, "POST", &labels, no());
+            let fake = t::on(fake, "DELETE", &format!("{labels}/old"), no());
+            let fake = t::on(fake, "DELETE", &format!("{labels}/older"), no());
+            let fake = Arc::new(with(fake, true));
+            let edit = [command, "edit", number, "-R", "o/r"];
+            let wanted = "--add-label bug --remove-label old --remove-label older";
+            let argv: Vec<&str> = edit.into_iter().chain(wanted.split(' ')).collect();
+            for (more, steps) in [(&[][..], 3), (&["--title", "N"], 4)] {
+                let argv: Vec<&str> = argv.iter().chain(more).copied().collect();
+                let e = t::run_said(&argv, fake.clone(), t::checkout).0.expect_err("refused");
+                let ErrorKind::TargetsFailed { failed, total, retry: Some(retry), .. } = e.kind()
+                else {
+                    panic!("{e:?}")
+                };
+                assert_eq!((failed.len(), *total), (steps, steps), "{e:?}");
+                assert_eq!(e.exit_code(), failed[0].1.exit);
+                let asked = argv[5..].join(" ");
+                assert!(retry.to_string().ends_with(&asked), "{retry}");
             }
         }
     }

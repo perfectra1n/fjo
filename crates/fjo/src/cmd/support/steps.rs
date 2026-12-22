@@ -74,14 +74,17 @@ impl Steps {
         retry: Vec<Carried>,
     ) -> Error {
         // What each says to do names the instance, as it would have on its own.
-        let named = |e: Error| match crate::session::instance() {
-            Some(instance) => e.on_instance(instance),
-            None => e,
-        };
-        let failed =
-            failed.into_iter().map(|(step, e)| (step, StepFailure::with_remedy(&named(e))));
-        Error::new(ErrorKind::PartlyDone { what, done, failed: failed.collect(), retry })
+        Error::new(ErrorKind::PartlyDone { what, done, failed: failures(failed), retry })
     }
+}
+
+/// Steps that failed, as a report lists them.
+pub fn failures(failed: Vec<(String, Error)>) -> Vec<(String, StepFailure)> {
+    let named = |e: Error| match crate::session::instance() {
+        Some(instance) => e.on_instance(instance),
+        None => e,
+    };
+    failed.into_iter().map(|(step, e)| (step, StepFailure::with_remedy(&named(e)))).collect()
 }
 
 /// A step taken on this machine: a `git` command, or a command that comes to one.
