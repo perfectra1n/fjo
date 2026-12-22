@@ -25,9 +25,10 @@
 //! Colour follows the **global** `--color` flag; no command declares its own.
 
 use std::borrow::Cow;
-use std::io::Write as _;
+use std::io::Write;
 
 use forgejo_core::Result;
+use forgejo_core::http::transport::ByteStream;
 use forgejo_core::http::{Accept, Request};
 use futures::StreamExt;
 
@@ -48,18 +49,33 @@ pub async fn show(rt: &Runtime, emit: &mut Emit, request: Request, look: Look) -
     // Not a generated method, which answers with a `String`: a diff is bytes.
     let request = request.scope("read:repository").accept(Accept::Text);
     let (_, mut body) = rt.client().bytes(request).await?;
-    if look.is_exact() {
-        let mut out = emit.whole()?;
-        while let Some(chunk) = body.next().await {
-            out.write_all(&chunk?)?;
-        }
-        return Ok(out.finish()?);
-    }
-    let mut diff = Vec::new();
+    let mut out = emit.whole()?;
+    copy(&mut body, &mut out, look).await?;
+    Ok(out.finish()?)
+}
+
+/// Write `body` to `out` as it arrives: byte for byte, or [`render`]ed line by line, for which only
+/// the line still arriving is held.
+async fn copy(body: &mut ByteStream, out: &mut impl Write, look: Look) -> Result<()> {
+    let mut held = Vec::new();
     while let Some(chunk) = body.next().await {
-        diff.extend_from_slice(&chunk?);
+        let chunk = chunk?;
+        if look.is_exact() {
+            out.write_all(&chunk)?;
+            continue;
+        }
+        let Some(end) = chunk.iter().rposition(|b| *b == b'\n') else {
+            held.extend_from_slice(&chunk);
+            continue;
+        };
+        let (lines, rest) = chunk.split_at(end + 1);
+        held.extend_from_slice(lines);
+        out.write_all(render(&String::from_utf8_lossy(&held), look).as_bytes())?;
+        held.clear();
+        held.extend_from_slice(rest);
     }
-    emit.text(&render(&String::from_utf8_lossy(&diff), look))
+    out.write_all(render(&String::from_utf8_lossy(&held), look).as_bytes())?;
+    Ok(())
 }
 
 /// How text from a change is written: for eyes, or as it is.
@@ -171,6 +187,46 @@ mod tests {
     fn tabs_and_line_ends_survive() {
         let ordinary = "+\tindented\r\n-\tremoved\n";
         assert_eq!(sanitize(ordinary, false), ordinary);
+    }
+
+    /// Bug this prevents: a diff for a terminal held in memory whole, and nothing on screen until
+    /// the last of it arrived. However it is cut into pieces, it looks as it does in one, and what
+    /// is complete is written before the next piece is asked for.
+    #[test]
+    fn a_diff_for_eyes_is_written_line_by_line_as_it_arrives() {
+        const DIFF: &[u8] = b"--- a/x\n-caf\xc3\xa9\r\n+\x1b[31m\xff\n@@ end";
+        let color = Look::new(&Term { color: true, ..Term::tty(80) }, false);
+        let whole = render(&String::from_utf8_lossy(DIFF), color);
+        for size in 1..=DIFF.len() {
+            let out = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let seen = std::sync::Arc::clone(&out);
+            let mut sent = 0;
+            let pieces = DIFF.chunks(size).map(move |piece| {
+                let lines = |bytes: &[u8]| bytes.iter().filter(|b| **b == b'\n').count();
+                assert_eq!(
+                    lines(&seen.lock().unwrap()),
+                    lines(&DIFF[..sent]),
+                    "in pieces of {size}"
+                );
+                sent += piece.len();
+                Ok(bytes::Bytes::from_static(piece))
+            });
+            let mut body: ByteStream = Box::pin(futures::stream::iter(pieces));
+            futures::executor::block_on(copy(&mut body, &mut Shared(out.clone()), color)).unwrap();
+            assert_eq!(String::from_utf8_lossy(&out.lock().unwrap()), whole, "in pieces of {size}");
+        }
+    }
+
+    struct Shared(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl Write for Shared {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().write(buf)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
     }
 
     #[test]
