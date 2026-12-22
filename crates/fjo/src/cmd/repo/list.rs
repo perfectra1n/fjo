@@ -20,6 +20,7 @@ use futures::TryStreamExt;
 use crate::args::{RepoKindArgs, UserArg, Visibility, VisibilityArgs};
 use crate::cmd::support::render::Blank;
 use crate::cmd::support::resolve::OwnerKind;
+use crate::cmd::support::select::{self, Next, Picked, SelectArg, Selectable};
 use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
 use crate::output::Term;
@@ -34,11 +35,13 @@ Without an owner, lists your repositories, including private ones. With a user
 or organization, lists their repositories that you can access. --starred and
 --watched list the repositories the owner (or you) starred or watch instead.
 Columns: name, description, visibility, and last update. Piped output is TSV.
+On a terminal, --select picks one, shows it, and offers to clone, fork or open it.
 
   fjo repo list
   fjo repo list forgejo --source -L 100
   fjo repo list --mirror --language go
   fjo repo list --starred
+  fjo repo list acme --select
   fjo repo list | cut -f1")]
 pub struct Args {
     /// User or organization. Defaults to you
@@ -78,6 +81,9 @@ pub struct Args {
     /// Open the owner's repository list in a browser
     #[arg(short = 'w', long)]
     pub web: bool,
+
+    #[command(flatten)]
+    pub select: SelectArg,
 }
 
 /// Which of an account's collections is walked.
@@ -112,7 +118,14 @@ impl Args {
     }
 }
 
-pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emit) -> Result<()> {
+/// List, or with `--select` pick one: the [`Picked`] is run by the caller once the runtime has
+/// ended.
+pub async fn run(
+    rt: &Runtime,
+    globals: &GlobalOpts,
+    args: &Args,
+    emit: &mut Emit,
+) -> Result<Option<Picked>> {
     let api = support::api(rt);
     let owner = UserArg::resolve_opt(args.owner.as_ref(), &api).await?;
 
@@ -133,24 +146,44 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
             );
         }
         let url = support::WebUrl::root(rt).segment(&who)?.query(&page_query(args, org));
-        return support::Interact::of(rt).open(&url);
+        support::Interact::of(rt).open(&url)?;
+        return Ok(None);
+    }
+    if args.select.select {
+        select::ensure_can_pick(rt)?;
     }
 
     let window = support::Window::new(globals);
     let repos = fetch(&api, owner.as_deref(), args, window).await?;
 
+    if args.select.select {
+        if repos.is_empty() {
+            emit.empty(&window.empty_note(None, "no repositories".to_owned()))?;
+            return Ok(None);
+        }
+        let me = whoami(rt, &api).await?;
+        let rows: Vec<Row<'_>> = repos
+            .iter()
+            .map(|repo| Row { repo, mine: me.as_deref().is_some_and(|me| owned_by(repo, me)) })
+            .collect();
+        return select::pick(rt, &rows, "repository", window, select::carry_globals(rt, globals));
+    }
+
     if emit.machine() {
-        return emit.json(&repos);
+        emit.json(&repos)?;
+        return Ok(None);
     }
     if repos.is_empty() {
         let note = window.empty_note(None, "no repositories".to_owned());
         if window.skips() {
-            return emit.empty(&note);
+            emit.empty(&note)?;
+            return Ok(None);
         }
         support::note(rt.term(), &note);
     }
     let drawn = *emit.term();
-    emit.text(&table(&repos, &drawn))
+    emit.text(&table(&repos, &drawn))?;
+    Ok(None)
 }
 
 /// Whether `who`'s page is an organization's. That page has no tabs: it answers `?tab=stars` with
@@ -172,6 +205,60 @@ async fn is_org(api: &Api, args: &Args, who: &str) -> Result<bool> {
              for {flag}: use a token that may read organizations (read:organization), or drop \
              --web to list them here"
         ))),
+    }
+}
+
+/// A repository as `--select` offers it: whether it is yours decides whether forking is offered.
+struct Row<'a> {
+    repo: &'a Repository,
+    mine: bool,
+}
+
+/// Who you are, to tell your own repositories (which cannot be forked into your account) from
+/// the rest. Unknown when there is no credential (no request is made) or the server will not say
+/// (401/403): then nothing counts as yours, and forking is offered, for the server to refuse if
+/// it must.
+async fn whoami(rt: &Runtime, api: &Api) -> Result<Option<String>> {
+    me_or_none(api, rt.client().is_authenticated()).await
+}
+
+async fn me_or_none(api: &Api, authenticated: bool) -> Result<Option<String>> {
+    if !authenticated {
+        return Ok(None);
+    }
+    match crate::args::user::me(api).await {
+        Ok(login) => Ok(Some(login)),
+        Err(e) if e.exit_code() == 4 => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn owned_by(repo: &Repository, login: &str) -> bool {
+    repo.owner.as_ref().is_some_and(|o| o.login.eq_ignore_ascii_case(login))
+}
+
+impl Selectable for Row<'_> {
+    fn label(&self) -> String {
+        let about = self.repo.description.lines().next().unwrap_or_default().trim();
+        if about.is_empty() {
+            self.repo.full_name.clone()
+        } else {
+            format!("{}  {about}", self.repo.full_name)
+        }
+    }
+
+    fn view(&self) -> Next {
+        Next::new("View", ["repo", "view", self.repo.full_name.as_str()])
+    }
+
+    fn actions(&self) -> Vec<Next> {
+        let name = self.repo.full_name.as_str();
+        let mut next = vec![Next::new("Clone", ["repo", "clone", name])];
+        if !self.mine {
+            next.push(Next::new("Fork", ["repo", "fork", name]));
+        }
+        next.push(Next::new("Open in the browser", ["browse", "-R", name]));
+        next
     }
 }
 
@@ -497,6 +584,71 @@ mod tests {
             assert!(said.contains(why), "{argv:?}: {said}");
             assert_eq!(out, "", "{argv:?}");
         }
+    }
+
+    fn row_repo(full_name: &str) -> Repository {
+        Repository {
+            full_name: full_name.into(),
+            description: "Lib\nmore".into(),
+            ..Repository::default()
+        }
+    }
+
+    fn lines(next: &[Next]) -> Vec<String> {
+        next.iter()
+            .map(|n| {
+                let words: Vec<_> =
+                    n.argv.iter().map(|w| w.to_string_lossy().into_owned()).collect();
+                format!("{}: {}", n.label, words.join(" "))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn repository_rows_offer_view_clone_fork_and_browse() {
+        let repo = row_repo("acme/core");
+        let row = Row { repo: &repo, mine: false };
+        assert_eq!(row.label(), "acme/core  Lib");
+        assert_eq!(lines(&[row.view()]), ["View: repo view acme/core"]);
+        assert_eq!(
+            lines(&row.actions()),
+            [
+                "Clone: repo clone acme/core",
+                "Fork: repo fork acme/core",
+                "Open in the browser: browse -R acme/core"
+            ]
+        );
+    }
+
+    /// Without a credential nobody is asked who you are; a server that will not say (401)
+    /// leaves every row not yours, and the picker still runs.
+    #[tokio::test]
+    async fn who_you_are_is_unknown_without_a_login_or_on_a_401() {
+        use crate::cmd::support::testing as t;
+        use forgejo_core::http::transport::Canned;
+        let fake = Arc::new(t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/user",
+            Canned::json(401, r#"{"message":"token is required"}"#),
+        ));
+        let api = t::api(Arc::clone(&fake));
+        assert_eq!(me_or_none(&api, true).await.unwrap(), None);
+        assert_eq!(t::calls(&fake, "GET", "/api/v1/user").len(), 1);
+        assert_eq!(me_or_none(&api, false).await.unwrap(), None);
+        assert_eq!(t::calls(&fake, "GET", "/api/v1/user").len(), 1, "no login, no request");
+        let broken =
+            Arc::new(t::on(t::transport(), "GET", "/api/v1/user", Canned::json(500, "{}")));
+        assert!(me_or_none(&t::api(broken), true).await.is_err(), "a server error still fails");
+    }
+
+    #[test]
+    fn fork_is_not_offered_for_your_own_repository() {
+        let mut repo = row_repo("me/core");
+        repo.owner = Some(forgejo_model::User { login: "Me".into(), ..Default::default() });
+        assert!(owned_by(&repo, "me"));
+        let row = Row { repo: &repo, mine: owned_by(&repo, "me") };
+        assert!(!lines(&row.actions()).iter().any(|l| l.starts_with("Fork")));
     }
 
     #[test]

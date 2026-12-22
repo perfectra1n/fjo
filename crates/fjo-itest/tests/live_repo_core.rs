@@ -424,6 +424,10 @@ fn repo_list_finds_what_you_starred_and_watch_and_filters_by_language() {
     let mirrors = inst.fjo(["repo", "list", "--mirror", "-L", "1000"]);
     mirrors.assert_ok("fjo repo list --mirror");
     assert!(!mirrors.stdout.contains(&slug), "{slug} is not a mirror:\n{}", mirrors.stdout);
+    // `--select` needs a person at a terminal; piped, it is refused before anything is listed.
+    inst.fjo(["repo", "list", "--select"])
+        .assert_code(2, "fjo repo list --select in a pipe")
+        .assert_says("--select");
     // A new, empty repository has no language, so no language filter keeps it.
     let rusty = inst.fjo(["repo", "list", "--starred", "--language", "rust"]);
     rusty.assert_ok("fjo repo list --starred --language rust");

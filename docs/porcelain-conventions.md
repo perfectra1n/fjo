@@ -101,6 +101,7 @@ A leaf that edits text opens the editor between 4 and 6 (`BodyOpts::resolve`, or
 | Poll until something finishes, `-i/--interval` | `support::Interval` as the flag type (bare seconds or `5s`, `1m`); `poll::changes` for `name: before → after` lines |
 | A usage error | `support::usage(..)`; a missing value that cannot be asked for: `support::missing(flag, what)` |
 | A 404 that names what the user typed | `err.retarget_not_found(Resource::…, id, Some(slug))`; extra advice: `err.with_hint(..)`; a local miss: `support::not_found(Resource::…, id, slug)`; test with `err.is_not_found()` |
+| Let the user pick a row of a list (`--select`) | flatten `support::select::SelectArg` (`cmd::policy` refuses what it cannot be combined with); `impl Selectable` for the row (its view and follow-up commands); `select::ensure_can_pick(rt)?` before fetching, then `select::pick(rt, &rows, noun, window, select::carry_globals(rt, globals))` inside the runtime, and run the returned `Picked` **after** `in_runtime` returns |
 | A unit test of a whole command line | `testing::run_captured(argv, fake, testing::checkout)`; the group's whole output contract in one snapshot: `testing::output_report`; a fake server: `testing::{transport, on, one_page, calls, body}` |
 
 ### Values and secrets from a file or stdin

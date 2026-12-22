@@ -140,7 +140,13 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             in_runtime(globals, emit, async |rt, out| view::run(rt, globals, a, out).await)
         }
         Cmd::List(a) => {
-            in_runtime(globals, emit, async |rt, out| list::run(rt, globals, a, out).await)
+            let mut picked = None;
+            in_runtime(globals, emit, async |rt, out| {
+                picked = list::run(rt, globals, a, out).await?;
+                Ok(())
+            })?;
+            // After the list's runtime has ended: each follow-up builds its own.
+            picked.map_or(Ok(()), crate::cmd::support::select::Picked::run)
         }
         Cmd::Delete(a) => {
             in_runtime(globals, emit, async |rt, _| archive::run_delete(rt, globals, a).await)
