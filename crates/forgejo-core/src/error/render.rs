@@ -327,7 +327,8 @@ impl Advice {
 }
 
 /// [`headline`] for `err`, which knows what its kind alone does not: whether a server answered.
-/// A resource `fjo` found missing itself, in a list it read, says no HTTP status.
+/// A resource `fjo` found missing itself, in a list it read, says no HTTP status, and a route
+/// that refused the method is a 405.
 ///
 /// What every caller that holds the whole error uses: [`render`], `Display for Error`, and the
 /// JSON error's `message`.
@@ -335,6 +336,9 @@ pub fn error_headline(err: &Error) -> String {
     match &*err.kind {
         ErrorKind::ResourceNotFound { kind, id, slug, org, .. } => {
             not_found_headline(*kind, id, slug.as_ref(), org.as_deref(), err.ctx.status.is_some())
+        }
+        ErrorKind::RouteNotFound { .. } if err.ctx.status == Some(405) => {
+            "the API endpoint does not take this method (HTTP 405)".to_owned()
         }
         other => headline(other),
     }
@@ -489,7 +493,9 @@ pub fn headline(kind: &ErrorKind) -> String {
         }
         RouteNotFound { .. } => "API endpoint not found (HTTP 404)".to_owned(),
         Conflict { .. } => "request conflicts with the current state (HTTP 409)".to_owned(),
-        Validation { .. } => "the server rejected the values in this request (HTTP 422)".to_owned(),
+        Validation { status, .. } => {
+            format!("the server rejected the values in this request (HTTP {status})")
+        }
         QuotaExceeded { .. } => "the storage quota is full (HTTP 413)".to_owned(),
         Archived { slug, .. } => {
             format!("{slug} is archived and read-only (HTTP 423)")
@@ -2284,7 +2290,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(Line::step(1, api_command(ctx)).and_text("  (read the current state)"))
             .todo(Line::text("2. correct the reported conflict, then retry")),
 
-        Validation { fields, server_message } => {
+        Validation { fields, server_message, .. } => {
             let a = fields_facts(a, fields);
             let a = match server_message {
                 Some(m) => a.fact("server says", quoted(m)),
@@ -3617,6 +3623,7 @@ mod tests {
                     .into(),
             },
             Validation {
+                status: 422,
                 fields: vec![FieldError {
                     field: Some("title".into()),
                     message: "can't be blank".into(),
@@ -3624,6 +3631,7 @@ mod tests {
                 server_message: None,
             },
             Validation {
+                status: 422,
                 fields: vec![],
                 server_message: Some("user does not exist [name: nope]".into()),
             },
@@ -4591,6 +4599,7 @@ mod tests {
         c.status = Some(422);
         insta::assert_snapshot!(snap(
             ErrorKind::Validation {
+                status: 422,
                 fields: vec![
                     FieldError { field: Some("title".into()), message: "can't be blank".into() },
                     FieldError {

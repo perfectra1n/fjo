@@ -1072,7 +1072,9 @@ pub enum ErrorKind {
     Conflict {
         server_message: String,
     },
+    /// A 400 or a 422: a value in the request was refused.
     Validation {
+        status: u16,
         fields: Vec<FieldError>,
         server_message: Option<String>,
     },
@@ -1570,7 +1572,7 @@ impl ErrorKind {
             | StateConflict { server_message, .. }
             | Forbidden { server_message }
             | ServerError { server_message, .. } => server_message.clone(),
-            Validation { fields, server_message } => {
+            Validation { fields, server_message, .. } => {
                 let mut parts: Vec<String> = fields
                     .iter()
                     .map(|f| match &f.field {
@@ -2146,7 +2148,7 @@ mod tests {
         }
         let goes_on = [
             ErrorKind::Conflict { server_message: String::new() },
-            ErrorKind::Validation { fields: Vec::new(), server_message: None },
+            ErrorKind::Validation { status: 422, fields: Vec::new(), server_message: None },
             ErrorKind::UnexpectedStatus { status: 410, body_excerpt: String::new() },
             ErrorKind::Usage("x".into()),
             // About the one object: the caller may not touch this one, or the server could not

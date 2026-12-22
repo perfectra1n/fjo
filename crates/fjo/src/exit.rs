@@ -634,6 +634,21 @@ mod tests {
         assert_eq!(v["error"]["message"], render::error_headline(&e));
         assert!(v["error"]["detail"].as_str().is_some_and(|d| d.contains("what to do")));
 
+        // A 400 is refused values, as a 422 is, and says which of the two it was.
+        let mut refused = Error::new(ErrorKind::Validation {
+            status: 400,
+            fields: Vec::new(),
+            server_message: Some("no".into()),
+        });
+        refused.ctx.status = Some(400);
+        let v = error_json(&refused);
+        assert_eq!(v["error"]["status"], 400);
+        assert_eq!(v["error"]["code"], 1);
+        for said in ["message", "detail"] {
+            let said = v["error"][said].as_str().unwrap_or_default();
+            assert!(said.contains("(HTTP 400)") && !said.contains("422"), "{said}");
+        }
+
         let usage = error_json(&forgejo_core::error::usage("nope"));
         assert_eq!(usage["error"]["kind"], "usage");
         assert!(usage["error"].get("status").is_none());

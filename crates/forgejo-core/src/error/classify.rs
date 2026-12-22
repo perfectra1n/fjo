@@ -351,6 +351,7 @@ pub fn classify(status: u16, headers: &HeaderMap, body: &[u8], ctx: &ClassifyCtx
         // because that is the shape of the remedy — fix a value and try again — even though the
         // complaint is about the request rather than a named field.
         400 => ErrorKind::Validation {
+            status,
             fields: sb.fields.clone(),
             server_message: validation_message(&sb, &msg),
         },
@@ -436,6 +437,7 @@ pub fn classify(status: u16, headers: &HeaderMap, body: &[u8], ctx: &ClassifyCtx
         413 => ErrorKind::QuotaExceeded { server_message: msg, uploading: ctx.uploading.clone() },
 
         422 => ErrorKind::Validation {
+            status,
             fields: sb.fields.clone(),
             server_message: validation_message(&sb, &msg),
         },
@@ -1035,6 +1037,25 @@ mod tests {
         assert_eq!(b.best_message(), "", "an HTML page is not a message");
     }
 
+    /// Bug this prevents: an HTTP 400 headlined `(HTTP 422)`, and a 405 `(HTTP 404)`, because
+    /// two statuses share one kind. A headline that names a status names the one that came back.
+    #[test]
+    fn a_headline_names_the_status_that_came_back() {
+        for status in 400..=599_u16 {
+            for body in ["", r#"{"message":"no"}"#] {
+                let kind = classify(status, &HeaderMap::new(), body.as_bytes(), &ctx());
+                let err = crate::error::Error::new(kind).with_ctx(crate::error::RequestCtx {
+                    status: Some(status),
+                    ..Default::default()
+                });
+                let text = err.to_string();
+                if let Some((_, named)) = text.split_once("(HTTP ") {
+                    assert_eq!(named.trim_end_matches(')'), status.to_string(), "{text}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_huge_body_is_clipped() {
         let big = "x".repeat(5000);
@@ -1604,7 +1625,7 @@ mod tests {
             "the rejected value must survive the envelope"
         );
 
-        let ErrorKind::Validation { fields, server_message } = classify(
+        let ErrorKind::Validation { fields, server_message, .. } = classify(
             422,
             &json(),
             br#"{"invalidTopics":["Bad Topic"],"message":"Topic names are invalid"}"#,
