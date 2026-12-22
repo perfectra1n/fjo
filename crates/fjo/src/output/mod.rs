@@ -419,12 +419,23 @@ pub fn process_stdout() -> Box<dyn Write> {
     }
 }
 
+static MUTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// From now on, whatever this process would say on standard error is said to nobody: for a shell's
+/// completion, where it would land on the line being typed. For every thread, and for good.
+pub fn mute() {
+    MUTED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Standard error, likewise: the one place it is taken, and guarded on a terminal.
 ///
 /// `FJO_FORCE_TTY` counts as a terminal here too: someone reads what it is set for.
 ///
 /// Under test, a thread inside `capture::said_by` writes to that instead.
 pub fn stderr() -> Box<dyn Write> {
+    if MUTED.load(std::sync::atomic::Ordering::Relaxed) {
+        return Box::new(io::sink());
+    }
     #[cfg(test)]
     if let Some(buf) = capture::said() {
         return Box::new(buf);

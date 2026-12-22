@@ -740,7 +740,7 @@ async fn toggle(
 /// As `ListWorkflows` reads them: the first of [`WORKFLOW_DIRS`] that exists, whatever is in it,
 /// and the directories below it. Any answer but "not there" ends the search, so a directory that
 /// cannot be read is not passed over for the next.
-async fn discover(
+pub(crate) async fn discover(
     api: &Api,
     slug: &RepoSlug,
     git_ref: Option<&str>,

@@ -250,6 +250,8 @@ Two kinds of variable are the exception, because for them empty is an answer:
     FJO_ERROR_FORMAT         how failures are reported on stderr: text or json
     FJO_NO_COMPAT_NOTES      switch: hide notes about values newer than this build
     FJO_CONTAINER            switch, set by the container image: `fjo upgrade` says to pull
+    FJO_COMPLETE             set by the scripts `fjo completion` prints, to ask fjo for the
+                             completions of a command line; not for setting by hand
     XDG_CONFIG_HOME          the configuration directory's parent, when FJO_CONFIG_DIR is unset
     XDG_DATA_HOME            where `fjo upgrade` installs shell completions
     NO_COLOR                 no colour

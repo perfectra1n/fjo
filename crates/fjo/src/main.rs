@@ -33,6 +33,16 @@ use forgejo_client::meta_types::lookup;
 fn main() -> ExitCode {
     reset_sigpipe();
     let argv: Vec<OsString> = std::env::args_os().collect();
+    // A TAB in a shell running `fjo completion`'s script: one `var_os` when it is not, and
+    // before alias expansion, so nothing else is on that path. See `cmd::completion::engine`.
+    if let Some(shell) = fjo::cmd::completion::engine::requested() {
+        forget_completion_request();
+        // A panic is no candidates, like any other failure: its message would land on the prompt.
+        std::panic::set_hook(Box::new(|_| std::process::exit(0)));
+        return exit::report(
+            fjo::cmd::completion::engine::answer(&shell, &argv).map_err(Fail::from),
+        );
+    }
     exit::report(dispatch(&argv))
 }
 
@@ -48,9 +58,9 @@ fn main() -> ExitCode {
 #[cfg(unix)]
 fn reset_sigpipe() {
     // `signal(2)` on a constant signal number with `SIG_DFL` has no preconditions to violate;
-    // it is `unsafe` only because it is `extern "C"`. This is the binary's only `unsafe`:
-    // `lib.rs` carries `forbid(unsafe_code)` and is a separate crate root, so nothing else can
-    // follow this precedent by accident.
+    // it is `unsafe` only because it is `extern "C"`. With `forget_completion_request` below,
+    // this is the binary's only `unsafe`: `lib.rs` carries `forbid(unsafe_code)` and is a
+    // separate crate root, so nothing else can follow this precedent by accident.
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
@@ -58,6 +68,17 @@ fn reset_sigpipe() {
 
 #[cfg(not(unix))]
 fn reset_sigpipe() {}
+
+/// Take `FJO_COMPLETE` out of the environment once the shell it names has been read, as clap's
+/// own engine does, so no program completion runs (git) and no `fjo` it might start answers as a
+/// completion engine too.
+fn forget_completion_request() {
+    // SAFETY: `remove_var` is unsafe because another thread may read the environment at the
+    // same moment. This runs first thing in `main`, before any thread exists.
+    unsafe {
+        std::env::remove_var(fjo::cmd::completion::VAR);
+    }
+}
 
 fn dispatch(argv: &[OsString]) -> Result<(), Fail> {
     // User aliases are expanded **before** either parse phase, because `fjo prs` is not a

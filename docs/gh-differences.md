@@ -27,6 +27,7 @@ If you are coming from `tea` rather than `gh`, jump to [`-R` means something els
 | package upload | none | `fjo package upload`, generic registry only | Other registries have their own clients; see 13 below |
 | webhook URLs | none | redacted for humans, `--reveal-url` shows them | A receiver's URL is often its credential; see 13 below |
 | `--select` on `repo list` | none | pick a row, then act on it | See 8 below |
+| completion of values | a few, through cobra | every value `fjo` can name, from the configuration and the instance; `--static` for a script that never runs `fjo` | See 22 below |
 | activity feeds | `gh api` | `fjo activity`, `fjo repo activity` | See 8 below |
 | import credentials | none | files, stdin or a prompt only | A value on the command line lands in shell history; see 14 below |
 | updating what exists | `label create --force` | `--update-existing` | `--force` is a global flag; see 15 below |
@@ -360,3 +361,19 @@ Visibility follows `fjo repo create`: `--public` or `--private`, or the prompt, 
 - **`pr delete`** removes pull requests for good, with their comments and reviews; the branches stay. Every one named is found before the first is deleted.
 - **`pr checkout` never moves work it cannot put back.** A pull request from a fork, one that arrived over AGit, or one whose head is named like the base branch is checked out as `pr/NUMBER`, since a fork's `main` is not yours; `gh` names the local branch after the head. So is a head such as `fix/a` when a branch `fix` is in its way. Run again, it fast-forwards the branch, also the one you are on. A branch with commits of its own is refused without `-f`; `-f` refuses over uncommitted files, and nothing replaces an ignored file. In the middle of a rebase, merge, cherry-pick, revert or bisect it is refused altogether. Commits you made on a detached HEAD are named when you leave them, with the command that keeps them. `--worktree` leaves your checkout alone.
 - **A command without a number acts on the branch you are on**: the pull request `pr checkout` made the branch for, or else the one whose head it is. A fork's branch of the same name counts only when your branch tracks it or is at its commit. Name one with `OWNER:BRANCH`.
+
+## 22. Shell completion asks `fjo`, and the instance
+
+`gh completion` prints a script that calls back into `gh`, and a few commands complete values. `fjo completion` does the same with clap's engine, and completes values wherever it can tell what an argument names: `fjo raw` operations and their flags, hosts, logins and aliases from the configuration, git remotes and branches, `--json`/`--csv` field names, and from the instance issue and pull request numbers, labels, milestones, branches, tags, releases, workflows, runs, secrets, variables, boards, users, organizations, teams, quota rules and groups, webhooks, wiki pages and more.
+
+**Which host is asked.** The one a command on that line would use, and only when `hosts.toml` saves it (or the environment names it, as in CI) and there is a credential for it. A half-typed `--host` or `-R host/…` is never contacted, and neither is any host in a checkout that could be on two of them. Whether to ask at all is settled from the configuration before a credential is read. `fjo config set api_completion disabled` turns lookups off, for every instance or with `--host` for one.
+
+**What a TAB may do.** One round of requests, each a page of at most 50, not repeated; what has answered within a second and a half is offered. Nothing is written, printed or asked: no token is renewed, a locked keyring is left locked, and a login that signs with a key in ssh-agent asks nothing, since using that key may want a touch or a PIN. Boards have no API, so they are read from the web pages with the saved web session, and a lapsed one is not renewed. Any failure is simply no candidates.
+
+**Which values.** Issues, pull requests, milestones and boards come in the state the command acts on (closed ones for `reopen`, open ones for `close` and `merge`). Labels, secrets and variables come from the scope the line names (`--org`, `--user`, else the repository). `owner/` completes that owner's newest repositories and `owner/na` searches them for `na`; other users than a repository's assignees are searched for by name once something is typed.
+
+**What reaches the shell.** A name a server sent is data, never part of the command: one with a space, a quote, a `$(…)` or a `*` is quoted for the shell it goes to, and for the quotes already open in bash. One with a line break or another control character is left out, and so is one that starts with `-`, except after `--flag=`, where it can only be a value.
+
+`fjo completion <shell> --static` prints the self-contained script clap generates instead, for a shell that should never run `fjo` while completing: it covers commands, flags and `fjo raw` group names only. Every script ends with a comment that says its kind and the version that wrote it. `fjo upgrade` and the doctor's fix keep a script's kind, and take one without the comment for a static one, as every earlier `fjo` wrote. The upgrade *to* the first version with these scripts is run by the older `fjo` and installs the dynamic kind; `fjo completion <shell> --static` writes the static one again.
+
+A user alias that has the name of a command added later (`doctor`) no longer runs, typed or reached through another alias: the command does, and each such run says how to rename the alias.

@@ -219,6 +219,14 @@ A command that prints no document refuses `--json`, `--csv`, `--jq` and `--templ
 
 `fjo doctor` and the shell completion engine build their runtime with `Runtime::inspect`, never `Runtime::new`: it resolves the host and repository through the same `runtime::locate` (which also says *why* it chose the host: `Chosen::why`), and then writes nothing, structurally. An OAuth session is used as stored and never renewed, `hosts.toml` is not saved, nothing is asked (`interact::Why::Inspect`), every client and git context withholds what would write as a dry run does (`session::begin_inspect`), and warnings are kept for `take_warnings` instead of printed. Both contact only the selected host.
 
+### Completion: how an argument gets its values
+
+`fjo completion`'s scripts call `fjo` back (`FJO_COMPLETE`, answered by `cmd::completion::engine` before anything else in `main`). Values are attached to the tree by one walk, `completion::sources::annotate`, which asks its tables in order: `UNDER` (an argument id under one command or group, where an id means something particular there, such as `secret get NAME`), `VALUE_NAMES` (`OWNER`, `ORG`), `TYPES` (the argument's value type: `RepoArg`, `UserArg`, `PrSelector`, `Principal`, `TeamRef`, `RevArg`, `RepoRef`), and `IDS` (the id with `add_`/`remove_` and a plural taken off: `label`, `milestone`, `branch`, `team`, …). So a new leaf whose arguments are typed the usual way completes with no change here. An argument with its own possible values (a `ValueEnum`) or a path, directory or URL hint keeps clap's completion.
+
+A test fails for every argument that takes a value and has no source, unless its value name says it is free text (`TEXT`, `DURATION`, `FILE`: `FREE_TEXT` in the test) or a table says why: `NO_SOURCE` for one that would otherwise get a source and must not (`branch create BRANCH` names a new branch), `UNLISTED` in the test for the rest. The `completion_sources` snapshot lists every argument's source, so a change to it shows in review.
+
+A new source from a route that lists it whole is one `Listing` (path, and where the value and the text beside it are). Anything else is a `Source` variant: an offline one reads the configuration or git, an instance one adds its request to `completion::api::plan`. Instance sources go through `Runtime::inspect_if` on a worker thread bounded by `DEADLINE`, ask only the selected, saved host, and fail silently. The text beside a value is shown on a prompt others may see, so nothing that can be a credential goes there (a webhook's address). Values are quoted for the shell in one place, `engine::for_shell`; a source returns them as the server spells them.
+
 ## Interaction rules
 
 - **Prompt only when stdin *and* stdout are both terminals** and prompting is not disabled (`--no-input`, `--dry-run`, `FJO_PROMPT_DISABLED`, or `prompt = "disabled"` in config). `support::interact::prompting` is the one place that decides.

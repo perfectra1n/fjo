@@ -1500,15 +1500,91 @@ fn every_supported_shell_gets_its_own_non_empty_completion_script() {
         let run = inst.fjo_env(Path::new("."), &env, ["completion", shell]);
         run.assert_ok(&format!("fjo completion {shell}"));
         assert!(!run.stdout.trim().is_empty(), "the {shell} script is empty");
-        assert!(run.stdout.contains("fjo"), "the {shell} script does not name the binary");
+        assert!(run.stdout.contains("FJO_COMPLETE"), "the {shell} script does not call back");
+        assert!(
+            run.stdout.trim_end().ends_with("dynamic completion"),
+            "the {shell} script has no marker"
+        );
         assert!(
             scripts.insert(run.stdout.clone()),
             "the {shell} script is byte-identical to another shell's, so <SHELL> was ignored"
         );
+        let fixed = inst.fjo_env(Path::new("."), &env, ["completion", shell, "--static"]);
+        fixed.assert_ok(&format!("fjo completion {shell} --static"));
+        assert!(fixed.stdout.contains("auth"), "the static {shell} script has no auth");
     }
     // Generating them must need no configuration at all — no host, no token, no files written.
     assert!(!cfg.exists("hosts.toml"), "completion wrote a credential file");
     assert!(!cfg.exists("config.toml"), "completion wrote a configuration file");
+}
+
+/// What the scripts call back into, against a real server: issue numbers and labels from the
+/// instance, field names offline, nothing on stderr, and nothing asked once `api_completion` is
+/// off.
+#[test]
+fn dynamic_completion_offers_values_from_the_instance() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["completion"], hits: ["issueListIssues", "issueListLabels"]);
+
+    let repo = TestRepo::create_initialized(inst, "complete");
+    let (code, body) = repo.api("POST", "issues", Some(r#"{"title":"Fix the widget"}"#));
+    assert!((200..300).contains(&code), "seeding the issue failed: HTTP {code}: {body}");
+    let number = serde_json::from_str::<serde_json::Value>(&body).expect("an issue")["number"]
+        .as_u64()
+        .expect("a number")
+        .to_string();
+    let (code, body) =
+        repo.api("POST", "labels", Some(r##"{"name":"kind/bug","color":"#ff0000"}"##));
+    assert!((200..300).contains(&code), "seeding the label failed: HTTP {code}: {body}");
+    let work = Scratch::new("complete");
+    let dir = work.path().join("checkout");
+    repo.clone_to(&dir);
+    let cfg = Config::new("complete");
+    login(inst, &cfg, &inst.token);
+    let mut env = cfg.env();
+    env.extend([("FJO_HOST", ""), ("FJO_TOKEN", "")]);
+
+    let tab = |words: &[&str]| {
+        let index = (words.len() - 1).to_string();
+        let mut e = env.clone();
+        e.extend([
+            ("FJO_COMPLETE", "bash"),
+            ("_CLAP_COMPLETE_INDEX", index.as_str()),
+            ("_CLAP_IFS", "\n"),
+        ]);
+        let mut args = vec!["--"];
+        args.extend_from_slice(words);
+        let run = inst.fjo_env(&dir, &e, &args);
+        run.assert_ok(&format!("completing {words:?}"));
+        assert!(run.stderr.is_empty(), "completing {words:?} printed: {}", run.stderr);
+        run.stdout.lines().map(str::to_owned).collect::<Vec<_>>()
+    };
+
+    let before = files_of(&cfg.dir);
+    let issues = tab(&["fjo", "issue", "view", ""]);
+    assert!(issues.contains(&number), "issue {number} not offered: {issues:?}");
+    let labels = tab(&["fjo", "issue", "edit", &number, "--add-label", ""]);
+    assert!(labels.contains(&"kind/bug".to_owned()), "{labels:?}");
+    let fields = tab(&["fjo", "-R", &repo.slug(), "pr", "list", "--json", "num"]);
+    assert_eq!(fields, ["number"]);
+    assert_eq!(files_of(&cfg.dir), before, "completing changed the configuration");
+
+    inst.fjo_env(Path::new("."), &env, ["config", "set", "api_completion", "disabled"])
+        .assert_ok("fjo config set api_completion disabled");
+    let issues = tab(&["fjo", "issue", "view", ""]);
+    assert!(!issues.contains(&number), "asked the instance with api_completion off: {issues:?}");
+}
+
+/// Every file of a directory and its bytes: what "nothing was written" is checked against.
+fn files_of(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    let mut out = std::collections::BTreeMap::new();
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_file() {
+            out.insert(path.clone(), std::fs::read(&path).unwrap_or_default());
+        }
+    }
+    out
 }
 
 // ----------------------------------------------------------------------------------- upgrade

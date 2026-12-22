@@ -61,7 +61,10 @@ url = "2.5"
 # runtime from the generated metadata table, and without this feature it would have to
 # `Box::leak` every one of them.
 clap = { version = "4.6", features = ["derive", "wrap_help", "env", "string"] }
-clap_complete = "4.6"
+# Pinned exactly: `unstable-dynamic` is the engine `fjo completion` scripts call back into on
+# every TAB, and its shell-side protocol may change in any release. A bump is then a reviewed
+# PR, and the hermetic engine tests in `cmd/completion` catch a protocol change.
+clap_complete = { version = "=4.6.11", features = ["unstable-dynamic"] }
 clap_mangen = "0.3"
 anstyle = "1"
 anstream = "1"
