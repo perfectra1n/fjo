@@ -22,13 +22,19 @@
 //! So a failure says how to find out what became of it ([`explain`]).
 
 use clap::Args as ClapArgs;
+use forgejo_client::query::{IssueListIssuesQuery, RepoListReleasesQuery};
 use forgejo_core::error::NotFound;
+use forgejo_core::http::encode::seg;
+use forgejo_core::http::{ItemStream, Request};
 use forgejo_core::types::RepoSlug;
 use forgejo_core::{Error, ErrorKind, Result};
 use forgejo_model::{MigrateRepoOptions, MigrateRepoOptionsService, Repository};
 
+use futures::{StreamExt as _, TryStreamExt as _};
+
 use crate::args::{CloneUrl, DefaultOwner, MirrorInterval, RepoArg, known_enum};
 use crate::cmd::support::interact::{self, Ask, InDryRun, Needed, SecretAsk, SecretSource};
+use crate::cmd::support::resolve::same_name_ci;
 use crate::cmd::support::steps::Steps;
 use crate::cmd::support::{self, Emit, FileArg, Shape, usage};
 use crate::runtime::Runtime;
@@ -568,7 +574,8 @@ fn lfs_endpoint(s: &str) -> std::result::Result<CloneUrl, crate::args::Refusal> 
 ///
 /// What is found there is the import's own (`before` is [`Before::Absent`]), or one an earlier
 /// request started, which may have finished or be running: the repository's origin proves the
-/// address and no more. Deleting it is named only for one that holds nothing yet.
+/// address and no more. Deleting it is named only for one that holds nothing yet, which `empty`
+/// alone does not say: a source without commits can have issues and a wiki.
 async fn explain(
     api: &forgejo_client::Api,
     e: Error,
@@ -616,24 +623,32 @@ async fn explain(
     }
     if let Some((slug, repo)) = there {
         let view = support::command("repo view").operand(&slug.to_string());
-        said.push(match (taken, repo.empty) {
-            (true, false) => format!(
-                "An import from this address is there as {slug}, and may be complete or still \
-                 running: look at it with `{view}`"
-            ),
-            (false, false) => format!(
-                "The import left {slug} there, and what it copied may be incomplete: look at it \
-                 with `{view}`"
-            ),
-            (_, true) => {
-                let delete = support::command("repo delete").operand(&slug.to_string());
-                format!(
-                    "An import from this address is there as {slug}, with nothing in it: it \
-                     failed, or is still running. Look again later with `{view}`. Once it is \
-                     known to have failed, `{delete}` frees the name; deleting does not stop an \
-                     import that is still running"
-                )
+        said.push(if !repo.empty {
+            match taken {
+                true => format!(
+                    "An import from this address is there as {slug}, and may be complete or still \
+                     running: look at it with `{view}`"
+                ),
+                false => format!(
+                    "The import left {slug} there, and what it copied may be incomplete: look at \
+                     it with `{view}`"
+                ),
             }
+        } else if repo.holds_nothing(api, &slug).await {
+            let delete = support::command("repo delete").operand(&slug.to_string());
+            format!(
+                "An import from this address is there as {slug}, with nothing in it: no commits, \
+                 issues, pull requests, releases or wiki. It failed, is still running, or found \
+                 nothing to copy. Look again later with `{view}`. Once it is known to have \
+                 failed, `{delete}` frees the name; deleting does not stop an import that is \
+                 still running"
+            )
+        } else {
+            format!(
+                "An import from this address is there as {slug}, without commits: it failed, is \
+                 still running, or its source has none. It may hold issues, pull requests, \
+                 releases or a wiki all the same: look at it with `{view}`"
+            )
         });
     }
     if said.is_empty() { e } else { e.with_hint(said.join(". ")) }
@@ -651,7 +666,8 @@ enum Before {
 impl Before {
     async fn of(api: &forgejo_client::Api, target: &Target) -> Self {
         let Some(slug) = slug_of(api, target).await else { return Self::Unknown };
-        match api.repo().get(&slug.owner, &slug.name).await {
+        match read::<serde_json::Value>(api, &slug).await {
+            Ok(None) => Self::Absent,
             Err(e)
                 if matches!(
                     e.not_found(),
@@ -680,10 +696,72 @@ async fn imported_from(
     api: &forgejo_client::Api,
     target: &Target,
     from: &str,
-) -> Option<(RepoSlug, Repository)> {
+) -> Option<(RepoSlug, Imported)> {
     let slug = slug_of(api, target).await?;
-    let repo = api.repo().get(&slug.owner, &slug.name).await.ok()?;
+    let repo: Imported = read(api, &slug).await.ok()??;
     (repo.original_url == from).then_some((slug, repo))
+}
+
+/// The repository called `slug`, or `None` when the name is free: Forgejo answers the old name of
+/// a renamed repository with that repository, and lets the name be taken.
+async fn read<T: serde::de::DeserializeOwned>(
+    api: &forgejo_client::Api,
+    slug: &RepoSlug,
+) -> Result<Option<T>> {
+    let path = format!("/repos/{}/{}", seg(&slug.owner)?, seg(&slug.name)?);
+    let answer = api.client().value(Request::get(path).scope("read:repository")).await?;
+    let called = answer.get("full_name").and_then(|name| name.as_str());
+    if called.is_some_and(|called| !same_name_ci(called, &slug.to_string())) {
+        return Ok(None);
+    }
+    Ok(serde_json::from_value(answer).ok())
+}
+
+/// What the answer for a repository says of an import into it.
+#[derive(serde::Deserialize)]
+struct Imported {
+    #[serde(default)]
+    original_url: String,
+    /// No commits, which is all it means.
+    #[serde(default)]
+    empty: bool,
+    #[serde(default)]
+    mirror: bool,
+    #[serde(default)]
+    has_issues: bool,
+    #[serde(default)]
+    has_pull_requests: bool,
+    #[serde(default)]
+    has_releases: bool,
+    /// Absent where the server is too old to say.
+    has_wiki_contents: Option<bool>,
+}
+
+impl Imported {
+    /// Whether nothing at all is in it, as far as the server tells. `false` when something is, and
+    /// when it cannot be told: a unit that is off answers for nothing it still holds. A mirror's
+    /// pull requests are off from the start, and without commits it can have none.
+    async fn holds_nothing(&self, api: &forgejo_client::Api, slug: &RepoSlug) -> bool {
+        let told = self.has_issues && self.has_releases && (self.has_pull_requests || self.mirror);
+        if !self.empty || !told || self.has_wiki_contents != Some(false) {
+            return false;
+        }
+        let issues = IssueListIssuesQuery {
+            state: Some("all".to_owned()),
+            limit: Some(1),
+            ..IssueListIssuesQuery::default()
+        };
+        // With no type named, both issues and pull requests.
+        let issues = api.issue().list_issues(&slug.owner, &slug.name, &issues);
+        let releases = RepoListReleasesQuery { limit: Some(1), ..RepoListReleasesQuery::default() };
+        let releases = api.repo().list_releases(&slug.owner, &slug.name, &releases);
+        none_in(issues).await && none_in(releases).await
+    }
+}
+
+/// Whether the server answered that `items` is empty.
+async fn none_in<T>(items: ItemStream<T>) -> bool {
+    items.take(1).try_collect::<Vec<_>>().await.is_ok_and(|found| found.is_empty())
 }
 
 /// Import `args.url`.
@@ -1058,7 +1136,19 @@ mod tests {
     fn from(origin: &str, empty: bool) -> Option<serde_json::Value> {
         let repo = serde_json::json!({
             "id": 4, "full_name": "o/b", "original_url": origin, "empty": empty,
+            "has_issues": true, "has_pull_requests": true, "has_releases": true,
+            "has_wiki_contents": false,
         });
+        Some(repo)
+    }
+
+    /// `repo` with `change` over it.
+    fn but(
+        repo: Option<serde_json::Value>,
+        change: &serde_json::Value,
+    ) -> Option<serde_json::Value> {
+        let mut repo = repo?;
+        repo.as_object_mut()?.extend(change.as_object()?.clone());
         Some(repo)
     }
 
@@ -1069,6 +1159,17 @@ mod tests {
         reply: Canned,
         before: Option<serde_json::Value>,
         after: Option<serde_json::Value>,
+    ) -> String {
+        failed_holding(address, reply, before, after, [t::one_page("[]"), t::one_page("[]")])
+    }
+
+    /// [`failed_with`], the repository holding these issues and releases.
+    fn failed_holding(
+        address: &str,
+        reply: Canned,
+        before: Option<serde_json::Value>,
+        after: Option<serde_json::Value>,
+        [issues, releases]: [Canned; 2],
     ) -> String {
         let posted = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let seen = Arc::clone(&posted);
@@ -1084,6 +1185,8 @@ mod tests {
                 None => Canned::json(404, r#"{"message":"not found"}"#),
             }
         });
+        let fake = t::on(fake, "GET", "/api/v1/repos/o/b/issues", issues);
+        let fake = t::on(fake, "GET", "/api/v1/repos/o/b/releases", releases);
         let argv = ["repo", "migrate", address, "o/b", "--private"];
         let (result, _) = t::run_captured(&argv, Arc::new(fake), t::checkout);
         let e = result.expect_err("refused");
@@ -1168,7 +1271,7 @@ mod tests {
 
         let empty = failed_with(here, answer(409), from(here, true), from(here, true));
         assert!(empty.contains(VIEW) && empty.contains(DELETE), "{empty}");
-        assert!(empty.contains("or is still running"), "{empty}");
+        assert!(empty.contains("is still running"), "{empty}");
         assert!(!empty.contains("reachable from the server"), "{empty}");
 
         // A limit or a name is refused before anything is made, whatever is there.
@@ -1177,6 +1280,58 @@ mod tests {
             let said = failed_with(here, answer(status), there(), there());
             assert!(!said.contains("repo delete") && !said.contains("repo view"), "{said}");
         }
+    }
+
+    /// Bug this prevents: a repository offered for deletion with the issues, releases or wiki that
+    /// were imported into it, because `empty` says only that it has no commits.
+    #[test]
+    fn a_repository_without_commits_that_may_hold_more_is_not_offered_for_deletion() {
+        let here = "https://h/a/b";
+        let none = || t::one_page("[]");
+        let one = || t::one_page(r#"[{"id":1,"number":1,"title":"t","tag_name":"v1"}]"#);
+        let refused = || Canned::json(403, r#"{"message":"token does not have the scope"}"#);
+        let as_is = serde_json::json!({});
+        for (change, holds, deletes) in [
+            (&as_is, [none(), none()], true),
+            (&as_is, [one(), none()], false),
+            (&as_is, [none(), one()], false),
+            (&as_is, [refused(), none()], false),
+            (&serde_json::json!({"has_wiki_contents": true}), [none(), none()], false),
+            (&serde_json::json!({"has_wiki_contents": null}), [none(), none()], false),
+            (&serde_json::json!({"has_issues": false}), [none(), none()], false),
+            (&serde_json::json!({"has_releases": false}), [none(), none()], false),
+            (&serde_json::json!({"has_pull_requests": false}), [none(), none()], false),
+            // A mirror starts with pull requests off.
+            (
+                &serde_json::json!({"has_pull_requests": false, "mirror": true}),
+                [none(), none()],
+                true,
+            ),
+        ] {
+            let there = || but(from(here, true), change);
+            let said = failed_holding(here, answer(409), there(), there(), holds);
+            assert!(said.contains(VIEW), "{change}: {said}");
+            assert_eq!(said.contains("repo delete"), deletes, "{change}: {said}");
+            assert_eq!(said.contains("without commits"), !deletes, "{change}: {said}");
+        }
+    }
+
+    /// Bug this prevents: a repository that was renamed taken for one at its old name, where
+    /// Forgejo still answers with it: what a failed import left was not mentioned, or the renamed
+    /// one was offered for deletion under a name that is free.
+    #[test]
+    fn a_renamed_repository_is_not_the_one_at_its_old_name() {
+        let here = "https://h/a/b";
+        let renamed = || but(from(here, true), &serde_json::json!({"full_name": "o/elsewhere"}));
+        let left = failed_with(here, answer(422), renamed(), from(here, true));
+        assert!(left.contains(VIEW) && left.contains(DELETE), "the name was free: {left}");
+        for status in [409, 422] {
+            let said = failed_with(here, answer(status), renamed(), renamed());
+            assert!(!said.contains("repo view") && !said.contains("repo delete"), "{said}");
+        }
+        // Another case is the same name.
+        let cased = || but(from(here, false), &serde_json::json!({"full_name": "O/B"}));
+        assert!(failed_with(here, answer(409), cased(), cased()).contains(VIEW));
     }
 
     /// `repo create --mirror-from` is the same import, with the same answer when it fails.

@@ -2160,6 +2160,14 @@ fn a_failed_import_leaves_a_repository_that_is_named_and_can_be_deleted() {
     // Private, so an import without credentials cannot clone it.
     let url = format!("{}/{}.git", inst.internal_url(), source.slug());
     let import = ["repo", "migrate", &url, &name, "--private"];
+    // The name was a repository's once, which Forgejo still answers it with.
+    for (method, path, body) in [
+        ("POST", "user/repos".to_owned(), format!(r#"{{"name":"{name}"}}"#)),
+        ("PATCH", format!("repos/{dest}"), format!(r#"{{"name":"{name}-was"}}"#)),
+    ] {
+        let (code, said) = inst.api(method, &path, Some(&body));
+        assert!((200..300).contains(&code), "{method} {path}: {code} {said}");
+    }
     let run = inst.fjo(import);
     assert!(!run.ok(), "an import of a private repository succeeded:\n{}", run.stdout);
     let said = run.stderr.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -2176,7 +2184,16 @@ fn a_failed_import_leaves_a_repository_that_is_named_and_can_be_deleted() {
     assert!(said.contains(&format!("fjo repo delete {dest}")), "{said}");
     assert!(!said.contains("reachable from the server"), "{said}");
 
+    // An issue in it is worth keeping, commits or none.
+    let (code, said) = inst.api("POST", &format!("repos/{dest}/issues"), Some(r#"{"title":"t"}"#));
+    assert_eq!(code, 201, "{said}");
+    let run = inst.fjo(import);
+    assert!(!run.ok(), "{}", run.stdout);
+    let said = run.stderr.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(said.contains("without commits") && !said.contains("repo delete"), "{said}");
+
     inst.fjo(["repo", "delete", &dest, "--yes"]).assert_ok("fjo repo delete of what was left");
+    let _ = inst.api("DELETE", &format!("repos/{dest}-was"), None);
     inst.fjo(import).assert_ok("the import, once what was left is deleted");
 
     // A finished import from the same address is not one to delete.
