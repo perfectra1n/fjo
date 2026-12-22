@@ -725,6 +725,7 @@ pub struct Asked {
 pub struct Got {
     labels: Vec<LabelId>,
     milestone: i64,
+    milestone_title: String,
     assignees: Vec<String>,
     due: Option<Timestamp>,
     base: String,
@@ -735,6 +736,7 @@ impl From<&Issue> for Got {
         Self {
             labels: issue.labels.iter().map(|l| l.id).collect(),
             milestone: issue.milestone.as_ref().map_or(0, |m| m.id.get()),
+            milestone_title: issue.milestone.as_ref().map(|m| m.title.clone()).unwrap_or_default(),
             assignees: issue.assignees.iter().map(|u| u.login.clone()).collect(),
             due: issue.due_date.filter(|t| !t.is_unset()),
             base: String::new(),
@@ -747,6 +749,7 @@ impl From<&PullRequest> for Got {
         Self {
             labels: pr.labels.iter().map(|l| l.id).collect(),
             milestone: pr.milestone.as_ref().map_or(0, |m| m.id.get()),
+            milestone_title: pr.milestone.as_ref().map(|m| m.title.clone()).unwrap_or_default(),
             assignees: pr.assignees.iter().map(|u| u.login.clone()).collect(),
             due: pr.due_date.filter(|t| !t.is_unset()),
             base: pr.base.as_ref().map(|b| b.r#ref.clone()).unwrap_or_default(),
@@ -783,7 +786,8 @@ impl fmt::Display for LeftOut {
 
 impl Asked {
     /// The parts that are not `now` as asked, but as they were `before`; `None` when nothing is.
-    /// One that somebody else changed meanwhile counts as changed, where `before` is known.
+    /// One that somebody else changed meanwhile counts as changed, where `before` is known: for the
+    /// milestone see [`Asked::moved`].
     pub fn left_out(&self, before: Option<&Got>, now: &Got) -> Option<LeftOut> {
         let ids = |a: &[LabelId], b: &[LabelId]| same_set(a, b, |a, b| a == b);
         let names = |a: &[String], b: &[String]| same_set(a, b, |a, b| same_name_ci(a, b));
@@ -819,14 +823,22 @@ impl Asked {
         (!left.is_empty()).then_some(LeftOut(left))
     }
 
-    /// Whether any part was made, `left` not being so.
-    pub fn made_any(&self, left: Option<&LeftOut>) -> bool {
+    /// The error of an edit of `this` that finds it in another milestone than was asked for and than
+    /// it was in `before`: `None` when it is not.
+    pub fn moved(&self, this: IssueIndex, before: Option<&Got>, now: &Got) -> Option<Error> {
+        let (asked, before) = (self.milestone?, before?.milestone);
+        let elsewhere = now.milestone != asked && now.milestone != before;
+        elsewhere.then(|| moved(this, Some(now.milestone_title.as_str()).filter(|t| !t.is_empty())))
+    }
+
+    /// Whether any part was made, `left` and, with `moved`, the milestone not being so.
+    pub fn made_any(&self, left: Option<&LeftOut>, moved: bool) -> bool {
         let Self { labels, milestone, assignees, due, base } = self;
         [labels.is_some(), milestone.is_some(), assignees.is_some(), due.is_some(), base.is_some()]
             .into_iter()
             .filter(|asked| *asked)
             .count()
-            > left.map_or(0, |left| left.0.len())
+            > left.map_or(0, |left| left.0.len()) + usize::from(moved)
     }
 }
 
@@ -841,6 +853,14 @@ pub fn not_made_while_locked(what: &LeftOut, this: IssueIndex, unlock: &Command)
     support::usage(format!(
         "the {what} did not change: #{this} is locked, and Forgejo ignores that part of an edit to \
          a locked issue, and answers with success, whoever asks. Unlock it first with `{unlock}`"
+    ))
+}
+
+/// The error of a change of milestone that finds `this` in `now`, where somebody else put it.
+pub fn moved(this: IssueIndex, now: Option<&str>) -> Error {
+    let now = now.map_or("no milestone".to_owned(), |title| format!("milestone {title:?}"));
+    support::usage(format!(
+        "#{this} is now in {now}: somebody else changed its milestone at the same time"
     ))
 }
 
@@ -1453,6 +1473,42 @@ mod tests {
                 "{retry:?}"
             );
             assert_eq!(writes(&fake).len(), 2);
+        }
+    }
+
+    /// Bug this prevents: an account that may write told that it "cannot write", or "Updated", when
+    /// somebody else moved the issue to a third milestone at the same moment.
+    #[test]
+    fn a_milestone_somebody_else_changed_is_named() {
+        for (command, number) in [("pr", "6"), ("issue", "5")] {
+            let own = if command == "pr" { PULL.to_owned() } else { at("5") };
+            let within = |id: i64, title: &str| {
+                json!({"id": 60, "number": number.parse::<i64>().unwrap(), "title": "N",
+                    "state": "open", "milestone": {"id": id, "title": title}})
+                .to_string()
+            };
+            let stones =
+                r#"[{"id":4,"title":"1.0"},{"id":5,"title":"2.0"},{"id":6,"title":"3.0"}]"#;
+            let run = |(id, title): (i64, &str), more: &[&str]| {
+                let fake = t::on(t::transport(), "GET", &own, Canned::json(200, within(4, "1.0")));
+                let fake = t::on(fake, "PATCH", &own, Canned::json(201, within(id, title)));
+                let path = "/api/v1/repos/o/r/milestones";
+                let fake = t::on(fake, "GET", path, t::one_page(stones));
+                let argv = [command, "edit", number, "-m", "2.0", "-R", "o/r"];
+                let argv: Vec<&str> = argv.iter().chain(more).copied().collect();
+                t::run_said(&argv, Arc::new(with(fake, true)), t::checkout).0
+            };
+            run((5, "2.0"), &[]).expect("as asked");
+            let e = run((6, "3.0"), &[]).expect_err("elsewhere").to_string();
+            assert!(e.contains(&format!(r#"#{number} is now in milestone "3.0""#)), "{e}");
+            assert!(!e.contains("cannot write"), "{e}");
+            let e = run((4, "1.0"), &[]).expect_err("not changed").to_string();
+            assert!(e.contains("cannot write"), "{e}");
+
+            let e = run((6, "3.0"), &["--title", "N"]).expect_err("one part");
+            let ErrorKind::PartlyDone { failed, retry, .. } = e.kind() else { panic!("{e:?}") };
+            assert_eq!((failed.len(), &*failed[0].0), (1, "change the milestone"));
+            assert!(retry[0].to_string().ends_with("--milestone 2.0"), "{retry:?}");
         }
     }
 

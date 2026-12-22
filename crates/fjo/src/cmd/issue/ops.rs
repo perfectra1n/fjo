@@ -670,6 +670,10 @@ async fn looked_up(
         // whole reason this body is a sparse patch.
         patch.milestone = Some(0);
     }
+    if patch.milestone.is_some() {
+        // What it was in tells an edit that Forgejo ignored from one that somebody else undid.
+        current.get(cx).await?;
+    }
 
     if !assignees.is_empty() {
         patch.assignees = Some(edited_assignees(cx, assignees, current).await?);
@@ -797,9 +801,14 @@ impl Edit<'_> {
             base: None,
         };
         let text = title.is_some() || body.is_some() || state.is_some() || r#ref.is_some();
-        let left = asked.left_out(before, &Got::from(now));
-        if text || asked.made_any(left.as_ref()) {
+        let got = Got::from(now);
+        let (left, moved) = (asked.left_out(before, &got), asked.moved(number, before, &got));
+        if text || asked.made_any(left.as_ref(), moved.is_some()) {
             rest.done(format!("the other changes were made to #{number}"));
+        }
+        if let Some(e) = moved {
+            let again = |cmd| self.part_flags(cmd, &[Part::Milestone]);
+            rest.failed("change the milestone".to_owned(), e, again)?;
         }
         let Some(left) = left else { return Ok(()) };
         let step = format!("change the {left}");

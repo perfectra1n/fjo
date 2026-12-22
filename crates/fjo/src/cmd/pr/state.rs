@@ -648,7 +648,7 @@ async fn edit(
             Ok(pr) => {
                 (updated, answered) = (pr, true);
                 support::interact::delivered();
-                came_of(slug, &asked, text, (&before, &updated), &mut rest)?;
+                came_of(slug, args, (&asked, text), (&before, &updated), &mut rest)?;
             }
             Err(e) => rest.failed(format!("make the other changes to #{number}"), e, flags)?,
         }
@@ -708,14 +708,21 @@ fn refuse_new_base_once_merged(pr: &PullRequest, base: Option<&str>) -> Result<(
 /// pull request before it and in its answer.
 fn came_of(
     slug: &RepoSlug,
-    asked: &Asked,
-    text: bool,
+    args: &EditArgs,
+    (asked, text): (&Asked, bool),
     (before, now): (&Got, &PullRequest),
     rest: &mut Rest,
 ) -> Result<()> {
-    let left = asked.left_out(Some(before), &Got::from(now));
-    if text || asked.made_any(left.as_ref()) {
+    let got = Got::from(now);
+    let (left, moved) =
+        (asked.left_out(Some(before), &got), asked.moved(now.number, Some(before), &got));
+    if text || asked.made_any(left.as_ref(), moved.is_some()) {
         rest.done(format!("#{} was updated", now.number));
+    }
+    if let Some(e) = moved {
+        rest.failed("change the milestone".to_owned(), e, |cmd| {
+            args.milestone.iter().fold(cmd, |cmd, title| cmd.flag_value("--milestone", title))
+        })?;
     }
     let Some(left) = left else { return Ok(()) };
     rest.failed_apart(&format!("change the {left}"), not_made(&left, slug), None)

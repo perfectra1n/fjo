@@ -614,6 +614,11 @@ async fn members(cx: &mut Cx, a: &MembersArgs, change: Change) -> Result<()> {
             let id = if wanted { milestone.id.get() } else { 0 };
             let patch = IssuePatch { milestone: Some(id), ..IssuePatch::default() };
             let now = shared::patch_issue(cx, issue.number, &patch).await?;
+            let id = |issue: &Issue| issue.milestone.as_ref().map(|m| m.id);
+            if within(&now) != wanted && id(&now) != id(&issue) {
+                let title = now.milestone.as_ref().map(|m| m.title.as_str());
+                return Err(meta::moved(now.number, title));
+            }
             if within(&now) != wanted {
                 return Err(meta::not_made("milestone", &slug));
             }
@@ -1194,6 +1199,28 @@ mod writes {
             let (ran, out, writes) = run(&argv, false);
             assert!(ran.expect_err("nothing changed").to_string().contains("cannot write"));
             assert_eq!((out.as_str(), writes.len()), ("", 1), "{argv:?}");
+        }
+    }
+
+    /// Bug this prevents: "cannot write" said when somebody else moved the issue to a third
+    /// milestone at the same moment.
+    #[test]
+    fn a_milestone_that_somebody_else_changed_is_named() {
+        let stones = r#"[{"id":7,"title":"Beta"},{"id":8,"title":"1.0"}]"#;
+        let path = format!("{ISSUES}/3");
+        for (now, said) in [
+            (json!({"id": 8, "title": "1.0"}), r#"#3 is now in milestone "1.0""#),
+            (json!(null), "cannot write"),
+        ] {
+            let issue =
+                |stone| Canned::json(200, json!({"number": 3, "milestone": stone}).to_string());
+            let fake = t::on(t::transport(), "GET", STONES, t::one_page(stones));
+            let fake = t::on(fake, "GET", &path, issue(json!(null)));
+            let fake = t::on(fake, "PATCH", &path, issue(now));
+            let argv = ["milestone", "issue", "add", "Beta", "3", "-R", "o/r"];
+            let (ran, _) = t::run_captured(&argv, Arc::new(fake), t::checkout);
+            let e = ran.expect_err("not in Beta").to_string();
+            assert!(e.contains(said), "{e}");
         }
     }
 
