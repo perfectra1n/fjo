@@ -203,7 +203,7 @@ In `gh`, `--paginate` belongs to `gh api`, and a list is read in full by giving 
 `gh` has no import command. `fjo repo migrate` copies a repository from another server, and Forgejo does the copying, so a source that asks for a login has to be given one. There are two ways, and neither is a value on the command line, which lands in shell history and in the process list:
 
 - `--auth-user USER`, with the password from `--auth-password-file FILE`, a hidden prompt, or the first line of a pipe.
-- `--auth-token-file FILE` or `--with-token` (a hidden prompt, or a pipe), for a `--service` with an API. A plain git source takes a user and a password only, because Forgejo drops a token there.
+- `--auth-token-file FILE` or `--with-token` (a hidden prompt, or a pipe), for a `--service` with an API. A plain git source and OneDev take a user and a password only, because Forgejo has no use for a token there. Forgejo signs in to the API of Pagure and of Bitbucket Data Center with a token only, so `--auth-user` alone is refused when issues or pull requests are asked for. With a token, it imports only the private issues of a Pagure project, and `fjo` warns of it.
 
 `-` as the file is stdin, so `pass show github | fjo repo migrate URL --service github --auth-token-file - --private` works. Under `--dry-run` nothing is read, and the report shows a mask where the secret would go.
 

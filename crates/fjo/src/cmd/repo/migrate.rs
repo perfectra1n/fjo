@@ -195,19 +195,34 @@ pub struct AuthArgs {
     pub auth_password_file: Option<FileArg>,
 
     /// Read a source API token from this file, or `-` for stdin
-    #[arg(long, value_name = "FILE", conflicts_with = "auth_user")]
+    // Whether a token goes with `--auth-user` depends on the service: `check_auth`.
+    #[arg(long, value_name = "FILE")]
     pub auth_token_file: Option<FileArg>,
 
     /// Ask for a source API token (a hidden prompt), or read it from stdin
-    #[arg(long, conflicts_with_all = ["auth_user", "auth_token_file"])]
+    #[arg(long, conflicts_with = "auth_token_file")]
     pub with_token: bool,
+}
+
+impl AuthArgs {
+    /// Whether a token was given, either way.
+    fn token(&self) -> bool {
+        self.auth_token_file.is_some() || self.with_token
+    }
 }
 
 /// The source credential, resolved. Its `Debug` never shows the secret.
 pub(crate) enum SourceAuth {
     None,
-    Password { user: String, password: String },
-    Token(String),
+    Password {
+        user: String,
+        password: String,
+    },
+    /// A token, and the user its git clone signs in as where that is not the token's own.
+    Token {
+        token: String,
+        user: Option<String>,
+    },
 }
 
 impl std::fmt::Debug for SourceAuth {
@@ -218,7 +233,9 @@ impl std::fmt::Debug for SourceAuth {
             Self::Password { user, .. } => {
                 f.debug_struct("Password").field("user", user).field("password", &mask).finish()
             }
-            Self::Token(_) => f.debug_tuple("Token").field(&mask).finish(),
+            Self::Token { user, .. } => {
+                f.debug_struct("Token").field("token", &mask).field("user", user).finish()
+            }
         }
     }
 }
@@ -263,14 +280,6 @@ pub(crate) fn check(args: &Args) -> Result<()> {
         ));
     }
     let plain = args.service == MigrateRepoOptionsService::Git;
-    // Forgejo reads a token only for a forge's API; a plain git clone authenticates with a user
-    // and password, and would silently drop the token.
-    if plain && (args.auth.auth_token_file.is_some() || args.auth.with_token) {
-        return Err(usage(
-            "a plain git source takes a user and password, not a token; pass --auth-user USER \
-             --auth-password-file FILE, or name the forge with --service github|forgejo|gitlab|…",
-        ));
-    }
     if plain && args.items.metadata() {
         return Err(usage(
             "plain git has no issues or releases to copy; pass --service github|forgejo|gitlab|…",
@@ -295,10 +304,90 @@ pub(crate) fn check(args: &Args) -> Result<()> {
             copies.join(", "),
         )));
     }
+    check_auth(args)?;
     if args.name.is_none() {
         name_in(&args.url)?;
     }
     Ok(())
+}
+
+/// The credential against what Forgejo does with it for this service: one its importer drops, or
+/// does not use for the items asked for, is refused rather than sent to be ignored.
+fn check_auth(args: &Args) -> Result<()> {
+    use MigrateRepoOptionsService as S;
+    let auth = &args.auth;
+    let user = auth.auth_user.is_some();
+    match (&args.service, auth.token()) {
+        // Forgejo reads a token only for a forge's API; a plain git clone authenticates with a
+        // user and password.
+        (S::Git, true) => Err(usage(
+            "a plain git source takes a user and password, not a token; pass --auth-user USER \
+             --auth-password-file FILE, or name the forge with --service github|forgejo|gitlab|…",
+        )),
+        (S::Onedev, true) => Err(usage(
+            "Forgejo asks OneDev with a user and password, and would leave a token out; pass \
+             --auth-user USER --auth-password-file FILE instead",
+        )),
+        // The importer turns itself into one for private issues when it has a token.
+        (S::Pagure, true) if args.items.pull_requests => Err(usage(
+            "with a token, Forgejo imports only the private issues of a Pagure project, and none \
+             of its pull requests; drop --pull-requests or the token",
+        )),
+        (S::Pagure, false) if user && args.items.metadata() => Err(usage(
+            "Forgejo does not sign in to Pagure's API with a user and password: drop --auth-user \
+             for a public project's items, or give a token with --auth-token-file for its private \
+             issues",
+        )),
+        (S::Bitbucketdc, false) if user && args.items.metadata() => Err(usage(
+            "Forgejo signs in to Bitbucket's API with a token only, so --pull-requests needs \
+             --auth-token-file FILE or --with-token; --auth-user beside it names the user for the \
+             git clone",
+        )),
+        // The clone signs in as this user, with the token for a password.
+        (S::Bitbucketdc, true) => Ok(()),
+        (_, true) if user => Err(usage(
+            "Forgejo signs in to the source with a token or with a user and password, not with \
+             both; drop --auth-user or the token",
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// What a token does for this service that its flag does not say.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TokenMeans {
+    /// Issues are left out, which shows nowhere in the result.
+    PrivateIssuesOnly,
+    /// The user given beside it is for the clone alone.
+    UserForTheClone,
+}
+
+impl TokenMeans {
+    /// For what [`check_auth`] has let through.
+    fn of(args: &Args) -> Option<Self> {
+        match args.service {
+            _ if !args.auth.token() => None,
+            MigrateRepoOptionsService::Pagure if args.items.issues => Some(Self::PrivateIssuesOnly),
+            MigrateRepoOptionsService::Bitbucketdc if args.auth.auth_user.is_some() => {
+                Some(Self::UserForTheClone)
+            }
+            _ => None,
+        }
+    }
+
+    fn say(self, rt: &Runtime) {
+        match self {
+            Self::PrivateIssuesOnly => support::warn(
+                "warning: with a token, Forgejo imports only the private issues of a Pagure \
+                 project; import the public ones without it.",
+            ),
+            Self::UserForTheClone => support::note(
+                rt.term(),
+                "note: --auth-user signs in to the git clone only; Bitbucket's API gets the \
+                 token alone.",
+            ),
+        }
+    }
 }
 
 /// The name the source's address gives the new repository.
@@ -332,7 +421,7 @@ async fn target(rt: &Runtime, api: &forgejo_client::Api, args: &Args) -> Result<
 /// run of the import, nothing is read and the mask stands in for it.
 pub(crate) fn source_auth(rt: &Runtime, auth: &AuthArgs) -> Result<SourceAuth> {
     let may_prompt = support::can_prompt(rt);
-    if let Some(user) = &auth.auth_user {
+    if let Some(user) = auth.auth_user.as_ref().filter(|_| !auth.token()) {
         let given = auth.auth_password_file.as_ref().map(|file| SecretSource::File {
             flag: "--auth-password-file",
             file,
@@ -359,7 +448,7 @@ pub(crate) fn source_auth(rt: &Runtime, auth: &AuthArgs) -> Result<SourceAuth> {
         file,
         shape: Shape::TrimNewline,
     });
-    if given.is_none() && !auth.with_token {
+    if !auth.token() {
         return Ok(SourceAuth::None);
     }
     let token = interact::read_secret(
@@ -374,7 +463,7 @@ pub(crate) fn source_auth(rt: &Runtime, auth: &AuthArgs) -> Result<SourceAuth> {
             in_dry_run: InDryRun::Mask,
         },
     )?;
-    Ok(SourceAuth::Token(token))
+    Ok(SourceAuth::Token { token, user: auth.auth_user.clone() })
 }
 
 /// Everything the body carries besides where it lands and its visibility.
@@ -407,7 +496,7 @@ pub(crate) fn body(
         SourceAuth::Password { user, password } => {
             (Some(user.clone()), Some(password.clone()), None)
         }
-        SourceAuth::Token(token) => (None, None, Some(token.clone())),
+        SourceAuth::Token { token, user } => (user.clone(), None, Some(token.clone())),
     };
     MigrateRepoOptions {
         clone_addr: url.as_str().to_owned(),
@@ -601,6 +690,9 @@ pub async fn run(rt: &Runtime, args: &Args, emit: &mut Emit) -> Result<()> {
     let api = support::api(rt);
     // Before anything is asked: a name on another instance is refused here.
     let target = target(rt, &api, args).await?;
+    if let Some(means) = TokenMeans::of(args) {
+        means.say(rt);
+    }
     let private = super::create::visibility(rt, args.public, args.private)?;
     let auth = source_auth(rt, &args.auth)?;
     let opts = MigrateOpts {
@@ -1082,11 +1174,67 @@ mod tests {
         assert!(body.get("auth_token").is_none());
     }
 
+    /// Bug this prevents: a credential the source's importer drops, or never shows the API the
+    /// items come from, taken and sent: the import fails as if it were wrong, or comes out short.
+    #[test]
+    fn a_credential_the_importer_would_not_use_is_refused() {
+        let user = ["--auth-user", "me", "--auth-password-file", "/nonexistent"];
+        let token = ["--auth-token-file", "/nonexistent"];
+        for (service, auth, item, says) in [
+            ("onedev", &token[..], &[][..], "--auth-user USER --auth-password-file FILE"),
+            ("pagure", &token, &["--pull-requests"], "drop --pull-requests or the token"),
+            ("pagure", &user, &["--issues"], "--auth-token-file"),
+            ("bitbucketdc", &user, &["--pull-requests"], "--auth-token-file FILE or --with-token"),
+        ] {
+            let argv = [&["https://h/a/b", "--private", "--service", service], auth, item].concat();
+            let (e, calls) = refused(&argv);
+            assert_eq!((e.exit_code(), calls), (2, 0), "{argv:?}: {e}");
+            assert!(e.to_string().contains(says), "{argv:?}: {e}");
+        }
+    }
+
+    /// What a token does for Pagure and Bitbucket that `--auth-token-file` does not say: which
+    /// issues come, and where a user beside it goes.
+    #[test]
+    fn a_token_for_pagure_or_bitbucket_says_what_it_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("token");
+        std::fs::write(&path, "s3cret\n").unwrap();
+        let file = path.display().to_string();
+        let run = |argv: &[&str]| {
+            let fake = fake();
+            let words = ["repo", "migrate", "https://h/a/b", "--private", "--auth-token-file"];
+            let said = t::run_said(&[&words[..], &[&file], argv].concat(), &fake, t::checkout);
+            said.result.unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+            (t::body(&fake, "POST", "/api/v1/repos/migrate"), said.err)
+        };
+        let (_, err) = run(&["--service", "pagure", "--issues"]);
+        assert!(err.contains("only the private issues of a Pagure project"), "{err}");
+        assert_eq!(run(&["--service", "pagure", "--labels"]).1, "");
+
+        let user = ["--service", "bitbucketdc", "--auth-user", "me", "--pull-requests"];
+        let (body, err) = run(&user);
+        assert_eq!((&body["auth_username"], &body["auth_token"]), (&"me".into(), &"s3cret".into()));
+        assert!(body.get("auth_password").is_none(), "none is asked for: {body}");
+        assert_eq!(err, "", "advice for a terminal only");
+        let means = |argv: &[&str]| {
+            let args = parse(&[&["https://h/a/b", "--with-token"], argv].concat()).unwrap();
+            TokenMeans::of(&args)
+        };
+        assert_eq!(means(&user), Some(TokenMeans::UserForTheClone));
+        assert_eq!(means(&["--service", "bitbucketdc"]), None);
+    }
+
     /// Stdin carries one secret, so the two file flags can never both be `-`: a password belongs
     /// to `--auth-user`, which a token conflicts with.
     #[test]
     fn with_token_and_auth_user_conflict() {
-        assert!(parse(&["https://h/a/b", "--with-token", "--auth-user", "me"]).is_err());
+        for service in ["github", "gitea", "forgejo", "gitlab", "gitbucket", "gogs", "pagure"] {
+            let argv = ["https://h/a/b", "--service", service, "--with-token", "--auth-user", "me"];
+            let (e, calls) = refused(&argv);
+            assert_eq!((e.exit_code(), calls), (2, 0), "{service}: {e}");
+            assert!(e.to_string().contains("drop --auth-user or the token"), "{service}: {e}");
+        }
         assert!(
             parse(&[
                 "https://h/a/b",
@@ -1176,7 +1324,8 @@ mod tests {
     fn the_source_credential_never_shows_in_debug() {
         let auth = SourceAuth::Password { user: "me".to_owned(), password: "hunter2".to_owned() };
         assert!(!format!("{auth:?}").contains("hunter2"));
-        assert!(!format!("{:?}", SourceAuth::Token("t0k".to_owned())).contains("t0k"));
+        let auth = SourceAuth::Token { token: "t0k".to_owned(), user: Some("me".to_owned()) };
+        assert!(!format!("{auth:?}").contains("t0k"));
     }
 
     #[test]
