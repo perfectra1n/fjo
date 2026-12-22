@@ -7,9 +7,8 @@
 //!
 //! # What Forgejo's API cannot do, and so neither can this
 //!
-//! `gh issue` has four verbs with no Forgejo endpoint behind them at API version 16.0.4:
-//! `lock`/`unlock` (`Issue.is_locked` is reported but not writable), `transfer`, and `develop`.
-//! They are deliberately absent rather than present-and-failing: a subcommand that exists and
+//! `gh issue` has two verbs with no Forgejo endpoint behind them: `transfer` and `develop`. They
+//! are deliberately absent rather than present-and-failing: a subcommand that exists and
 //! always errors is worse than one that was never offered, because it survives into scripts.
 //! The group's `--help` says so, so the absence is discoverable without reading this file.
 //!
@@ -28,8 +27,10 @@
 //! `--blocked-by` and `--blocks` name the direction the way a human says it out loud.
 
 pub mod list;
+pub mod lock;
 pub mod ops;
 pub mod shared;
+pub mod state;
 
 use clap::{Args as ClapArgs, Subcommand};
 use forgejo_core::Result;
@@ -49,14 +50,16 @@ pub struct Args {
 const LONG_ABOUT: &str = "\
 Manage issues, including dependencies and pinned issues.
 
-The API does not support locking issues, moving them between repositories, or
-creating branches from issues.
+The API does not support moving issues between repositories, or creating branches
+from issues.
 
   fjo issue list -s all -l bug
   fjo issue list --no-assignee --since 7d
   fjo issue create --title 'It broke' -b 'here is how' -a @me -m 1.0
   fjo issue view 42 --comments
   fjo issue edit 42 --add-label bug --remove-assignee @me
+  fjo issue close 42 43 44 -c 'duplicate of #41'
+  fjo issue lock 42 -r resolved
   fjo issue depends add 42 --blocked-by 7";
 
 #[derive(Debug, Subcommand)]
@@ -67,20 +70,24 @@ pub enum Cmd {
     List(ListArgs),
     /// Show one issue
     View(ViewArgs),
-    /// Close an issue
+    /// Close one or more issues
     Close(CloseArgs),
-    /// Reopen a closed issue
-    Reopen(TargetArgs),
+    /// Reopen one or more closed issues
+    Reopen(TargetsArgs),
     /// Add a comment to an issue
     Comment(CommentArgs),
     /// Change an issue's title, body, labels, assignees or milestone
     Edit(EditArgs),
-    /// Delete an issue permanently
+    /// Delete one or more issues permanently
     Delete(DeleteArgs),
     /// Pin an issue, optionally at a position
     Pin(PinArgs),
     /// Unpin an issue
     Unpin(TargetArgs),
+    /// Lock the conversation on one or more issues, so only collaborators can comment
+    Lock(LockArgs),
+    /// Unlock the conversation on one or more issues
+    Unlock(TargetsArgs),
     /// Issue dependencies
     #[command(subcommand)]
     Depends(DependsCmd),
@@ -92,6 +99,19 @@ pub struct TargetArgs {
     /// Issue number, as you would write it: 42 or '#42'
     #[arg(value_name = "NUMBER", value_parser = crate::args::refusing::<IssueIndex>)]
     pub number: IssueIndex,
+}
+
+/// Issue numbers, for the verbs that act on each.
+#[derive(Debug, ClapArgs)]
+pub struct TargetsArgs {
+    /// Issue numbers, as you would write them: 42 or '#42'. All are checked before any is changed
+    #[arg(
+        value_name = "NUMBER",
+        required = true,
+        num_args = 1..,
+        value_parser = crate::args::refusing::<IssueIndex>
+    )]
+    pub numbers: Vec<IssueIndex>,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -205,9 +225,9 @@ pub struct ViewArgs {
 #[derive(Debug, ClapArgs)]
 pub struct CloseArgs {
     #[command(flatten)]
-    pub target: TargetArgs,
+    pub targets: TargetsArgs,
 
-    /// Leave a comment before closing
+    /// Leave a comment on each before closing it
     #[arg(short = 'c', long, value_name = "TEXT")]
     pub comment: Option<String>,
 }
@@ -288,10 +308,19 @@ pub struct EditArgs {
 #[derive(Debug, ClapArgs)]
 pub struct DeleteArgs {
     #[command(flatten)]
-    pub target: TargetArgs,
+    pub targets: TargetsArgs,
 
     #[command(flatten)]
     pub yes: YesArg,
+}
+
+#[derive(Debug, ClapArgs)]
+pub struct LockArgs {
+    #[command(flatten)]
+    pub targets: TargetsArgs,
+
+    #[command(flatten)]
+    pub reason: lock::ReasonArg,
 }
 
 #[derive(Debug, ClapArgs)]

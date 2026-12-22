@@ -177,6 +177,18 @@ impl Forge {
                 (200, label.clone())
             }
 
+            ("PUT", ["repos", "o", "r", "issues", n, "lock"]) => {
+                if s["issues"][*n]["is_locked"] == true {
+                    return Some((409, Value::Null));
+                }
+                s["issues"][*n]["is_locked"] = json!(true);
+                return done;
+            }
+
+            ("GET", ["repos", "o", "r", "pulls"]) => {
+                let open = (s["pull"]["state"] == "open").then(|| s["pull"].clone());
+                (200, open.into_iter().collect())
+            }
             ("GET", ["repos", "o", "r", "pulls", "6"]) => return ok(&s["pull"]),
             ("PATCH", ["repos", "o", "r", "pulls", "6"]) => {
                 s["pull"]["state"] = sent["state"].clone();
@@ -549,6 +561,7 @@ fn the_commands_a_partly_done_report_prints_finish_what_the_command_began() {
     };
     let cases: &[Case] = &[
         (&["issue", "close", "5", "-c", "done"], clone),
+        (&["issue", "lock", "5", "-r", "resolved", "--json", "number"], clone),
         (
             &[
                 "issue",

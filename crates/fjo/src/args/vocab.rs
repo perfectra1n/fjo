@@ -74,9 +74,45 @@ forgejo_model::open_enum! {
     default = Json;
 }
 
+forgejo_model::open_enum! {
+    /// Why a conversation is locked, as `issue lock -r` and `pr lock -r` take it: the four
+    /// reasons Forgejo offers by default, spelled as flags are. Forgejo stores the reason as free
+    /// text and does not check it, so anything else is sent as typed.
+    pub enum LockReason {
+        "too-heated" => TooHeated,
+        "off-topic" => OffTopic,
+        "resolved" => Resolved,
+        "spam" => Spam,
+    }
+    default = Resolved;
+}
+
+impl LockReason {
+    /// The reason as Forgejo's web UI writes it (`Too heated`), or the text as typed.
+    pub fn as_forgejo(&self) -> &str {
+        match self {
+            Self::TooHeated => "Too heated",
+            Self::OffTopic => "Off-topic",
+            Self::Resolved => "Resolved",
+            Self::Spam => "Spam",
+            Self::Unknown(text) => text,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The flag spellings become the strings Forgejo's own UI stores; anything else is kept.
+    #[test]
+    fn lock_reasons_are_sent_in_forgejos_words() {
+        assert_eq!(LockReason::from("too-heated").as_forgejo(), "Too heated");
+        assert_eq!(LockReason::from("off-topic").as_forgejo(), "Off-topic");
+        assert_eq!(LockReason::from("resolved").as_forgejo(), "Resolved");
+        assert_eq!(LockReason::from("spam").as_forgejo(), "Spam");
+        assert_eq!(LockReason::from("bikeshedding").as_forgejo(), "bikeshedding");
+    }
 
     /// `container` is the registry type; `docker` is what people type. Sorted, so a list of
     /// them reads predictably.

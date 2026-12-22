@@ -6,8 +6,10 @@ const ISSUE: &str =
     r#"{"number":4,"title":"t","state":"open","html_url":"https://forge.test/o/r/issues/4"}"#;
 const CLOSED_ISSUE: &str =
     r#"{"number":4,"title":"t","state":"closed","html_url":"https://forge.test/o/r/issues/4"}"#;
+const LOCKED_ISSUE: &str = r#"{"number":4,"title":"t","state":"open","is_locked":true,"html_url":"https://forge.test/o/r/issues/4"}"#;
 const PR: &str = r#"{"number":5,"title":"WIP: t","state":"open","merged":false,"html_url":"https://forge.test/o/r/pulls/5","head":{"ref":"feature","label":"feature","sha":"abc","repo":{"full_name":"o/r","name":"r","owner":{"login":"o"},"clone_url":"https://forge.test/o/r.git"}},"base":{"ref":"main","label":"main","sha":"def","repo":{"full_name":"o/r","name":"r","owner":{"login":"o"},"clone_url":"https://forge.test/o/r.git"}}}"#;
 const CLOSED_PR: &str = r#"{"number":5,"title":"t","state":"closed","merged":false,"html_url":"https://forge.test/o/r/pulls/5","head":{"ref":"feature","label":"feature","sha":"abc"},"base":{"ref":"main","label":"main","sha":"def"}}"#;
+const LOCKED_PR: &str = r#"{"number":5,"title":"t","state":"open","is_locked":true,"html_url":"https://forge.test/o/r/pulls/5"}"#;
 const REVIEWS: &str = r#"[{"id":9,"state":"COMMENT","comments_count":1}]"#;
 const REVIEW_COMMENTS: &str = r#"[{"id":123,"pull_request_review_id":9,"path":"a.rs","position":1,"original_position":0,"body":"x","html_url":"https://forge.test/o/r/pulls/5#issuecomment-123"}]"#;
 const RESOLVED_COMMENTS: &str = r#"[{"id":123,"pull_request_review_id":9,"path":"a.rs","position":1,"original_position":0,"body":"x","resolver":{"login":"o"},"html_url":"https://forge.test/o/r/pulls/5#issuecomment-123"}]"#;
@@ -50,6 +52,11 @@ pub const CASES: &[Case] = &[
         git: checkout,
     },
     Case {
+        argv: &["issue", "lock", "4", "-R", "o/r", "-r", "resolved"],
+        reads: &[("/api/v1/repos/o/r/issues/4", ISSUE)],
+        git: checkout,
+    },
+    Case {
         argv: &["issue", "pin", "4", "-R", "o/r"],
         reads: &[("/api/v1/repos/o/r/issues/4", ISSUE)],
         git: checkout,
@@ -57,6 +64,11 @@ pub const CASES: &[Case] = &[
     Case {
         argv: &["issue", "reopen", "4", "-R", "o/r"],
         reads: &[("/api/v1/repos/o/r/issues/4", CLOSED_ISSUE)],
+        git: checkout,
+    },
+    Case {
+        argv: &["issue", "unlock", "4", "-R", "o/r"],
+        reads: &[("/api/v1/repos/o/r/issues/4", LOCKED_ISSUE)],
         git: checkout,
     },
     Case {
@@ -98,6 +110,11 @@ pub const CASES: &[Case] = &[
         git: checkout,
     },
     Case {
+        argv: &["pr", "lock", "5", "-R", "o/r", "-r", "resolved"],
+        reads: &[("/api/v1/repos/o/r/pulls/5", PR)],
+        git: checkout,
+    },
+    Case {
         argv: &["pr", "merge", "5", "-R", "o/r", "--merge"],
         reads: &[("/api/v1/repos/o/r/pulls/5", PR)],
         git: checkout,
@@ -133,6 +150,11 @@ pub const CASES: &[Case] = &[
     Case {
         argv: &["pr", "review", "5", "-R", "o/r", "--approve"],
         reads: &[("/api/v1/repos/o/r/pulls/5", PR)],
+        git: checkout,
+    },
+    Case {
+        argv: &["pr", "unlock", "5", "-R", "o/r"],
+        reads: &[("/api/v1/repos/o/r/pulls/5", LOCKED_PR)],
         git: checkout,
     },
     Case {

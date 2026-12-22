@@ -33,6 +33,7 @@ pub mod common;
 pub mod create;
 pub mod diff;
 pub mod files;
+pub mod head_branch;
 pub mod list;
 pub mod merge;
 pub mod review;
@@ -43,7 +44,8 @@ pub mod view;
 use clap::{Args as ClapArgs, Subcommand};
 use forgejo_core::Result;
 
-use crate::cmd::support::{Emit, FieldTable, Prepared, in_runtime};
+use crate::cmd::issue::lock::Change;
+use crate::cmd::support::{self, Emit, FieldTable, Prepared, in_runtime};
 use crate::global::GlobalOpts;
 
 #[derive(Debug, ClapArgs)]
@@ -66,10 +68,14 @@ pub enum Cmd {
     Diff(diff::Args),
     /// Merge a pull request
     Merge(merge::Args),
-    /// Close a pull request without merging
+    /// Close one or more pull requests without merging
     Close(state::CloseArgs),
-    /// Reopen a closed pull request
+    /// Reopen one or more closed pull requests
     Reopen(state::ReopenArgs),
+    /// Lock the conversation on one or more pull requests, so only collaborators can comment
+    Lock(state::LockArgs),
+    /// Unlock the conversation on one or more pull requests
+    Unlock(state::UnlockArgs),
     /// Take a pull request out of draft
     Ready(state::ReadyArgs),
     /// Approve, comment on, or request changes to a pull request
@@ -114,6 +120,8 @@ impl Cmd {
             | Self::Merge(_)
             | Self::Close(_)
             | Self::Reopen(_)
+            | Self::Lock(_)
+            | Self::Unlock(_)
             | Self::Ready(_)
             | Self::Resolve(_)
             | Self::Unresolve(_) => FieldTable::REPORTS,
@@ -152,6 +160,16 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         Cmd::Reopen(a) => {
             in_runtime(globals, emit, async |rt, _| state::run_reopen(rt, globals, a).await)
         }
+        Cmd::Lock(a) => {
+            let reason = a.reason.or_asked(support::may_prompt())?;
+            let change = Change::Lock(&reason);
+            in_runtime(globals, emit, async |rt, _| {
+                state::run_lock(rt, globals, &a.prs, change).await
+            })
+        }
+        Cmd::Unlock(a) => in_runtime(globals, emit, async |rt, _| {
+            state::run_lock(rt, globals, &a.prs, Change::Unlock).await
+        }),
         Cmd::Ready(a) => {
             in_runtime(globals, emit, async |rt, _| state::run_ready(rt, globals, a).await)
         }

@@ -2,13 +2,13 @@
 source: crates/fjo/tests/cli.rs
 expression: help
 ---
-Reopen a closed pull request
+Reopen one or more closed pull requests
 
-Usage: fjo pr reopen [OPTIONS] [PR]
+Usage: fjo pr reopen [OPTIONS] [PR]...
 
 Arguments:
-  [PR]
-          Pull request number, URL, or branch. Defaults to the branch you are on
+  [PR]...
+          Pull request numbers, URLs, or branches. Defaults to the branch you are on
 
 Options:
   -h, --help

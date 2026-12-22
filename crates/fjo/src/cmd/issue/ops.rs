@@ -19,23 +19,23 @@ use forgejo_core::types::ids::{CommentId, IssueIndex, LabelId};
 use forgejo_model::{Comment, Issue, Label};
 use futures::TryStreamExt;
 
-use crate::args::{OpenClosed, UserArg, resolve_users};
+use crate::args::{UserArg, resolve_users};
 use crate::cmd::support::render::Blank;
 use crate::global::GlobalOpts;
 use crate::output::escape;
 
 use super::list::list;
 use super::shared::{self, Cx, IssuePatch};
+use super::state;
 use super::{
-    Args, Cmd, CommentArgs, CreateArgs, DeleteArgs, DependsArgs, DependsCmd, EditArgs, PinArgs,
-    TargetArgs, ViewArgs,
+    Args, Cmd, CommentArgs, CreateArgs, DependsArgs, DependsCmd, EditArgs, PinArgs, TargetArgs,
+    ViewArgs,
 };
 use crate::cmd::support::editor::BodySource;
 use crate::cmd::support::emit::{Emit, FieldTable, Prepared};
 use crate::cmd::support::interact::{Holds, Needed};
 use crate::cmd::support::resolve::{IdFallback, Matching, Miss, pick};
 use crate::cmd::support::steps::Steps;
-use crate::cmd::support::targets::Plan;
 use crate::cmd::support::{self, Compare, SetEdit};
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
@@ -53,6 +53,8 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         | Cmd::Delete(_)
         | Cmd::Pin(_)
         | Cmd::Unpin(_)
+        | Cmd::Lock(_)
+        | Cmd::Unlock(_)
         | Cmd::Depends(_) => fields::FIELDS_ISSUE,
     };
     let Prepared::Ready(emit) = Emit::prepare(globals, FieldTable::Model(table))? else {
@@ -65,13 +67,15 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             Cmd::Create(a) => create(cx, a).await,
             Cmd::List(a) => list(cx, globals, a).await,
             Cmd::View(a) => view(cx, a).await,
-            Cmd::Close(a) => close(cx, &a.target, a.comment.as_deref()).await,
-            Cmd::Reopen(a) => reopen(cx, a).await,
+            Cmd::Close(a) => state::close(cx, a).await,
+            Cmd::Reopen(a) => state::reopen(cx, a).await,
             Cmd::Comment(a) => comment(cx, a).await,
             Cmd::Edit(a) => edit(cx, a).await,
-            Cmd::Delete(a) => delete(cx, a).await,
+            Cmd::Delete(a) => state::delete(cx, a).await,
             Cmd::Pin(a) => pin(cx, a).await,
             Cmd::Unpin(a) => unpin(cx, a).await,
+            Cmd::Lock(a) => state::lock(cx, a).await,
+            Cmd::Unlock(a) => state::unlock(cx, a).await,
             Cmd::Depends(DependsCmd::List(a)) => depends_list(cx, globals, a).await,
             Cmd::Depends(DependsCmd::Add(a)) => depends_write(cx, a, true).await,
             Cmd::Depends(DependsCmd::Remove(a)) => depends_write(cx, a, false).await,
@@ -138,7 +142,7 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
         }
     };
     support::interact::delivered();
-    emit_issue(cx, &issue, "Created")
+    state::emit(cx, &issue, "Created")
 }
 
 /// What an issue's editor buffer is: its title, then its body.
@@ -470,65 +474,6 @@ async fn all_comments(cx: &Cx, index: IssueIndex) -> Result<Vec<Comment>> {
     cx.api.issue().get_comments(cx.owner()?, cx.name()?, index.get(), &q).await
 }
 
-// ------------------------------------------------------------------- close, reopen, delete
-
-async fn close(cx: &mut Cx, target: &TargetArgs, comment_text: Option<&str>) -> Result<()> {
-    let plan = numbered(&target.number).await?;
-    plan.run(async |index| {
-        let mut steps = Steps::default();
-        // The comment goes first: closing and *then* failing to explain why is the worse order.
-        if let Some(text) = comment_text {
-            let body = forgejo_model::CreateIssueCommentOption {
-                body: text.to_owned(),
-                ..forgejo_model::CreateIssueCommentOption::default()
-            };
-            cx.api.issue().create_comment(cx.owner()?, cx.name()?, index.get(), &body).await?;
-            steps.done(format!("the comment was added to #{index}"));
-        }
-        let patch = IssuePatch { state: Some(OpenClosed::Closed), ..IssuePatch::default() };
-        let issue = shared::patch_issue(cx, index, &patch).await.map_err(|e| {
-            let retry = cx.command("issue close").operand(&index.to_string());
-            steps.failed(format!("close #{index}"), e, [retry.into()])
-        })?;
-        emit_issue(cx, &issue, "Closed")
-    })
-    .await
-}
-
-async fn reopen(cx: &mut Cx, a: &TargetArgs) -> Result<()> {
-    let plan = numbered(&a.number).await?;
-    plan.run(async |index| {
-        let patch = IssuePatch { state: Some(OpenClosed::Open), ..IssuePatch::default() };
-        let issue = shared::patch_issue(cx, index, &patch).await?;
-        emit_issue(cx, &issue, "Reopened")
-    })
-    .await
-}
-
-/// The plan for a state change. An issue number needs no lookup to be acted on: the write is
-/// what finds a missing one, so the request sequence stays one `PATCH` per issue.
-async fn numbered(number: &IssueIndex) -> Result<Plan<IssueIndex>> {
-    Plan::resolve(std::slice::from_ref(number), async |n: &IssueIndex| Ok(*n), |n| *n).await
-}
-
-async fn delete(cx: &mut Cx, a: &DeleteArgs) -> Result<()> {
-    let plan = Plan::resolve(
-        std::slice::from_ref(&a.target.number),
-        async |n: &IssueIndex| shared::get_issue(cx, *n).await,
-        |issue| issue.number,
-    )
-    .await?;
-    let repo = cx.repo()?.to_string();
-    plan.confirm(a.yes, |issue| {
-        format!("Delete issue #{} ({}) from {repo}", issue.number, issue.title)
-    })?;
-    plan.run(async |issue| {
-        cx.api.issue().delete(cx.owner()?, cx.name()?, issue.number.get()).await?;
-        cx.emit.one_text(&issue, |_| format!("Deleted issue #{} ({})\n", issue.number, issue.title))
-    })
-    .await
-}
-
 // -------------------------------------------------------------------------------- comment
 
 async fn comment(cx: &mut Cx, a: &CommentArgs) -> Result<()> {
@@ -612,7 +557,7 @@ async fn edit(cx: &mut Cx, a: &EditArgs) -> Result<()> {
     for note in &notes {
         support::note(&cx.term, note);
     }
-    emit_issue(cx, &issue, "Updated")
+    state::emit(cx, &issue, "Updated")
 }
 
 /// The edit `a` asks for, written, and the issue as it is now with the notes about the edit (a
@@ -970,7 +915,7 @@ async fn pin(cx: &mut Cx, a: &PinArgs) -> Result<()> {
     } else {
         issue
     };
-    emit_issue(cx, &issue, "Pinned")
+    state::emit(cx, &issue, "Pinned")
 }
 
 async fn unpin(cx: &mut Cx, a: &TargetArgs) -> Result<()> {
@@ -1131,16 +1076,6 @@ impl Dependency {
             Self::Blocks => "blocks",
         }
     }
-}
-
-// -------------------------------------------------------------------------------- output
-
-/// One issue, rendered the way every mutating verb renders it: JSON when asked, otherwise the
-/// line a human wants — what happened, and the URL to look at.
-fn emit_issue(cx: &mut Cx, issue: &Issue, verb: &str) -> Result<()> {
-    cx.emit.one_text(issue, |_| {
-        format!("{verb} issue #{} ({})\n{}\n", issue.number, issue.title, issue.html_url)
-    })
 }
 
 #[cfg(test)]
@@ -1557,22 +1492,6 @@ mod tests {
             let by_id = format!("{base}/issues/42/labels/{id}");
             assert_eq!(testing::calls(&fake, "DELETE", &by_id).len(), usize::from(*goes));
         }
-    }
-
-    /// Bug this prevents: closing an issue with the generated `EditIssueOption`, which also
-    /// sends `body:""` (erasing the body) and `assignees:[]` (unassigning everybody).
-    #[tokio::test]
-    async fn close_sends_only_the_state() {
-        let fake = Arc::new(FakeTransport::new().on(
-            method!("PATCH"),
-            "/api/v1/repos/perf3ct/fjo/issues/42",
-            Canned::json(200, issue_42()),
-        ));
-        let buf = Buffer::default();
-        let globals = GlobalOpts::default();
-        let mut cx = cx(fake.clone(), &buf, &globals, Term::piped());
-        close(&mut cx, &TargetArgs { number: IssueIndex::new(42) }, None).await.unwrap();
-        assert_eq!(fake.calls()[0].body_str(), r#"{"state":"closed"}"#);
     }
 
     /// Bug this prevents: `fjo issue list` showing pull requests, because

@@ -1,4 +1,4 @@
-//! `fjo pr close`, `reopen`, `ready`, `comment` and `edit`.
+//! `fjo pr close`, `reopen`, `lock`, `unlock`, `ready`, `comment` and `edit`.
 //!
 //! # `ready` is a title edit
 //!
@@ -24,14 +24,15 @@ use forgejo_client::Api;
 use forgejo_core::types::RepoSlug;
 use forgejo_core::types::ids::LabelId;
 use forgejo_core::{Error, Result, http::Request, http::encode};
-use forgejo_model::{CreateIssueCommentOption, PullRequest};
+use forgejo_model::{CreateIssueCommentOption, PullRequest, StateType};
 use serde_json::{Map, Value};
 
 use super::common;
+use super::head_branch::{Closed, HeadBranch};
 use crate::args::{PrSelector, UserArg, resolve_users};
-use crate::cmd::support::branch::{self, Deleted};
+use crate::cmd::issue::lock;
 use crate::cmd::support::resolve::IdFallback;
-use crate::cmd::support::steps::{self, Steps};
+use crate::cmd::support::steps::Steps;
 use crate::cmd::support::targets::Plan;
 use crate::cmd::support::{self, BodyOpts, Compare, Emit, SetEdit, usage};
 use crate::global::GlobalOpts;
@@ -41,17 +42,18 @@ use crate::runtime::Runtime;
 
 #[derive(Debug, ClapArgs)]
 #[command(long_about = "\
-Close a pull request without merging.
+Close pull requests without merging.
 
-Use -c/--comment to add a comment before closing.
+Use -c/--comment to add a comment before closing. Every pull request named is
+found before any is closed; with none named, the branch you are on picks it.
 
   fjo pr close
   fjo pr close 42 -c 'superseded by #45'
-  fjo pr close 42 -d")]
+  fjo pr close 42 43 -d")]
 pub struct CloseArgs {
-    /// Pull request number, URL, or branch. Defaults to the branch you are on
-    #[arg(value_name = "PR")]
-    pub pr: Option<PrSelector>,
+    /// Pull request numbers, URLs, or branches. Defaults to the branch you are on
+    #[arg(value_name = "PR", num_args = 0..)]
+    pub prs: Vec<PrSelector>,
 
     /// Leave this comment before closing
     #[arg(short = 'c', long, value_name = "TEXT")]
@@ -64,21 +66,23 @@ pub struct CloseArgs {
 
 #[derive(Debug, ClapArgs)]
 #[command(long_about = "\
-Reopen a closed pull request.
+Reopen closed pull requests.
 
-Merged pull requests cannot be reopened.
+Merged pull requests cannot be reopened. Every pull request named is found
+before any is reopened; with none named, the branch you are on picks it.
 
-  fjo pr reopen 42")]
+  fjo pr reopen 42
+  fjo pr reopen 42 43")]
 pub struct ReopenArgs {
-    /// Pull request number, URL, or branch. Defaults to the branch you are on
-    #[arg(value_name = "PR")]
-    pub pr: Option<PrSelector>,
+    /// Pull request numbers, URLs, or branches. Defaults to the branch you are on
+    #[arg(value_name = "PR", num_args = 0..)]
+    pub prs: Vec<PrSelector>,
 }
 
 pub async fn run_close(rt: &Runtime, globals: &GlobalOpts, args: &CloseArgs) -> Result<()> {
     let api = support::api(rt);
     let plan = Plan::resolve(
-        &[Named(args.pr.as_ref())],
+        &Named::each(&args.prs),
         async |named: &Named<'_>| {
             let found = common::find(rt, globals, &api, named.0).await?;
             if found.pr.merged {
@@ -95,39 +99,66 @@ pub async fn run_close(rt: &Runtime, globals: &GlobalOpts, args: &CloseArgs) -> 
     plan.run(async |found| {
         let mut steps = Steps::default();
         let number = found.pr.number;
-        // The comment goes first, so a failure to close does not leave an explanation for
-        // something that is still open — and so the explanation is never lost to a failed close.
-        if let Some(text) = &args.comment {
-            let body = CreateIssueCommentOption { body: text.clone(), ..Default::default() };
-            api.issue()
-                .create_comment(&found.slug.owner, &found.slug.name, found.index(), &body)
-                .await?;
-            steps.done(format!("the comment was added to #{number}"));
+        let closed = if found.pr.state == StateType::Closed { Closed::Before } else { Closed::Now };
+        let head = match args.delete_branch {
+            true => Some(HeadBranch::of(&api, &found.slug, &found.pr, closed).await?),
+            false => None,
+        };
+        if closed == Closed::Before {
+            support::note(rt.term(), &format!("#{number} is already closed"));
+            if args.comment.is_some() {
+                support::warn(&format!(
+                    "#{number} is already closed, so the comment was not added"
+                ));
+            }
+        } else {
+            close(rt, globals, &api, &found, args, &mut steps).await?;
         }
-        patch(rt, &found.slug, found.index(), serde_json::json!({ "state": "closed" }))
-            .await
-            .map_err(|e| {
-                let retry = support::Reach::of(globals)
-                    .in_repo("pr close", &found.slug)
-                    .operand(&number.to_string());
-                let retry = if args.delete_branch { retry.flag("--delete-branch") } else { retry };
-                steps.failed(format!("close #{number}"), e, [retry.into()])
-            })?;
-        support::note(rt.term(), &format!("Closed #{number}"));
-        steps.done(format!("#{number} was closed"));
-
-        if args.delete_branch {
-            delete_head_branch(rt, &api, &found.slug, &found.pr, &steps).await?;
+        match head {
+            Some(head) => head.carry_out(rt.term(), &api, &found.slug, &steps).await,
+            None => Ok(()),
         }
-        Ok(())
     })
     .await
+}
+
+/// Comment on and close `found`, saying each in `steps`.
+async fn close(
+    rt: &Runtime,
+    globals: &GlobalOpts,
+    api: &Api,
+    found: &common::Found,
+    args: &CloseArgs,
+    steps: &mut Steps,
+) -> Result<()> {
+    let number = found.pr.number;
+    // The comment goes first, so a failure to close does not leave an explanation for
+    // something that is still open — and so the explanation is never lost to a failed close.
+    if let Some(text) = &args.comment {
+        let body = CreateIssueCommentOption { body: text.clone(), ..Default::default() };
+        api.issue()
+            .create_comment(&found.slug.owner, &found.slug.name, found.index(), &body)
+            .await?;
+        steps.done(format!("the comment was added to #{number}"));
+    }
+    patch(rt, &found.slug, found.index(), serde_json::json!({ "state": "closed" })).await.map_err(
+        |e| {
+            let retry = support::Reach::of(globals)
+                .in_repo("pr close", &found.slug)
+                .operand(&number.to_string());
+            let retry = if args.delete_branch { retry.flag("--delete-branch") } else { retry };
+            steps.failed(format!("close #{number}"), e, [retry.into()])
+        },
+    )?;
+    support::note(rt.term(), &format!("Closed #{number}"));
+    steps.done(format!("#{number} was closed"));
+    Ok(())
 }
 
 pub async fn run_reopen(rt: &Runtime, globals: &GlobalOpts, args: &ReopenArgs) -> Result<()> {
     let api = support::api(rt);
     let plan = Plan::resolve(
-        &[Named(args.pr.as_ref())],
+        &Named::each(&args.prs),
         async |named: &Named<'_>| {
             let found = common::find(rt, globals, &api, named.0).await?;
             if found.pr.merged {
@@ -142,8 +173,70 @@ pub async fn run_reopen(rt: &Runtime, globals: &GlobalOpts, args: &ReopenArgs) -
     )
     .await?;
     plan.run(async |found| {
+        if found.pr.state == StateType::Open {
+            support::note(rt.term(), &format!("#{} is already open", found.pr.number));
+            return Ok(());
+        }
         patch(rt, &found.slug, found.index(), serde_json::json!({ "state": "open" })).await?;
         support::note(rt.term(), &format!("Reopened #{}", found.pr.number));
+        Ok(())
+    })
+    .await
+}
+
+// ------------------------------------------------------------------------------- lock and unlock
+
+#[derive(Debug, ClapArgs)]
+#[command(long_about = "\
+Lock the conversation on pull requests, so only collaborators can comment.
+
+The reason is shown on the pull request: too-heated, off-topic, resolved, spam,
+or your own words.
+
+  fjo pr lock 42 -r resolved
+  fjo pr lock 42 43 -r 'moved to the mailing list'")]
+pub struct LockArgs {
+    /// Pull request numbers, URLs, or branches. Defaults to the branch you are on
+    #[arg(value_name = "PR", num_args = 0..)]
+    pub prs: Vec<PrSelector>,
+
+    #[command(flatten)]
+    pub reason: lock::ReasonArg,
+}
+
+#[derive(Debug, ClapArgs)]
+#[command(long_about = "\
+Unlock the conversation on pull requests, so everyone can comment again.
+
+  fjo pr unlock 42")]
+pub struct UnlockArgs {
+    /// Pull request numbers, URLs, or branches. Defaults to the branch you are on
+    #[arg(value_name = "PR", num_args = 0..)]
+    pub prs: Vec<PrSelector>,
+}
+
+/// `pr lock` and `pr unlock`: the issue lock, by the pull request's number.
+pub async fn run_lock(
+    rt: &Runtime,
+    globals: &GlobalOpts,
+    prs: &[PrSelector],
+    change: lock::Change<'_>,
+) -> Result<()> {
+    let api = support::api(rt);
+    let plan = Plan::resolve(
+        &Named::each(prs),
+        async |named: &Named<'_>| common::find(rt, globals, &api, named.0).await,
+        |found| found.pr.id,
+    )
+    .await?;
+    plan.run(async |found| {
+        let number = found.pr.number;
+        let made = lock::apply(&api, &found.slug, number, found.pr.is_locked, change).await?;
+        let said = match made {
+            true => format!("{} #{number}", change.done()),
+            false => format!("#{number} is already {}", change.state()),
+        };
+        support::note(rt.term(), &said);
         Ok(())
     })
     .await
@@ -153,6 +246,17 @@ pub async fn run_reopen(rt: &Runtime, globals: &GlobalOpts, args: &ReopenArgs) -
 /// current branch's when they typed none.
 struct Named<'a>(Option<&'a PrSelector>);
 
+impl<'a> Named<'a> {
+    /// Each pull request typed, or the current branch's when none was.
+    fn each(prs: &'a [PrSelector]) -> Vec<Self> {
+        if prs.is_empty() {
+            vec![Named(None)]
+        } else {
+            prs.iter().map(|p| Named(Some(p))).collect()
+        }
+    }
+}
+
 impl std::fmt::Display for Named<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self.0 {
@@ -160,41 +264,6 @@ impl std::fmt::Display for Named<'_> {
             None => f.write_str("the current branch's pull request"),
         }
     }
-}
-
-/// Delete the head branch on the server after closing, which `steps` says was done.
-///
-/// An AGit pull request has no branch, and a fork's branch is not ours to delete — so both are
-/// skipped with a note rather than producing a 403 that looks like a failure of the close. A
-/// branch that is already gone is a note too.
-async fn delete_head_branch(
-    rt: &Runtime,
-    api: &Api,
-    slug: &RepoSlug,
-    pr: &PullRequest,
-    steps: &Steps,
-) -> Result<()> {
-    if common::is_agit(pr) {
-        support::note(rt.term(), "no head branch to delete: this pull request arrived over AGit");
-        return Ok(());
-    }
-    let Some(head) = pr.head.as_ref() else { return Ok(()) };
-    if !common::head_in_repo(slug, pr) {
-        support::note(rt.term(), "the head branch is in another repository, so it was left alone");
-        return Ok(());
-    }
-    let branch = &head.r#ref;
-    let said = match branch::delete_branch(api, slug, branch).await {
-        Ok(Deleted::Now) => format!("deleted branch {branch}"),
-        // By whoever owns it or with an earlier close: as asked.
-        Ok(Deleted::Before) => format!("branch {branch} was already gone"),
-        Err(e) => {
-            let retry = steps::delete_by_api(slug, "branches", branch);
-            return Err(steps.failed(format!("delete branch {branch}"), e, retry));
-        }
-    };
-    support::note(rt.term(), &said);
-    Ok(())
 }
 
 // ------------------------------------------------------------------------------------------ ready

@@ -190,8 +190,12 @@ In `gh`, `--paginate` belongs to `gh api`, and a list is read in full by giving 
 
 `--web` opens a browser when stdout is a terminal. When it is not, there is nobody to look at one, so `fjo pr view 42 --web | cat` prints the address instead, and `--output FILE` writes it to the file. `gh` opens the browser either way.
 
-## 12. Lists of issues and pull requests
+## 12. Issues and pull requests
 
 - **`--kind issues|pulls|all`** on `fjo issue list`. Forgejo's issue route holds pull requests too; `fjo issue list` leaves them out unless asked. With `all`, a `KIND` column tells them apart. `gh` has `is:pr` in its search syntax, which Forgejo's does not know.
 - **`--no-assignee`** has no filter on the server, so `fjo` applies it while it reads: `-L 5 --no-assignee` is five unassigned issues.
 - **`--since` and `--until`** compare the time an issue was last updated, the only time Forgejo filters by. A bare date given to `--until` includes that day.
+- **`fjo issue close`, `reopen`, `delete`, `lock` and `unlock` take several issues**, and the `fjo pr` verbs of the same names several pull requests. All are looked up before any is changed. `gh` takes one.
+- **The issue verbs leave a pull request alone.** Forgejo's issue routes accept its number, `gh issue close` closes it, and `fjo issue close` refuses and names the `fjo pr` command.
+- **`lock` needs a reason** (`-r`). Forgejo requires one and shows it on the conversation. It takes free text besides the four that `gh` knows, so `-r 'moved to the forum'` works.
+- **`fjo pr close -d` keeps a head branch that another open pull request uses**, and says so. Forgejo closes every open pull request that has a deleted branch as its head or its base. A branch with other commits than an earlier close left on it is kept too.

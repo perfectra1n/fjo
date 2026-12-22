@@ -2,13 +2,13 @@
 source: crates/fjo/tests/cli.rs
 expression: help
 ---
-Close a pull request without merging
+Close one or more pull requests without merging
 
-Usage: fjo pr close [OPTIONS] [PR]
+Usage: fjo pr close [OPTIONS] [PR]...
 
 Arguments:
-  [PR]
-          Pull request number, URL, or branch. Defaults to the branch you are on
+  [PR]...
+          Pull request numbers, URLs, or branches. Defaults to the branch you are on
 
 Options:
   -c, --comment <TEXT>

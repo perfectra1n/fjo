@@ -215,6 +215,7 @@ mod tests {
             (
                 &["issue", "close", "5", "-c", "done"],
                 &[
+                    ("GET repos/o/r/issues/5", 200, ISSUE),
                     ("POST repos/o/r/issues/5/comments", 201, r#"{"id":1}"#),
                     ("PATCH repos/o/r/issues/5", 403, NO),
                 ],
@@ -286,6 +287,7 @@ mod tests {
                 &["pr", "close", "5", "-c", "done", "-d"],
                 &[
                     ("GET repos/o/r/pulls/5", 200, PR),
+                    ("GET repos/o/r/pulls", 200, "[]"),
                     ("POST repos/o/r/issues/5/comments", 201, r#"{"id":1}"#),
                     ("PATCH repos/o/r/pulls/5", 403, NO),
                 ],
@@ -297,6 +299,7 @@ mod tests {
                 &["pr", "close", "5", "-d"],
                 &[
                     ("GET repos/o/r/pulls/5", 200, PR),
+                    ("GET repos/o/r/pulls", 200, "[]"),
                     ("PATCH repos/o/r/pulls/5", 201, PR),
                     ("DELETE repos/o/r/branches/fix%2Fa", 403, NO),
                 ],
@@ -663,6 +666,7 @@ mod tests {
                 &["pr", "close", "5", "-d", "-R", "o/r"],
                 &[
                     ("GET repos/o/r/pulls/5", 200, PR),
+                    ("GET repos/o/r/pulls", 200, "[]"),
                     ("PATCH repos/o/r/pulls/5", 201, PR),
                     ("DELETE repos/o/r/branches/fix%2Fa", 404, NO),
                 ],
@@ -672,6 +676,7 @@ mod tests {
                 &["pr", "close", "5", "-d", "-R", "o/r"],
                 &[
                     ("GET repos/o/r/pulls/5", 200, PR),
+                    ("GET repos/o/r/pulls", 200, "[]"),
                     ("PATCH repos/o/r/pulls/5", 201, PR),
                     ("DELETE repos/o/r/branches/fix%2Fa", 500, NO),
                     ("GET repos/o/r/branches/fix%2Fa", 404, NO),
@@ -717,7 +722,8 @@ mod tests {
     #[test]
     fn a_dry_run_of_two_writes_is_still_a_dry_run() {
         let argv = ["issue", "close", "5", "-c", "done", "-R", "o/r", "--dry-run"];
-        let e = testing::run_argv(&argv, serving(&[]), testing::checkout).unwrap_err();
+        let there = serving(&[("GET repos/o/r/issues/5", 200, ISSUE)]);
+        let e = testing::run_argv(&argv, there, testing::checkout).unwrap_err();
         assert!(forgejo_core::dry_run::withheld(&e), "{e:?}");
     }
 }

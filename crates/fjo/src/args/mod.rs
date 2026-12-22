@@ -37,7 +37,7 @@ pub use state::{
     IssueKind, OpenClosed, PrState, PrStateFilter, SortOrder, StateFilter, ThreadState,
 };
 pub use user::{UserArg, resolve_users};
-pub use vocab::{HookContentType, PackageType, RepoSort, UserSort};
+pub use vocab::{HookContentType, LockReason, PackageType, RepoSort, UserSort};
 pub use when::{Deadline, EndBound, TimeBound, check_window};
 pub use yes::YesArg;
 
