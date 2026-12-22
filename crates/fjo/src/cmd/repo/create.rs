@@ -296,8 +296,10 @@ pub async fn run(rt: &Runtime, args: &Args, emit: &mut Emit) -> Result<()> {
         }
     }
     let made = create(rt, &api, args).await?;
-    let repo = after(rt, &api, args, made).await?;
-    report(emit, &repo)
+    // The repository is there whatever failed after it, so it is printed before the error.
+    let (repo, done) = after(rt, &api, args, made).await;
+    report(emit, &repo)?;
+    done
 }
 
 /// Refuse a `--remote` that `source` has already for another repository, which `--push` would push
@@ -562,7 +564,7 @@ async fn named(rt: &Runtime, api: &Api, arg: &RepoArg) -> Result<(RepoSlug, Opti
 
 /// What is done with the repository once it is there: `--team`, `--as-template` for a generated
 /// one, then `--source`, `--push` and `--clone` in the only order that works. The new repository
-/// as it is then.
+/// as it is then, and what became of the rest.
 ///
 /// What fails says that the repository exists, and how to do the rest. The first two and the git
 /// steps do not need one another, so one that fails does not stop the others.
@@ -571,7 +573,7 @@ async fn after(
     api: &Api,
     args: &Args,
     Made { mut repo, slug, team, private }: Made,
-) -> Result<Repository> {
+) -> (Repository, Result<()>) {
     rt.learn_instance_root(&repo);
     let mut steps = Steps::default();
     steps.done(format!("{} was created ({})", repo.full_name, repo.html_url));
@@ -614,8 +616,8 @@ async fn after(
         }
     }
     undone.extend(steps.attempt(local_steps(rt, args, &repo)));
-    steps.finish(undone)?;
-    Ok(repo)
+    let done = steps.finish(undone);
+    (repo, done)
 }
 
 /// Give `team` access to the new repository.
@@ -955,6 +957,35 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Bug this prevents: nothing on standard output for a repository that was made, so that
+    /// `URL=$(fjo repo create …)` loses it when a step after it fails.
+    #[test]
+    fn a_repository_that_was_made_is_printed_when_a_later_step_fails() {
+        let team = &["acme/x", "--team", "dev team"][..];
+        for (more, out) in
+            [(&[][..], "https://forge.test/acme/x\n"), (&["--json", "name"], "{\"name\":\"x\"}\n")]
+        {
+            let refused = Canned::json(403, r#"{"message":"not allowed"}"#);
+            let path = "/api/v1/repos/acme/x/teams/Dev%20Team";
+            let fake = t::on(server(), "PUT", path, refused);
+            let (result, printed, _) = created_on(fake, t::checkout, &[team, more].concat());
+            let e = result.expect_err("the team was refused");
+            assert!(matches!(e.kind(), ErrorKind::PartlyDone { .. }), "{e:?}");
+            assert_eq!(printed, out);
+        }
+        // One made private by the instance is no less there.
+        let private = r#"{"name":"x","full_name":"me/x","private":true,"html_url":"https://forge.test/me/x"}"#;
+        let fake =
+            t::on(t::transport(), "GET", "/api/v1/user", Canned::json(200, r#"{"login":"me"}"#));
+        let fake = Arc::new(t::on(fake, "POST", "/api/v1/user/repos", Canned::json(201, private)));
+        let (result, printed) =
+            t::run_captured(&["repo", "create", "x", "--public"], fake, t::checkout);
+        assert_eq!(
+            (result.unwrap_err().exit_code(), printed.as_str()),
+            (1, "https://forge.test/me/x\n")
+        );
     }
 
     /// Bug this prevents: a mistyped team, or an owner that has none, discovered only after the
