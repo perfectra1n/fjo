@@ -900,6 +900,22 @@ fn a_push_mirror_keeps_its_interval_and_branch_filter_through_a_round_trip() {
     );
 }
 
+/// Without `--interval` a push mirror gets Forgejo's own default. The route takes no interval as
+/// `time.ParseDuration("")` and answers 400, so a command that leaves it out adds nothing.
+#[test]
+fn a_push_mirror_without_an_interval_gets_forgejos_default() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["mirror add"], hits: ["repoAddPushMirror"]);
+
+    let repo = TestRepo::create_initialized(inst, "mirrordefault");
+    inst.fjo(["mirror", "add", UNROUTABLE_MIRROR, "-R", &repo.slug()])
+        .assert_ok("fjo mirror add without --interval");
+    let (code, body) = repo.api("GET", "push_mirrors", None);
+    assert_eq!(code, 200, "{body}");
+    let mirrors: serde_json::Value = serde_json::from_str(&body).expect("a mirror list");
+    assert_eq!(mirrors[0]["interval"], "8h0m0s", "{body}");
+}
+
 /// `fjo mirror sync` decides which of two endpoints to call by reading the repository first,
 /// and refuses when neither applies.
 ///

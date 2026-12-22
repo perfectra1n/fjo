@@ -109,9 +109,10 @@ pub struct AddArgs {
     #[arg(value_name = "ADDRESS")]
     pub address: String,
 
-    /// How often to sync: 8h, 30m, 10m0s. `0` disables scheduled syncing
-    #[arg(long, value_name = "DURATION")]
-    pub interval: Option<MirrorInterval>,
+    /// How often to sync: 30m, 10m0s, 24h. `0` disables scheduled syncing
+    // Forgejo's own default for a mirror, sent because this route answers 400 without one.
+    #[arg(long, value_name = "DURATION", default_value = "8h")]
+    pub interval: MirrorInterval,
 
     /// Comma-separated globs; omit to mirror every branch and tag
     #[arg(long, value_name = "GLOBS")]
@@ -270,7 +271,7 @@ async fn add(
 
     let body = forgejo_model::CreatePushMirrorOption {
         branch_filter: args.branch_filter.clone(),
-        interval: args.interval.map(MirrorInterval::as_go),
+        interval: Some(args.interval.as_go()),
         remote_address: Some(args.address.clone()),
         remote_password: password,
         remote_username: args.username.clone(),
@@ -615,6 +616,23 @@ mod tests {
                 assert!(said.err.contains(warning), "{argv:?}: {}", said.err);
             }
             assert!(!said.err.contains("pw"), "the address is not repeated: {}", said.err);
+        }
+    }
+
+    /// Bug this prevents: no interval sent when none is given, which Forgejo answers with 400
+    /// (`time: invalid duration ""`).
+    #[test]
+    fn a_new_mirror_always_sends_an_interval() {
+        for (given, sent) in [
+            (&[][..], "8h0m0s"),
+            (&["--interval", "30m"], "0h30m0s"),
+            (&["--interval", "0"], "0s"),
+        ] {
+            let fake = adding();
+            let argv = [&["mirror", "add", "https://h.test/o/r"], given].concat();
+            t::run_said(&argv, &fake, t::checkout).result.unwrap();
+            let body = t::body(&fake, "POST", "/api/v1/repos/o/r/push_mirrors");
+            assert_eq!(body["interval"], sent, "{argv:?}");
         }
     }
 
