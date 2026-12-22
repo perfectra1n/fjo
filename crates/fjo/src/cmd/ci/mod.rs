@@ -533,12 +533,12 @@ pub(crate) struct Reruns {
 
 impl Reruns {
     /// How many runs were rerun; or what stopped the loop; or the dry run's withheld write; or,
-    /// once every run was tried, the refusals. What stopped the loop, or the only run tried
-    /// refusing, is [`ErrorKind::PartlyDone`] when some job had been rerun before it, and its own
-    /// error when none had. So are the refusals when one came partway through a run, which is
-    /// retried by `fjo run rerun <id> --failed`. Otherwise they are [`ErrorKind::TargetsFailed`]
-    /// (naming each run, under the exit code they share or 1, retried by `fjo ci rerun` for the
-    /// same target), as the target executor reports one target or several.
+    /// once every run was tried, the refusals. What stopped the loop is
+    /// [`ErrorKind::PartlyDone`] when some job had been rerun before it, and its own error when
+    /// none had. The refusals are `PartlyDone` too when one came partway through a run, which is
+    /// retried by `fjo run rerun <id> --failed`. Otherwise they are [`ErrorKind::TargetsFailed`],
+    /// one or several (naming each run, under the exit code they share or 1, retried by
+    /// `fjo ci rerun` for the same target).
     ///
     /// `repo` is what [`repo_flag`] says, and `workflow` the `-W` the runs were selected with.
     pub(crate) fn into_result(
@@ -575,7 +575,7 @@ impl Reruns {
             }
         };
         let retry = retry.into_iter().map(Into::into);
-        let mut refused = self.refused;
+        let refused = self.refused;
         if let Some((run, e)) = self.stopped {
             let not_tried = e.ctx.batch.as_ref().map(|b| b.not_tried.clone()).unwrap_or_default();
             // First, since its exit code is the command's.
@@ -589,13 +589,9 @@ impl Reruns {
         if refused.is_empty() {
             return self.withheld.map_or(Ok(self.reran), Err);
         }
-        if self.tried == 1
-            && let Some((run, only)) = refused.pop()
-        {
-            return Err(self.done.failed(format!("rerun the rest of {run}"), only, retry));
-        }
         if !self.partly.is_empty() {
-            let failed = refused.into_iter().map(|(run, e)| (format!("rerun {run}"), e)).collect();
+            let rest = if self.tried == 1 { "rerun the rest of" } else { "rerun" };
+            let failed = refused.into_iter().map(|(run, e)| (format!("{rest} {run}"), e)).collect();
             return Err(match self.done.several(failed, retry) {
                 Ok(e) => e,
                 Err(mut alone) => alone.swap_remove(0).1,

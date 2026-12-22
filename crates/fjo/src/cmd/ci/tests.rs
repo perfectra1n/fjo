@@ -1416,7 +1416,8 @@ async fn several_refused_reruns_are_targets_failed() {
 
     let only = rerun_failed(&testing::api(fake), &slug(), &selected[..1], |_| {}).await;
     let err = only.into_result(&resolved(None), None, None).unwrap_err();
-    assert!(!matches!(err.kind(), ErrorKind::TargetsFailed { .. }), "{err:?}");
+    assert_eq!(err.exit_code(), 1, "{err}");
+    assert!(rendered(&err).contains("ci.yml (run 6442)"), "one is named as well: {err:?}");
 }
 
 /// Bug this prevents: the retry for several refused reruns naming the runs' labels
