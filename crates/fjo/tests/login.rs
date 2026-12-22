@@ -900,6 +900,24 @@ fn a_hosts_tls_settings_are_not_taken_to_an_https_proxy() {
             .stderr(contains(format!("https://{at}")))
             .stderr(contains("s3cret").not());
     }
+    // However the address is spelled: these are escaped before they are sent, not refused.
+    for path in ["repos/a b/c", "repos/a`b/c", "repos/a\tb/c", "repos/a b/c?q=x y"] {
+        run(&https, &["api", path]).code(2).stderr(contains(&refused));
+    }
+    // A host written by hand in the alphabet it is read in, with a client certificate.
+    let pem = |name: &str| tls_fixture(name).display().to_string();
+    let theirs = tmp();
+    let file = format!(
+        "[[hosts]]\nname = \"b\u{fc}cher.example\"\nurl = \"http://b\u{fc}cher.example\"\n\
+         client_cert = {:?}\nclient_key = {:?}\n\
+         [[hosts.logins]]\nuser = \"ada\"\ntoken = \"tok\"\n",
+        pem("client.pem"),
+        pem("client.key"),
+    );
+    std::fs::write(theirs.path().join("hosts.toml"), file).unwrap();
+    let mut idn = cmd(theirs.path());
+    idn.args(user).env("HTTP_PROXY", &https).env_remove("NO_PROXY").env_remove("no_proxy");
+    idn.assert().code(2).stderr(contains("client_cert set, which would also apply"));
     let ca = concat!(env!("CARGO_MANIFEST_DIR"), "/../forgejo-core/tests/fixtures/tls/ca.pem");
     cmd(dir.path()).args(["config", "set", "ca_file", ca, "--host", host]).assert().success();
     run(&https, &user).code(2).stderr(contains("has ca_file and insecure set"));

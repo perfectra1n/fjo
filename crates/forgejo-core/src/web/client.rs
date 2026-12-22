@@ -34,6 +34,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use reqwest::Url;
 use secrecy::{ExposeSecret, SecretString};
 
 use crate::error::{Result, local_failure, usage};
@@ -280,6 +281,11 @@ impl WebClient {
     ///
     /// A usage error for a path that leaves the web root once normalised.
     pub fn url_for(&self, path: &str) -> Result<String> {
+        self.locate(path).map(Into::into)
+    }
+
+    /// [`WebClient::url_for`], parsed.
+    fn locate(&self, path: &str) -> Result<Url> {
         let shown = redact::typed(path);
         let below = path.trim_start_matches('/');
         if below.contains("://") || path.starts_with("//") {
@@ -295,7 +301,7 @@ impl WebClient {
             )));
         }
         match self.root()?.admit(&format!("{}/{below}", self.web_base)) {
-            Some(url) => Ok(url.into()),
+            Some(url) => Ok(url),
             None => Err(usage(format!(
                 "{shown} is not on {}, and its session goes nowhere else",
                 self.web_base
@@ -312,14 +318,14 @@ impl WebClient {
         body: WebBody,
         cookies: &[Cookie],
     ) -> Result<WebResponse> {
-        let url = self.url_for(path)?;
-        self.send_absolute(method, &url, body, cookies).await
+        let url = self.locate(path)?;
+        self.send_absolute(method, url, body, cookies).await
     }
 
     pub(crate) async fn send_absolute(
         &self,
         method: Method,
-        url: &str,
+        url: Url,
         body: WebBody,
         cookies: &[Cookie],
     ) -> Result<WebResponse> {
@@ -362,7 +368,7 @@ impl WebClient {
 
         let req = HttpRequest {
             method,
-            url: url.to_owned(),
+            url,
             headers,
             body: out,
             timeout: None,

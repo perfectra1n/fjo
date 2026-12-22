@@ -9,8 +9,10 @@
 use std::sync::Arc;
 
 use hyper_util::client::proxy::matcher::Matcher;
+use reqwest::Url;
 
 use super::connection::{Connection, InsecureSource, TlsPolicy};
+use super::redact;
 use crate::config::InstanceKey;
 use crate::error::{Result, usage};
 
@@ -43,8 +45,13 @@ impl ProxyGuard {
     }
 
     /// An error when a request to `url` would go through a proxy reached over TLS.
-    pub(crate) fn check(&self, url: &str) -> Result<()> {
-        let Ok(uri) = url.parse::<http::Uri>() else { return Ok(()) };
+    ///
+    /// `url` is the one sent, and is read as reqwest reads it for its own proxies. One it could
+    /// not read would not be sent either, so it is refused rather than let past unjudged.
+    pub(crate) fn check(&self, url: &Url) -> Result<()> {
+        let uri = url.as_str().parse::<http::Uri>().map_err(|e| {
+            usage(format!("{} cannot be requested: {e}", redact::url(url.as_str()))).unsent()
+        })?;
         let Some(via) = self.proxies.intercept(&uri) else { return Ok(()) };
         if via.uri().scheme_str() != Some("https") {
             return Ok(());

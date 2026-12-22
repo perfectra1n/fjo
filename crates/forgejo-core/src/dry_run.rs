@@ -267,7 +267,7 @@ impl fmt::Debug for DryRunTransport {
 
 impl Transport for DryRunTransport {
     fn execute(&self, req: HttpRequest) -> BoxFuture<'_, Result<Response>> {
-        if is_read(&req.method, &req.url) {
+        if is_read(&req.method, req.url.as_str()) {
             return self.inner.execute(req);
         }
         let err = self.log.withhold(Withheld::Request(describe_request(&req)));
@@ -283,8 +283,8 @@ impl Transport for DryRunTransport {
 pub fn describe_request(req: &HttpRequest) -> WithheldRequest {
     WithheldRequest {
         method: req.method.clone(),
-        url: redact::url(&req.url).into_owned(),
-        body: describe_body(&req.body, BodyContext::for_request(&req.url)),
+        url: redact::url(req.url.as_str()).into_owned(),
+        body: describe_body(&req.body, BodyContext::for_request(req.url.as_str())),
     }
 }
 
@@ -908,7 +908,7 @@ mod tests {
     fn req(method: Method, url: &str, body: OutBody) -> HttpRequest {
         HttpRequest {
             method,
-            url: url.to_owned(),
+            url: url.parse().expect("a url"),
             headers: HeaderMap::new(),
             body,
             timeout: None,

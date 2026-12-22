@@ -1192,7 +1192,7 @@ impl Client {
         };
         // Whoever made the URL, a user's `..` included: nothing goes out for an address that is
         // not on the instance the headers above are for.
-        self.inner.root.confine(&url)?;
+        let url = self.inner.root.confine(&url)?;
 
         let body = match &req.body {
             Body::None => OutBody::Empty,

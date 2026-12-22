@@ -26,7 +26,7 @@
 use std::io::Write;
 use std::time::Duration;
 
-use forgejo_core::error::{FetchFailure, UpgradeProblem};
+use forgejo_core::error::{FetchFailure, UpgradeProblem, usage};
 use forgejo_core::http::{HttpRequest, Method, OutBody, Transport};
 use forgejo_core::{Error, ErrorKind, Result};
 use futures::StreamExt;
@@ -197,7 +197,9 @@ impl Source<'_> {
         }
         let mut request = HttpRequest {
             method: Method::GET,
-            url: url.to_owned(),
+            url: url
+                .parse()
+                .map_err(|e| usage(format!("{url:?} is not an address to ask: {e}")))?,
             headers: Default::default(),
             body: OutBody::Empty,
             timeout: Some(timeout),

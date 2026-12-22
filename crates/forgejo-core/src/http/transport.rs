@@ -42,6 +42,7 @@ use bytes::Bytes;
 use futures::future::BoxFuture;
 use futures::{Stream, StreamExt, TryStreamExt};
 use http::{HeaderMap, Method, StatusCode};
+use reqwest::Url;
 
 use super::auth::SUDO_QUERY;
 use super::connection::Connection;
@@ -85,8 +86,10 @@ pub fn empty_stream() -> ByteStream {
 #[derive(Clone)]
 pub struct HttpRequest {
     pub method: Method,
-    /// Absolute. Built by the client, or taken verbatim from a `Link: rel="next"` header.
-    pub url: String,
+    /// Absolute, and parsed once: what decides over a request (the instance it is on, the proxy it
+    /// would take, what is signed) and what sends it read the same value, so no spelling can pass
+    /// a check as one address and go out as another.
+    pub url: Url,
     pub headers: HeaderMap,
     pub body: OutBody,
     /// Whole-request deadline. `None` means "use the transport's default", which is what
@@ -109,7 +112,7 @@ impl fmt::Debug for HttpRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("HttpRequest")
             .field("method", &self.method.as_str())
-            .field("url", &redact::url(&self.url))
+            .field("url", &redact::url(self.url.as_str()))
             .field("headers", &redact::header_map(&self.headers))
             .field("body", &self.body)
             .finish()
@@ -277,7 +280,7 @@ struct Telling {
 
 impl Transport for Telling {
     fn execute(&self, req: HttpRequest) -> BoxFuture<'_, Result<Response>> {
-        if !crate::dry_run::is_read(&req.method, &req.url) {
+        if !crate::dry_run::is_read(&req.method, req.url.as_str()) {
             (self.on_write)();
         }
         self.inner.execute(req)
@@ -410,13 +413,13 @@ impl ReqwestTransport {
             Some(Follow { elsewhere: Some(elsewhere), .. }) if left => elsewhere.client()?,
             _ => &self.inner,
         };
-        let host = host_of(&req.url);
-        let scheme = scheme_of(&req.url);
+        let host = host_of(req.url.as_str());
+        let scheme = req.url.scheme().to_owned();
         let (headers, signed_at) = match &req.signer {
             Some(signer) if !left => sign::signed_headers(signer, &req).await?,
             _ => (req.headers, None),
         };
-        let mut rb = client.request(req.method.clone(), &req.url).headers(headers);
+        let mut rb = client.request(req.method.clone(), req.url.clone()).headers(headers);
         if let Some(t) = req.timeout {
             rb = rb.timeout(t);
         }
@@ -548,7 +551,7 @@ pub(super) fn tls_elsewhere(e: Error) -> Error {
 /// redirect elsewhere with checks still off would extend it to a host nobody vouched for.
 fn next_hop(
     req: &HttpRequest,
-    start: &reqwest::Url,
+    start: &Url,
     status: StatusCode,
     location: Option<&http::HeaderValue>,
     insecure: bool,
@@ -562,7 +565,7 @@ fn next_hop(
         StatusCode::TEMPORARY_REDIRECT | StatusCode::PERMANENT_REDIRECT => false,
         _ => return Ok(None),
     };
-    let Ok(current) = reqwest::Url::parse(&req.url) else { return Ok(None) };
+    let current = &req.url;
     let Some(mut next) = location.and_then(|v| v.to_str().ok()).and_then(|l| current.join(l).ok())
     else {
         return Ok(None);
@@ -578,9 +581,9 @@ fn next_hop(
         }));
     }
 
-    let on = req.instance.clone().unwrap_or_else(|| InstanceRoot::of_origin(&current));
-    if req.signer.is_some() && on.follow(&next).is_some() && !same_request(req, &current, &next) {
-        let renamed = renamed(&on, &current, &next);
+    let on = req.instance.clone().unwrap_or_else(|| InstanceRoot::of_origin(current));
+    if req.signer.is_some() && on.follow(&next).is_some() && !same_request(req, current, &next) {
+        let renamed = renamed(&on, current, &next);
         return Err(redirect_refused(RedirectRefusal::Signed { renamed }, next.as_str()));
     }
     let (method, body) =
@@ -602,19 +605,19 @@ fn next_hop(
         }
         None if !matches!(body, OutBody::Empty) => {
             return Err(Error::new(ErrorKind::RedirectedBodyRefused {
-                from: redact::url(&req.url).into_owned(),
+                from: redact::url(current.as_str()).into_owned(),
                 to: redact::url(next.as_str()).into_owned(),
             }));
         }
         // Once out, nothing comes back, even if the chain returns.
         None => {
-            next = without_echoed_sudo(next, &current);
+            next = without_echoed_sudo(next, current);
             (portable(&req.headers), InstanceRoot::of_origin(&next), None, true)
         }
     };
     let req = HttpRequest {
         method,
-        url: next.into(),
+        url: next,
         headers,
         body,
         timeout: req.timeout,
@@ -628,11 +631,11 @@ fn next_hop(
 /// Whether `next`, on the instance `req` was sent to at `current`, is `req` again, so that signing
 /// it says nothing the server chose: a read of the same path and query, over `https` instead of
 /// `http`, or with or without a slash at its end.
-fn same_request(req: &HttpRequest, current: &reqwest::Url, next: &reqwest::Url) -> bool {
+fn same_request(req: &HttpRequest, current: &Url, next: &Url) -> bool {
     matches!(req.method, Method::GET | Method::HEAD)
         && current.query() == next.query()
         && if origin_of(current) == origin_of(next) {
-            let bare = |url: &reqwest::Url| url.path().strip_suffix('/').map(str::to_owned);
+            let bare = |url: &Url| url.path().strip_suffix('/').map(str::to_owned);
             bare(current).as_deref() == Some(next.path())
                 || bare(next).as_deref() == Some(current.path())
         } else {
@@ -642,7 +645,7 @@ fn same_request(req: &HttpRequest, current: &reqwest::Url, next: &reqwest::Url) 
 
 /// The repository's name in `next`, when it is `current` with another one: what Forgejo answers
 /// for a renamed or transferred repository (`RedirectToRepo` in `services/context/repo.go`).
-fn renamed(on: &InstanceRoot, current: &reqwest::Url, next: &reqwest::Url) -> Option<RepoSlug> {
+fn renamed(on: &InstanceRoot, current: &Url, next: &Url) -> Option<RepoSlug> {
     let moved_to = on.follow(next)?;
     let (asked, answered) = (on.path_below(current), moved_to.path_below(next));
     let split = |path: &str| {
@@ -669,7 +672,7 @@ fn portable(headers: &HeaderMap) -> HeaderMap {
 }
 
 /// `next` without the `sudo` its server copied from the query of `asked`.
-fn without_echoed_sudo(mut next: reqwest::Url, asked: &reqwest::Url) -> reqwest::Url {
+fn without_echoed_sudo(mut next: Url, asked: &Url) -> Url {
     if let Some(query) = next.query()
         && asked.query_pairs().any(|(name, _)| name == SUDO_QUERY)
     {
@@ -687,7 +690,7 @@ fn redirect_refused(reason: RedirectRefusal, next: &str) -> Error {
 
 /// Whether a redirect from `start` to `next` stays on the host whose certificate is not checked:
 /// the same origin, or the same host moving from `http` to `https`.
-fn may_follow(start: &reqwest::Url, next: &reqwest::Url) -> bool {
+fn may_follow(start: &Url, next: &Url) -> bool {
     origin_of(start) == origin_of(next) || is_upgrade(start, next)
 }
 
@@ -697,10 +700,7 @@ impl Transport for ReqwestTransport {
             let Some(follow) = self.follow.as_ref().filter(|_| !req.no_redirects) else {
                 return self.send(req, false).await;
             };
-            // An unusable URL is reqwest's to report.
-            let Ok(start) = reqwest::Url::parse(&req.url) else {
-                return self.send(req, false).await;
-            };
+            let start = req.url.clone();
             let deadline = req.timeout.map(|t| Instant::now() + t);
             let mut req = req;
             // Once out, nothing comes back, even if the chain returns.
@@ -717,7 +717,10 @@ impl Transport for ReqwestTransport {
                     None => return Ok(resp),
                 }
             }
-            Err(redirect_refused(RedirectRefusal::TooMany { limit: MAX_REDIRECTS }, &req.url))
+            Err(redirect_refused(
+                RedirectRefusal::TooMany { limit: MAX_REDIRECTS },
+                req.url.as_str(),
+            ))
         })
     }
 
@@ -728,15 +731,6 @@ impl Transport for ReqwestTransport {
 
 /// Best-effort authority extraction, for error messages only. Never used for routing, so a
 /// malformed URL yielding a slightly odd host string is harmless.
-fn scheme_of(url: &str) -> String {
-    match url.split_once("://") {
-        Some((scheme, _)) if !scheme.is_empty() => scheme.to_ascii_lowercase(),
-        // A URL we cannot read a scheme from is https as far as advice is concerned, which is
-        // what the client would have used anyway.
-        _ => "https".to_owned(),
-    }
-}
-
 fn host_of(url: &str) -> String {
     crate::types::typed_url::authority_of(url)
 }
@@ -1135,10 +1129,10 @@ fn reads_as_plaintext(lower: &str) -> bool {
 
 impl Transport for FakeTransport {
     fn execute(&self, req: HttpRequest) -> BoxFuture<'_, Result<Response>> {
-        let (path, query) = split_path_query(&req.url);
+        let (path, query) = split_path_query(req.url.as_str());
         let call = RecordedCall {
             method: req.method.clone(),
-            url: req.url.clone(),
+            url: req.url.to_string(),
             path: path.clone(),
             query,
             headers: req
@@ -1175,7 +1169,7 @@ impl Transport for FakeTransport {
                 )));
             };
             if reply.lost {
-                let (scheme, rest) = req.url.split_once("://").unwrap_or_default();
+                let (scheme, rest) = req.url.as_str().split_once("://").unwrap_or_default();
                 let (host, port) = split_port(rest.split('/').next().unwrap_or_default());
                 let cause = "connection closed before message completed".to_owned();
                 let scheme = scheme.to_owned();
@@ -1190,7 +1184,7 @@ impl Transport for FakeTransport {
             }
             if reply.cut_off {
                 let rest = Err(Error::new(ErrorKind::BodyCut {
-                    host: host_of(&req.url),
+                    host: host_of(req.url.as_str()),
                     cause: "end of file before message length reached".to_owned(),
                 }));
                 let body = futures::stream::iter([Ok(reply.body), rest]).boxed();
@@ -1220,6 +1214,10 @@ fn split_path_query(url: &str) -> (String, String) {
 mod tests {
     use super::*;
     use crate::http::connection::{InsecureSource, TlsPolicy};
+
+    fn u(text: &str) -> Url {
+        Url::parse(text).expect("a url")
+    }
 
     /// Certificate checks off, as the flag has them.
     fn off() -> TlsPolicy {
@@ -1541,7 +1539,6 @@ mod tests {
 
     #[test]
     fn only_the_same_origin_or_an_https_upgrade_of_the_host_is_followed() {
-        let u = |s: &str| reqwest::Url::parse(s).expect("a url");
         assert!(may_follow(&u("https://git.example.org/a"), &u("https://git.example.org:443/b")));
         assert!(may_follow(&u("http://git.example.org/a"), &u("https://git.example.org/b")));
         assert!(may_follow(&u("http://git.example.org:8080/a"), &u("https://git.example.org/b")));
@@ -1670,7 +1667,7 @@ mod tests {
         }
         HttpRequest {
             method,
-            url: format!("http://127.0.0.1:{port}/start?sudo=bob&page=2"),
+            url: u(&format!("http://127.0.0.1:{port}/start?sudo=bob&page=2")),
             headers,
             body,
             timeout: None,
@@ -1746,7 +1743,7 @@ mod tests {
         ] {
             let (port, seen) = recording_server(302, location);
             let mut req = credentialed(Method::GET, port, OutBody::Empty);
-            req.url = format!("http://127.0.0.1:{port}/forgejo/start?sudo=bob");
+            req.url = u(&format!("http://127.0.0.1:{port}/forgejo/start?sudo=bob"));
             let (resp, seen) = send_in("/forgejo", req, port, &seen).await;
             let hop = seen.last().expect("followed");
 
@@ -1824,7 +1821,7 @@ mod tests {
     fn signing(method: Method, port: u16, base: &str, body: OutBody) -> HttpRequest {
         let mut req = credentialed(method, port, body);
         req.headers.remove("authorization");
-        req.url = format!("http://127.0.0.1:{port}{base}/api/v1/start?page=2");
+        req.url = u(&format!("http://127.0.0.1:{port}{base}/api/v1/start?page=2"));
         req.signer = Some(Arc::new(sign::tests::test_signer()));
         req
     }
@@ -1889,7 +1886,7 @@ mod tests {
     async fn a_signed_read_follows_a_slash_and_an_upgrade_to_https() {
         let (port, seen) = recording_server(301, "/api/v1/start?page=2");
         let mut req = signing(Method::GET, port, "", OutBody::Empty);
-        req.url = format!("http://127.0.0.1:{port}/api/v1/start/?page=2");
+        req.url = u(&format!("http://127.0.0.1:{port}/api/v1/start/?page=2"));
         let e = send_in("", req, port, &seen).await.0.expect_err("the server never stops");
         assert!(matches!(
             e.kind(),
@@ -1900,7 +1897,6 @@ mod tests {
         sign::tests::verify("get /api/v1/start/?page=2", |n| log[0].header(n));
         sign::tests::verify("get /api/v1/start?page=2", |n| log[1].header(n));
 
-        let u = |s: &str| reqwest::Url::parse(s).expect("a url");
         let req = signing(Method::GET, 1, "", OutBody::Empty);
         for (from, to, same) in [
             ("http://h/api/v1/a?x=1", "https://h/api/v1/a?x=1", true),
@@ -1917,7 +1913,6 @@ mod tests {
     /// A renamed repository is told from any other redirect, and by its new name alone.
     #[test]
     fn a_renamed_repository_is_known_by_its_new_name() {
-        let u = |s: &str| reqwest::Url::parse(s).expect("a url");
         let on = InstanceRoot::parse("https://h/f").expect("a root");
         let new = |from: &str, to: &str| {
             let at = |p: &str| u(&format!("https://h/f/api/v1{p}"));
@@ -1986,7 +1981,8 @@ mod tests {
     async fn a_signature_covers_who_the_request_acts_as_and_the_decoded_path() {
         let (port, seen) = recording_server(302, "/unused");
         let mut req = signing(Method::GET, port, "", OutBody::Empty);
-        req.url = format!("http://127.0.0.1:{port}/api/v1/repos/o/r/contents/a%20b%2Fc?ref=x%20y");
+        req.url =
+            u(&format!("http://127.0.0.1:{port}/api/v1/repos/o/r/contents/a%20b%2Fc?ref=x%20y"));
         let (resp, seen) = send_in("", req, port, &seen).await;
 
         assert_eq!(resp.expect("answered").status, 200);
@@ -2023,7 +2019,7 @@ mod tests {
     fn get(url: &str) -> HttpRequest {
         HttpRequest {
             method: Method::GET,
-            url: url.to_owned(),
+            url: u(url),
             headers: HeaderMap::new(),
             body: OutBody::Empty,
             timeout: None,
@@ -2088,7 +2084,7 @@ mod tests {
         headers.insert(http::header::AUTHORIZATION, "token s3cret-value-here".parse().unwrap());
         let req = HttpRequest {
             method: Method::GET,
-            url: "https://h/api/v1/user?token=s3cret-value-here".into(),
+            url: u("https://h/api/v1/user?token=s3cret-value-here"),
             headers,
             body: OutBody::Bytes {
                 mime: "application/json".into(),

@@ -202,9 +202,8 @@ pub(crate) async fn signed_headers(
     req: &HttpRequest,
 ) -> Result<(HeaderMap, Option<Timestamp>)> {
     let mut headers = req.headers.clone();
-    let Ok(url) = Url::parse(&req.url) else { return Ok((headers, None)) };
-    let root = req.instance.clone().unwrap_or_else(|| InstanceRoot::of_origin(&url));
-    let Some((host, path_and_query)) = request_target(&url, &root) else {
+    let root = req.instance.clone().unwrap_or_else(|| InstanceRoot::of_origin(&req.url));
+    let Some((host, path_and_query)) = request_target(&req.url, &root) else {
         return Ok((headers, None));
     };
     let (signer, method) = (Arc::clone(signer), req.method.clone());
