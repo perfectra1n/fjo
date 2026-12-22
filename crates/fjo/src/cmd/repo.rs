@@ -24,6 +24,7 @@
 //! in a changelog. `repo create --from-template` and `repo sync -f` are the two here.
 
 pub mod activity;
+mod applied;
 pub mod archive;
 pub mod clone;
 pub mod create;

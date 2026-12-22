@@ -328,6 +328,8 @@ struct Made {
     repo: Repository,
     slug: RepoSlug,
     team: Option<Team>,
+    /// Whether it was to be private.
+    private: bool,
 }
 
 /// The API call that makes the repository, and everything that has to be known, or asked, before
@@ -408,7 +410,7 @@ async fn create(rt: &Runtime, api: &Api, args: &Args) -> Result<Made> {
         body.object_format_name = format;
         post(api, (!mine).then_some(slug.owner.as_str()), &body).await?
     };
-    Ok(Made { repo, slug, team })
+    Ok(Made { repo, slug, team, private })
 }
 
 /// Create from scratch: `POST /orgs/{org}/repos` for an owner that is not you, and
@@ -568,12 +570,13 @@ async fn after(
     rt: &Runtime,
     api: &Api,
     args: &Args,
-    Made { mut repo, slug, team }: Made,
+    Made { mut repo, slug, team, private }: Made,
 ) -> Result<Repository> {
     rt.learn_instance_root(&repo);
     let mut steps = Steps::default();
     steps.done(format!("{} was created ({})", repo.full_name, repo.html_url));
-    let mut undone = Vec::new();
+    let mut undone: Vec<Undone> =
+        super::applied::forced_private(private, &repo).into_iter().collect();
     // A team with access to all of its organization's repositories has it already, and Forgejo
     // answers 422 when it is given twice.
     if let Some(team) = team.filter(|team| !team.includes_all_repositories) {

@@ -28,6 +28,7 @@ use forgejo_core::Result;
 use forgejo_core::types::RepoSlug;
 use forgejo_model::{EditRepoOption, Repository};
 
+use super::applied;
 use crate::args::{MergeStyleUnit, RepoArg};
 use crate::cmd::support::usage;
 use crate::cmd::support::{self, Compare, Emit, SetEdit};
@@ -38,7 +39,8 @@ use crate::runtime::Runtime;
 #[command(long_about = "\
 Change repository settings.
 
-Only specified settings are changed. Use paired flags such as --enable-issues
+Only specified settings are changed, and one that Forgejo passes over is an
+error. Use paired flags such as --enable-issues
 and --disable-issues to turn features on or off.
 
   fjo repo edit --description 'A thing that does things'
@@ -231,9 +233,15 @@ pub async fn run(
     }
     let repo = patch_repo(rt, &api, &slug, body).await?;
     if emit.machine() {
-        return emit.json(&repo);
+        emit.json(&repo)?;
     }
-    support::note(rt.term(), &format!("Updated {}", repo.full_name));
+    applied::check(&slug, body, &repo)?;
+    if let Some(unseen) = applied::unconfirmed(body) {
+        support::note(rt.term(), &format!("note: {unseen}"));
+    }
+    if !emit.machine() {
+        support::note(rt.term(), &format!("Updated {}", repo.full_name));
+    }
     Ok(())
 }
 

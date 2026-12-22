@@ -272,6 +272,55 @@ fn generating_from_a_template_copies_the_template_content_into_the_new_repositor
     let _ = inst.api("DELETE", &format!("repos/{slug}"), None);
 }
 
+/// Forgejo answers 200 to a default branch that is not there and to another visibility for a fork,
+/// and changes neither: `repo edit` says so and exits 1. Every switch it does take, one at a time
+/// and both ways, is not taken for one it passed over.
+#[test]
+fn editing_what_forgejo_passes_over_is_an_error() {
+    let inst = instance_or_skip!();
+    let source = TestRepo::create_initialized(inst, "rc-passed");
+    source.api("PATCH", "", Some(r#"{"private":false}"#));
+    let slug = source.slug();
+    cover!(porcelain: ["repo edit", "repo fork"], hits: ["repoEdit", "createFork"]);
+
+    let argv = ["repo", "edit", &slug, "--default-branch", "nope", "--description", "taken"];
+    let run = inst.fjo(argv);
+    run.assert_code(1, "a default branch that is not there");
+    run.assert_says("there is no branch nope");
+    run.assert_says("the other settings are as asked");
+    let after = repo_json(inst, &slug);
+    assert_eq!(after["default_branch"], serde_json::json!("main"), "{after}");
+    assert_eq!(after["description"], serde_json::json!("taken"), "{after}");
+
+    let mut org = TestOrg::create(inst, "rcpassedorg");
+    inst.fjo(["repo", "fork", &slug, "--org", &org.name]).assert_ok("fjo repo fork --org");
+    org.owns(&source.name);
+    let fork = format!("{}/{}", org.name, source.name);
+    let run = inst.fjo(["repo", "edit", &fork, "--visibility", "private"]);
+    run.assert_code(1, "a fork with a visibility of its own");
+    run.assert_says("still public: a fork has the visibility");
+    assert_eq!(repo_json(inst, &fork)["private"], serde_json::json!(false));
+
+    for unit in ["issues", "wiki", "actions", "releases", "projects", "pull-requests"] {
+        for to in ["disable", "enable"] {
+            let flag = format!("--{to}-{unit}");
+            inst.fjo(["repo", "edit", &slug, &flag]).assert_ok(&flag);
+        }
+    }
+    for argv in [
+        ["--as-template", "--delete-branch-on-merge"],
+        ["--no-template", "--keep-branch-on-merge"],
+        ["--default-merge-style", "rebase-update-only"],
+        ["--disallow-merge-style", "squash"],
+        ["--allow-merge-style", "squash"],
+        ["--description", ""],
+        ["--visibility", "private"],
+        ["--default-branch", "main"],
+    ] {
+        inst.fjo([&["repo", "edit", &slug], &argv[..]].concat()).assert_ok(&argv.join(" "));
+    }
+}
+
 /// `EditRepoOption` has two dozen fields and `repo edit` sends only the ones that were named.
 /// The bug this catches is the opposite of the obvious one: not "the setting did not change" but
 /// "something nobody mentioned changed too", which is exactly what a `FakeTransport` test that

@@ -63,20 +63,31 @@ impl MergeStyleUnit {
     /// `now` is `None` for a pull-request unit switched on afresh, which allows every style
     /// (`updateRepoUnits`' defaults).
     pub fn allowed_after(self, body: &EditRepoOption, now: Option<&Repository>) -> Option<bool> {
-        let (asked, now) = match self {
-            Self::Merge => (body.allow_merge_commits, now.map(|r| Some(r.allow_merge_commits))),
-            Self::Rebase => (body.allow_rebase, now.map(|r| Some(r.allow_rebase))),
-            Self::RebaseMerge => {
-                (body.allow_rebase_explicit, now.map(|r| Some(r.allow_rebase_explicit)))
-            }
-            Self::Squash => (body.allow_squash_merge, now.map(|r| Some(r.allow_squash_merge))),
-            Self::FastForwardOnly => (
-                body.allow_fast_forward_only_merge,
-                now.map(|r| Some(r.allow_fast_forward_only_merge)),
-            ),
-            Self::ManuallyMerged => (body.allow_manual_merge, now.map(|_| None)),
-        };
-        asked.or(now.unwrap_or(Some(true)))
+        self.asked_in(body).or(now.map_or(Some(true), |now| self.allowed_in(now)))
+    }
+
+    /// What `body` asks of this style, if anything.
+    pub fn asked_in(self, body: &EditRepoOption) -> Option<bool> {
+        match self {
+            Self::Merge => body.allow_merge_commits,
+            Self::Rebase => body.allow_rebase,
+            Self::RebaseMerge => body.allow_rebase_explicit,
+            Self::Squash => body.allow_squash_merge,
+            Self::FastForwardOnly => body.allow_fast_forward_only_merge,
+            Self::ManuallyMerged => body.allow_manual_merge,
+        }
+    }
+
+    /// Whether `repo` allows this style. `None` for a manual merge, which Forgejo does not report.
+    pub fn allowed_in(self, repo: &Repository) -> Option<bool> {
+        match self {
+            Self::Merge => Some(repo.allow_merge_commits),
+            Self::Rebase => Some(repo.allow_rebase),
+            Self::RebaseMerge => Some(repo.allow_rebase_explicit),
+            Self::Squash => Some(repo.allow_squash_merge),
+            Self::FastForwardOnly => Some(repo.allow_fast_forward_only_merge),
+            Self::ManuallyMerged => None,
+        }
     }
 }
 

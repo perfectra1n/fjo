@@ -29,6 +29,7 @@ use forgejo_model::{MigrateRepoOptions, MigrateRepoOptionsService, Repository};
 
 use crate::args::{CloneUrl, DefaultOwner, MirrorInterval, RepoArg, known_enum};
 use crate::cmd::support::interact::{self, Ask, InDryRun, Needed, SecretAsk, SecretSource};
+use crate::cmd::support::steps::Steps;
 use crate::cmd::support::{self, Emit, FileArg, Shape, usage};
 use crate::runtime::Runtime;
 
@@ -715,7 +716,10 @@ pub async fn run(rt: &Runtime, args: &Args, emit: &mut Emit) -> Result<()> {
             on.flag(if off == "releases" { "--enable-releases" } else { "--enable-wiki" })
         ));
     }
-    super::create::report(emit, &repo)
+    super::create::report(emit, &repo)?;
+    let mut steps = Steps::default();
+    steps.done(format!("{} was imported ({})", repo.full_name, repo.html_url));
+    steps.finish(super::applied::forced_private(private, &repo).into_iter().collect())
 }
 
 /// The part of the new repository Forgejo switches off because only the other one was copied: of
@@ -749,6 +753,7 @@ mod tests {
     use super::*;
     use crate::cmd::support::testing as t;
 
+    const ME: &str = r#"{"id":1,"login":"me"}"#;
     const NEW: &str = r#"{"id":2,"name":"b","full_name":"o/b","owner":{"login":"o"},"private":true,"mirror":false,"html_url":"https://forge.test/o/b","clone_url":"https://forge.test/o/b.git"}"#;
 
     #[derive(clap::Parser)]
@@ -763,8 +768,15 @@ mod tests {
         <Harness as clap::Parser>::try_parse_from(argv).map(|h| h.args)
     }
 
+    /// A server that imports anything, as private as asked.
     fn fake() -> Arc<forgejo_core::http::FakeTransport> {
-        Arc::new(t::on(t::transport(), "POST", "/api/v1/repos/migrate", Canned::json(201, NEW)))
+        Arc::new(t::on_fn(t::transport(), "POST", "/api/v1/repos/migrate", |call| {
+            let body = call.body.as_deref().unwrap();
+            let asked: serde_json::Value = serde_json::from_slice(body).unwrap();
+            let mut made: serde_json::Value = serde_json::from_str(NEW).unwrap();
+            made["private"] = asked["private"].clone();
+            Canned::json(201, made.to_string())
+        }))
     }
 
     /// The body `fjo repo migrate <argv>` sends, and what it printed.
@@ -929,6 +941,33 @@ mod tests {
         ] {
             let args = parse(&[&["https://h/a/b"], flags].concat()).unwrap();
             assert_eq!(switched_off(&args), off, "{flags:?}");
+        }
+    }
+
+    /// Bug this prevents: exit 0 for a repository that was to be public, on an instance that
+    /// makes every new one private.
+    #[test]
+    fn a_repository_the_instance_made_private_is_an_error() {
+        let fake = t::on(t::transport(), "GET", "/api/v1/user", Canned::json(200, ME));
+        let fake = t::on(fake, "POST", "/api/v1/repos/migrate", Canned::json(201, NEW));
+        let fake = t::on(fake, "POST", "/api/v1/user/repos", Canned::json(201, NEW));
+        let fake = Arc::new(fake);
+        for argv in [
+            &["migrate", "https://h/a/b"][..],
+            &["create", "b", "--mirror-from", "https://h/a/b"],
+            &["create", "b"],
+        ] {
+            let run = |visibility| {
+                let argv = [&["repo"], argv, &[visibility]].concat();
+                t::run_captured(&argv, Arc::clone(&fake), t::checkout).0
+            };
+            let e = run("--public").expect_err("it is private");
+            assert_eq!(e.exit_code(), 1, "{argv:?}: {e}");
+            let ErrorKind::PartlyDone { what, failed, .. } = e.kind() else { panic!("{e:?}") };
+            assert!(what.contains("https://forge.test/o/b"), "{what}");
+            assert_eq!(failed[0].0, "make it public");
+            assert!(failed[0].1.reason.contains("FORCE_PRIVATE"), "{failed:?}");
+            run("--private").unwrap_or_else(|e| panic!("{argv:?}: {e}"));
         }
     }
 
