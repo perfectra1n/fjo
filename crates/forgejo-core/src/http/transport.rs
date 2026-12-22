@@ -767,14 +767,21 @@ pub struct Canned {
     pub status: StatusCode,
     pub headers: Vec<(String, String)>,
     pub body: Bytes,
+    lost: bool,
 }
 
 impl Canned {
+    /// The connection closes with the request sent and no answer to it.
+    pub fn lost() -> Self {
+        Self { lost: true, ..Self::new(500) }
+    }
+
     pub fn new(status: u16) -> Self {
         Self {
             status: StatusCode::from_u16(status).expect("test used an invalid status code"),
             headers: Vec::new(),
             body: Bytes::new(),
+            lost: false,
         }
     }
 
@@ -987,6 +994,13 @@ impl Transport for FakeTransport {
                     known.join(", ")
                 )));
             };
+            if reply.lost {
+                let (scheme, rest) = req.url.split_once("://").unwrap_or_default();
+                let (host, port) = split_port(rest.split('/').next().unwrap_or_default());
+                let cause = "connection closed before message completed".to_owned();
+                let scheme = scheme.to_owned();
+                return Err(Error::new(ErrorKind::Connect { host, port, cause, scheme }));
+            }
             let mut headers = HeaderMap::new();
             for (n, v) in &reply.headers {
                 headers.append(

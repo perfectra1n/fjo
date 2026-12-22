@@ -210,7 +210,17 @@ impl Forge {
             }
             ("DELETE", ["repos", "o", "r", kind @ ("branches" | "tags"), name]) => {
                 let name = name.replace("%2F", "/");
-                return if take(&mut s[*kind], |b| *b == name) { done } else { gone };
+                return match take(&mut s[*kind], |b| *b == name) {
+                    true => done,
+                    // Forgejo's answer for a branch that is not there.
+                    false if *kind == "branches" => Some((500, json!({"message": "not exist"}))),
+                    false => gone,
+                };
+            }
+            ("GET", ["repos", "o", "r", "branches", name]) => {
+                let name = name.replace("%2F", "/");
+                let there = s["branches"].as_array()?.iter().any(|b| *b == name);
+                return if there { Some((200, json!({"name": name}))) } else { gone };
             }
 
             ("GET", ["repos", "o", "r", "releases", "tags", tag]) => {

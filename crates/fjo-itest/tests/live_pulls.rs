@@ -333,6 +333,22 @@ fn editing_closing_and_reopening_a_pull_request_leaves_everything_else_alone() {
 /// `draft: true` for it, and stripping it must flip the flag back. A mock returning a hand-written
 /// `draft` would pass whichever prefix we invented, including one this instance does not recognise.
 #[test]
+fn closing_with_the_branch_already_deleted_is_not_a_failure() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["pr close"], hits: ["repoDeleteBranch", "repoGetBranch"]);
+    let repo = TestRepo::create_initialized(inst, "pr-close-twice");
+    let scratch = Scratch::new("closetwice");
+    let index = open_pull_request(&repo, scratch.path(), "feature", "f.txt", "close me");
+    let close = ["pr", "close", &index.to_string(), "-d", "-R", &repo.slug()];
+
+    inst.fjo(close).assert_ok("fjo pr close -d");
+    let (code, _) = repo.api("GET", "branches/feature", None);
+    assert_eq!(code, 404, "-d should have removed the head branch");
+
+    inst.fjo(close).assert_ok("fjo pr close -d, with the branch gone");
+}
+
+#[test]
 fn the_work_in_progress_prefix_is_the_only_thing_that_makes_a_pull_request_a_draft() {
     let inst = instance_or_skip!();
     cover!(porcelain: ["pr ready"], hits: ["repoEditPullRequest", "repoGetPullRequest"]);

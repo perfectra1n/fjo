@@ -29,6 +29,7 @@ use serde_json::{Map, Value};
 
 use super::common;
 use crate::args::{PrSelector, UserArg, resolve_users};
+use crate::cmd::support::branch::{self, Deleted};
 use crate::cmd::support::resolve::IdFallback;
 use crate::cmd::support::steps::{self, Steps};
 use crate::cmd::support::targets::Plan;
@@ -183,10 +184,10 @@ async fn delete_head_branch(
         return Ok(());
     }
     let branch = &head.r#ref;
-    let said = match api.repo().delete_branch(&slug.owner, &slug.name, branch).await {
-        Ok(()) => format!("deleted branch {branch}"),
-        // Deleted before, by whoever owns it or with an earlier close: as asked.
-        Err(e) if e.answered_not_found() => format!("branch {branch} was already gone"),
+    let said = match branch::delete_branch(api, slug, branch).await {
+        Ok(Deleted::Now) => format!("deleted branch {branch}"),
+        // By whoever owns it or with an earlier close: as asked.
+        Ok(Deleted::Before) => format!("branch {branch} was already gone"),
         Err(e) => {
             let retry = steps::delete_by_api(slug, "branches", branch);
             return Err(steps.failed(format!("delete branch {branch}"), e, retry));

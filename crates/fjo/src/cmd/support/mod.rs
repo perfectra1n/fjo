@@ -53,6 +53,7 @@ use forgejo_core::types::RepoSlug;
 
 use crate::output::Term;
 
+pub mod branch;
 pub mod drafts;
 pub mod editor;
 pub mod emit;

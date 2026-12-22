@@ -152,6 +152,9 @@ mod tests {
 
     type Checkout = fn() -> FakeGit;
 
+    /// A status for [`serving`]: the request arrives and its answer does not.
+    const LOST: u16 = 0;
+
     fn serving(routes: Routes) -> Arc<FakeTransport> {
         let fake = routes.iter().fold(testing::transport(), |fake, (route, status, body)| {
             let (method, path) = route.split_once(' ').expect("METHOD path");
@@ -159,9 +162,10 @@ mod tests {
                 Some(web) => format!("/o/r{web}"),
                 None => format!("/api/v1/{path}"),
             };
-            let reply = match body.starts_with('<') {
-                true => Canned::html(*status, *body),
-                false => Canned::json(*status, *body),
+            let reply = match (status, body.starts_with('<')) {
+                (&LOST, _) => Canned::lost(),
+                (_, true) => Canned::html(*status, *body),
+                (_, false) => Canned::json(*status, *body),
             };
             let reply = reply.with_header("link", "<https://forge.test/x?page=1>; rel=\"first\"");
             testing::on(fake, method, &path, reply)
@@ -649,6 +653,16 @@ mod tests {
                     ("DELETE repos/o/r/branches/fix%2Fa", 404, NO),
                 ],
             ),
+            // What Forgejo answers for a branch that is not there.
+            (
+                &["pr", "close", "5", "-d", "-R", "o/r"],
+                &[
+                    ("GET repos/o/r/pulls/5", 200, PR),
+                    ("PATCH repos/o/r/pulls/5", 201, PR),
+                    ("DELETE repos/o/r/branches/fix%2Fa", 500, NO),
+                    ("GET repos/o/r/branches/fix%2Fa", 404, NO),
+                ],
+            ),
             (
                 &["release", "delete", "v1", "--cleanup-tag", "--yes", "-R", "o/r"],
                 &[
@@ -659,9 +673,13 @@ mod tests {
             ),
         ];
         for (argv, routes) in cases {
-            let (result, said) = testing::run_captured(argv, serving(routes), testing::checkout);
+            let fake = serving(routes);
+            let (result, said) = testing::run_captured(argv, fake.clone(), testing::checkout);
             result.unwrap_or_else(|e| panic!("{argv:?}: {e:?}"));
             assert!(!said.contains("git tag"), "{argv:?}: {said}");
+            let sent = testing::requests(&fake);
+            let branch = sent.iter().filter(|r| r.contains("DELETE") && r.contains("branches"));
+            assert!(branch.count() <= 1, "{argv:?}: {sent:?}");
         }
     }
 

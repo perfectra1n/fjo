@@ -722,6 +722,26 @@ impl Client {
     /// This exists so that "the token exchange must not send an Authorization header" is a
     /// property of the type rather than a rule someone has to keep in mind.
     pub fn anonymous(&self) -> Client {
+        self.but(Credentials::default(), None, self.inner.retry)
+    }
+
+    /// The same client, sending each request once: for a failure that only the caller can tell
+    /// from an answer.
+    pub fn without_retries(&self) -> Client {
+        self.but(self.inner.creds.clone(), self.inner.token_source.clone(), RetryPolicy::none())
+    }
+
+    /// Whether a request that fails may be sent again.
+    pub fn retries(&self) -> bool {
+        self.inner.retry.max > 1
+    }
+
+    fn but(
+        &self,
+        creds: Credentials,
+        token_source: Option<TokenSource>,
+        retry: RetryPolicy,
+    ) -> Client {
         Client {
             inner: Arc::new(Inner {
                 api_base: self.inner.api_base.clone(),
@@ -729,10 +749,10 @@ impl Client {
                 root: self.inner.root.clone(),
                 host: self.inner.host.clone(),
                 login: self.inner.login.clone(),
-                creds: Credentials::default(),
+                creds,
                 transport: Arc::clone(&self.inner.transport),
-                retry: self.inner.retry,
-                token_source: None,
+                retry,
+                token_source,
                 probe_404: self.inner.probe_404,
                 caps: Mutex::new(None),
                 caps_gate: tokio::sync::Mutex::new(()),

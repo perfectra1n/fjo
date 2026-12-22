@@ -73,6 +73,24 @@ impl Error {
             )
     }
 
+    /// Whether this is about a write that the server may have carried out all the same: the
+    /// connection was lost before the answer came, the answer could not be read, or the server
+    /// failed (5xx) at a point it does not say.
+    pub fn may_have_arrived(&self) -> bool {
+        let writes = self.ctx.method.as_deref().is_some_and(|m| !matches!(m, "GET" | "HEAD"));
+        writes
+            && !self.never_sent()
+            && match &*self.kind {
+                ErrorKind::Connect { .. }
+                | ErrorKind::Timeout { .. }
+                | ErrorKind::Decode { .. } => true,
+                ErrorKind::ServerError { status, .. }
+                | ErrorKind::UnexpectedStatus { status, .. }
+                | ErrorKind::WebRefused { status, .. } => *status >= 500,
+                _ => false,
+            }
+    }
+
     /// Record that this failure ended a command acting on several targets before it reached them
     /// all, and what became of each.
     pub fn ending(mut self, batch: Batch) -> Self {
@@ -1789,6 +1807,28 @@ pub fn local_failure(what: &str, cause: impl fmt::Display) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only a write can have been done, and only when no answer says it was not.
+    #[test]
+    fn a_write_with_no_answer_or_a_5xx_may_have_arrived() {
+        let host = || "h".to_owned();
+        let lost = || {
+            let (host, cause, scheme) = (host(), "closed".to_owned(), "https".to_owned());
+            Error::new(ErrorKind::Connect { host, port: 0, cause, scheme })
+        };
+        let status =
+            |status| Error::new(ErrorKind::ServerError { status, server_message: String::new() });
+        let by = |e: Error, m: &str| {
+            e.with_ctx(RequestCtx { method: Some(m.to_owned()), ..Default::default() })
+        };
+        assert!(by(lost(), "POST").may_have_arrived());
+        assert!(by(status(502), "PATCH").may_have_arrived());
+        assert!(!by(lost(), "GET").may_have_arrived());
+        assert!(!by(lost().unsent(), "POST").may_have_arrived());
+        assert!(!by(Error::new(ErrorKind::Dns { host: host() }), "POST").may_have_arrived());
+        assert!(!by(usage("no"), "POST").may_have_arrived());
+        assert!(!lost().may_have_arrived());
+    }
 
     fn full_sha() -> CommitSha {
         "a".repeat(40).parse().expect("a whole commit id")
