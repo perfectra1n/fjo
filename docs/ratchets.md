@@ -7,6 +7,7 @@ mise run panic-check       # panicking constructs in shipping code
 mise run exit-check        # std::process::exit outside main.rs
 mise run support-check     # non-admin modules reaching into cmd/admin/support
 mise run zero-check        # zero values written into omittable request-body fields
+mise run plumbing-check    # bypasses of the shared porcelain plumbing outside its owners
 mise run complexity-check  # functions over the cognitive-complexity threshold
 mise run budget-check      # startup latency and release binary size
 mise run coverage-check    # commands never driven against a real Forgejo (needs Docker)
@@ -38,13 +39,13 @@ So the drain loop is: fix something, run the check, read the note, lower the `BU
 
 ## No allowlist
 
-None of these six ratchets has an exemption file, deliberately. An allowlist earns its place when an item can be *legitimately* non-compliant and a reviewer has to decide case by case — kopiur's inert-field ratchet is the example: a CRD field can be genuinely unread for a good reason, so each exemption carries a written justification.
+None of these ratchets has an exemption file, deliberately. An allowlist earns its place when an item can be *legitimately* non-compliant and a reviewer has to decide case by case — kopiur's inert-field ratchet is the example: a CRD field can be genuinely unread for a good reason, so each exemption carries a written justification.
 
 A count budget does not have that shape. Nothing here is a permanent, defensible exception; every one of these numbers should reach zero (or, for the binary, reach the target). A list would just be a slower way of writing the same integer, with more surface to rot. If one is ever added, it must follow kopiur's rule that makes an allowlist self-draining: **an entry that becomes compliant must fail the check**, so the list cannot outlive the work.
 
 ---
 
-## The six ratchets
+## The ratchets
 
 ### `panic-check` — panicking constructs in shipping code
 
@@ -115,11 +116,40 @@ Left alone, correctly: `unwrap_or_else(|| current.x.clone())` read-modify-write 
 
 #### The self-test is part of the gate
 
-`zero-check` runs `python3 .mise/scan.py selftest` before it counts anything, and fails if it fails. This is the only check here whose correctness is not obvious from reading it — the other three are a regex over scrubbed text, this one classifies Rust expressions — and a classifier nobody has seen fail is not known to work. The fixtures pin 28 expressions (every spelling the real bug was found in, and every look-alike in this tree that must not count), the assignment form with its two negatives, and two scrubbing proofs: a file whose only mention of the pattern is a `///` example, a `//` explanation and a `#[cfg(test)]` fixture must count **zero**, and *the same file with a real defect planted in it* must count one. Without the second half the first is just proof of a dead scan.
+`zero-check` runs `python3 .mise/scan.py selftest zero` before it counts anything, and fails if it fails. Its correctness is the least obvious from reading it — `panic`, `exit` and `support` are a regex over scrubbed text, this one classifies Rust expressions — and a classifier nobody has seen fail is not known to work. The fixtures pin 28 expressions (every spelling the real bug was found in, and every look-alike in this tree that must not count), the assignment form with its two negatives, and two scrubbing proofs: a file whose only mention of the pattern is a `///` example, a `//` explanation and a `#[cfg(test)]` fixture must count **zero**, and *the same file with a real defect planted in it* must count one. Without the second half the first is just proof of a dead scan.
 
 That pairing is not theoretical either. Three times in one session a text search in this repo matched prose *about* a defect and reported it as the defect: a doc comment mentioning `cmd::admin::support`, a comment containing `#[ignore]`, and a server message that existed only inside a comment.
 
 To drain — if it ever leaves zero — `python3 .mise/scan.py zero --list`, then pass the `Option` straight through (`name: args.fork_name.clone()`), so an unset flag stays unset. If the field genuinely needs a value when the user gave none, compute a *meaningful* one — read the current value back and send that, the way `org edit` does.
+
+### `plumbing-check` — bypasses of the shared porcelain plumbing
+
+Counts constructs that go around the one module that owns a cross-cutting job. The budget is **zero**: every command is on the shared modules, and a new bypass fails the build. [porcelain-conventions.md](porcelain-conventions.md#building-a-command) says what to use instead.
+
+Every cross-cutting job in the porcelain has exactly one owner:
+
+| job | owner | bypass the scan counts |
+| --- | --- | --- |
+| prompts | `cmd/support/interact.rs` | `inquire::` |
+| opening a browser | `cmd/support/` | `open::that*` / `open::with*` |
+| rendering `--json`/`--jq`/`--template` | `cmd/support/` + `output/` | `Pipeline::new(` |
+| usage errors | `forgejo_core::error::usage` (re-exported as `support::usage`) | `fn usage(`, and `ErrorKind::Usage(` outside `forgejo-core/src/error/` |
+| enum-valued flags | `args/` (typed `ValueEnum` / `open_enum`) | `value_parser = [` |
+| state values | the typed state enums | `.as_str() == "…"` / `match ….as_str()` where the receiver names `state`, `status` or `conclusion` |
+| `FJO_*` environment variables | `env.rs` (and `runtime.rs`) | `std::env::var("FJO_` |
+| stderr | `cmd/support/` + `output/`, with `main.rs`/`exit.rs` owning the last words | `eprintln!` / `eprint!` |
+
+plus one rule with no owner at all: every `#[allow(` carries a `reason = "…"`. That one counts everywhere outside tests and `generated/`, owners included, because it is not plumbing — it is the rule that a suppression says why.
+
+A bypass still compiles and usually still works, which is exactly why it needs a gate rather than a review comment. The second copy drifts from the first: a prompt that ignores `--no-input`, a browser launch that blocks when stdout is a pipe, a usage error worded differently from every other one, a state compared as a string after clap already typed it. Nothing fails until a user hits the difference, and by then there are three copies.
+
+Scope: `.rs` under `crates/`, minus `generated/`, `tests/`, `#[cfg(test)]` items and file-modules, and the `fjo-itest` harness crate (the same carve-outs as `panic-check`). The owners are exempt from what they own and from nothing else. `xtask` is exempt from the stderr rule only: it is a developer tool whose stderr *is* its interface. `crate::env::var("FJO_…")` is the sanctioned route and does not count; only the `std::` spelling does.
+
+Two patterns need a bit that scrubbing removes, and read it from the original source at the same offset: the `FJO_` prefix inside the env-var literal, and the receiver of `.as_str()` (which may be spelled `item["state"]`). Everything else is a regex over scrubbed text, so a doc comment or an error message that names a construct never counts.
+
+`plumbing-check` runs `python3 .mise/scan.py selftest plumbing` first. It pins three things: a file whose only mentions of every pattern are doc comments, string literals, a block comment and a `#[cfg(test)]` module counts **zero**; the same file with one real use of each pattern appended counts exactly one per pattern (so the zero is proof of scrubbing, not of a dead scan); and each owner, given that code, is exempt from exactly what it owns. The negatives in the fixture — `crate::env::var("FJO_HOST")`, `std::env::var("HOME")`, `kind.as_str() == "dir"`, `pr.state.as_str().len()`, `ErrorKind::Usage(m)` as a match arm, an or-pattern, a guarded arm and a `let … else` (reading a usage error back is not building a second one), a single- and a multi-line `#[allow(.., reason = ..)]` — must not count.
+
+The task always prints the per-pattern counts; it prints every offender as `file:line: pattern` when the count is over budget, or when run as `VERBOSE=1 mise run plumbing-check`. To drain: `python3 .mise/scan.py plumbing --list` (or `--summary` for the counts), then use the owner — `support::interact` for prompts and the browser, `support::emit` for output, `fjo::args` for typed flags, `support::usage` for usage errors, `crate::env` for `FJO_` variables — and lower `BUDGET=` in the same commit.
 
 ### `complexity-check` — functions over the cognitive-complexity threshold
 
@@ -173,7 +203,7 @@ The lesson for the next person draining this one: the gate's error message says 
 
 ## Implementation notes
 
-`.mise/scan.py` is the scanner behind `panic-check`, `exit-check`, `support-check` and `zero-check`. It is the `fjo` analogue of kopiur's `crates/xtask/src/scan.rs` and makes the same trade deliberately: it reads `.rs` files as **text** and never parses Rust. A parser is a dependency, a build-time cost, and a new way for a gate to fail on valid source. Text scanning can only be conservative, which is the property a ratchet needs — over-removal makes a count too low, never too high, so the gate can nag but cannot cry wolf.
+`.mise/scan.py` is the scanner behind `panic-check`, `exit-check`, `support-check`, `zero-check` and `plumbing-check`. It is the `fjo` analogue of kopiur's `crates/xtask/src/scan.rs` and makes the same trade deliberately: it reads `.rs` files as **text** and never parses Rust. A parser is a dependency, a build-time cost, and a new way for a gate to fail on valid source. Text scanning can only be conservative, which is the property a ratchet needs — over-removal makes a count too low, never too high, so the gate can nag but cannot cry wolf.
 
 It does three passes, matching `scan.rs`:
 
@@ -181,7 +211,7 @@ It does three passes, matching `scan.rs`:
 * **strip `#[cfg(test)]`** — by brace matching, so fixtures do not count. It also resolves `#[cfg(test)] mod tests;` to the *file* it names: without that, `forgejo-core/src/context/git/tests.rs` contributes 54 perfectly good test unwraps to the panic count.
 * **walk** — `.rs` under `crates/`, skipping `generated/` (machine-written; the `codegen-check` drift guard owns that tree) and `tests/`.
 
-`zero-check` adds one bit to the first pass. `scrub(keep_quotes=True)` blanks a string literal's *interior* but leaves its delimiters standing, so `"main"` becomes `"    "` while `""` stays `""` — the check has to tell `unwrap_or("")` from `unwrap_or("main")`, and this exposes exactly that one bit and nothing else. Prose inside a literal still cannot match anything, offsets and line numbers are unchanged, and the three older checks do not ask for it. It also runs its own walk for the field derivation, because that one must include `generated/` — the models are most of what defines the contract.
+`zero-check` adds one bit to the first pass. `scrub(keep_quotes=True)` blanks a string literal's *interior* but leaves its delimiters standing, so `"main"` becomes `"    "` while `""` stays `""` — the check has to tell `unwrap_or("")` from `unwrap_or("main")`, and this exposes exactly that one bit and nothing else. Prose inside a literal still cannot match anything, offsets and line numbers are unchanged, and `panic`, `exit` and `support` do not ask for it. `plumbing-check` asks for it too, to see the `"` in `.as_str() == "open"`. It also runs its own walk for the field derivation, because that one must include `generated/` — the models are most of what defines the contract.
 
 Where the scan is uncertain it undercounts rather than overcounts, which is the direction a ratchet is allowed to be wrong in. `_split_top` does not track angle brackets (`<` is also a comparison operator, and guessing there would invent syntax), so an initialiser containing a generic with a comma in it splits into fragments that simply fail to match. A missed hit is a gate that has not yet fired; an invented one is a gate that gets deleted.
 

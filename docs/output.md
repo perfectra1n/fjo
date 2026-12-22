@@ -103,6 +103,20 @@ A missing field evaluates to the empty string rather than erroring. Forgiving is
 
 `jaq` runs in-process, so **no `jq` binary is required**. Output rules match `jq`: a string result prints raw and unquoted, everything else prints as JSON, and multiple results print one per line. The filter is compiled once and reused across `--paginate` pages.
 
+## Several targets, one document
+
+This is the contract for a command that accepts several targets. Under `--json` it prints **one** JSON array: each target's document, in the order the targets were given, once the last is done. `--jq`, `--template` and `--csv` see that array, as they see a list's, so `--jq '.[].number'` and `--jq length` work as they do on `list`. A script reads one document rather than one per target.
+
+With **one** target typed the output is that target's document, not an array of one, and a failure is that target's own error with its own exit code. Two names for the same target (`1 '#1'`) are acted on once but are still several typed, so they print an array. With several:
+
+- Every target is checked before any is changed. When a check fails nothing is changed, and the error lists each failed check and says to run the whole command again.
+- A target that fails while acting has no entry in the array: the array holds what succeeded, and the error then lists each failure, once, and says to run the command again for only those targets. When every target failed, nothing is printed on stdout.
+- The exit code is the one the failures share (several targets not found exit 5, as one does), or 1 when they differ.
+- A failure every later target would meet too stops the rest: the token refused or short of a scope (or a credential store or session that needs attention), the instance not reached (DNS, connection, TLS, timeout, proxy, a refused redirect), a gateway before it failing (502, 503, 504), the rate limit, or Ctrl-C. What was done is printed, the targets not tried are named on stderr, and the command exits with that failure's own code (4, 6, 7, 8, 130). A 403 or another 5xx does not stop the rest, since either can be about the one object a target named (an issue you may not delete, one the server cannot handle): it is listed with the other failures. `fjo ci rerun` stops at a 403 and at every 5xx too, because the permission to rerun is the repository's, not one run's.
+- Under `--dry-run`, when any target's write was withheld no array is printed: the dry-run report is the output.
+
+The human view is printed per target as each one is done.
+
 ## Pagination
 
 `--paginate` follows the collection to its last page; `--limit N` stops after N items in total, across all pages; `--slurp` (layer 1 only) wraps every page in one JSON array instead of printing each page's array in turn.
@@ -112,6 +126,8 @@ fjo api 'repos/{owner}/{repo}/issues' --paginate --jq '.[].number'
 fjo api 'repos/{owner}/{repo}/issues' --paginate --slurp --jq 'length'
 fjo issue list --limit 500
 ```
+
+Every porcelain list reads `-L`/`--limit` and `--paginate` the same way: it shows 30 items by default, `-L N` or `--limit N` changes that, and `--paginate` with no limit shows the whole collection. The lists whose routes wrap each page in an object (`search`, the Actions lists) are walked page by page to the same rules. The lists [gh-differences.md](gh-differences.md#9-global-flags-gh-does-not-have) names under `--page` also take `--page N`, and every other command refuses it rather than quietly printing page 1.
 
 Forgejo's specification declares **no `Link` header anywhere**, which is the mechanism the live API actually paginates with, so pagination is discovered at runtime and every signal is treated as optional. Iteration stops on the first of six rules:
 
@@ -135,15 +151,17 @@ Two of those are subtle enough to be worth stating, because each was a real bug:
 | code | meaning |
 | --- | --- |
 | 0 | success — **including an empty result set**, and a `--dry-run` that stopped at a withheld write |
-| 1 | generic failure, including a failed check (`pr checks`) or failed CI (`ci`) |
+| 1 | generic failure, including a failed check (`pr checks`), failed CI (`ci`), or several targets that failed in different ways (failures that share a code exit with it, as a single target does) |
 | 2 | usage error |
 | 3 | a newer release is available (`upgrade --check`) — nothing failed |
 | 4 | authentication or authorization required |
 | 5 | not found |
 | 6 | network or transport failure |
 | 7 | server error (5xx) |
-| 8 | rate limited, or checks/CI still pending (`pr checks`, `ci`) — both mean "wait and retry" |
+| 8 | rate limited, checks/CI still pending (`pr checks`, `ci`), or a command that waits reached its time limit first (`StillPending`) — all mean "no result yet; wait and retry" |
 | 130 | interrupted |
+
+A command given several targets ends with the code its failures share, or 1 when they differ; the failures that stop it before the rest are tried (see "Several targets, one document" above: credential, transport, a 502/503/504 gateway error, rate limit, Ctrl-C) end it with their own code instead. A 403 or another 5xx on one target does not stop the others.
 
 0, 1, 2 and 4 match `gh`, which gives 3 no meaning. An empty list is success: `fjo pr list --json number` on a repository with no open pull requests prints `[]` and exits 0, so `if fjo pr list ...` tests reachability rather than emptiness.
 
@@ -156,6 +174,10 @@ fjo upgrade --check; case $? in 0) ;; 3) fjo upgrade ;; *) echo "could not check
 A check that fails keeps the ordinary codes — 6 when github.com could not be reached, 8 when GitHub rate-limited the request, 1 otherwise — and is never reported as "up to date".
 
 `SIGPIPE` is restored to its default disposition at startup, so `fjo pr list | head -1` exits 0 silently instead of panicking with "failed printing to stdout".
+
+## `--output`
+
+`--output FILE` writes to FILE whatever the command would have written to stdout — the table, the document, the URL, the log — and nothing reaches stdout. Porcelain commands write there through the one output facade, so a new command honours it without trying. The file is opened once per run, on the first write, so a command that prints several things keeps all of them, and a command that fails before printing leaves an existing file untouched. Notes and warnings still go to stderr. The path is relative to the shell's directory, not to `--cwd`.
 
 ## `--csv`
 

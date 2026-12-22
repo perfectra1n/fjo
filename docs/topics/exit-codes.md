@@ -9,8 +9,9 @@
     5    not found
     6    network or transport failure
     7    server error (5xx)
-    8    no result yet: rate limited, checks or CI still pending, or no CI run appeared
-         before `ci watch --appear-timeout`; wait and retry
+    8    no result yet: rate limited, checks or CI still pending, no CI run appeared
+         before `ci watch --appear-timeout`, or a command that waits with --timeout
+         reached it first; wait and retry
     130  interrupted with Ctrl-C, also at a prompt
 
 0, 1, 2 and 4 match `gh`. An empty list is success, so `if fjo pr list …` tests

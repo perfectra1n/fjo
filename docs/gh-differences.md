@@ -21,6 +21,8 @@ If you are coming from `tea` rather than `gh`, jump to [`-R` means something els
 | dry run | per command (`--dry-run` on a few) | global `--dry-run` | Withheld at the transport, so every write command has it |
 | `--page`, `--csv`, `--no-input`, `--cwd` | not in `gh` | global flags | See 9 below |
 | editor | `GH_EDITOR` → config → `GIT_EDITOR` → `VISUAL` → `EDITOR` → `nano` | `FJO_EDITOR` → config → `GIT_EDITOR` → `core.editor` → `VISUAL` → `EDITOR` → `vi` | git's own order after fjo's settings; see 10 below |
+| `--paginate` | `gh api` only | every list too | One way to say "all of it"; see 11 below |
+| `--web` in a pipe | opens a browser | prints the URL | A script has no browser; see 11 below |
 
 Details below. Divergences 1–3 are also covered in [output.md](output.md), which owns the full output contract; this document adds the flag-level ones.
 
