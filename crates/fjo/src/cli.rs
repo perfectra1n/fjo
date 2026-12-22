@@ -181,6 +181,9 @@ pub fn start(globals: &mut GlobalOpts, leaf: &str, leaf_matches: &ArgMatches) ->
     globals.validate(crate::cmd::policy::Effect::of(leaf, leaf_matches, globals))?;
     crate::cmd::policy::check(leaf, leaf_matches, globals)?;
     check_output_syntax(globals)?;
+    if let Some(path) = &globals.output {
+        crate::output::check_writable(path)?;
+    }
     crate::session::begin(globals);
     Ok(())
 }

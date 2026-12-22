@@ -180,8 +180,13 @@ async fn execute(
                     plan.op.group, plan.op.command
                 )));
             }
+            let reads = forgejo_core::dry_run::is_read(&req.method, plan.op.path);
             let value = rt.client().value(req).await?;
-            render(rt, globals, &pipeline, value)
+            if reads {
+                return render(rt, globals, &pipeline, value);
+            }
+            let shown = render(rt, globals, &pipeline, value.clone());
+            crate::cmd::support::emit::printed(globals, shown, || Some(value))
         }
 
         Produces::Text | Produces::Html => {

@@ -5,6 +5,8 @@
 //! nothing listens on: a dry run must never connect for a write, and the fallbacks are proven by
 //! the error naming the host they selected.
 
+use std::path::Path;
+
 use assert_cmd::Command;
 use predicates::prelude::PredicateBooleanExt;
 use predicates::str::contains;
@@ -1425,6 +1427,107 @@ fn an_output_flag_on_a_raw_operation_without_json_sends_nothing() {
     }
     std::thread::sleep(std::time::Duration::from_millis(100));
     assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 0, "nothing was sent");
+}
+
+/// Bug this prevents: `fjo issue create --output /no/such/dir/x` creating the issue, exiting 1 and
+/// never printing its address. A file that could not be written is refused before anything is
+/// sent, by every layer, and the check leaves no file behind.
+#[test]
+fn an_output_that_cannot_be_written_is_refused_before_anything_is_sent() {
+    let (host, seen) = counting_host();
+    let dir = tmp();
+    let file = dir.path().join("file");
+    std::fs::write(&file, "yesterday").expect("a file");
+    let mut bad =
+        vec![dir.path().to_path_buf(), dir.path().join("missing").join("out"), file.join("out")];
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let locked = dir.path().join("locked");
+        std::fs::create_dir(&locked).expect("a directory");
+        std::fs::write(locked.join("old"), "").expect("a file");
+        let mode = |path: &Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("chmod");
+        };
+        mode(&locked.join("old"), 0o444);
+        mode(&locked, 0o555);
+        // Root writes there all the same.
+        if std::fs::write(locked.join("probe"), "").is_err() {
+            bad.extend([locked.join("new"), locked.join("old")]);
+        }
+    }
+    let create = ["issue", "create", "-R", "o/r", "--title", "t", "--body", "b"];
+    let api = ["api", "repos/o/r/issues", "-f", "title=t"];
+    let raw = ["raw", "repo", "delete", "o", "r"];
+    for path in &bad {
+        for words in [&create[..], &api, &raw] {
+            cmd(dir.path())
+                .env("FJO_HOST", &host)
+                .env("FJO_TOKEN", "t")
+                .args(words)
+                .arg("--output")
+                .arg(path)
+                .assert()
+                .code(2)
+                .stderr(contains(format!("cannot write --output {}: ", path.display())));
+        }
+    }
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 0, "nothing was sent");
+
+    // One that could be written is left alone until there is something to write.
+    let fresh = dir.path().join("fresh");
+    for path in [&fresh, &file] {
+        cmd(dir.path())
+            .env("FJO_HOST", NOWHERE)
+            .env("FJO_TOKEN", "t")
+            .args(["--max-retries", "0"])
+            .args(create)
+            .arg("--output")
+            .arg(path)
+            .assert()
+            .failure();
+    }
+    assert!(!fresh.exists());
+    assert_eq!(std::fs::read_to_string(&file).expect("still there"), "yesterday");
+}
+
+/// Bug this prevents: a write whose answer could not be printed (a full disk, a `--jq` that fails
+/// on it) reading as a write that failed, so it is run again. The error says it succeeded and
+/// names what it made.
+#[test]
+fn a_write_whose_answer_cannot_be_printed_says_what_it_made() {
+    let made =
+        r#"{"id":9,"number":4,"title":"t","state":"open","html_url":"https://x/o/r/issues/4"}"#;
+    let host = stub(&[("POST /api/v1/repos/o/r/issues", made)]);
+    let dir = tmp();
+    let run = |words: &[&str]| {
+        let out = cmd(dir.path())
+            .env("FJO_HOST", &host)
+            .env("FJO_TOKEN", "t")
+            .args(words)
+            .assert()
+            .failure();
+        let said = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
+        // As one line, wherever the note was wrapped.
+        said.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    let create = ["issue", "create", "-R", "o/r", "--title", "t", "--body", "b"];
+    let api = ["api", "repos/o/r/issues", "-f", "title=t"];
+    let raw = ["raw", "issue", "create-issue", "o", "r", "--title", "t"];
+    let mut endings = vec![vec!["--jq", ".title.nope"]];
+    if Path::new("/dev/full").exists() {
+        endings.push(vec!["--output", "/dev/full"]);
+    }
+    for words in [&create[..], &api, &raw] {
+        for ending in &endings {
+            let said = run(&[words, ending].concat());
+            assert!(
+                said.contains("succeeded; only its output is lost: https://x/o/r/issues/4"),
+                "{words:?} {ending:?}: {said}"
+            );
+        }
+    }
 }
 
 /// The same rule for the porcelain that prints what it wrote: `project` checks its output flags

@@ -479,6 +479,50 @@ fn create_file(path: &Path) -> io::Result<std::fs::File> {
     Ok(file)
 }
 
+/// Refuse an `--output` nothing could be written to, before the command does anything: found out
+/// only when printing, it would hide the answer to a write that has already happened.
+///
+/// The file is neither created nor changed, since the command may yet fail and leave it as it was.
+/// A device or a pipe is taken as it is: opening one can block or lose data.
+pub fn check_writable(path: &Path) -> Result<(), Error> {
+    let refused = |why: &dyn std::fmt::Display| {
+        forgejo_core::error::usage(format!("cannot write --output {}: {why}", path.display()))
+    };
+    match std::fs::metadata(path) {
+        Ok(found) if found.is_dir() => Err(refused(&"it is a directory")),
+        Ok(found) if found.is_file() => {
+            let opened = std::fs::OpenOptions::new().write(true).open(path);
+            opened.map(drop).map_err(|e| refused(&e))
+        }
+        Ok(_) => Ok(()),
+        // A link to nothing yet: writing creates what it points at, wherever that is.
+        Err(_) if path.is_symlink() => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let parent = match path.parent() {
+                Some(parent) if parent != Path::new("") => parent,
+                _ => Path::new("."),
+            };
+            can_create_in(parent).map_err(|e| refused(&format!("{}: {e}", parent.display())))
+        }
+        Err(e) => Err(refused(&e)),
+    }
+}
+
+#[cfg(unix)]
+fn can_create_in(dir: &Path) -> io::Result<()> {
+    use rustix::fs::{Access, access};
+    if !std::fs::metadata(dir)?.is_dir() {
+        return Err(io::ErrorKind::NotADirectory.into());
+    }
+    Ok(access(dir, Access::WRITE_OK | Access::EXEC_OK)?)
+}
+
+/// Windows has no `access(2)`, and a directory's read-only attribute does not mean read-only.
+#[cfg(not(unix))]
+fn can_create_in(dir: &Path) -> io::Result<()> {
+    if std::fs::metadata(dir)?.is_dir() { Ok(()) } else { Err(io::ErrorKind::NotADirectory.into()) }
+}
+
 /// `--output`'s file for the dry-run report, which comes after the command: appended to when the
 /// command already wrote there, so neither overwrites the other, and created otherwise.
 pub fn open_report_file(path: &Path) -> io::Result<std::fs::File> {

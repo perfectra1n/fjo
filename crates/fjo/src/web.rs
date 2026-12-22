@@ -186,7 +186,13 @@ async fn execute(
     // the server said rather than only that it said no.
     let shown = args.include || resp.status.is_success() || resp.status.is_redirection();
     if shown {
-        write_response(rt, globals, args, &triad, &resp)?;
+        let written = write_response(rt, globals, args, &triad, &resp);
+        let classified = classify(rt, &m, &path, &resp);
+        let answered = || serde_json::from_slice(&resp.body).ok();
+        return match classified {
+            Ok(()) => crate::cmd::support::emit::printed(globals, written, answered),
+            Err(e) => written.and(Err(e)),
+        };
     }
     classify(rt, &m, &path, &resp)
 }

@@ -46,6 +46,8 @@ jaq-std.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+# `access(2)`, which `std` does not offer. Already linked through terminal_size.
+rustix = { version = "1", features = ["fs"] }
 
 [dev-dependencies]
 insta.workspace = true

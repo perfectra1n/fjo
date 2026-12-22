@@ -227,7 +227,12 @@ async fn single(
     // On a plain failure the diagnostic already carries the server's message, and printing the
     // body as well would double it. `-i` is the explicit request to see it regardless.
     if args.include || failure.is_none() {
-        write_response(rt, globals, args, pipeline, &resp)?;
+        let written = write_response(rt, globals, args, pipeline, &resp);
+        let answered = || serde_json::from_slice(&resp.body).ok();
+        match failure {
+            None => return crate::cmd::support::emit::printed(globals, written, answered),
+            Some(_) => written?,
+        }
     }
     match failure {
         Some(e) => Err(e),

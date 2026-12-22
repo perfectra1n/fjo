@@ -27,6 +27,8 @@ The piped form is a stable interface. `fjo pr list | cut -f2` works, and empty c
 
 A file named by `--output` always gets the piped form, whatever the terminal and whatever `CLICOLOR_FORCE` or `FJO_FORCE_TTY` say, and colour only with `--color always`: it is read by a program, so `fjo pr diff 5 --output fix.patch` is a patch `git apply` takes and `fjo pr list --output prs.tsv` is the TSV above. Notes and prompts still go to the terminal on stderr.
 
+A file that cannot be written (a missing directory, no permission) is refused before anything is sent, exit 2. The file is created or replaced only when there is something to write, so a command that fails leaves it as it was. If printing fails after a write all the same (a full disk, a `--jq` that does not fit the answer), the error says the command itself succeeded and names what it made.
+
 Environment:
 
 - `NO_COLOR` (any non-empty value) or `CLICOLOR=0` disables colour.
