@@ -42,6 +42,10 @@ const SHA: &str = "f36d1a7c0ffee0000000000000000000000000aa";
 /// The runs for [`SHA`], answering `fjo ci`'s lookup: one failed run.
 const RUNS_FOR_SHA: &str = r#"{"total_count":1,"workflow_runs":[{"id":6442,"index_in_repo":12,"workflow_id":"ci.yml","status":"failure","event":"push","commit_sha":"f36d1a7c0ffee0000000000000000000000000aa"}]}"#;
 
+/// Two names, for `--env-file`.
+const ENV_FILE: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/src/cmd/dry_run_tests/fixtures/actions.env");
+
 const PACKAGE: &str = r#"{"id":3,"name":"mycrate","version":"1.0.0","type":"cargo"}"#;
 
 pub const CASES: &[Case] = &[
@@ -108,6 +112,11 @@ pub const CASES: &[Case] = &[
         reads: &[],
         git: no_checkout,
     },
+    Case {
+        argv: &["secret", "set", "--env-file", ENV_FILE, "-R", "o/r"],
+        reads: &[],
+        git: checkout,
+    },
     Case { argv: &["secret", "delete", "TOKEN", "--yes", "-R", "o/r"], reads: &[], git: checkout },
     // ----------------------------------------------------------------------------- variable
     Case {
@@ -120,6 +129,11 @@ pub const CASES: &[Case] = &[
     },
     Case {
         argv: &["variable", "set", "REGION", "eu-west", "--user"],
+        reads: &[],
+        git: no_checkout,
+    },
+    Case {
+        argv: &["variable", "set", "--env-file", ENV_FILE, "--org", "acme"],
         reads: &[],
         git: no_checkout,
     },

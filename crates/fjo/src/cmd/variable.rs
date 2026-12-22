@@ -20,7 +20,7 @@ use forgejo_core::error::Result;
 use forgejo_model::{ActionVariable, CreateVariableOption, UpdateVariableOption};
 
 use crate::args::YesArg;
-use crate::cmd::secret::{Scope, ScopeArgs};
+use crate::cmd::secret::{self, Scope, ScopeArgs};
 use crate::cmd::support;
 use crate::cmd::support::targets::Plan;
 use crate::cmd::support::{Emit, FieldTable, Prepared, Shown};
@@ -61,10 +61,11 @@ pub struct GetArgs {
 }
 
 #[derive(Debug, ClapArgs)]
+#[command(group(clap::ArgGroup::new("what").required(true).args(["name", "env_file"])))]
 pub struct SetArgs {
     /// The variable's name
     #[arg(value_name = "NAME")]
-    pub name: String,
+    pub name: Option<String>,
     /// The value. Omit it to read one from stdin
     #[arg(value_name = "VALUE")]
     pub value: Option<String>,
@@ -73,6 +74,10 @@ pub struct SetArgs {
     /// Read the value from a file; `-` means stdin
     #[arg(short = 'F', long = "body-file", value_name = "FILE", conflicts_with = "value")]
     pub body_file: Option<support::FileArg>,
+    /// Set every NAME=value of a dotenv file; `-` means stdin
+    #[arg(short = 'f', long = "env-file", value_name = "FILE",
+          conflicts_with_all = ["value", "body_file"])]
+    pub env_file: Option<support::FileArg>,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -160,37 +165,68 @@ async fn get(
 }
 
 async fn set(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &SetArgs) -> Result<()> {
-    let scope = args.scope.resolve(rt, globals)?;
-    let value = read_value(args)?;
-
-    // Upsert. Forgejo has two routes and no idempotent one, so ask first: `POST` on an existing
-    // variable answers "variable already exists" and `PUT` on a missing one answers 404, and
-    // neither message tells the user anything they can act on.
-    let exists = fetch(api, &scope, &args.name).await.is_ok();
-    if exists {
-        let body = UpdateVariableOption { name: Some(args.name.clone()), value };
-        match &scope {
-            Scope::Repo(slug) => {
-                api.repo().update_repo_variable(&slug.owner, &slug.name, &args.name, &body).await?
-            }
-            Scope::Org(org) => api.org().update_org_variable(org, &args.name, &body).await?,
-            Scope::User => api.user().update_user_variable(&args.name, &body).await?,
+    let put = async |scope: &Scope, name: &str, value: String| {
+        let did = upsert(api, scope, name, value).await?;
+        support::note(rt.term(), &format!("{did} {name} for {scope}"));
+        Ok(())
+    };
+    match (&args.name, &args.env_file) {
+        (Some(name), _) => {
+            check_name(name).map_err(support::usage)?;
+            let scope = args.scope.resolve(rt, globals)?;
+            put(&scope, name, read_value(name, args)?).await
         }
-    } else {
-        let body = CreateVariableOption { value };
-        match &scope {
-            Scope::Repo(slug) => {
-                api.repo().create_repo_variable(&slug.owner, &slug.name, &args.name, &body).await?
-            }
-            Scope::Org(org) => api.org().create_org_variable(org, &args.name, &body).await?,
-            Scope::User => api.user().create_user_variable(&args.name, &body).await?,
+        (None, Some(file)) => {
+            let pairs = secret::read_env_file(file, check_name)?;
+            let scope = args.scope.resolve(rt, globals)?;
+            secret::set_each(&pairs, async |name, value| put(&scope, name, value.to_owned()).await)
+                .await
         }
+        (None, None) => Err(support::usage("pass the variable's NAME, or --env-file")),
     }
-    support::note(
-        rt.term(),
-        &format!("{} {} for {scope}", if exists { "updated" } else { "created" }, args.name),
-    );
-    Ok(())
+}
+
+/// A name Forgejo accepts for a variable: one it accepts for a secret, but `CI`, which every job
+/// has set already (`services/actions/variables.go`).
+fn check_name(name: &str) -> std::result::Result<(), String> {
+    if name.eq_ignore_ascii_case("CI") {
+        return Err(format!("{name}: Forgejo keeps this name, which every job has set already"));
+    }
+    secret::check_name(name)
+}
+
+/// Create the variable or change its value, and say which. Forgejo has a route for each and none
+/// for both: `POST` answers "variable already exists", and `PUT` of a missing one 404, and neither
+/// tells the user anything they can act on. So it is asked first.
+///
+/// Only the server saying that it is not there makes one: a read that failed for another reason (a
+/// 5xx, a refused token) says nothing about it.
+async fn upsert(api: &Api, scope: &Scope, name: &str, value: String) -> Result<&'static str> {
+    match fetch(api, scope, name).await {
+        Ok(_) => {
+            let body = UpdateVariableOption { name: Some(name.to_owned()), value };
+            match scope {
+                Scope::Repo(s) => {
+                    api.repo().update_repo_variable(&s.owner, &s.name, name, &body).await
+                }
+                Scope::Org(org) => api.org().update_org_variable(org, name, &body).await,
+                Scope::User => api.user().update_user_variable(name, &body).await,
+            }?;
+            Ok("updated")
+        }
+        Err(e) if e.answered_not_found() => {
+            let body = CreateVariableOption { value };
+            match scope {
+                Scope::Repo(s) => {
+                    api.repo().create_repo_variable(&s.owner, &s.name, name, &body).await
+                }
+                Scope::Org(org) => api.org().create_org_variable(org, name, &body).await,
+                Scope::User => api.user().create_user_variable(name, &body).await,
+            }?;
+            Ok("created")
+        }
+        Err(e) => Err(e),
+    }
 }
 
 async fn delete(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &DeleteArgs) -> Result<()> {
@@ -229,7 +265,7 @@ async fn fetch(api: &Api, scope: &Scope, name: &str) -> Result<ActionVariable> {
 ///
 /// Unlike a secret this is not sensitive, so there is no hidden prompt — and unlike a secret it
 /// takes a positional `VALUE`, matching `gh variable set NAME VALUE`.
-fn read_value(args: &SetArgs) -> Result<String> {
+fn read_value(name: &str, args: &SetArgs) -> Result<String> {
     if let Some(v) = &args.value {
         return Ok(v.clone());
     }
@@ -242,8 +278,7 @@ fn read_value(args: &SetArgs) -> Result<String> {
         // what to pass instead of waiting.
         None => support::value_file::read_piped(
             &format!(
-                "no value for {}: pass it as an argument, with --body-file FILE, or on stdin",
-                args.name
+                "no value for {name}: pass it as an argument, with --body-file FILE, or on stdin"
             ),
             shape,
         ),
@@ -271,10 +306,11 @@ mod tests {
 
     fn set_args(value: Option<&str>) -> SetArgs {
         SetArgs {
-            name: "REGISTRY".to_owned(),
+            name: Some("REGISTRY".to_owned()),
             value: value.map(str::to_owned),
             scope: ScopeArgs { org: None, user: false },
             body_file: None,
+            env_file: None,
         }
     }
 
@@ -297,19 +333,7 @@ mod tests {
         );
         let api = api_for(existing.clone());
         let scope = Scope::Repo(RepoSlug::new("o", "r"));
-        assert!(fetch(&api, &scope, "REGISTRY").await.is_ok());
-        api.repo()
-            .update_repo_variable(
-                "o",
-                "r",
-                "REGISTRY",
-                &UpdateVariableOption {
-                    name: Some("REGISTRY".to_owned()),
-                    value: "new".to_owned(),
-                },
-            )
-            .await
-            .unwrap();
+        assert_eq!(upsert(&api, &scope, "REGISTRY", "new".into()).await.unwrap(), "updated");
         assert_eq!(existing.calls().last().unwrap().method, "PUT");
 
         let missing = Arc::new(
@@ -326,17 +350,17 @@ mod tests {
                 ),
         );
         let api = api_for(missing.clone());
-        assert!(fetch(&api, &scope, "REGISTRY").await.is_err());
-        api.repo()
-            .create_repo_variable(
-                "o",
-                "r",
-                "REGISTRY",
-                &CreateVariableOption { value: "new".to_owned() },
-            )
-            .await
-            .unwrap();
+        assert_eq!(upsert(&api, &scope, "REGISTRY", "new".into()).await.unwrap(), "created");
         assert_eq!(missing.calls().last().unwrap().method, "POST");
+
+        // A read that failed says nothing about the variable: nothing is created.
+        for status in [401, 403, 502] {
+            let fake = FakeTransport::new().fallback(Canned::json(status, r#"{"message":"no"}"#));
+            let failing = Arc::new(fake);
+            let api = api_for(failing.clone());
+            upsert(&api, &scope, "REGISTRY", "new".into()).await.unwrap_err();
+            assert!(failing.calls().iter().all(|c| c.method == "GET"), "{status}");
+        }
     }
 
     /// Each scope has its own three routes, and `--user` is the one with no GitHub equivalent.
@@ -372,7 +396,7 @@ mod tests {
 
     #[test]
     fn a_value_comes_from_the_argument_or_a_file() {
-        assert_eq!(read_value(&set_args(Some("ghcr.io"))).unwrap(), "ghcr.io");
+        assert_eq!(read_value("REGISTRY", &set_args(Some("ghcr.io"))).unwrap(), "ghcr.io");
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("v.txt");
@@ -380,7 +404,7 @@ mod tests {
         let mut args = set_args(None);
         args.body_file = Some(support::FileArg::Path(path));
         // The trailing newline `echo` (or an editor) added is not part of the value.
-        assert_eq!(read_value(&args).unwrap(), "ghcr.io");
+        assert_eq!(read_value("REGISTRY", &args).unwrap(), "ghcr.io");
     }
 
     /// Snapshot of both output modes. The VALUE column exists here and cannot exist for secrets,
