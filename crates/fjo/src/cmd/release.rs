@@ -244,7 +244,8 @@ pub struct DownloadArgs {
     #[command(flatten)]
     pub target: MaybeTagArgs,
 
-    /// Only the asset with this name, or those whose name matches this glob (*, ?). Repeatable
+    /// Only the asset with this name, or those whose name matches this glob: *, ?, [a-z], {a,b}.
+    /// Repeatable
     #[arg(short = 'p', long, value_name = "GLOB")]
     pub pattern: Vec<String>,
 

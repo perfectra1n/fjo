@@ -93,8 +93,8 @@ pub struct DownloadArgs<T: ClapArgs> {
     #[command(flatten)]
     pub target: T,
 
-    /// Attachments to download, by name, or by a pattern when none is called that: `*` and `?`
-    /// stand for any characters and for one
+    /// Attachments to download, by name, or by a glob when none is called that: `*`, `?`, `[a-z]`,
+    /// `{a,b}`
     #[arg(value_name = "NAME")]
     pub names: Vec<String>,
 
