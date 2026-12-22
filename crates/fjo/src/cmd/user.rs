@@ -645,20 +645,23 @@ async fn token_list(
     };
 
     let shown = Shown::truncated("tokens").window(window);
-    emit.list_value(support::to_value(&tokens)?, tokens.len(), shown, |t| {
-        t.headers(["ID", "NAME", "SCOPES", "LAST EIGHT", "CREATED"]);
-        for tok in &tokens {
-            t.row([
-                tok.id.to_string(),
-                tok.name.clone(),
-                tok.scopes.join(", "),
-                // The last eight characters are all Forgejo keeps of the value, and they are what
-                // lets you tell two tokens apart. Not a secret: they cannot be used to authenticate.
-                tok.token_last_eight.clone(),
-                support::render::ago(tok.created_at.as_ref(), Blank::Empty),
-            ]);
-        }
-    })
+    emit.list_value(support::to_value(&tokens)?, tokens.len(), shown, |t| token_table(t, &tokens))
+}
+
+/// The access token listing, shared with `admin user token list`.
+pub(crate) fn token_table(t: &mut crate::output::Table, tokens: &[AccessToken]) {
+    t.headers(["ID", "NAME", "SCOPES", "LAST EIGHT", "CREATED"]);
+    for tok in tokens {
+        t.row([
+            tok.id.to_string(),
+            tok.name.clone(),
+            tok.scopes.join(", "),
+            // The last eight characters are all Forgejo keeps of the value, and they are what
+            // lets you tell two tokens apart. Not a secret: they cannot be used to authenticate.
+            tok.token_last_eight.clone(),
+            support::render::ago(tok.created_at.as_ref(), Blank::Empty),
+        ]);
+    }
 }
 
 async fn token_create(
@@ -698,18 +701,29 @@ async fn token_create(
         // repository`, which is how this command failed on every server until now.
         repositories: None,
     };
-    let created = support::token::create(basic.client(), &username, &body).await?;
+    let created =
+        support::token::create(basic.client(), support::token::By::Password, &username, &body)
+            .await?;
 
-    // The value, once. On stderr so that `--jq .sha1` (stdout) stays clean.
-    support::note(rt.term(), "save this token now; Forgejo will not show it again");
+    new_token(rt.term(), emit, &created)
+}
+
+/// Show a token just created, shared with `admin user token create`: its value is on stdout and
+/// nowhere else, and what is said about it on stderr, so that `--jq .sha1` stays clean.
+pub(crate) fn new_token(
+    term: &crate::output::Term,
+    emit: &mut Emit,
+    created: &AccessToken,
+) -> Result<()> {
+    support::note(term, "save this token now; Forgejo will not show it again");
     if created.scopes.is_empty() {
         support::note(
-            rt.term(),
+            term,
             "note: no --scope was specified. Token access is limited, and scopes cannot be changed later.",
         );
     }
     emit.detail(
-        support::to_value(&created)?,
+        support::to_value(created)?,
         vec![
             ("name".to_owned(), created.name.clone()),
             ("id".to_owned(), created.id.to_string()),

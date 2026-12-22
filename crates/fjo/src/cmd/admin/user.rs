@@ -44,10 +44,12 @@
 //! # Keys
 //!
 //! `admin user key` manages the SSH keys of *another* account; `fjo user ssh-key` manages your
-//! own. `admin user email` is to `fjo user email` the same.
+//! own. `admin user email` and `admin user token` are to `fjo user email` and `fjo user token` the
+//! same.
 
 mod email;
 mod key;
+mod token;
 
 use clap::{Args as ClapArgs, Subcommand};
 use forgejo_client::Api;
@@ -138,6 +140,12 @@ pub enum Cmd {
     /// `fjo user email` manages your own, and `fjo admin email search` finds whose an address is.
     #[command(subcommand)]
     Email(email::Cmd),
+
+    /// Access tokens of another account, without its password
+    ///
+    /// `fjo user token` manages the ones of an account whose password you have.
+    #[command(subcommand)]
+    Token(token::Cmd),
 }
 
 #[derive(Debug, ClapArgs)]
@@ -359,6 +367,7 @@ pub fn fields(cmd: &Cmd) -> FieldTable {
         Cmd::Rename(_) | Cmd::Delete(_) => FieldTable::REPORTS,
         Cmd::Key(c) => key::fields(c),
         Cmd::Email(c) => email::fields(c),
+        Cmd::Token(c) => token::fields(c),
     }
 }
 
@@ -368,6 +377,7 @@ pub fn writes(cmd: &Cmd) -> bool {
         Cmd::Create(_) | Cmd::Edit(_) | Cmd::Rename(_) | Cmd::Delete(_) => true,
         Cmd::Key(c) => key::writes(c),
         Cmd::Email(c) => email::writes(c),
+        Cmd::Token(c) => token::writes(c),
     }
 }
 
@@ -388,7 +398,8 @@ pub fn check(cmd: &Cmd) -> Result<()> {
         | Cmd::Rename(_)
         | Cmd::Delete(_)
         | Cmd::Key(_)
-        | Cmd::Email(_) => Ok(()),
+        | Cmd::Email(_)
+        | Cmd::Token(_) => Ok(()),
     }
 }
 
@@ -410,6 +421,7 @@ pub async fn run(
         Cmd::Delete(a) => delete(api, emit, a).await,
         Cmd::Key(c) => key::run(api, globals, emit, c).await,
         Cmd::Email(c) => email::run(api, globals, emit, c).await,
+        Cmd::Token(c) => token::run(rt, api, globals, emit, c).await,
     }
 }
 

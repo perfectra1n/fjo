@@ -72,6 +72,16 @@ pub const CASES: &[Case] = &[
         git: no_checkout,
     },
     Case {
+        argv: &["admin", "user", "token", "create", "u", "ci", "--scope", "read:user"],
+        reads: &[],
+        git: no_checkout,
+    },
+    Case {
+        argv: &["admin", "user", "token", "delete", "u", "ci", "--yes"],
+        reads: &[("/api/v1/admin/users/u/tokens", r#"[{"id":9,"name":"ci"}]"#)],
+        git: no_checkout,
+    },
+    Case {
         argv: &["admin", "user", "rename", "u", "v", "--yes"],
         reads: &[("/api/v1/users/u", USER), ("/api/v1/users/u/repos", "[]")],
         git: no_checkout,

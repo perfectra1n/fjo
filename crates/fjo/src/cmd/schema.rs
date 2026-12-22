@@ -69,6 +69,8 @@ pub const SCHEMA: &[(&str, FieldTable)] = &[
     ("admin user key add", FieldTable::Model(f::FIELDS_PUBLIC_KEY)),
     ("admin user key list", FieldTable::Model(f::FIELDS_PUBLIC_KEY)),
     ("admin user list", FieldTable::Model(f::FIELDS_USER)),
+    ("admin user token create", FieldTable::Model(f::FIELDS_ACCESS_TOKEN)),
+    ("admin user token list", FieldTable::Model(f::FIELDS_ACCESS_TOKEN)),
     ("admin user view", FieldTable::Model(f::FIELDS_USER)),
     ("alias list", FieldTable::Local(super::alias::FIELDS)),
     ("auth status", FieldTable::Local(super::auth::status::FIELDS)),

@@ -204,6 +204,7 @@ const LISTS: &[List] = &[
         .serves(Serves::Whole),
     list(&["admin", "user", "key", "list", "u"], "/api/v1/users/u/keys", ID),
     list(&["admin", "user", "list"], "/api/v1/admin/users", LOGIN),
+    list(&["admin", "user", "token", "list", "u"], "/api/v1/admin/users/u/tokens", NAMED),
     list(&["block", "list"], "/api/v1/user/list_blocked", r#"{"block_id":#}"#).key(".block_id"),
     list(&["branch", "list"], "/api/v1/repos/o/r/branches", r#"{"name":"b#"}"#).key(".name"),
     list(

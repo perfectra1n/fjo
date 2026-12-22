@@ -241,3 +241,50 @@ fn addresses_are_added_listed_and_deleted_by_their_owner_and_by_an_administrator
     admin(&["delete", name, &primary, "--yes"]).assert_ok("admin user email delete");
     assert_eq!(listed(), [three]);
 }
+
+/// The value works, is printed once and only on stdout, and a token named like another one's id
+/// is not mistaken for it.
+#[test]
+fn an_administrator_makes_and_deletes_the_tokens_of_an_account() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: [
+        "admin user token list", "admin user token create", "admin user token delete",
+    ]);
+    let user = inst.scoped_user("tokened", &["read:user"]).expect("an account of its own");
+    let name = &user.name;
+    let token = |words: &[&str]| inst.fjo([&["admin", "user", "token"], words].concat());
+
+    let made =
+        token(&["create", name, "deploy", "--scope", "read:user", "--debug", "--jq", ".sha1"]);
+    made.assert_ok("admin user token create");
+    let value = made.stdout.trim().to_owned();
+    assert!(!made.stderr.contains(&value), "{}", made.stderr);
+    assert_eq!(read(inst, &value, "user")["login"], name.as_str());
+    token(&["create", name, "deploy", "--scope", "read:user"])
+        .assert_code(1, "a name that is taken");
+    token(&["create", name, "x", "--scope", "read:nothing"]).assert_code(1, "a scope that is none");
+
+    let ids = |named: &str| {
+        let list = token(&["list", name, "--json", "id,name"]);
+        list.assert_ok("admin user token list");
+        let all = list.json();
+        let all = all.as_array().expect("a list").clone();
+        all.iter().filter(|t| t["name"] == named).map(|t| t["id"].to_string()).collect::<Vec<_>>()
+    };
+    let deploy = ids("deploy")[0].clone();
+    token(&["create", name, &deploy, "--scope", "read:user"]).assert_ok("a name of digits");
+    token(&["delete", name, "DEPLOY", "--yes"])
+        .assert_code(2, "a name in another case")
+        .assert_says("did you mean \"deploy\"?");
+    token(&["delete", name, &deploy, "--yes"]).assert_ok("admin user token delete by name");
+    assert_eq!(
+        ids("deploy"),
+        std::slice::from_ref(&deploy),
+        "the token with that id was deleted instead"
+    );
+    assert!(ids(&deploy).is_empty());
+    token(&["delete", name, "--id", &deploy, "--yes"]).assert_ok("admin user token delete --id");
+    assert!(ids("deploy").is_empty());
+    let (code, _) = inst.api_as(&value, "GET", "user", None);
+    assert_eq!(code, 401, "the deleted token still works");
+}

@@ -674,6 +674,8 @@ const TYPED_LEAVES: &[&[&str]] = &[
     &["admin", "user", "edit"],
     &["admin", "user", "email", "delete"],
     &["admin", "user", "list"],
+    &["admin", "user", "token", "create"],
+    &["admin", "user", "token", "delete"],
     &["auth", "logout"],
     &["ci", "logs"],
     &["ci", "rerun"],

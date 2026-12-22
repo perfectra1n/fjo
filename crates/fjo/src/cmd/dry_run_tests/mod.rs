@@ -213,8 +213,10 @@ fn a_write_with_fields_prints_its_document() {
     // key that is verified (whose document `user/keys.rs` tests), a rule with the settings it was
     // sent (`branch/tests.rs`), an issue that has changed its milestone (`milestone.rs`), the
     // commits of a backport (`pr/backport/tests.rs`), an account with the settings
-    // (`user/profile.rs`) or the address (`user/emails.rs`) it was sent.
+    // (`user/profile.rs`) or the address (`user/emails.rs`) it was sent, and a token's value
+    // (`admin/user/token/tests.rs`).
     const NOT_HERE: &[&str] = &[
+        "admin user token create",
         "branch protect",
         "milestone issue add",
         "milestone issue remove",
