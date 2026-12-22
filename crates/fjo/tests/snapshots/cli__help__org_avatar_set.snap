@@ -5,8 +5,8 @@ expression: help
 Set the avatar to an image: a PNG, JPEG, GIF or WebP file, or - for stdin.
 
 By default Forgejo refuses an image wider or higher than 4096 pixels. One of 256 KiB or more is
-cropped to a square, scaled down and stored without its animation; a smaller one is kept as it
-is.
+cropped to a square, scaled down and stored without its animation, unless that would make the file
+larger; a smaller one is kept as it is.
 
 Usage: fjo org avatar set [OPTIONS] <ORG> <FILE>
 

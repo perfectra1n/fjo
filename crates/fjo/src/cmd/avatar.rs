@@ -1,6 +1,6 @@
 //! `avatar set|remove`, of `fjo repo`, `fjo org` and `fjo user`: one implementation for the three.
 //!
-//! Forgejo takes the picture as base64 in a JSON body and answers a bare `500` to one it cannot
+//! Forgejo takes the picture as base64 in a JSON body and answers a `500` to one it cannot
 //! use, with the reason only for administrators and in its log. What it checks is therefore
 //! checked here as far as it can be known: that there is an image, in one of the four formats it
 //! takes. The largest width and height are the instance's own setting (`AVATAR_MAX_WIDTH` and
@@ -33,8 +33,8 @@ pub enum Cmd<W: ClapArgs = Nobody> {
 Set the avatar to an image: a PNG, JPEG, GIF or WebP file, or - for stdin.
 
 By default Forgejo refuses an image wider or higher than 4096 pixels. One of 256 KiB or more is
-cropped to a square, scaled down and stored without its animation; a smaller one is kept as it
-is.")]
+cropped to a square, scaled down and stored without its animation, unless that would make the file
+larger; a smaller one is kept as it is.")]
     Set(SetArgs<W>),
     /// Remove the avatar, going back to the default one
     Remove(RemoveArgs<W>),
