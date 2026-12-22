@@ -393,6 +393,25 @@ fn a_projects_page_that_is_not_there_is_not_an_empty_one() {
     }
 }
 
+/// Bug this prevents: a board or a card changed with no answer to say so, reported as though it
+/// had not been: the user sends it again, and has two.
+#[test]
+fn a_web_write_with_no_answer_says_that_it_may_have_arrived() {
+    let add = Case {
+        argv: &["project", "column", "add", "Fixture Kanban Board", "New", "-R", "o/r"],
+        reads: cases_repo::BOARD,
+        git: checkout,
+    };
+    for answer in [Canned::lost(), Canned::new(502)] {
+        let fake = signs_in(transport(add.reads)).on(Method::POST, "/o/r/projects/1", answer);
+        let e = run_on(&add, &[], Arc::new(fake)).result.expect_err("no answer");
+        assert!(e.may_have_arrived(), "{e:?}");
+        use forgejo_core::error::render;
+        let said = render::render(&e, render::Color::Never);
+        assert!(said.contains("the request may have arrived: check"), "{said}");
+    }
+}
+
 /// Bug this prevents: `-R new/name` advised for a repository the command line named with a URL.
 #[test]
 fn a_rename_is_answered_in_the_form_the_repository_was_named_in() {

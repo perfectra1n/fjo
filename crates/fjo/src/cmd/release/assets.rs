@@ -280,7 +280,10 @@ async fn replace(
         |step: String, error: Error, finish: Option<Vec<Carried>>| Stopped { step, error, finish };
     let new = send(cx, to, path, &interim).await;
     let new = match new {
-        Ok(new) => Ok(new),
+        Ok(new) => {
+            steps.done(format!("{} was uploaded as {interim}", path.display()));
+            Ok(new)
+        }
         Err(e) if withheld(&e) => Err(e),
         Err(mut e) => {
             e = with_room_made(cx, to.release, old, e);
@@ -293,9 +296,6 @@ async fn replace(
             return Err(stopped(format!("upload {}", path.display()), e, None));
         }
     };
-    if new.is_ok() {
-        steps.done(format!("{} was uploaded as {interim}", path.display()));
-    }
     let renaming = cx
         .command("release edit-asset")
         .operand(&to.release.tag_name)
