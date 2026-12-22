@@ -337,3 +337,17 @@ fn somebody_forgejo_left_off_the_allow_list_is_named() {
     assert!(said.contains("does not have carol; a user and a team need access"), "{said}");
     assert!(!said.contains("does not have bob"), "{said}");
 }
+
+/// Bug this prevents: "Created", exit 0, for one the server put on another commit.
+#[test]
+fn one_created_at_another_commit_than_asked_is_an_error() {
+    let other = "0123456789abcdef0123456789abcdef01234567";
+    let made = Canned::json(201, tag("v3", "").replace(SHA, other));
+    let fake = server_from(t::on(t::transport(), "POST", "/api/v1/repos/o/r/tags", made));
+    let (result, _) =
+        t::run_captured(&["tag", "create", "v3", "--target", "main"], Arc::new(fake), t::checkout);
+    let err = result.unwrap_err();
+    assert_eq!(err.exit_code(), 1, "{err}");
+    let text = forgejo_core::error::render::render(&err, forgejo_core::error::render::Color::Never);
+    assert!(text.contains(other) && text.contains(SHA), "{text}");
+}

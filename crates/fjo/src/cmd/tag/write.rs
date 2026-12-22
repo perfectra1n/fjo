@@ -87,7 +87,7 @@ pub async fn create(
     };
     let option = CreateTagOption {
         tag_name: a.tag.to_string(),
-        target: target.map(Into::into),
+        target: target.as_ref().map(ToString::to_string),
         message: a.message.clone(),
     };
     let tag = api.repo().create_tag(&slug.owner, &slug.name, &option).await.map_err(|e| {
@@ -98,6 +98,9 @@ pub async fn create(
             protected_hint(ctx, e)
         }
     })?;
+    if let (Some(asked), Some(got)) = (&target, &tag.commit) {
+        resolve::made_at("tag", &tag.name, asked, &got.sha)?;
+    }
     let kind = if a.message.is_some() { "annotated tag" } else { "tag" };
     let at = tag.commit.as_ref().map(|c| format!(" at {}", abbreviate(&c.sha, CommitSha::SHORT)));
     emit.done(&format!("Created {kind} {} of {slug}{}", tag.name, at.unwrap_or_default()));

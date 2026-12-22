@@ -23,12 +23,13 @@ use forgejo_client::Api;
 use forgejo_core::error::Result;
 use forgejo_core::types::RepoSlug;
 use forgejo_model::{BranchProtection, TagProtection};
+use serde::Serialize;
 
 use self::glob::Matcher;
 use crate::args::{Principal, RefName, Refusal, UserArg, resolve_users};
 use crate::cmd::support::resolve::{self, Matching, Miss, Noun};
 use crate::cmd::support::set_edit::{Compare, SetEdit};
-use crate::cmd::support::usage;
+use crate::cmd::support::{to_value, usage};
 
 /// A protection rule's pattern as Forgejo stores it: a glob over branch or tag names, or, for tags
 /// alone, a regular expression between slashes.
@@ -138,6 +139,24 @@ pub fn readable_glob(glob: &str) -> std::result::Result<(), Refusal> {
         }
     }
     Ok(())
+}
+
+/// The settings `asked` for (a create or an edit body) that the rule the server answered with has
+/// otherwise, as `required_approvals is 0`. Not the names on an allow-list, which Forgejo leaves out
+/// on purpose: see [`AllowListEdit::warn_dropped`].
+pub fn not_as_asked(asked: &impl Serialize, rule: &impl Serialize) -> Result<Vec<String>> {
+    let (asked, rule) = (to_value(asked)?, to_value(rule)?);
+    let no_pushes = asked["enable_push"] == false;
+    let settings = asked.as_object().into_iter().flatten();
+    Ok(settings
+        .filter(|(name, wanted)| {
+            let names = name.contains("whitelist_username") || name.contains("whitelist_teams");
+            // Without direct pushes Forgejo keeps nothing about who may.
+            let moot = no_pushes && name.contains("push_whitelist");
+            !(wanted.is_null() || names || moot) && rule[name.as_str()] != **wanted
+        })
+        .map(|(name, _)| format!("{name} is {}", rule[name.as_str()]))
+        .collect())
 }
 
 /// `name` with every glob metacharacter escaped.

@@ -537,6 +537,7 @@ impl Work<'_> {
             Action::Create(body) => {
                 let rule = ops.create_branch_protection(&slug.owner, &slug.name, &body).await?;
                 steps.done(format!("the rule {} was created", rule.rule_name));
+                self.as_asked(&body, &rule, &steps)?;
                 self.applies(&t.branch, &rule, &steps).await?;
                 emit.done(&format!("Protected {} of {slug} ({})", t.pattern, summary(&rule)));
                 rule
@@ -544,6 +545,7 @@ impl Work<'_> {
             Action::Separate(body, from) => {
                 let rule = ops.create_branch_protection(&slug.owner, &slug.name, &body).await?;
                 steps.done(format!("the rule {} was created", rule.rule_name));
+                self.as_asked(&body, &rule, &steps)?;
                 self.applies(&t.branch, &rule, &steps).await?;
                 emit.done(&format!(
                     "Protected {} of {slug} with a rule of its own, from the settings of {from} \
@@ -565,6 +567,7 @@ impl Work<'_> {
                 let rule =
                     ops.edit_branch_protection(&slug.owner, &slug.name, &name, &body).await?;
                 steps.done(format!("the rule {} was changed", rule.rule_name));
+                self.as_asked(&body, &rule, &steps)?;
                 self.applies(&t.branch, &rule, &steps).await?;
                 emit.done(&format!(
                     "Updated the protection of {} of {slug} ({})",
@@ -581,6 +584,23 @@ impl Work<'_> {
             WHO_MAY_BE_LISTED,
         );
         emit.detail(support::to_value(&rule)?, rule_rows(&rule))
+    }
+
+    /// Check that `rule`, the server's answer, has the settings it was sent.
+    fn as_asked(
+        &self,
+        body: &impl serde::Serialize,
+        rule: &BranchProtection,
+        steps: &Steps,
+    ) -> Result<()> {
+        let otherwise = protection::not_as_asked(body, rule)?;
+        if otherwise.is_empty() {
+            return Ok(());
+        }
+        let name = &rule.rule_name;
+        let view = self.ctx.command_with("branch protection view", &[name.as_str()]);
+        let e = usage(format!("Forgejo answered with other settings: {}", otherwise.join(", ")));
+        Err(steps.failed(format!("give {name} the settings asked for"), e, [view.into()]))
     }
 
     /// Check that `rule`, just written, is the one Forgejo applies to `branch`: a rule made

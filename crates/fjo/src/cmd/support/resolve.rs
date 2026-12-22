@@ -26,6 +26,7 @@ use forgejo_model::{Label, Milestone, PullRequest, StateType, Team};
 use futures::{StreamExt, TryStreamExt};
 
 use super::set_edit::SetEdit;
+use super::steps::Steps;
 use super::{not_found, usage};
 use crate::args::{RevArg, StateFilter};
 
@@ -838,6 +839,18 @@ pub fn here(git: &dyn GitCtx, instead: &str) -> Result<Here> {
         usage(format!("HEAD is detached and does not resolve to a commit; pass {instead}"))
     })?;
     Ok(Here::Detached(head))
+}
+
+/// Refuse to call the `kind` `name`, just created at `asked`, done when the server's answer has it
+/// at another commit, `got`.
+pub fn made_at(kind: &str, name: &str, asked: &CommitSha, got: &str) -> Result<()> {
+    if got.is_empty() || got == asked.as_str() {
+        return Ok(());
+    }
+    let mut steps = Steps::default();
+    steps.done(format!("the {kind} {name} was created"));
+    let e = usage(format!("Forgejo answered that it is at {got}"));
+    Err(steps.failed(format!("have it at {asked}"), e, None))
 }
 
 /// The commit at the tip of `branch` on the server. A branch that does not exist is

@@ -105,12 +105,7 @@ fn server_from(fake: FakeTransport) -> FakeTransport {
         *made.lock().unwrap() = body["rule_name"].as_str().unwrap().to_owned();
         Canned::json(201, c.body_str())
     });
-    let fake = t::on(
-        fake,
-        "PATCH",
-        "/api/v1/repos/o/r/branch_protections/main",
-        Canned::json(200, MAIN_RULE),
-    );
+    let fake = patching(fake, "main", MAIN_RULE);
     let fake = t::on(
         fake,
         "GET",
@@ -118,6 +113,17 @@ fn server_from(fake: FakeTransport) -> FakeTransport {
         Canned::json(200, format!("[{MAIN_RULE},{RELEASE_RULE}]")),
     );
     t::on(fake, "GET", "/api/v1/user", Canned::json(200, r#"{"id":1,"login":"tester"}"#))
+}
+
+/// `fake`, which edits the rule at `path`, `rule`, as Forgejo does: what is sent, on top of it.
+fn patching(fake: FakeTransport, path: &str, rule: &str) -> FakeTransport {
+    let rule: serde_json::Value = serde_json::from_str(rule).unwrap();
+    t::on_fn(fake, "PATCH", &format!("/api/v1/repos/o/r/branch_protections/{path}"), move |c| {
+        let mut rule = rule.clone();
+        let sent: serde_json::Value = serde_json::from_str(&c.body_str()).unwrap();
+        rule.as_object_mut().unwrap().extend(sent.as_object().unwrap().clone());
+        Canned::json(200, rule.to_string())
+    })
 }
 
 fn fake() -> Arc<FakeTransport> {
@@ -501,7 +507,7 @@ fn unprotect_deletes_the_rule_by_its_name() {
 /// A server where `main`'s rule is `rule` instead of the default fixture's.
 fn server_with_rule(rule: &str) -> FakeTransport {
     server_from(t::on(
-        t::transport(),
+        patching(t::transport(), "main", rule),
         "GET",
         "/api/v1/repos/o/r/branch_protections",
         Canned::json(200, format!("[{rule}]")),
@@ -720,7 +726,7 @@ fn a_plain_rule_is_found_whatever_its_case() {
     let missing = Canned::json(404, r#"{"message":"branch does not exist"}"#);
     let fake = t::on(fake, "GET", "/api/v1/repos/o/r/branches/MAIN", missing);
     let path = "/api/v1/repos/o/r/branch_protections/Main";
-    let fake = t::on(fake, "PATCH", path, Canned::json(200, upper.clone()));
+    let fake = patching(fake, "Main", &upper);
     let fake = t::on(fake, "DELETE", path, t::empty());
     let rules = Canned::json(200, format!("[{RELEASE_RULE},{upper}]"));
     let fake = t::on(fake, "GET", "/api/v1/repos/o/r/branch_protections", rules);
@@ -1081,7 +1087,9 @@ fn changing_an_allow_list_warns_about_the_names_forgejo_hides() {
 #[test]
 fn a_pusher_forgejo_left_out_is_named() {
     let argv = ["branch", "protect", "main", "--add-pusher", "bob", "--add-pusher", "tester"];
-    let answer = MAIN_RULE.replace(r#"usernames":[]"#, r#"usernames":["Tester"]"#);
+    let answer = MAIN_RULE
+        .replace(r#"usernames":[]"#, r#"usernames":["Tester"]"#)
+        .replace(r#""enable_push":false"#, r#""enable_push":true,"enable_push_whitelist":true"#);
     let patch = "/api/v1/repos/o/r/branch_protections/main";
     let fake = server_from(t::on(t::transport(), "PATCH", patch, Canned::json(200, answer)));
     let (result, said) = t::run_said(&argv, Arc::new(fake), t::checkout);
@@ -1099,4 +1107,35 @@ fn protecting_a_branch_that_is_not_there_yet_says_so() {
     let (result, said) = t::run_said(&["branch", "protect", "feature"], fake(), t::checkout);
     result.unwrap();
     assert!(!said.contains("yet"), "{said}");
+}
+
+/// Bug this prevents: "Updated the protection", exit 0, for a server that kept a setting as it was.
+#[test]
+fn a_rule_that_came_back_otherwise_than_asked_is_an_error() {
+    let argv =
+        ["branch", "protect", "main", "--required-approvals", "2", "--dismiss-stale-approvals"];
+    let kept = MAIN_RULE.replacen('{', r#"{"dismiss_stale_approvals":true,"#, 1);
+    let patch = "/api/v1/repos/o/r/branch_protections/main";
+    let fake = server_from(t::on(t::transport(), "PATCH", patch, Canned::json(200, kept)));
+    let (result, _) = t::run_captured(&argv, Arc::new(fake), t::checkout);
+    let text = rendered(&result.unwrap_err());
+    assert!(text.contains("other settings: required_approvals is 1"), "{text}");
+    assert!(text.contains("fjo branch protection view main"), "{text}");
+}
+
+/// Bug this prevents: "Created", exit 0, for one the server put on another commit.
+#[test]
+fn one_created_at_another_commit_than_asked_is_an_error() {
+    let other = "0123456789abcdef0123456789abcdef01234567";
+    let made = Canned::json(201, branch("topic", false).replace(SHA, other));
+    let fake = server_from(t::on(t::transport(), "POST", "/api/v1/repos/o/r/branches", made));
+    let (result, _) = t::run_captured(
+        &["branch", "create", "topic", "--source", "v1.2"],
+        Arc::new(fake),
+        t::checkout,
+    );
+    let err = result.unwrap_err();
+    assert_eq!(err.exit_code(), 1, "{err}");
+    let text = forgejo_core::error::render::render(&err, forgejo_core::error::render::Color::Never);
+    assert!(text.contains(other) && text.contains(SHA), "{text}");
 }
