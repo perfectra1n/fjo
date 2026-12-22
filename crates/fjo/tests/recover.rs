@@ -95,7 +95,7 @@ fn home(server: &Server) -> (tempfile::TempDir, std::path::PathBuf) {
 }
 
 fn fjo() -> Command {
-    Command::cargo_bin("fjo").expect("the fjo binary is built for its own tests")
+    Command::from_std(fjo_testenv::command(env!("CARGO_BIN_EXE_fjo")))
 }
 
 /// Bug this prevents: a retry command that is refused as printed, because it names no repository
@@ -130,7 +130,7 @@ fn the_retry_a_failed_create_prints_works_as_printed() {
                 .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())),
         )
         .expect("a PATH");
-        let mut shell = Command::new("sh");
+        let mut shell = Command::from_std(fjo_testenv::command("sh"));
         shell.args(["-c", retry]).env("PATH", path);
         // The token is for the instance the environment names, as in the first run.
         hermetic(shell, &home).env("FORGEJO_HOST", &server.url).assert().success();
@@ -155,7 +155,7 @@ fn the_retry_from_a_checkout_names_its_branch() {
         &["init", "-q", "-b", "fix-it", "checkout"][..],
         &["-C", "checkout", "remote", "add", "origin", "git@work-forge:o/r.git"],
     ] {
-        let mut git = std::process::Command::new("git");
+        let mut git = fjo_testenv::git();
         assert!(git.current_dir(&home).args(args).status().expect("git runs").success());
     }
     let failed = hermetic(fjo(), &home)
@@ -192,4 +192,13 @@ fn a_draft_an_older_fjo_saved_is_named_and_not_used() {
         assert!(!said.contains("private"), "{said}");
     }
     assert!(server.created.lock().expect("the log").is_empty());
+}
+
+/// The tests here that run git, run with git's repository variables set, as `git rebase --exec`
+/// and a hook set them. Bug this prevents: they changed the repository the variables name.
+#[test]
+fn the_callers_repository_is_left_alone() {
+    fjo_testenv::assert_tests_leave_the_callers_repository_alone(&[
+        "the_retry_from_a_checkout_names_its_branch",
+    ]);
 }

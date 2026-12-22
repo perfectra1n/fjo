@@ -25,6 +25,7 @@ use crate::cli::{Cmd, Parsed};
 use crate::runtime::testing::{self, Seam};
 
 mod cases_actions;
+mod cases_git_objects;
 mod cases_issue_pr;
 mod cases_misc;
 mod cases_repo;
@@ -56,6 +57,7 @@ fn all_cases() -> Vec<&'static Case> {
     cases_issue_pr::CASES
         .iter()
         .chain(cases_repo::CASES)
+        .chain(cases_git_objects::CASES)
         .chain(cases_actions::CASES)
         .chain(cases_misc::CASES)
         .collect()
@@ -204,12 +206,26 @@ fn a_write_without_a_document_refuses_the_output_flags_and_keeps_its_dry_run_rep
 /// a row in `fjo schema` for a command that then answers `--jq` with nothing at all.
 #[test]
 fn a_write_with_fields_prints_its_document() {
-    // What a canned server cannot give them: a password, a timer that has started running, and an
-    // issue that has changed its milestone.
-    const NOT_HERE: &[&str] =
-        &["milestone issue add", "milestone issue remove", "stopwatch start", "user token create"];
+    // What a canned server cannot give them: a password, a timer that has started running, a
+    // key that is verified (whose document `user/keys.rs` tests), a rule with the settings it was
+    // sent (`branch/tests.rs`), and an issue that has changed its milestone (`milestone.rs`).
+    const NOT_HERE: &[&str] = &[
+        "branch protect",
+        "milestone issue add",
+        "milestone issue remove",
+        "stopwatch start",
+        "user gpg-key verify",
+        "user token create",
+    ];
+    // Their file is not there, which only a dry run never finds out; each of their commands has a
+    // case without one.
+    const SECRET_FILES: &[&str] =
+        &["--secret-file", "--authorization-header-file", "--password-file"];
     let mut silent = Vec::new();
     for case in all_cases() {
+        if case.argv.iter().any(|word| SECRET_FILES.contains(word)) {
+            continue;
+        }
         let leaf = parse(case.argv).leaf_path();
         let listed = crate::cmd::schema::SCHEMA.iter().any(|(row, _)| *row == leaf);
         if !listed || NOT_HERE.contains(&leaf.as_str()) {

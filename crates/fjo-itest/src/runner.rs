@@ -540,7 +540,7 @@ mod tests {
         let m = unique_marker("x");
         let line = echo_unseen(&m);
         assert!(!line.contains(&m), "{line}");
-        let out = std::process::Command::new("sh").args(["-c", &line]).output().expect("sh runs");
+        let out = fjo_testenv::command("sh").args(["-c", &line]).output().expect("sh runs");
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), m);
     }
 }

@@ -46,7 +46,6 @@
 //! written out in `live_oauth.rs`, which found it first.
 
 use std::path::PathBuf;
-use std::process::Command;
 
 use fjo_itest::{Instance, TestRepo, cover, fjo_bin, instance_or_skip};
 
@@ -138,7 +137,7 @@ impl Session {
         use std::io::Write;
         use std::process::Stdio;
 
-        let mut cmd = Command::new(fjo_bin());
+        let mut cmd = fjo_testenv::command(fjo_bin());
         cmd.args(args)
             .env("FJO_CONFIG_DIR", &self.scratch.dir)
             // The file store, so the test can inspect and corrupt the stored credential. A

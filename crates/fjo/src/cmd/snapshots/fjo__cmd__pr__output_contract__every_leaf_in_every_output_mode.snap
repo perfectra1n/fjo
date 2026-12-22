@@ -198,7 +198,7 @@ ci/build	success		https://ci.test/1
 -> ok
 
 $ fjo pr checks 5 --json state,sha
-{"state":"success","sha":"abc"}
+{"state":"success","sha":"f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed"}
 -> ok
 
 $ fjo pr checks 5 --jq .statuses[].context

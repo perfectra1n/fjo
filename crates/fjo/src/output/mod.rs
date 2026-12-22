@@ -376,7 +376,7 @@ pub fn process_stdout() -> Box<dyn Write> {
 /// `FJO_FORCE_TTY` counts as a terminal here too: someone reads what it is set for.
 pub fn stderr() -> Box<dyn Write> {
     #[cfg(test)]
-    if let Some(buf) = capture::installed_stderr() {
+    if let Some(buf) = capture::said() {
         return Box::new(buf);
     }
     if tty::stderr_is_terminal() || Term::detect().tty {
@@ -441,7 +441,12 @@ pub mod capture {
     impl Buffer {
         /// What was written, as text.
         pub fn text(&self) -> String {
-            String::from_utf8_lossy(&self.0.borrow()).into_owned()
+            String::from_utf8_lossy(&self.bytes()).into_owned()
+        }
+
+        /// What was written, byte for byte.
+        pub fn bytes(&self) -> Vec<u8> {
+            self.0.borrow().clone()
         }
     }
 
@@ -468,12 +473,25 @@ pub mod capture {
         buf
     }
 
+    /// What `run` writes to this thread's [`super::stderr`].
+    pub fn said_by<T>(run: impl FnOnce() -> T) -> (T, String) {
+        let buf = install_stderr();
+        let out = run();
+        release_stderr();
+        (out, buf.text())
+    }
+
+    pub(super) fn said() -> Option<Buffer> {
+        STDERR.with(|s| s.borrow().clone())
+    }
+
     /// Give this thread its real standard output back.
     pub fn release() {
         STDOUT.with(|s| *s.borrow_mut() = None);
     }
 
-    /// [`install`], for [`super::stderr`], until [`release_stderr`].
+    /// [`install`], for [`super::stderr`], until [`release_stderr`]: [`said_by`] for a test that
+    /// awaits in between.
     pub fn install_stderr() -> Buffer {
         let buf = Buffer::default();
         STDERR.with(|s| *s.borrow_mut() = Some(buf.clone()));
@@ -483,10 +501,6 @@ pub mod capture {
     /// Give this thread its real standard error back.
     pub fn release_stderr() {
         STDERR.with(|s| *s.borrow_mut() = None);
-    }
-
-    pub(super) fn installed_stderr() -> Option<Buffer> {
-        STDERR.with(|s| s.borrow().clone())
     }
 
     pub(super) fn installed() -> Option<Buffer> {

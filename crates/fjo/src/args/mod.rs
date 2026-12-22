@@ -15,11 +15,16 @@ pub mod color;
 mod decimal;
 pub mod duration;
 pub mod open_enum;
+pub mod principal;
+pub mod refname;
 pub mod refusal;
 pub mod repo;
+pub mod rev;
 pub mod scope;
 pub mod select;
 pub mod state;
+pub mod switch;
+pub mod team_unit;
 pub mod user;
 pub mod vocab;
 pub mod when;
@@ -29,13 +34,20 @@ pub use actions::{ActionsOutcome, RunStatus, RunStatusFilter, Verdict};
 pub use bytes::ByteLimit;
 pub use color::ColorEdit;
 pub use open_enum::{OpenEnumParser, known_enum, open_enum};
-pub use refusal::{Refusal, account_name, ref_name, refusing, repo_path, topic_name};
+pub use principal::{Principal, TeamRef};
+pub use refname::RefName;
+pub use refusal::{
+    Refusal, account_name, filter_path, ref_name, refusing, repo_path, search_text, topic_name,
+};
 pub use repo::{DefaultOwner, RepoArg};
+pub use rev::RevArg;
 pub use scope::OwnerScope;
 pub use select::{PrRef, PrSelector};
 pub use state::{
     IssueKind, OpenClosed, PrState, PrStateFilter, SortOrder, StateFilter, ThreadState,
 };
+pub use switch::Switch;
+pub use team_unit::{TeamUnit, UnitGrant, UnitLevel};
 pub use user::{UserArg, resolve_users};
 pub use vocab::{HookContentType, LockReason, PackageType, RepoSort, UserSort};
 pub use when::{Deadline, DueDay, EndBound, TimeBound, check_window};

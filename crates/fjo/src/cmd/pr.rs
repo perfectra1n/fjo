@@ -280,9 +280,9 @@ mod output_contract {
 
     use crate::cmd::support::testing as t;
 
-    const PR: &str = r#"{"id":50,"number":5,"title":"Add the thing","body":"Why it matters.","state":"open","merged":false,"mergeable":true,"comments":2,"review_comments":1,"changed_files":2,"additions":3,"deletions":1,"user":{"login":"alice"},"html_url":"https://forge.test/o/r/pulls/5","head":{"ref":"feature","label":"feature","sha":"abc","repo":{"full_name":"o/r","name":"r","owner":{"login":"o"},"clone_url":"https://forge.test/o/r.git"}},"base":{"ref":"main","label":"main","sha":"def","repo":{"full_name":"o/r","name":"r","owner":{"login":"o"},"clone_url":"https://forge.test/o/r.git"}}}"#;
+    const PR: &str = r#"{"id":50,"number":5,"title":"Add the thing","body":"Why it matters.","state":"open","merged":false,"mergeable":true,"comments":2,"review_comments":1,"changed_files":2,"additions":3,"deletions":1,"user":{"login":"alice"},"html_url":"https://forge.test/o/r/pulls/5","head":{"ref":"feature","label":"feature","sha":"f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed","repo":{"full_name":"o/r","name":"r","owner":{"login":"o"},"clone_url":"https://forge.test/o/r.git"}},"base":{"ref":"main","label":"main","sha":"def","repo":{"full_name":"o/r","name":"r","owner":{"login":"o"},"clone_url":"https://forge.test/o/r.git"}}}"#;
     const EMPTY_PR: &str = r#"{"id":60,"number":6,"title":"Nothing yet","state":"open","merged":false,"html_url":"https://forge.test/o/r/pulls/6","head":{"ref":"empty","label":"empty","sha":"abd"},"base":{"ref":"main","label":"main","sha":"def"}}"#;
-    const STATUS: &str = r#"{"state":"success","sha":"abc","total_count":1,"statuses":[{"id":1,"context":"ci/build","status":"success","description":"passed","target_url":"https://ci.test/1"}]}"#;
+    const STATUS: &str = r#"{"state":"success","sha":"f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed","total_count":1,"statuses":[{"id":1,"context":"ci/build","status":"success","description":"passed","target_url":"https://ci.test/1"}]}"#;
     const FILES: &str = r#"[{"filename":"src/a.rs","status":"modified","additions":2,"deletions":1},{"filename":"README.md","status":"added","additions":1,"deletions":0}]"#;
     const REVIEWS: &str = r#"[{"id":9,"state":"COMMENT","comments_count":1}]"#;
     const REVIEW_COMMENTS: &str = r#"[{"id":123,"pull_request_review_id":9,"path":"src/a.rs","position":1,"original_position":0,"body":"Rename this?","user":{"login":"bob"},"html_url":"https://forge.test/o/r/pulls/5#issuecomment-123"}]"#;
@@ -311,8 +311,12 @@ mod output_contract {
         );
         let fake =
             t::on(fake, "POST", "/api/v1/repos/o/r/issues/5/comments", Canned::json(201, COMMENT));
-        let fake =
-            t::on(fake, "GET", "/api/v1/repos/o/r/commits/abc/status", Canned::json(200, STATUS));
+        let fake = t::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/commits/f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed/status",
+            Canned::json(200, STATUS),
+        );
         let fake = t::on(fake, "GET", "/api/v1/repos/o/r/pulls/5/files", t::one_page(FILES));
         let fake = t::on(fake, "GET", "/api/v1/repos/o/r/pulls/6/files", t::one_page("[]"));
         let fake = t::on(fake, "GET", "/api/v1/repos/o/r/pulls/5/reviews", t::one_page(REVIEWS));

@@ -27,13 +27,21 @@ const ADVERTISED_PAGE: usize = 3;
 
 /// Read-only leaves that show one thing, or a fixed summary, and so have no pages.
 const NOT_LISTS: &[(&str, &str)] = &[
+    ("admin user view", "one account"),
     ("auth export", "one block of settings"),
     ("auth status", "every configured host, always"),
     ("auth token", "one token"),
+    ("branch protection view", "one rule"),
+    ("branch view", "one branch"),
     ("ci", "a summary of one commit"),
     ("ci logs", "one log"),
     ("ci status", "a summary of one commit"),
     ("ci watch", "a summary of one commit"),
+    ("commit compare", "one comparison; a cut list would say HEAD has less than it has"),
+    ("commit diff", "one diff"),
+    ("commit pr", "one pull request"),
+    ("commit status", "every check of one commit; a cut list would hide a failure"),
+    ("commit view", "one commit"),
     ("completion", "one script"),
     ("config get", "one value"),
     ("deploy-key view", "one key"),
@@ -67,8 +75,12 @@ const NOT_LISTS: &[(&str, &str)] = &[
     ("secret get", "always fails"),
     ("status", "a summary for one person"),
     ("stopwatch status", "the running stopwatches, at most a few"),
+    ("tag view", "one tag"),
     ("team view", "one team"),
     ("transfer status", "one repository"),
+    ("user gpg-key token", "one token"),
+    ("user gpg-key view", "one key"),
+    ("user ssh-key view", "one key"),
     ("user view", "one account"),
     ("variable get", "one variable"),
     ("webhook view", "one webhook"),
@@ -133,6 +145,11 @@ const PULL: &[(&str, &str)] = &[(
     "/api/v1/repos/o/r/pulls/4",
     r#"{"number":4,"title":"t","state":"open","head":{"ref":"f"},"base":{"ref":"main"}}"#,
 )];
+/// The branch the test's checkout is on, which a list of its commits starts from.
+const FEATURE: (&str, &str) = (
+    "/api/v1/repos/o/r/branches/feature",
+    r#"{"name":"feature","commit":{"id":"f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed"}}"#,
+);
 const WORKFLOWS: &[(&str, &str)] = &[
     ("/api/v1/repos/o/r/raw/.forgejo/workflows/w1.yml", "on: push"),
     ("/api/v1/repos/o/r/raw/.forgejo/workflows/w2.yml", "on: push"),
@@ -165,8 +182,20 @@ const LISTS: &[List] = &[
         .serves(Serves::Whole),
     list(&["admin", "repo", "list"], "/api/v1/repos/search", REPO).serves(Serves::Envelope("data")),
     list(&["admin", "runner", "list"], "/api/v1/admin/actions/runners", NAMED),
+    list(&["admin", "user", "key", "list", "u"], "/api/v1/users/u/keys", ID),
     list(&["admin", "user", "list"], "/api/v1/admin/users", LOGIN),
     list(&["block", "list"], "/api/v1/user/list_blocked", r#"{"block_id":#}"#).key(".block_id"),
+    list(&["branch", "list"], "/api/v1/repos/o/r/branches", r#"{"name":"b#"}"#).key(".name"),
+    list(
+        &["branch", "protection", "list"],
+        "/api/v1/repos/o/r/branch_protections",
+        r#"{"rule_name":"b#"}"#,
+    )
+    .serves(Serves::Whole)
+    .key(".rule_name"),
+    list(&["commit", "list"], "/api/v1/repos/o/r/commits", r#"{"sha":"c#"}"#)
+        .key(".sha")
+        .reads(&[FEATURE]),
     list(
         &["deploy-key", "list"],
         "/api/v1/repos/o/r/keys",
@@ -214,6 +243,11 @@ const LISTS: &[List] = &[
         &["package", "list", "o"],
         "/api/v1/packages/o",
         r#"{"id":#,"name":"p#","version":"1","type":"generic"}"#,
+    ),
+    list(
+        &["package", "versions", "p", "--owner", "o"],
+        "/api/v1/packages/o",
+        r#"{"id":#,"name":"p","version":"1.#","type":"generic"}"#,
     ),
     list(&["pr", "attachment", "list", "4"], "/api/v1/repos/o/r/issues/4/assets", NAMED)
         .reads(PULL)
@@ -271,6 +305,13 @@ const LISTS: &[List] = &[
     .serves(Serves::Envelope("topics")),
     list(&["search", "users", "x"], "/api/v1/users/search", LOGIN).serves(Serves::Envelope("data")),
     list(&["secret", "list"], "/api/v1/repos/o/r/actions/secrets", r#"{"name":"S#"}"#).key(".name"),
+    list(&["tag", "list"], "/api/v1/repos/o/r/tags", r#"{"name":"t#"}"#).key(".name"),
+    list(
+        &["tag", "protection", "list"],
+        "/api/v1/repos/o/r/tag_protections",
+        r#"{"id":#,"name_pattern":"t#"}"#,
+    )
+    .serves(Serves::Whole),
     list(&["team", "list", "acme"], "/api/v1/orgs/acme/teams", NAMED),
     list(&["team", "member", "list", "acme", "core"], "/api/v1/teams/5/members", LOGIN)
         .reads(&[TEAMS]),

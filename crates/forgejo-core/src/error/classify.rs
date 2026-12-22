@@ -724,7 +724,7 @@ const REPO_ROUTES: &[Route] = &[
     ("releases/tags/*", Resource::Tag),
     ("statuses/*", Resource::Commit),
     ("sync_fork/*", Resource::Branch),
-    ("tag_protections/*", Resource::Other("tag protection rule")),
+    ("tag_protections/*", Resource::TagProtection),
     ("tags/*", Resource::Tag),
     ("teams/*", Resource::Team),
     ("times/*", Resource::User),
@@ -751,6 +751,8 @@ const ROOT_ROUTES: &[Route] = &[
     ("admin/users/*", Resource::User),
     ("admin/users/*/keys/*", Resource::Key),
     ("admin/users/*/tokens/*", Resource::Token),
+    // The package registry, on the web root beside `/api/v1`: it looks up the owner first.
+    ("api/packages/*", Resource::Other("user or organization")),
     ("gitignore/templates/*", Resource::Other("gitignore template")),
     ("label/templates/*", Resource::Other("label template")),
     ("licenses/*", Resource::Other("license")),
