@@ -7,15 +7,12 @@ expression: summary(&info())
   "rules": [
     {
       "rule": "small",
-      "subject": "size:all",
+      "subjects": [
+        "size:all",
+        "size:git:lfs"
+      ],
       "limit": 1024,
-      "used": 1536
-    },
-    {
-      "rule": "small",
-      "subject": "size:git:lfs",
-      "limit": 1024,
-      "used": 1024
+      "used": 2560
     }
   ]
 }

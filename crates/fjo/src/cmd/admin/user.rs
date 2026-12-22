@@ -44,18 +44,22 @@
 //! # Keys
 //!
 //! `admin user key` manages the SSH keys of *another* account; `fjo user ssh-key` manages your
-//! own.
+//! own. `admin user email` and `admin user token` are to `fjo user email` and `fjo user token` the
+//! same.
 
+mod email;
 mod key;
+mod token;
 
 use clap::{Args as ClapArgs, Subcommand};
 use forgejo_client::Api;
 use forgejo_client::forgejo_model::{CreateUserOption, RenameUserOption, User, VisibilityMode};
 use forgejo_core::error::Result;
-use forgejo_core::http::{Paging, Request, encode};
+use forgejo_core::http::{Request, encode};
 use serde_json::{Map, Value};
 
 use crate::args::{Switch, UserArg, UserSort, YesArg, open_enum};
+use crate::cmd::renamed;
 use crate::cmd::support::interact::{Ask, InDryRun, Needed, SecretAsk, SecretSource};
 use crate::cmd::support::steps::Steps;
 use crate::cmd::support::{self, Emit, FieldTable, FileArg, Interact, Shape, WebUrl};
@@ -115,8 +119,9 @@ pub enum Cmd {
 
     /// Rename an account; its repositories move with it
     ///
-    /// Links and clone URLs that name the old login point at the new one only until someone
-    /// else takes the old name, so this asks first.
+    /// The old login leads to the new one on the web and in the API, for whoever may see the
+    /// account, until somebody else takes it. Git may not follow it, so change every remote that
+    /// has it; those of a checkout this runs in are listed.
     Rename(RenameArgs),
 
     /// Remove an account from this instance
@@ -130,6 +135,18 @@ pub enum Cmd {
     /// `fjo user ssh-key` manages your own.
     #[command(subcommand)]
     Key(key::Cmd),
+
+    /// Email addresses of another account
+    ///
+    /// `fjo user email` manages your own, and `fjo admin email search` finds whose an address is.
+    #[command(subcommand)]
+    Email(email::Cmd),
+
+    /// Access tokens of another account, without its password
+    ///
+    /// `fjo user token` manages the ones of an account whose password you have.
+    #[command(subcommand)]
+    Token(token::Cmd),
 }
 
 #[derive(Debug, ClapArgs)]
@@ -350,6 +367,8 @@ pub fn fields(cmd: &Cmd) -> FieldTable {
         Cmd::List(_) | Cmd::View(_) | Cmd::Create(_) | Cmd::Edit(_) => FieldTable::Op(OP_USER),
         Cmd::Rename(_) | Cmd::Delete(_) => FieldTable::REPORTS,
         Cmd::Key(c) => key::fields(c),
+        Cmd::Email(c) => email::fields(c),
+        Cmd::Token(c) => token::fields(c),
     }
 }
 
@@ -358,6 +377,8 @@ pub fn writes(cmd: &Cmd) -> bool {
         Cmd::List(_) | Cmd::View(_) => false,
         Cmd::Create(_) | Cmd::Edit(_) | Cmd::Rename(_) | Cmd::Delete(_) => true,
         Cmd::Key(c) => key::writes(c),
+        Cmd::Email(c) => email::writes(c),
+        Cmd::Token(c) => token::writes(c),
     }
 }
 
@@ -377,7 +398,9 @@ pub fn check(cmd: &Cmd) -> Result<()> {
         | Cmd::Edit(_)
         | Cmd::Rename(_)
         | Cmd::Delete(_)
-        | Cmd::Key(_) => Ok(()),
+        | Cmd::Key(_)
+        | Cmd::Email(_)
+        | Cmd::Token(_) => Ok(()),
     }
 }
 
@@ -395,9 +418,11 @@ pub async fn run(
             create(api, emit, a, support::can_prompt(rt), support::Reach::of(globals)).await
         }
         Cmd::Edit(a) => edit(api, emit, a).await,
-        Cmd::Rename(a) => rename(api, emit, a).await,
+        Cmd::Rename(a) => rename(rt, api, emit, a, support::Reach::of(globals)).await,
         Cmd::Delete(a) => delete(api, emit, a).await,
         Cmd::Key(c) => key::run(api, globals, emit, c).await,
+        Cmd::Email(c) => email::run(api, globals, emit, c).await,
+        Cmd::Token(c) => token::run(rt, api, globals, emit, c).await,
     }
 }
 
@@ -454,7 +479,13 @@ async fn view(rt: &Runtime, api: &Api, emit: &mut Emit, args: &ViewArgs) -> Resu
 ///
 /// Forgejo moves every repository with its owner, and redirects the old name only until another
 /// account takes it, so the confirmation names how many repositories that is.
-async fn rename(api: &Api, emit: &mut Emit, args: &RenameArgs) -> Result<()> {
+async fn rename(
+    rt: &Runtime,
+    api: &Api,
+    emit: &mut Emit,
+    args: &RenameArgs,
+    reach: support::Reach<'_>,
+) -> Result<()> {
     // The account as the server spells it: a former name leads to the account, not to a rename.
     let username = api.user().get(&args.username.resolve(api).await?).await?.login;
     if username == args.new_username {
@@ -463,7 +494,7 @@ async fn rename(api: &Api, emit: &mut Emit, args: &RenameArgs) -> Result<()> {
         )));
     }
     if !args.yes.given() {
-        let repos = repository_count(api, &username).await?;
+        let repos = renamed::repository_count(api, &username).await?;
         support::confirm(
             args.yes,
             support::Action::Fragment(&format!(
@@ -473,22 +504,11 @@ async fn rename(api: &Api, emit: &mut Emit, args: &RenameArgs) -> Result<()> {
         )?;
     }
     let body = RenameUserOption { new_username: args.new_username.clone() };
+    let new = &args.new_username;
     api.admin().rename_user(&username, &body).await?;
-    emit.done(&format!("renamed {username} to {}", args.new_username));
+    emit.done(&renamed::done(&username, new));
+    renamed::warn_of_old_name(rt, &username, new, reach);
     Ok(())
-}
-
-/// "its 3 repositories", from one page of one item and the server's `x-total-count`.
-async fn repository_count(api: &Api, username: &str) -> Result<String> {
-    let q = forgejo_client::query::UserListReposQuery::default();
-    let paging = Paging { limit: Some(1), per_page: Some(1) };
-    let (first, info) = api.user().list_repos_page(username, &q, paging).await?;
-    Ok(match info.total_count {
-        Some(1) => "its 1 repository".to_owned(),
-        Some(n) => format!("its {n} repositories"),
-        None if first.is_empty() => "its 0 repositories".to_owned(),
-        None => "its repositories".to_owned(),
-    })
 }
 
 /// Create, then — only if asked — follow up.
@@ -1291,7 +1311,7 @@ mod tests {
             Canned::json(200, r#"[{"id":1}]"#).with_header("x-total-count", "3")
         });
         let api = testing::api(Arc::new(fake));
-        assert_eq!(repository_count(&api, "ada").await.unwrap(), "its 3 repositories");
+        assert_eq!(renamed::repository_count(&api, "ada").await.unwrap(), "its 3 repositories");
     }
 
     /// The rename is one request naming the new login, and the repositories are counted only for

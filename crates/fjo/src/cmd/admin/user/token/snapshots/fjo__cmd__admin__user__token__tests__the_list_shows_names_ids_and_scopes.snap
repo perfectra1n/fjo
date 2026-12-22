@@ -1,0 +1,7 @@
+---
+source: crates/fjo/src/cmd/admin/user/token/tests.rs
+expression: "token(&[\"list\", \"bot\"], &server()).out"
+---
+7	42	read:user	aaaaaaaa	
+42	deploy	all	bbbbbbbb	
+43	Deploy	all	cccccccc

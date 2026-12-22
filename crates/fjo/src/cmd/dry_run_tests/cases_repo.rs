@@ -67,6 +67,16 @@ pub const CASES: &[Case] = &[
     Case { argv: &["repo", "archive", "o/r", "--yes"], reads: &[], git: no_checkout },
     Case { argv: &["repo", "unarchive", "o/r", "--yes"], reads: &[], git: no_checkout },
     Case {
+        argv: &["repo", "avatar", "remove", "-R", "o/r", "--yes"],
+        reads: &[],
+        git: no_checkout,
+    },
+    Case {
+        argv: &["repo", "avatar", "set", super::cases_misc::AVATAR, "-R", "o/r"],
+        reads: &[],
+        git: no_checkout,
+    },
+    Case {
         argv: &["repo", "clone", "o/r"],
         reads: &[("/api/v1/repos/o/r", REPO)],
         git: no_checkout,

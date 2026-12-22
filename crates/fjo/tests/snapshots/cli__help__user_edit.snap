@@ -1,0 +1,143 @@
+---
+source: crates/fjo/tests/cli.rs
+expression: help
+---
+Change your profile and preferences, touching only what you name.
+
+An empty text clears a field:
+
+  fjo user edit --full-name 'Ada Lovelace' --location London
+  fjo user edit --website '' --hide-email
+
+`fjo user avatar` sets the picture and `fjo user email` the addresses. Which address is the
+primary one, the password and the visibility of the account are changed on the web.
+
+Usage: fjo user edit [OPTIONS]
+
+Options:
+      --full-name <TEXT>
+          Display name
+
+  -d, --description <TEXT>
+          What the profile says about you
+
+      --website <URL>
+          Website
+
+      --location <TEXT>
+          Location
+
+      --pronouns <TEXT>
+          Pronouns
+
+      --language <LANG>
+          Language of the web pages, such as en-US or de-DE; empty for the browser's
+
+      --theme <NAME>
+          Theme of the web pages, such as forgejo-dark; empty for the instance's default
+
+      --diff-view <STYLE>
+          How the web pages show a diff
+          
+          [possible values: unified, split]
+
+      --hide-email
+          Keep your email address from other people
+
+      --no-hide-email
+          Show your email address to signed-in people
+
+      --hide-pronouns
+          Show your pronouns to signed-in people only
+
+      --no-hide-pronouns
+          Show your pronouns to everybody
+
+      --hide-activity
+          Show your activity to nobody but you and the administrators
+
+      --no-hide-activity
+          Show your activity on your profile
+
+      --repo-unit-hints
+          Suggest units that a repository of yours has switched off
+
+      --no-repo-unit-hints
+          Do not suggest them
+
+  -h, --help
+          Print help (see a summary with '-h')
+
+Global options:
+      --host <HOST>
+          Forgejo server to use [env: FJO_HOST, FORGEJO_HOST]
+
+      --login <USER>
+          Account to use on the selected host [env: FJO_USER, FORGEJO_USER]
+
+  -R, --repo <OWNER/NAME>
+          Repository to act on: owner/name, host/owner/name, or a URL
+
+      --json [<FIELDS>]
+          Comma-separated fields to output as JSON; bare --json lists the fields
+
+  -q, --jq <EXPR>
+          Filter JSON output with a jq expression
+
+  -t, --template <TEMPLATE>
+          Format the JSON output with a Go template
+
+      --color <WHEN>
+          When to colourise output
+          
+          [possible values: auto, always, never]
+
+      --sudo <USER>
+          Act as another user (admin only)
+
+      --otp <CODE>
+          Two-factor code, sent as X-FORGEJO-OTP
+
+      --debug
+          Print context and request details to stderr
+
+      --no-retry
+          Send each request exactly once
+
+      --max-retries <N>
+          Retry a retryable failure at most N times
+
+      --insecure-skip-tls-verify
+          Do not verify the Forgejo instance's TLS certificate, for this command only: its API and
+          web routes, and git's clone, fetch and push of its repositories. A proxy with an https://
+          address is not verified either. Other hosts are still verified, and git follows no
+          redirect unless your git configuration turns redirects on for a more specific URL. Not
+          honoured by the git credential helper (which git runs, not fjo) or by `fjo upgrade`.
+          Prefer trusting the instance's CA with its `ca_file` setting; see `fjo config --help`.
+
+      --paginate
+          Follow pagination to the last page
+
+  -L, --limit <N>
+          Stop after N items in total, across all pages
+
+      --output <FILE>
+          Write the response body to FILE instead of stdout
+
+      --force
+          Allow writing binary output to a terminal
+
+      --dry-run
+          Show the writes the command would make, and make none of them
+
+      --csv [<FIELDS>]
+          Comma-separated fields to output as CSV; bare --csv lists the fields
+
+      --page <N>
+          Show page N of a list, --limit items per page
+
+      --no-input
+          Never prompt or open an editor; fail with what to pass instead
+
+      --cwd <DIR>
+          Run git in DIR: find the checkout there, and resolve checkout paths against it

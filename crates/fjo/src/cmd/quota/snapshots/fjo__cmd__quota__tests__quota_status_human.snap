@@ -15,12 +15,14 @@ used
   total                   801.0 MiB
 
   Quotas include Git data, LFS objects, packages, and release assets.
-  Each rule applies to the storage categories listed under SUBJECT.
+  Each rule is one limit on the sum of what is listed under SUBJECT.
 
 rules
   RULE    SUBJECT                LIMIT      USED       USAGE
   small   size:all               1.0 GiB    801.0 MiB  [########--]  78%
-  no-lfs  size:git:lfs           0 B        100 MiB    unlimited
+  no-lfs  size:git:lfs           0 B        100 MiB    nothing allowed
   exempt  size:assets:artifacts  unlimited  1.0 MiB    unlimited
 
 groups  default
+
+Forgejo refuses this account what a rule has no room left for: LFS objects. Pushes and uploads fail with "Quota exceeded" or HTTP 413. Unless the limit is 0, less usage under SUBJECT makes room; an administrator can raise the limit.

@@ -27,6 +27,8 @@ const ADVERTISED_PAGE: usize = 3;
 
 /// Read-only leaves that show one thing, or a fixed summary, and so have no pages.
 const NOT_LISTS: &[(&str, &str)] = &[
+    ("admin quota group view", "one group"),
+    ("admin quota rule view", "one rule"),
     ("admin user view", "one account"),
     ("auth export", "one block of settings"),
     ("auth status", "every configured host, always"),
@@ -147,6 +149,7 @@ impl List {
 
 const ID: &str = r#"{"id":#}"#;
 const NAMED: &str = r#"{"id":#,"name":"n#"}"#;
+const EMAIL: &str = r#"{"email":"u@x#"}"#;
 const LOGIN: &str = r#"{"id":#,"login":"u#"}"#;
 const REPO: &str = r#"{"id":#,"name":"r#","full_name":"o/r#","owner":{"id":1,"login":"o"}}"#;
 const ISSUE: &str = r#"{"id":#,"number":#,"title":"t#","state":"open"}"#;
@@ -196,8 +199,12 @@ const LISTS: &[List] = &[
         .serves(Serves::Whole),
     list(&["admin", "repo", "list"], "/api/v1/repos/search", REPO).serves(Serves::Envelope("data")),
     list(&["admin", "runner", "list"], "/api/v1/admin/actions/runners", NAMED),
+    list(&["admin", "user", "email", "list", "u"], "/api/v1/admin/users/u/emails", EMAIL)
+        .key(".email")
+        .serves(Serves::Whole),
     list(&["admin", "user", "key", "list", "u"], "/api/v1/users/u/keys", ID),
     list(&["admin", "user", "list"], "/api/v1/admin/users", LOGIN),
+    list(&["admin", "user", "token", "list", "u"], "/api/v1/admin/users/u/tokens", NAMED),
     list(&["block", "list"], "/api/v1/user/list_blocked", r#"{"block_id":#}"#).key(".block_id"),
     list(&["branch", "list"], "/api/v1/repos/o/r/branches", r#"{"name":"b#"}"#).key(".name"),
     list(
@@ -359,6 +366,9 @@ const LISTS: &[List] = &[
     list(&["topic", "list"], "/api/v1/repos/o/r/topics", r##""t#""##)
         .key(".[]")
         .serves(Serves::Envelope("topics")),
+    list(&["user", "email", "list"], "/api/v1/user/emails", EMAIL)
+        .key(".email")
+        .serves(Serves::Whole),
     list(&["user", "gpg-key", "list"], "/api/v1/user/gpg_keys", ID),
     list(&["user", "list"], "/api/v1/users/search", LOGIN).serves(Serves::Envelope("data")),
     list(&["user", "ssh-key", "list"], "/api/v1/user/keys", ID),

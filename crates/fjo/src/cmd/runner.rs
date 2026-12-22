@@ -61,7 +61,9 @@ pub enum Cmd {
     /// Show one runner
     View(OneArgs),
     /// Register a runner and print the id and token its process connects with
-    #[command(long_about = "\
+    #[command(
+        visible_alias = "register",
+        long_about = "\
 Register a runner and print the UUID and the token its process connects with. Forgejo shows the
 token only this once.
 
@@ -74,7 +76,8 @@ Put both in the runner's configuration file:
         uuid: UUID
         token: TOKEN
 
-or start it with `forgejo-runner daemon --url URL --uuid UUID --token-url file:///PATH`.")]
+or start it with `forgejo-runner daemon --url URL --uuid UUID --token-url file:///PATH`."
+    )]
     Create(CreateArgs),
     /// Unregister runners; their processes keep running but get no new jobs, and what a job
     /// running on one still reports is refused
