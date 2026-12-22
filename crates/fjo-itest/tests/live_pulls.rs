@@ -1144,6 +1144,12 @@ fn a_line_comment_is_answered_resolved_and_reopened_through_any_comment_in_its_t
     let root = rows[0]["id"].as_i64().expect("a comment id");
     assert_eq!(rows[0]["body"], "this line worries me");
 
+    // The same thread by its review, and none by a review that is not this pull request's.
+    let review = filed[0].0.to_string();
+    assert_eq!(threads(&["--review", &review]), rows);
+    let none = inst.fjo(["pr", "threads", &idx, "-R", &slug, "--review", "999999"]);
+    assert_eq!(none.code, Some(5), "{}", none.stderr);
+
     // Resolving is a web route, so a token alone must fail with the remedy, not a bare status.
     let no_session = inst.fjo(["pr", "resolve", &idx, "--comment", &root.to_string(), "-R", &slug]);
     assert!(!no_session.ok(), "resolving without a web session cannot succeed");

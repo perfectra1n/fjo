@@ -132,7 +132,7 @@ pub(super) async fn get(api: &Api, found: &Found, id: ReviewId) -> Result<PullRe
 }
 
 /// A 404 from a review route as "review N does not exist": the pull request was just found.
-pub(super) fn missing_review(e: Error, found: &Found, id: ReviewId) -> Error {
+pub(in crate::cmd::pr) fn missing_review(e: Error, found: &Found, id: ReviewId) -> Error {
     if !e.answered_not_found() {
         return e;
     }

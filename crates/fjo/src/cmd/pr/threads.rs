@@ -51,7 +51,7 @@ use forgejo_core::config::Instance;
 use forgejo_core::error::Resource;
 use forgejo_core::error::render::Carried;
 use forgejo_core::http::{Method, redact};
-use forgejo_core::types::ids::{CommentId, IssueIndex};
+use forgejo_core::types::ids::{CommentId, IssueIndex, ReviewId};
 use forgejo_core::types::{OnInstance, RepoSlug, written_as_url};
 use forgejo_core::web::WebBody;
 use forgejo_core::{Error, Result};
@@ -80,6 +80,7 @@ or the id of any comment in the thread, to `fjo pr reply` and `fjo pr resolve`.
 
   fjo pr threads
   fjo pr threads 42 --unresolved
+  fjo pr threads 42 --review 9
   fjo pr threads --json id,path,position,body,resolver")]
 pub struct ThreadsArgs {
     /// Pull request number, URL, or branch. Defaults to the branch you are on
@@ -93,6 +94,10 @@ pub struct ThreadsArgs {
     /// Only resolved threads
     #[arg(long)]
     pub resolved: bool,
+
+    /// Only the threads of this review, from `fjo pr review list` (your pending one included)
+    #[arg(long, value_name = "ID", value_parser = crate::args::refusing::<ReviewId>)]
+    pub review: Option<ReviewId>,
 }
 
 pub async fn run_threads(
@@ -103,11 +108,22 @@ pub async fn run_threads(
 ) -> Result<()> {
     let api = support::api(rt);
     let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
-    let threads: Vec<Thread> = load(&api, &found.slug, found.index())
-        .await?
-        .into_iter()
-        .filter(|t| keep(t, args))
-        .collect();
+    let all = match args.review {
+        // One request, which also answers with a pending review's comments to its author.
+        Some(id) => group(
+            api.repo()
+                .get_pull_review_comments(
+                    &found.slug.owner,
+                    &found.slug.name,
+                    found.index(),
+                    id.get(),
+                )
+                .await
+                .map_err(|e| super::review::read::missing_review(e, &found, id))?,
+        ),
+        None => load(&api, &found.slug, found.index()).await?,
+    };
+    let threads: Vec<Thread> = all.into_iter().filter(|t| keep(t, args)).collect();
 
     // The API's own comment objects, thread by thread: a script groups them by
     // `pull_request_review_id`, `path` and `position` the same way this file does, and
@@ -221,6 +237,9 @@ pub(crate) async fn run_reply(
         .await?;
     support::interact::delivered();
 
+    // Printed before the next step can fail: a script needs the reply's id either way. An output
+    // that cannot be written does not keep the thread from being resolved.
+    let printed = if emit.machine() { emit.json(&reply) } else { emit.line(&reply.html_url) };
     if args.resolve {
         set_resolved(rt, &found.slug, thread, true).await.map_err(|e| {
             let mut steps = Steps::default();
@@ -229,11 +248,7 @@ pub(crate) async fn run_reply(
             steps.failed(format!("resolve the thread of comment {}", root.id), e, [retry])
         })?;
     }
-
-    if emit.machine() {
-        return emit.json(&reply);
-    }
-    emit.line(&reply.html_url)
+    printed
 }
 
 // ------------------------------------------------------------------------------ resolve/unresolve
@@ -1029,7 +1044,8 @@ mod tests {
     fn the_filters_read_the_threads_state() {
         let open = Thread { comments: vec![comment(1, 1, "f", 1, 0, "bob")] };
         let done = Thread { comments: vec![resolved(comment(2, 1, "f", 2, 0, "bob"), "al")] };
-        let args = |unresolved, resolved| ThreadsArgs { pr: None, unresolved, resolved };
+        let args =
+            |unresolved, resolved| ThreadsArgs { pr: None, unresolved, resolved, review: None };
         assert!(keep(&open, &args(false, false)) && keep(&done, &args(false, false)));
         assert!(keep(&open, &args(true, false)) && !keep(&done, &args(true, false)));
         assert!(!keep(&open, &args(false, true)) && keep(&done, &args(false, true)));
@@ -1091,5 +1107,62 @@ mod tests {
         hostile.body = "\x1b[2Jgotcha".to_owned();
         let out = render(&group(vec![hostile]), &Term::tty(80));
         assert!(!out.contains('\x1b'), "{out:?}");
+    }
+
+    const PULL: &str = r#"{"number":5,"title":"t","state":"open","html_url":"https://forge.test/o/r/pulls/5","head":{"ref":"feature","label":"feature","sha":"abc"},"base":{"ref":"main","label":"main","sha":"def"}}"#;
+    const PULLS: &str = "/api/v1/repos/o/r/pulls/5";
+
+    /// Bug this prevents: `--review` reading every submitted review, which leaves out the pending
+    /// one it is most useful for.
+    #[test]
+    fn one_reviews_threads_are_read_from_that_review_alone() {
+        let mine = r#"[{"id":31,"pull_request_review_id":12,"path":"a.rs","position":2,"original_position":0,"body":"mine","user":{"login":"me"}}]"#;
+        let of_12 = format!("{PULLS}/reviews/12/comments");
+        let fake = testing::on(testing::transport(), "GET", PULLS, Canned::json(200, PULL));
+        let fake = testing::on(fake, "GET", &of_12, Canned::json(200, mine));
+        let of_13 = format!("{PULLS}/reviews/13/comments");
+        let missing = Canned::json(404, r#"{"message":"not found"}"#);
+        let fake = testing::on(fake, "GET", &of_13, missing);
+        let repo = Canned::json(200, r#"{"full_name":"o/r"}"#);
+        let fake = std::sync::Arc::new(testing::on(fake, "GET", "/api/v1/repos/o/r", repo));
+        let read = |id: &str| {
+            crate::runtime::testing::probe_404();
+            let argv = ["pr", "threads", "5", "-R", "o/r", "--review", id, "--json", "id,body"];
+            testing::run_captured(&argv, fake.clone(), testing::checkout)
+        };
+        let (result, out) = read("12");
+        result.unwrap();
+        assert!(out.contains("\"mine\"") && out.contains("31"), "{out}");
+        assert!(testing::calls(&fake, "GET", &format!("{PULLS}/reviews")).is_empty());
+
+        // A review of another pull request is named as missing, not as having no threads.
+        let (result, _) = read("13");
+        let e = result.unwrap_err();
+        assert_eq!(e.exit_code(), 5, "{e:?}");
+        let hint = e.ctx.hint.as_deref().unwrap_or_default();
+        assert!(hint.contains("fjo pr review list 5 --host forge.test -R o/r"), "{hint}");
+    }
+
+    /// Bug this prevents: a reply that was written and never printed, because resolving its
+    /// thread failed afterwards.
+    #[test]
+    fn a_reply_is_printed_although_its_thread_could_not_be_resolved() {
+        let reply = r#"{"id":124,"pull_request_review_id":9,"path":"a.rs","position":2,"body":"ok","html_url":"https://forge.test/o/r/pulls/5#issuecomment-124"}"#;
+        let threads =
+            r#"[{"id":123,"pull_request_review_id":9,"path":"a.rs","position":2,"body":"why?"}]"#;
+        let reviews = r#"[{"id":9,"state":"COMMENT","comments_count":1}]"#;
+        let of_9 = format!("{PULLS}/reviews/9/comments");
+        let fake = testing::on(testing::transport(), "GET", PULLS, Canned::json(200, PULL));
+        let fake =
+            testing::on(fake, "GET", &format!("{PULLS}/reviews"), testing::one_page(reviews));
+        let fake = testing::on(fake, "GET", &of_9, Canned::json(200, threads));
+        let fake = testing::on(fake, "POST", &of_9, Canned::json(201, reply));
+        let resolve = "/o/r/issues/resolve_conversation";
+        let fake = testing::on(fake, "POST", resolve, Canned::new(500).with_body("<p>no</p>"));
+        let argv = ["pr", "reply", "5", "-R", "o/r", "--to", "123", "-b", "ok", "--resolve"];
+        let (result, out) =
+            testing::run_captured(&argv, std::sync::Arc::new(fake), testing::checkout);
+        assert!(result.is_err());
+        assert_eq!(out, "https://forge.test/o/r/pulls/5#issuecomment-124\n", "{result:?}");
     }
 }

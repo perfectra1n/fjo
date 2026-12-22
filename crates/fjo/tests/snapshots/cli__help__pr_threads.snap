@@ -17,6 +17,9 @@ Options:
       --resolved
           Only resolved threads
 
+      --review <ID>
+          Only the threads of this review, from `fjo pr review list` (your pending one included)
+
   -h, --help
           Print help (see a summary with '-h')
 
