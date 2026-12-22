@@ -714,6 +714,53 @@ fn a_due_date_a_branch_and_dependencies_are_set_and_cleared() {
     assert_eq!((milestone(&pr), due(&pr), blockers(&pr).len()), (Value::Null, Value::Null, 0));
 }
 
+/// Forgejo writes every timestamp in its own zone, and the day of a due date is the one it has
+/// there. In New York, whose clocks are an hour further on in summer than in winter, the end of a
+/// day is the next one in UTC.
+#[test]
+fn a_due_date_is_the_day_that_was_asked_for_where_the_server_is() {
+    let inst = match fjo_itest::in_new_york() {
+        Ok(Some(i)) => i,
+        // The tests above say why, and fail where an instance is required.
+        Ok(None) => return,
+        Err(e) => panic!("{e}"),
+    };
+    let repo = TestRepo::create_initialized(inst, "zone");
+    let slug = repo.slug();
+    let one = seed_issue(&repo, "one");
+    let run = |args: &[&str]| {
+        let out = inst.fjo(args.iter().copied().chain(["-R", &slug]));
+        out.assert_ok(&args.join(" "));
+        out.stdout
+    };
+    let written = |path: &str, field: &str| -> String {
+        read(&repo, path)[field].as_str().expect("a timestamp").to_owned()
+    };
+    let created = written(&format!("issues/{one}"), "created_at");
+    if std::env::var_os("FJO_TEST_HOST").is_none() {
+        assert!(created.ends_with("-05:00") || created.ends_with("-04:00"), "{created}");
+    }
+    // Winter and summer, one of which has another offset than today.
+    for day in ["2030-01-15", "2030-07-15"] {
+        let made = run(&["issue", "create", "--title", "x", "-b", "", "--deadline", day]);
+        let made = made.trim().rsplit('/').next().expect("a number").to_owned();
+        run(&["issue", "edit", &one, "--deadline", day]);
+        run(&["milestone", "create", day, "--deadline", day]);
+        let stone = run(&["milestone", "view", day, "--json", "id", "--jq", ".id"]);
+        for due in [
+            written(&format!("issues/{made}"), "due_date"),
+            written(&format!("issues/{one}"), "due_date"),
+            written(&format!("milestones/{}", stone.trim()), "due_on"),
+        ] {
+            let late = due.starts_with(&format!("{day}T2"));
+            assert!(late, "{due} is not the evening of {day}");
+        }
+        for shown in [run(&["issue", "view", &one]), run(&["milestone", "view", day])] {
+            assert!(shown.contains("Due") && shown.contains(day), "{shown}");
+        }
+    }
+}
+
 /// Forgejo opens an issue for anybody who can read the repository, and leaves out what they may
 /// not set without saying so.
 #[test]

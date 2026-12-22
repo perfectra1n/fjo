@@ -71,7 +71,7 @@ use super::common;
 use crate::args::{DueDay, StateFilter, UserArg, resolve_users};
 
 use crate::cmd::issue::board::Move;
-use crate::cmd::issue::meta::{At, Links, LinksArg, Rest, Written};
+use crate::cmd::issue::meta::{At, Links, LinksArg, Rest, Written, offset_of};
 use crate::cmd::support::resolve::IdFallback;
 use crate::cmd::support::steps::Steps;
 use crate::cmd::support::{self, BodyOpts, Emit, usage};
@@ -749,10 +749,14 @@ impl Opening<'_> {
     /// The request for a pull request between two branches, but for its title and body.
     async fn branch_route(&self, head: &str) -> Result<Route> {
         let args = self.args;
+        let due = match args.deadline {
+            None => None,
+            Some(due) => Some(due.on_server(offset_of(self.api, self.slug, None).await)),
+        };
         let mut body = CreatePullRequestOption {
             base: Some(self.base.to_owned()),
             head: Some(head.to_owned()),
-            due_date: args.deadline.map(DueDay::instant),
+            due_date: due.map(DueDay::instant),
             ..CreatePullRequestOption::default()
         };
         // Three read-only lookups that depend on nothing but the command line, so they run at the

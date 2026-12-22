@@ -17,6 +17,7 @@ use forgejo_core::types::ids::{IssueIndex, LabelId};
 use forgejo_core::types::{RepoSlug, Timestamp, same_name_ci};
 use forgejo_model::{Issue, IssueMeta, PullRequest};
 use futures::TryStreamExt;
+use jiff::tz::Offset;
 use serde::ser::SerializeMap;
 use serde::{Serialize, Serializer};
 
@@ -57,6 +58,14 @@ pub enum Due {
 }
 
 impl Due {
+    /// The same on a server at `offset`: see [`DueDay::on_server`].
+    pub fn on_server(self, offset: Option<Offset>) -> Self {
+        match self {
+            Self::On(day) => Self::On(day.on_server(offset)),
+            Self::Never => self,
+        }
+    }
+
     /// The property of a `PATCH` body that makes it. Only one is ever sent: Forgejo reads
     /// `unset_due_date` first, and would clear a date sent beside it.
     pub fn property(self) -> (&'static str, serde_json::Value) {
@@ -83,6 +92,17 @@ impl Serialize for Due {
         map.serialize_entry(name, &value)?;
         map.end()
     }
+}
+
+/// The UTC offset the server of `slug` writes its timestamps with: that of `known`, one it wrote, or
+/// else of one of the repository's. `None` when that cannot be read, which costs a due date half a
+/// day and nothing else.
+pub async fn offset_of(api: &Api, slug: &RepoSlug, known: Option<Timestamp>) -> Option<Offset> {
+    if let Some(offset) = known.and_then(Timestamp::offset) {
+        return Some(offset);
+    }
+    let repo = api.repo().get(&slug.owner, &slug.name).await.ok()?;
+    repo.created_at?.offset()
 }
 
 // ------------------------------------------------------------------------------------ ref
@@ -749,7 +769,7 @@ impl Asked {
             made == Some(false) && before.is_none_or(as_it_was)
         };
         let due = |due: &Due| match due {
-            Due::On(day) => now.due == Some(day.instant()),
+            Due::On(day) => now.due.is_some_and(|due| day.is(due)),
             Due::Never => now.due.is_none(),
         };
         let parts = [
@@ -908,6 +928,46 @@ mod tests {
         let sent = |due: Due| serde_json::to_value(due).unwrap();
         assert_eq!(sent(Due::On(day)), json!({"due_date": "2026-12-31T23:59:59+13:00"}));
         assert_eq!(sent(Due::Never), json!({"unset_due_date": true}));
+    }
+
+    /// Bug this prevents: a due date that is overdue half a day early, and shown a day late, on a
+    /// server west of UTC. Its zone is in every timestamp it writes: the issue's, or else the
+    /// repository's.
+    #[test]
+    fn a_due_date_ends_with_the_day_where_the_server_is() {
+        let there = json!({"id": 90, "number": 9, "title": "T", "state": "open", "body": "",
+            "created_at": "2026-06-01T08:00:00-05:00", "due_date": "2026-12-31T23:59:59-05:00",
+            "head": {"ref": "x"}, "base": {"ref": "main"}});
+        let made = json!({"id": 90, "number": 9, "title": "T",
+            "due_date": "2026-12-31T22:59:59-05:00"});
+        let there = || Canned::json(200, there.to_string());
+        let run = |argv: &str| {
+            let repo = r#"{"full_name":"o/r","created_at":"2026-01-01T08:00:00-05:00"}"#;
+            let fake = t::on(t::transport(), "GET", "/api/v1/repos/o/r", Canned::json(200, repo));
+            let mut fake = with(fake, true);
+            for path in [&at("9"), "/api/v1/repos/o/r/pulls/9"] {
+                fake = t::on(fake, "GET", path, there());
+                fake = t::on(fake, "PATCH", path, there());
+            }
+            fake = t::on(fake, "GET", "/api/v1/repos/o/r/pulls", t::one_page("[]"));
+            for path in [ISSUES, "/api/v1/repos/o/r/pulls"] {
+                fake = t::on(fake, "POST", path, Canned::json(201, made.to_string()));
+            }
+            let fake = Arc::new(fake);
+            let argv: Vec<&str> = argv.split(' ').chain(["-R", "o/r"]).collect();
+            let said = t::run_both(&argv, &fake, t::checkout);
+            said.result.unwrap_or_else(|e| panic!("{argv:?}: {e:?}"));
+            (writes(&fake).concat(), said.out)
+        };
+        for command in ["issue edit 9", "pr edit 9"] {
+            let (sent, _) = run(&format!("{command} --deadline 2026-12-31"));
+            assert!(sent.contains(r#""due_date":"2026-12-31T23:59:59-04:00""#), "{sent}");
+        }
+        for command in ["issue create", "pr create -B main -H x"] {
+            let (sent, _) = run(&format!("{command} --title T --body= --deadline 2026-12-31"));
+            assert!(sent.contains(r#""due_date":"2027-01-01T03:59:59Z""#), "{sent}");
+        }
+        assert!(run("issue view 9").1.contains("Due: 2026-12-31"));
     }
 
     #[test]

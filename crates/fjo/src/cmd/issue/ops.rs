@@ -148,7 +148,7 @@ async fn create(cx: &mut Cx, rt: &mut Runtime, a: &CreateArgs) -> Result<()> {
         ensure_title(&mut draft)?;
     }
     // Looked up before the editor opens: a label that is not there must not cost the text.
-    let option = create_option(cx, &draft).await?;
+    let option = create_option(cx, &mut draft).await?;
     let links = Links::find(&cx.api, cx.repo()?, None, draft.links.links()?).await?;
     let board = match &draft.project {
         Some(title) => Some(board::Move::onto(rt, cx.repo()?, title).await?),
@@ -348,7 +348,7 @@ fn ensure_title(draft: &mut Draft) -> Result<()> {
 ///
 /// Named labels and a named milestone are resolved before anything is written, so a typo is a
 /// validation error naming the labels that do exist rather than a half-created issue.
-async fn create_option(cx: &Cx, draft: &Draft) -> Result<forgejo_model::CreateIssueOption> {
+async fn create_option(cx: &Cx, draft: &mut Draft) -> Result<forgejo_model::CreateIssueOption> {
     // All three are read-only lookups that depend on nothing but the command line, so they run
     // at the same time. `join!` with a fixed unwrap order rather than `try_join!`, and that is a
     // correctness choice: today a bad label name always beats a bad milestone title because the
@@ -371,6 +371,9 @@ async fn create_option(cx: &Cx, draft: &Draft) -> Result<forgejo_model::CreateIs
     let label_ids = resolved.0?;
     let milestone = resolved.1?;
     let assignees = resolved.2?;
+    if let Some(due) = &mut draft.deadline {
+        *due = due.on_server(meta::offset_of(&cx.api, cx.repo()?, None).await);
+    }
     if let Some(name) = &draft.refers_to {
         name.check(&cx.api, cx.repo()?).await?;
     }
@@ -531,7 +534,7 @@ fn view_text(term: &crate::output::Term, issue: &Issue, comments: Option<&[Comme
         text.push_str(&format!("Assignees: {}\n", who.join(", ")));
     }
     if let Some(due) = issue.due_date.filter(|t| !t.is_unset()) {
-        text.push_str(&format!("Due: {}\n", support::render::date(Some(&due), Blank::EmDash)));
+        text.push_str(&format!("Due: {}\n", support::render::due(Some(&due), Blank::EmDash)));
     }
     if issue.pin_order > 0 {
         text.push_str(&format!("Pinned at position {}\n", issue.pin_order));
@@ -629,7 +632,10 @@ async fn apply_edit(cx: &mut Cx, rt: &mut Runtime, a: &EditArgs) -> Result<(Issu
         patch.assignees = Some(edited_assignees(cx, &assignees, &mut current).await?);
     }
 
-    patch.due = a.due.change();
+    if let Some(due) = a.due.change() {
+        let known = current.get(cx).await?.created_at;
+        patch.due = Some(due.on_server(meta::offset_of(&cx.api, cx.repo()?, known).await));
+    }
     if let Some(name) = &a.refers_to.set {
         name.check(&cx.api, cx.repo()?).await?;
     }

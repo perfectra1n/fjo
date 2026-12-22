@@ -299,7 +299,7 @@ async fn list(cx: &mut Cx, globals: &GlobalOpts, a: &ListArgs) -> Result<()> {
                 m.state.to_string(),
                 m.open_issues.to_string(),
                 m.closed_issues.to_string(),
-                support::render::date(m.due_on.as_ref(), Blank::EmDash),
+                support::render::due(m.due_on.as_ref(), Blank::EmDash),
                 support::render::ago(m.updated_at.as_ref(), Blank::EmDash),
             ]);
         }
@@ -319,12 +319,12 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
         true => Some(support::resolve::milestone_among(&all, &slug, title)?),
         false => None,
     };
-    let due_on = a.deadline.map(|Deadline(due)| due);
+    let due_on = due_on_server(cx, a.deadline, &all).await?;
     let Some(there) = there else {
         let body = CreateMilestoneOption {
             title: Some(title.to_owned()),
             description: a.description.text(cx, None)?,
-            due_on,
+            due_on: due_on.map(Deadline::instant),
             state: a.state.map(|s| CreateMilestoneOptionState::from(s.as_str())),
         };
         let milestone = cx.api.issue().create_milestone(&slug.owner, &slug.name, &body).await?;
@@ -343,7 +343,9 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
     let patch = MilestonePatch {
         description: a.description.text(cx, Some(there))?.filter(|d| *d != there.description),
         state: a.state.filter(|s| there.state != StateType::from(s.as_str())),
-        due_on: due_on.filter(|due| there.due_on.as_ref() != Some(due)),
+        due_on: due_on
+            .filter(|due| !there.due_on.is_some_and(|there| due.is(there)))
+            .map(Deadline::instant),
         ..MilestonePatch::default()
     };
     if patch.is_empty() {
@@ -353,6 +355,18 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
     let milestone = shared::patch_milestone(cx, there.id, &patch).await?;
     interact::delivered();
     emit(cx, &milestone, "Updated")
+}
+
+/// `due` for the server that `all` its milestones, or else the repository, come from.
+async fn due_on_server(
+    cx: &Cx,
+    due: Option<Deadline>,
+    all: &[Milestone],
+) -> Result<Option<Deadline>> {
+    let Some(due) = due else { return Ok(None) };
+    let known = all.iter().find_map(|m| m.created_at);
+    let offset = meta::offset_of(&cx.api, cx.repo()?, known).await;
+    Ok(Some(due.on_server(offset)))
 }
 
 /// `title` as Forgejo stores it. It takes a blank one for a new milestone, and leaves one out of
@@ -376,7 +390,7 @@ async fn edit(cx: &mut Cx, a: &EditArgs) -> Result<()> {
     let mut patch = MilestonePatch {
         title: title.map(str::to_owned),
         state,
-        due_on: a.deadline.map(|Deadline(due)| due),
+        due_on: a.deadline.map(Deadline::instant),
         ..MilestonePatch::default()
     };
     if patch.is_empty() && !a.description.given() {
@@ -389,6 +403,7 @@ async fn edit(cx: &mut Cx, a: &EditArgs) -> Result<()> {
     let slug = cx.repo()?.clone();
     let all = support::resolve::milestones(&cx.api, &slug).await?;
     let there = support::resolve::milestone_among(&all, &slug, &a.target.title)?;
+    patch.due_on = due_on_server(cx, a.deadline, &all).await?.map(Deadline::instant);
     if let Some(title) = title
         && let Some(other) = all.iter().find(|m| m.title == title && m.id != there.id)
     {
@@ -490,7 +505,7 @@ async fn issues(cx: &mut Cx, globals: &GlobalOpts, a: &IssuesArgs) -> Result<()>
             milestone.title,
             milestone.open_issues,
             milestone.closed_issues,
-            support::render::date(milestone.due_on.as_ref(), Blank::EmDash)
+            support::render::due(milestone.due_on.as_ref(), Blank::EmDash)
         ));
     })
 }
@@ -511,7 +526,7 @@ async fn view(cx: &mut Cx, a: &ViewArgs) -> Result<()> {
     let rows = [
         ("Title", m.title.clone()),
         ("State", m.state.to_string()),
-        ("Due", support::render::date(m.due_on.as_ref(), Blank::EmDash)),
+        ("Due", support::render::due(m.due_on.as_ref(), Blank::EmDash)),
         ("Open", m.open_issues.to_string()),
         ("Closed", m.closed_issues.to_string()),
         ("Progress", progress.map_or_else(blank, |percent| format!("{percent}%"))),
@@ -580,7 +595,7 @@ fn emit_as(cx: &mut Cx, milestone: &Milestone, said: &str) -> Result<()> {
         format!(
             "{said} ({}, due {})\n",
             milestone.state,
-            support::render::date(milestone.due_on.as_ref(), Blank::EmDash)
+            support::render::due(milestone.due_on.as_ref(), Blank::EmDash)
         )
     })
 }
@@ -972,6 +987,36 @@ mod writes {
             format!("{} {at} {}", c.method, c.body_str())
         });
         (ran, out, writes.collect())
+    }
+
+    /// Bug this prevents: `--deadline 2026-12-31` due as that day begins, and the day before on a
+    /// server west of UTC, which is where the listing shows it too.
+    #[test]
+    fn a_due_date_is_the_whole_day_where_the_server_is() {
+        let stone = json!({"id": 7, "title": "Beta", "state": "open",
+            "created_at": "2026-06-01T08:00:00-05:00", "due_on": "2026-12-31T22:59:59-05:00"});
+        let run = |argv: &str| {
+            let there = t::one_page(&json!([stone]).to_string());
+            let fake = t::on(t::transport(), "GET", STONES, there);
+            let fake = t::on(fake, "POST", STONES, Canned::json(201, stone.to_string()));
+            let path = format!("{STONES}/7");
+            let fake = Arc::new(t::on(fake, "PATCH", &path, Canned::json(200, stone.to_string())));
+            let argv: Vec<&str> = argv.split(' ').chain(["-R", "o/r"]).collect();
+            let (ran, out) = t::run_captured(&argv, fake.clone(), t::checkout);
+            ran.unwrap_or_else(|e| panic!("{argv:?}: {e:?}"));
+            let writes = fake.calls().into_iter().filter(|c| c.method != "GET");
+            (writes.map(|c| c.body_str()).collect::<String>(), out)
+        };
+        for command in ["create new", "edit Beta"] {
+            let (sent, _) = run(&format!("milestone {command} --deadline 2026-12-30"));
+            assert!(sent.contains(r#""due_on":"2026-12-31T03:59:59Z""#), "{sent}");
+            let (sent, _) = run(&format!("milestone {command} --deadline 2026-12-30T08:00:00Z"));
+            assert!(sent.contains(r#""due_on":"2026-12-30T08:00:00Z""#), "{sent}");
+        }
+        let (sent, _) = run("milestone create Beta --update-existing --deadline 2026-12-31");
+        assert_eq!(sent, "", "it is due that day already");
+        assert!(run("milestone list").1.contains("2026-12-31"));
+        assert!(run("milestone view Beta").1.contains("2026-12-31"));
     }
 
     /// Bug this prevents: a second milestone of one title, which every later look by that title

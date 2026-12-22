@@ -35,7 +35,7 @@ use crate::cmd::issue::board::{BoardEdit, Move};
 use crate::cmd::issue::comment::{self, CommentOpts, On};
 use crate::cmd::issue::label_edit::LabelEdit;
 use crate::cmd::issue::meta::{
-    Asked, At, DueEdit, Got, Link, Links, LinksEdit, Rest, Written, not_made,
+    Asked, At, DueEdit, Got, Link, Links, LinksEdit, Rest, Written, not_made, offset_of,
 };
 use crate::cmd::issue::{lock, timeline};
 use crate::cmd::support::resolve::IdFallback;
@@ -617,7 +617,11 @@ async fn edit(
     if let Some(id) = milestone.filter(|id| *id != 0) {
         body.insert("milestone".to_owned(), Value::from(id));
     }
-    if let Some(due) = args.due.change() {
+    let due = match args.due.change() {
+        None => None,
+        Some(due) => Some(due.on_server(offset_of(&api, &found.slug, found.pr.created_at).await)),
+    };
+    if let Some(due) = due {
         let (name, value) = due.property();
         body.insert(name.to_owned(), value);
     }
@@ -636,7 +640,7 @@ async fn edit(
         labels: None,
         milestone: milestone.filter(|id| *id != 0),
         assignees,
-        due: args.due.change(),
+        due,
         base: args.base.clone(),
     };
     let (slug, number) = (&found.slug, found.pr.number);
