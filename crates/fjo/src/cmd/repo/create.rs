@@ -9,12 +9,14 @@
 //! Everything else this command does is orchestration: one API call, then up to four `git`
 //! invocations for `--source`, `--push` and `--clone`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap::Args as ClapArgs;
 use forgejo_client::Api;
 use forgejo_core::Result;
+use forgejo_core::context::RemoteOn;
 use forgejo_core::context::git::{CloneSpec, PushSpec};
+use forgejo_core::http::redact;
 use forgejo_core::types::{RepoRef, RepoSlug};
 use forgejo_model::{
     CreateRepoOption, CreateRepoOptionTrustModel, GenerateRepoOption, MigrateRepoOptions,
@@ -129,9 +131,35 @@ pub async fn run(rt: &Runtime, args: &Args, emit: &mut Emit) -> Result<()> {
     report(emit, &repo)
 }
 
+/// Refuse a `--remote` that `source` has already for another repository, which `--push` would push
+/// to and which without it would leave the new one with no remote.
+fn remote_is_free(rt: &Runtime, source: &Path, remote: &str, new: &RepoSlug) -> Result<()> {
+    let git = rt.git_in(source);
+    let names_new = |url: &str| matches!(rt.host().url_on(url), RemoteOn::This(Some(there)) if there.same_repo(new));
+    let there = git.remotes()?.into_iter().find(|r| r.name == remote);
+    let free = match &there {
+        Some(there) => there.urls().all(names_new),
+        None => !git.remote_exists(remote)?,
+    };
+    if free {
+        return Ok(());
+    }
+    let is = there.as_ref().and_then(|r| r.urls().find(|url| !names_new(url)));
+    let is =
+        is.map_or_else(|| "another repository".to_owned(), |url| redact::url(url).into_owned());
+    Err(usage(format!(
+        "{} has a remote called {remote} already, for {is}, and the new repository is {new}; pass \
+         --remote with another name",
+        source.display()
+    )))
+}
+
 /// The one API call, and the interaction that has to happen before it.
 async fn create(rt: &Runtime, api: &Api, args: &Args) -> Result<Repository> {
     let (slug, named_owner) = name_for(rt, api, args).await?;
+    if let Some(source) = &args.source {
+        remote_is_free(rt, source, &args.remote, &slug)?;
+    }
     let private = visibility(rt, args)?;
 
     if let Some(url) = &args.mirror_from {

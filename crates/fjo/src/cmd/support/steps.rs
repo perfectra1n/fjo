@@ -578,8 +578,17 @@ mod tests {
         let nowhere: Checkout = FakeGit::not_a_repo;
         let taken = || testing::checkout().with_remote("upstream", "https://forge.test/z/z.git");
         let elsewhere = || FakeGit::repo().with_remote("upstream", "https://forge.test/z/z.git");
+        let other = || FakeGit::repo().with_remote("origin", "https://forge.test/z/z.git");
+        let pushes_elsewhere = || {
+            let (fetch, push) = ("https://forge.test/o/r.git", "https://forge.test/z/z.git");
+            FakeGit::repo().with_split_remote("origin", fetch, push)
+        };
         let cases: &[(&[&str], Checkout)] = &[
             (&["repo", "create", "r", "--private", "--source", "."], nowhere),
+            // `origin` is another repository, which a push would go to.
+            (&["repo", "create", "r", "--private", "--source", ".", "--push"], other),
+            (&["repo", "create", "r", "--private", "--source", "."], other),
+            (&["repo", "create", "r", "--private", "--source", ".", "--push"], pushes_elsewhere),
             (&["repo", "fork", "o/r", "--remote"], nowhere),
             (&["repo", "fork", "o/r", "--remote"], taken),
             // No remote is o/r, and the name it would be added under is another repository's.
@@ -632,6 +641,7 @@ mod tests {
                 ("GET ~/projects", 200, BOARDS),
                 ("GET ~/projects/1", 200, BOARD),
                 ("GET ~/issues/5", 200, r#"<div data-issue-id="50"></div>"#),
+                ("GET user", 200, r#"{"login":"o"}"#),
             ]);
             testing::run_argv(argv, fake.clone(), *git).unwrap_err();
             let sent = testing::requests(&fake);
