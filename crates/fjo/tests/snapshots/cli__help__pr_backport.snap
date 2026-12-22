@@ -14,7 +14,9 @@ A backport that conflicts is undone, and the command fails after the others are 
 With --keep its worktree is left for you to resolve the conflicts in and `git add`
 the files. Then `fjo pr backport --continue` picks what is left, pushes the branch
 and opens the pull request. It also finishes a backport that could not be pushed. The
-worktree is then removed, unless something in it is not committed and pushed.
+worktree is then removed, unless something in it is not committed and pushed. A
+backport that lacks one of the commits is not pushed without asking; --yes says that
+it may go without them.
 
   fjo pr backport 42 --to release/1.2
   fjo pr backport 42 --to release/1.1 --to release/1.2 -m 1.2.1
@@ -43,6 +45,9 @@ Options:
 
       --continue
           Finish a backport that stopped at a conflict or could not be pushed
+
+      --yes
+          Skip the confirmation
 
   -h, --help
           Print help (see a summary with '-h')

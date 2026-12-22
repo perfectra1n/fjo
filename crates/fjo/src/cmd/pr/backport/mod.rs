@@ -31,7 +31,7 @@ use self::record::Record;
 use self::worktree::{Leaving, Made};
 use super::common::{self, Found};
 use super::head_branch;
-use crate::args::{PrSelector, RefName};
+use crate::args::{PrSelector, RefName, YesArg};
 use crate::cmd::support::resolve::{self, IdFallback};
 use crate::cmd::support::steps::Steps;
 use crate::cmd::support::targets::Plan;
@@ -54,7 +54,9 @@ A backport that conflicts is undone, and the command fails after the others are 
 With --keep its worktree is left for you to resolve the conflicts in and `git add`
 the files. Then `fjo pr backport --continue` picks what is left, pushes the branch
 and opens the pull request. It also finishes a backport that could not be pushed. The
-worktree is then removed, unless something in it is not committed and pushed.
+worktree is then removed, unless something in it is not committed and pushed. A
+backport that lacks one of the commits is not pushed without asking; --yes says that
+it may go without them.
 
   fjo pr backport 42 --to release/1.2
   fjo pr backport 42 --to release/1.1 --to release/1.2 -m 1.2.1
@@ -85,6 +87,9 @@ pub struct Args {
     /// Finish a backport that stopped at a conflict or could not be pushed
     #[arg(long = "continue", id = "resume", conflicts_with_all = ["pr", "to", "keep"])]
     pub resume: bool,
+
+    #[command(flatten)]
+    pub yes: YesArg,
 }
 
 /// Refuse what the command line alone contradicts.
@@ -94,6 +99,11 @@ pub fn check(args: &Args) -> Result<()> {
     }
     if args.branch.is_some() && args.to.len() > 1 {
         return Err(usage("--branch names one branch, so it goes with one --to"));
+    }
+    if args.yes.given() && !args.resume {
+        return Err(usage(
+            "--yes says that a backport may lack commits, so it goes with --continue",
+        ));
     }
     Ok(())
 }
@@ -256,10 +266,11 @@ impl Backport<'_> {
             to: target.to.clone(),
             worktree: Some(worktree::place(git, &target.branch)?),
             milestone: self.named_milestone.map(str::to_owned),
+            picks: self.picks.to_vec(),
         };
         git.create_branch(&record.branch, Some(&Rev::new(onto)?), false)?;
         let mut made = None;
-        match self.pick(&record, &mut made) {
+        match self.pick(&mut record, &mut made) {
             Ok(Picked::All) => {}
             Ok(Picked::Nothing) => {
                 undo(git, &record, made.as_ref());
@@ -289,7 +300,7 @@ impl Backport<'_> {
     }
 
     /// Cherry-pick onto `record`'s branch, in its worktree, which is `made` from when it is there.
-    fn pick(&self, record: &Record, made: &mut Option<Made>) -> Result<Picked, Stopped> {
+    fn pick(&self, record: &mut Record, made: &mut Option<Made>) -> Result<Picked, Stopped> {
         let git = self.to.git;
         record.write(git)?;
         let Some(worktree) = &record.worktree else { return Ok(Picked::Nothing) };
@@ -306,7 +317,10 @@ impl Backport<'_> {
                 record.branch
             ))));
         }
-        cherry_pick(tree.as_ref(), self.picks)?;
+        let mut passed = Vec::new();
+        let picked = cherry_pick(tree.as_ref(), self.picks, &mut passed);
+        record.pass_over(git, &passed)?;
+        picked?;
         Ok(if record.has_commits(git)? { Picked::All } else { Picked::Nothing })
     }
 }
@@ -398,7 +412,7 @@ async fn resume(
     let milestone = milestone_of(api, &found, title).await?;
     let opening = Opening { git, api, found: &found, pushing: &pushing, milestone };
     // Right before the push: it is the branch that is pushed, whatever is in the worktree.
-    let pushed = finish_picking(git, &record, open)?;
+    let pushed = finish_picking(git, &record, open, args.yes)?;
     let opened = opening.finish(&record).await?;
     // Last, since this may be running in it.
     if let Some(dir) = &record.worktree {
@@ -441,20 +455,26 @@ fn finish_command(branch: &str) -> Command {
 }
 
 /// Pick what is left of `record`'s backport, whose conflicts have been resolved, and answer the
-/// commit its branch is at. Refuses to go on before its commits are all there.
+/// commit its branch is at. Refuses to go on before its commits are all there, or `yes` says that they
+/// need not be.
 fn finish_picking(
     git: &dyn GitCtx,
     record: &Record,
     open: impl Fn(&Path) -> Box<dyn GitCtx>,
+    yes: YesArg,
 ) -> Result<String> {
-    if let (Some(tree), Some(dir)) = (record.to_go_on_in(open)?, &record.worktree) {
-        pick::go_on(tree.as_ref(), dir).map_err(|stopped| match stopped {
-            Stopped::AtConflict(e) => left_open(record, e),
+    let mut record = record.clone();
+    if let (Some(tree), Some(dir)) = (record.to_go_on_in(open)?, record.worktree.clone()) {
+        let mut passed = Vec::new();
+        let picked = pick::go_on(tree.as_ref(), &dir, &mut passed);
+        record.pass_over(git, &passed)?;
+        picked.map_err(|stopped| match stopped {
+            Stopped::AtConflict(e) => left_open(&record, e),
             Stopped::Failed(e) => e,
         })?;
-        worktree::check_branch(tree.as_ref(), dir, &record.branch, true)?;
+        worktree::check_branch(tree.as_ref(), &dir, &record.branch, true)?;
     }
-    record.check_picked(git)?;
+    record.check_picked(git, yes)?;
     let gone = || usage(format!("there is no branch {} any more", record.branch));
     git.ref_id(&record.branch.full())?.ok_or_else(gone)
 }

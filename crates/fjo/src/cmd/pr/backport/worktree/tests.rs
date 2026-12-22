@@ -37,7 +37,7 @@ impl Stopped {
     }
 
     fn go_on(&self) -> Result<String> {
-        finish_picking(&self.scene.0.git(), &self.record, open)
+        finish_picking(&self.scene.0.git(), &self.record, open, YesArg::default())
     }
 
     /// Remove the worktree as after a push of what `finish_picking` answered, and what is said.
@@ -257,4 +257,54 @@ async fn the_message_and_the_author_stay_as_they_were() {
         let picked = &stopped.scene.2[of];
         assert_eq!(made, format!("Ada\n{MESSAGE}\n\n(cherry picked from commit {picked})"));
     }
+}
+
+/// Bug this prevents: half a backport published, once the pick it stopped at was given up, or its
+/// changes thrown away, in the worktree.
+#[tokio::test]
+async fn a_backport_that_lacks_a_commit_is_not_pushed_without_asking() {
+    const YES: YesArg = YesArg { yes: true };
+    for given_up in [
+        &[&["reset", "-q", "--hard"][..]][..],
+        &[&["cherry-pick", "--quit"], &["checkout", "-q", "-f", "HEAD", "--", "."]],
+        &[&["cherry-pick", "--skip"]],
+    ] {
+        let stopped = Stopped::on("back").await;
+        for how in given_up {
+            stopped.there(how);
+        }
+        let e = stopped.go_on().unwrap_err();
+        assert_eq!(e.exit_code(), 2);
+        let pick = &stopped.scene.2[1];
+        let said = format!("{e} {}", e.ctx.hint.clone().unwrap_or_default());
+        assert!(
+            said.contains(&format!("it lacks {}", &pick[..7])) && said.contains("(add b)"),
+            "{said}"
+        );
+        assert!(!said.contains("(add a)") && said.contains("--yes"), "{said}");
+        assert!(said.contains(&format!("git cherry-pick -x {pick}` in ")), "{said}");
+
+        let git = stopped.scene.0.git();
+        let (went, said) = said_by(|| finish_picking(&git, &stopped.record, open, YES));
+        went.unwrap();
+        assert!(said.contains("(add b)"), "{said}");
+
+        // As it says.
+        let argv = ["cherry-pick", "-x", pick];
+        assert!(!GitCli::in_dir(&stopped.dir).try_run(&argv).unwrap().ok, "a conflict");
+        stopped.resolve();
+        stopped.go_on().unwrap();
+    }
+
+    // Where a message was changed, it goes by the changes.
+    let stopped = Stopped::on("back").await;
+    stopped.resolve();
+    stopped.go_on().unwrap();
+    let last = stopped.there(&["log", "-1", "--format=%B"]);
+    stopped.there(&["reset", "-q", "--soft", "HEAD~1"]);
+    stopped.there(&["commit", "-q", "--amend", "-m", "both", "-m", &last]);
+    stopped.go_on().unwrap();
+    stopped.there(&["commit", "-q", "--amend", "-m", "both"]);
+    let said = stopped.go_on().unwrap_err().to_string();
+    assert!(said.contains("(add b)") && !said.contains("(add a)"), "{said}");
 }

@@ -27,19 +27,24 @@ impl From<Error> for Stopped {
     }
 }
 
-/// `git cherry-pick -x` of `picks`, passing over those that change nothing any more.
-pub fn cherry_pick(tree: &dyn GitCtx, picks: &[String]) -> Result<(), Stopped> {
+/// `git cherry-pick -x` of `picks`, passing over those that change nothing any more, which are added
+/// to `passed`.
+pub fn cherry_pick(
+    tree: &dyn GitCtx,
+    picks: &[String],
+    passed: &mut Vec<String>,
+) -> Result<(), Stopped> {
     // A commit that was made empty is kept; one that the target has already stops the pick.
     // What rerere resolves from memory has to be looked at like any other conflict: staged, it would
     // pass for a commit that changes nothing here.
     let mut argv = PICK.to_vec();
     argv.extend(["-x", "--allow-empty", "--no-rerere-autoupdate"]);
     argv.extend(picks.iter().map(String::as_str));
-    pick_with(tree, &argv)
+    pick_with(tree, &argv, passed)
 }
 
 /// Run `argv`, a `git cherry-pick`, to its end.
-fn pick_with(tree: &dyn GitCtx, argv: &[&str]) -> Result<(), Stopped> {
+fn pick_with(tree: &dyn GitCtx, argv: &[&str], passed: &mut Vec<String>) -> Result<(), Stopped> {
     let failed = |argv: &[&str], stderr: &str, status: Option<i32>| {
         Error::new(ErrorKind::GitFailed {
             command: format!("git {}", argv.strip_prefix(&PICK[..2]).unwrap_or(argv).join(" ")),
@@ -66,6 +71,7 @@ fn pick_with(tree: &dyn GitCtx, argv: &[&str]) -> Result<(), Stopped> {
         if !out.ok && stopped_at(tree)? == at {
             return failure;
         }
+        passed.extend(at);
     }
     Ok(())
 }
@@ -78,9 +84,9 @@ fn stopped_at(tree: &dyn GitCtx) -> Result<Option<String>> {
 
 /// Commit what a pick stopped at in `tree`, at `dir`, now that it is resolved, and pick the rest.
 ///
-/// `cherry-pick --continue` would commit it as well, and drop every line of the message that begins
+/// Those that change nothing are added to `passed`. `cherry-pick --continue` would commit it as well, and drop every line of the message that begins
 /// with `#`, along with the note about the conflicts it is meant for.
-pub fn go_on(tree: &dyn GitCtx, dir: &Path) -> Result<(), Stopped> {
+pub fn go_on(tree: &dyn GitCtx, dir: &Path, passed: &mut Vec<String>) -> Result<(), Stopped> {
     if stopped_at(tree)?.is_some() {
         let message = tree.stdout_of(&["rev-parse", "--git-path", "MERGE_MSG"])?;
         let message = dir.join(message);
@@ -89,10 +95,10 @@ pub fn go_on(tree: &dyn GitCtx, dir: &Path) -> Result<(), Stopped> {
                 .map_err(|e| Error::new(ErrorKind::Io(e)))?;
         }
         // No editor: the message is the one of the commit that is picked, as is its author.
-        pick_with(tree, &["commit", "--no-edit", "--cleanup=whitespace"])?;
+        pick_with(tree, &["commit", "--no-edit", "--cleanup=whitespace"], passed)?;
     }
     if tree.operation()? == Some(Operation::CherryPick) {
-        pick_with(tree, &[&PICK[..], &["--continue", "--no-edit"]].concat())?;
+        pick_with(tree, &[&PICK[..], &["--continue", "--no-edit"]].concat(), passed)?;
     }
     Ok(())
 }

@@ -397,7 +397,7 @@ async fn a_kept_conflict_is_finished_once_it_is_resolved() {
 
     let open = |dir: &Path| Box::new(GitCli::in_dir(dir)) as Box<dyn GitCtx>;
     let refused = |why: &str| {
-        let e = finish_picking(&git, &record, open).unwrap_err().to_string();
+        let e = finish_picking(&git, &record, open, YesArg::default()).unwrap_err().to_string();
         assert!(e.contains(why), "{e}");
     };
     refused("conflicts in");
@@ -406,20 +406,20 @@ async fn a_kept_conflict_is_finished_once_it_is_resolved() {
     refused("still, in b;");
     there(&["add", "b"]);
     std::fs::write(dir.join("b"), "one more thing\n").unwrap();
-    refused("`git add` or discard them");
+    refused("`git add` those that belong to it");
     there(&["checkout", "-q", "b"]);
     // Nothing asks for the message.
     clone.sh(&["config", "core.editor", "false"]);
-    finish_picking(&git, &record, open).unwrap();
+    finish_picking(&git, &record, open, YesArg::default()).unwrap();
     assert_eq!(there(&["show", "HEAD:b"]), "both");
     let message = there(&["log", "-1", "--format=%B"]);
     assert!(message.starts_with("add b\n\n(cherry picked from"), "{message}");
     assert!(!message.contains("Conflicts"), "{message}");
     std::fs::write(dir.join("b"), "one more thing\n").unwrap();
-    refused("commit or discard them");
+    refused("commit those that belong to it");
     there(&["checkout", "-q", "b"]);
     std::fs::write(dir.join("notes"), "mine\n").unwrap();
-    finish_picking(&git, &record, open).unwrap();
+    finish_picking(&git, &record, open, YesArg::default()).unwrap();
 
     let api = testing::api(Arc::clone(&fake));
     let opening =
@@ -459,12 +459,12 @@ async fn going_on_picks_the_commits_that_are_left() {
 
     std::fs::write(dir.join("a"), "both\n").unwrap();
     there(&["add", "a"]);
-    let e = finish_picking(&git, &record, open).unwrap_err();
+    let e = finish_picking(&git, &record, open, YesArg::default()).unwrap_err();
     assert!(format!("{e:?}").contains("conflicts in b"), "{e:?}");
     // As the target has it: nothing is left of that commit.
     there(&["checkout", "-q", "--ours", "b"]);
     there(&["add", "b"]);
-    finish_picking(&git, &record, open).unwrap();
+    finish_picking(&git, &record, open, YesArg::default()).unwrap();
     let range = format!("{}..HEAD", record.onto);
     assert_eq!(there(&["log", "--format=%s", &range]), "add a");
 }
@@ -519,7 +519,7 @@ async fn a_failed_push_or_request_is_finished_from_where_it_was() {
     let git = clone.git();
     let record = Record::unfinished(&git, None).unwrap();
     assert_eq!(record.worktree, None, "it is picked");
-    finish_picking(&git, &record, |_| panic!("no worktree")).unwrap();
+    finish_picking(&git, &record, |_| panic!("no worktree"), YesArg::default()).unwrap();
     let finish = async |fake: &Arc<FakeTransport>| {
         let api = testing::api(Arc::clone(fake));
         let opening =
@@ -649,5 +649,7 @@ fn what_the_flags_contradict_is_refused() {
     assert!(check(&parsed(&["x", "42"]).unwrap()).is_err());
     let two = parsed(&["x", "42", "--to", "a", "--to", "b", "--branch", "n"]).unwrap();
     assert!(check(&two).is_err());
+    assert!(check(&parsed(&["x", "42", "--to", "a", "--yes"]).unwrap()).is_err());
+    assert!(check(&parsed(&["x", "--continue", "--yes"]).unwrap()).is_ok());
     assert!(check(&parsed(&["x", "--continue", "--branch", "n"]).unwrap()).is_ok());
 }
