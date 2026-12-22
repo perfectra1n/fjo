@@ -88,7 +88,7 @@ pub async fn run_list(
 
 /// The user, or `org/team` for a review asked of a team of `owner`'s, the organization the
 /// repository belongs to.
-fn reviewer(r: &PullReview, owner: &str) -> String {
+pub(super) fn reviewer(r: &PullReview, owner: &str) -> String {
     match (&r.user, &r.team) {
         (Some(user), _) => user.login.clone(),
         (None, Some(team)) => format!("{owner}/{}", team.name),

@@ -484,7 +484,7 @@ $ fjo pr review undismiss 5 --review 11 --json id
 -> ok
 
 $ fjo pr review delete 5 --review 9 --yes
-Deleted review 9 on #5
+Deleted review 9 (COMMENT by -) on #5
 -> ok
 
 $ fjo pr review delete 5 --review 9 --yes --json id

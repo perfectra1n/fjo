@@ -21,7 +21,7 @@ use forgejo_model::{
 };
 
 use super::super::common::{self, Found};
-use super::read::{get, missing_review};
+use super::read::{get, missing_review, reviewer};
 use super::{Verdict, conflict};
 use crate::args::{MatchHead, PrSelector, PrState, YesArg};
 use crate::cmd::support::targets::Plan;
@@ -68,7 +68,8 @@ pub struct SubmitArgs {
 
 #[derive(Debug, ClapArgs)]
 #[command(long_about = "\
-Delete reviews of your own, pending or not, with their inline comments. Every id is
+Delete reviews of your own, pending or not, with their inline comments. An administrator
+of the instance can delete anyone's, so the question says whose each is. Every id is
 checked before any is deleted.
 
   fjo pr review delete --review 9
@@ -293,7 +294,12 @@ pub async fn run_delete(
         |review| review.id,
     )
     .await?;
-    plan.confirm(args.yes, |r| format!("delete review {} on #{n}", r.id))?;
+    // An administrator can delete anyone's, and an id says nothing about whose it is.
+    let named = |r: &PullReview| {
+        let whose = reviewer(r, &found.slug.owner);
+        format!("review {} ({} by {whose}) on #{n}", r.id, r.state.as_str())
+    };
+    plan.confirm(args.yes, |r| format!("delete {}", named(r)))?;
     let (owner, name) = (&found.slug.owner, &found.slug.name);
     plan.run(async |review| {
         let id = review.id;
@@ -301,7 +307,7 @@ pub async fn run_delete(
             .delete_pull_review(owner, name, found.index(), id.get())
             .await
             .map_err(|e| missing_review(e, &found, id))?;
-        emit.one_text(&review, |_| format!("Deleted review {id} on #{n}\n"))
+        emit.one_text(&review, |_| format!("Deleted {}\n", named(&review)))
     })
     .await
 }
@@ -538,6 +544,24 @@ mod tests {
         run(&["pr", "review", "delete", "42", "--review", "9", "--review", "10", "--yes"], &f)
             .unwrap();
         assert_eq!(testing::calls(&f, "DELETE", "/api/v1/repos/o/r/pulls/42/reviews/10").len(), 1);
+    }
+
+    /// Bug this prevents: an administrator asked "delete review 9 on #42" of a colleague's approval,
+    /// one digit off.
+    #[test]
+    fn deleting_a_review_says_whose_and_what_it_is() {
+        let f = with_review(r#"{"id":9,"state":"APPROVED","user":{"login":"bob"}}"#);
+        let argv = ["pr", "review", "delete", "42", "--review", "9"];
+        let e = run(&argv, &f).unwrap_err();
+        assert!(shown(&e).contains("delete review 9 (APPROVED by bob) on #42"), "{}", shown(&e));
+        let f = Arc::new(testing::on(
+            Arc::into_inner(f).expect("one owner"),
+            "DELETE",
+            &format!("{BASE}/9"),
+            testing::empty(),
+        ));
+        let said = say(&[&argv[..], &["--yes"]].concat(), &f);
+        assert_eq!(said.out, "Deleted review 9 (APPROVED by bob) on #42\n");
     }
 
     /// [`fake`] with one more review.

@@ -2,7 +2,8 @@
 source: crates/fjo/tests/cli.rs
 expression: help
 ---
-Delete reviews of your own, pending or not, with their inline comments. Every id is
+Delete reviews of your own, pending or not, with their inline comments. An administrator
+of the instance can delete anyone's, so the question says whose each is. Every id is
 checked before any is deleted.
 
   fjo pr review delete --review 9
