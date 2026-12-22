@@ -1234,18 +1234,22 @@ fn a_group_refuses_its_members_what_none_of_its_rules_covers() {
         let size = |of: &str| repos[of].as_i64().unwrap_or_default();
         size("public") + size("private")
     };
-    // The size is updated some time after a push.
+    // The size is updated from a queue, some time after a push, and only then is the push in the
+    // activity feed: the size is final once the newest commit is there.
     let settled = || {
-        let mut last = stored();
-        for _ in 0..30 {
-            std::thread::sleep(std::time::Duration::from_secs(1));
-            let now = stored();
-            if now > 0 && now == last {
-                return now;
-            }
-            last = now;
-        }
-        panic!("the size of the repository does not settle: {last}");
+        let ask = |path: &str| {
+            let (code, body) =
+                inst.api_as(&user.token, "GET", &format!("repos/{me}/r/{path}"), None);
+            assert_eq!(code, 200, "{path}: {body}");
+            body
+        };
+        let commits: serde_json::Value =
+            serde_json::from_str(&ask("commits?limit=1")).expect("the newest commit as JSON");
+        let newest = commits[0]["sha"].as_str().expect("its SHA").to_owned();
+        let handled = || ask("activities/feeds?limit=10").contains(&newest).then_some(());
+        fjo_itest::eventually(std::time::Duration::from_secs(60), handled)
+            .unwrap_or_else(|| panic!("the push of {newest} is not in the feed"));
+        stored()
     };
     let once = settled();
     let limit = |bytes: i64, once: i64| {
