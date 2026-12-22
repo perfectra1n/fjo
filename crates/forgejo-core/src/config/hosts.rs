@@ -2971,7 +2971,8 @@ mod tests {
         assert!(
             said.contains(
                 "To keep '0x7f.1:3000': `fjo auth logout --host 127.0.0.1:3000 --login 'ci bot'` \
-                 and `fjo auth logout --host 127.0.0.1:3000 --login me`."
+                 and `fjo auth logout --host 127.0.0.1:3000 --login me` \
+                 (0x7f.1:3000 has no login ci bot, me)."
             ),
             "{said}"
         );
