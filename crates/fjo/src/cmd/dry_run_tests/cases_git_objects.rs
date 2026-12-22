@@ -43,7 +43,11 @@ pub const CASES: &[Case] = &[
         reads: &[("/api/v1/repos/o/r/git/commits/main", A_COMMIT)],
         git: checkout,
     },
-    Case { argv: &["tag", "delete", "v1", "--yes"], reads: &[], git: checkout },
+    Case {
+        argv: &["tag", "delete", "v1", "--yes"],
+        reads: &[("/api/v1/repos/o/r/git/refs/tags", "[]"), ("/api/v1/repos/o/r/releases", "[]")],
+        git: checkout,
+    },
     Case {
         argv: &["tag", "protect", "v*", "--add-allowed", "alice"],
         reads: &[("/api/v1/repos/o/r/tag_protections", "[]")],

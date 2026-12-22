@@ -69,9 +69,11 @@ pub mod resolve;
 pub mod select;
 pub mod set_edit;
 pub mod steps;
+pub mod tags;
 pub mod targets;
 #[cfg(test)]
 pub mod testing;
+pub mod transfer;
 pub mod value_file;
 pub mod web;
 

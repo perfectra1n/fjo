@@ -28,7 +28,7 @@ use clap::{ArgMatches, Args as ClapArgs};
 use forgejo_core::ErrorKind;
 use forgejo_core::dry_run::{Withheld, WithheldRequest};
 use forgejo_core::error::render::Command;
-use forgejo_core::error::{Error, Result, Route, WebAnswer, usage};
+use forgejo_core::error::{Error, RequestCtx, Result, Route, WebAnswer, usage};
 use forgejo_core::http::{Method, redact};
 use forgejo_core::types::RepoSlug;
 use forgejo_core::types::ids::IssueIndex;
@@ -341,13 +341,21 @@ fn refused(rt: &Runtime, method: &Method, path: &str, resp: &WebResponse) -> Err
         None => said(resp).map_or(WebAnswer::Silent, WebAnswer::Said),
     };
     let status = resp.status.as_u16();
-    let mut e = Error::new(ErrorKind::WebRefused { path: path.to_owned(), status, answer });
-    e.ctx.method = Some(method.to_string());
-    e.ctx.path = Some(path.to_owned());
-    e.ctx.status = Some(status);
-    e.ctx.route = Route::Web;
-    e.ctx.web_root = Some(redact::url(rt.client().web_base()).into_owned());
-    e
+    let ctx = sent(method, path, rt.client().web_base());
+    Error::new(ErrorKind::WebRefused { path: path.to_owned(), status, answer })
+        .with_ctx(RequestCtx { status: Some(status), ..ctx })
+}
+
+/// The request an error is about: what says that a write with no answer may have arrived, as it
+/// does for an API request.
+fn sent(method: &Method, path: &str, web_base: &str) -> RequestCtx {
+    RequestCtx {
+        method: Some(method.to_string()),
+        path: Some(path.split('?').next().unwrap_or(path).to_owned()),
+        route: Route::Web,
+        web_root: Some(redact::url(web_base).into_owned()),
+        ..RequestCtx::default()
+    }
 }
 
 /// The server's words for a refusal: `{"message": …}` from the routes its scripts call, and the
@@ -432,7 +440,12 @@ async fn send(
         Some(s) => vec![Cookie::new(SESSION_COOKIE, s.clone())],
         None => Vec::new(),
     };
-    client.send(method, path, body, &cookies).await
+    let about = sent(&method, path, client.web_base());
+    client.send(method, path, body, &cookies).await.map_err(|e| match e.kind() {
+        // A path that was refused was not sent.
+        ErrorKind::Usage(_) => e,
+        _ => e.with_ctx(about),
+    })
 }
 
 /// One line, once, when the only unrecoverable failure is approaching.

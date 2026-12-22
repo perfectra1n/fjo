@@ -49,6 +49,7 @@ const NOT_LISTS: &[(&str, &str)] = &[
     ("git-hook view", "one hook"),
     ("help", "a page of text"),
     ("issue view", "one issue"),
+    ("label export", "a whole file; a cut one would import as all there is"),
     ("man", "a page of text"),
     ("mirror status", "a summary of one repository"),
     ("nodeinfo", "one document"),
@@ -397,7 +398,7 @@ fn server(l: &'static List) -> FakeTransport {
                         )
                     })
                     .collect();
-                Canned::html(200, format!(r#"<ul class="project list">{cards}</ul>"#))
+                Canned::html(200, format!(r#"<div class="milestone-list">{cards}</div>"#))
             }
         }
     })

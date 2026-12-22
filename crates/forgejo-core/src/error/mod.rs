@@ -404,6 +404,9 @@ pub struct StepFailure {
     pub hint: Option<String>,
     /// What to do about it, from [`StepFailure::with_remedy`].
     pub remedy: render::Remedy,
+    /// The commands that do the rest of a target that was partly done, in order: what is run
+    /// instead of the command on that target again.
+    pub finish: Vec<render::Carried>,
     /// Where the step may have been done all the same, that and how to find out
     /// ([`render::arrival`]).
     pub arrival: Option<String>,
@@ -425,6 +428,7 @@ impl StepFailure {
             status: err.ctx.status,
             hint: err.ctx.hint.clone(),
             remedy: render::Remedy::default(),
+            finish: Vec::new(),
             arrival: render::arrival(err, None),
             exit: err.exit_code(),
         }
@@ -452,7 +456,12 @@ impl From<&Error> for StepFailure {
             }
             _ => None,
         };
-        Self::new(detail.map_or_else(|| err.to_string(), |d| format!("{err}: {d}")), err)
+        let finish = match err.kind() {
+            ErrorKind::PartlyDone { retry, .. } => retry.clone(),
+            _ => Vec::new(),
+        };
+        let why = Self::new(detail.map_or_else(|| err.to_string(), |d| format!("{err}: {d}")), err);
+        Self { finish, ..why }
     }
 }
 
@@ -466,6 +475,7 @@ impl From<&str> for StepFailure {
             status: None,
             hint: None,
             remedy: render::Remedy::default(),
+            finish: Vec::new(),
             arrival: None,
             exit: 1,
         }

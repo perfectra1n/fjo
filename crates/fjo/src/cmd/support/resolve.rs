@@ -34,8 +34,7 @@ use crate::args::{RevArg, StateFilter};
 /// guessed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Matching {
-    /// Byte-for-byte: `Roadmap` and `roadmap` are different project boards, and different
-    /// columns of one.
+    /// Byte-for-byte: `Done` and `done` are different columns of a project board.
     Exact,
     /// Ignoring case, for display names people retype (`Bug` for `bug`). When several items
     /// match, the one that matches exactly as typed wins; with no such single item the name is
