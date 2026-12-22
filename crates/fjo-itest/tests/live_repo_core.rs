@@ -1526,8 +1526,7 @@ fn wait_for_branch(inst: &Instance, slug: &str, branch: &str) -> bool {
 ///
 /// Two things here are structurally beyond a mock. The clone is done **by Forgejo**, so the source
 /// address has to make sense inside the container: [`Instance::internal_url`] rather than
-/// `base_url`, which is the published port on the host and gives a 422 with `Clone: exit status
-/// 128`. And "the migration worked" is a claim about content, not about a 201 — a migration that
+/// `base_url`. And "the migration worked" is a claim about content, not about a 201 — a migration that
 /// produced an empty repository at the right name would satisfy any assertion made on the reply.
 /// So the source is a repository with a real commit, and the mirror is checked to be on exactly
 /// that commit.
@@ -1539,7 +1538,7 @@ fn migrating_produces_a_mirror_that_syncs_and_can_be_converted_into_an_ordinary_
     cover!(raw: ["repoMigrate", "repoMirrorSync", "repoConvert"]);
 
     // Forgejo does the cloning, so this is the address *it* can reach, not the one this process
-    // uses. With `base_url` the migration is a 422 naming a git exit status 128.
+    // uses.
     let clone_addr = format!("{}/{}.git", inst.internal_url(), source.slug());
     let name = inst.unique_repo_name("rc-mirror");
     let slug = format!("{}/{name}", inst.user);

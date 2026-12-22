@@ -53,9 +53,10 @@ pub const FORGEJO_IMAGE: &str = "codeberg.org/forgejo/forgejo:17.0.4";
 /// leaves the other half of that budget to a cold runner's `docker pull`.
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(90);
 
-/// The port Forgejo listens on *inside* the container. The port it is reachable on from here is
-/// whatever the daemon published it as, which is a different question — see [`Instance::boot`].
-const FORGEJO_PORT: u16 = 3000;
+/// The port Forgejo listens on by default. A container is told to listen on the port it is
+/// published as instead ([`Instance::port`]), so its `ROOT_URL` answers inside it as well: an
+/// import from this same instance follows the clone URL the instance gives.
+const DEFAULT_PORT: u16 = 3000;
 
 /// The image to boot, honouring `FJO_ITEST_IMAGE` (set by `cargo xtask itest --image`).
 ///
@@ -199,7 +200,7 @@ impl Instance {
             }
         };
 
-        let mut base_url = reachable_url(&container)?;
+        let mut base_url = reachable_url(&container, port)?;
         if format!("{base_url}/") != root_url {
             root_url = format!("{base_url}/");
             // Dropping removes it, synchronously, which also releases the published port before
@@ -207,7 +208,7 @@ impl Instance {
             drop(container);
             container = Self::start_container(port, &root_url, extra_env)
                 .map_err(|e| format!("could not restart Forgejo at {root_url}: {e}"))?;
-            base_url = reachable_url(&container)?;
+            base_url = reachable_url(&container, port)?;
             if format!("{base_url}/") != root_url {
                 return Err(format!(
                     "the container moved: ROOT_URL was set from {root_url}, and after \
@@ -263,8 +264,8 @@ impl Instance {
         // create rather than fail to reap.
         let container_name = format!("{LABEL}-{}-{port}", std::process::id());
         let mut request = GenericImage::new(name, tag)
-            .with_exposed_port(ContainerPort::Tcp(FORGEJO_PORT))
-            .with_mapped_port(port, ContainerPort::Tcp(FORGEJO_PORT))
+            .with_exposed_port(ContainerPort::Tcp(port))
+            .with_mapped_port(port, ContainerPort::Tcp(port))
             .with_container_name(container_name)
             .with_label(LABEL, "1")
             .with_label(PID_LABEL, std::process::id().to_string())
@@ -272,6 +273,7 @@ impl Instance {
             .with_env_var("FORGEJO__security__INSTALL_LOCK", "true")
             .with_env_var("FORGEJO__database__DB_TYPE", "sqlite3")
             .with_env_var("FORGEJO__server__ROOT_URL", root_url)
+            .with_env_var("FORGEJO__server__HTTP_PORT", port.to_string())
             .with_env_var("FORGEJO__server__OFFLINE_MODE", "true")
             .with_env_var("FORGEJO__service__DISABLE_REGISTRATION", "true")
             // Actions ON. No runner attaches unless a test asks for one (see below).
@@ -387,16 +389,17 @@ impl Instance {
         }
 
         // Second question: is it Forgejo, or is it the route to Forgejo?
+        let port = self.port();
         let direct = self
             .container_ip()
-            .map(|ip| (ip.clone(), probe(&format!("http://{ip}:{FORGEJO_PORT}/api/healthz"))));
+            .map(|ip| (ip.clone(), probe(&format!("http://{ip}:{port}/api/healthz"))));
         let mut msg = format!(
             "Forgejo did not become healthy within {timeout:?}.\n\
              \n  probed {published}\n    -> {last}\n"
         );
         match &direct {
             Some((ip, Probe::Ok)) => msg.push_str(&format!(
-                "  probed http://{ip}:{FORGEJO_PORT}/api/healthz (the container's own address)\n    ->                  answered\n\
+                "  probed http://{ip}:{port}/api/healthz (the container's own address)\n    ->                  answered\n\
                  \nForgejo is UP. What failed is the route to it: {} is not reachable from this \n\
                  process, even though testcontainers resolved it as where the published port \n\
                  landed. That resolution reads /.dockerenv and the `bridge` network's gateway, \n\
@@ -411,7 +414,7 @@ impl Instance {
                 self.base_url
             )),
             Some((ip, p)) => msg.push_str(&format!(
-                "  probed http://{ip}:{FORGEJO_PORT}/api/healthz (the container's own address)\n    -> {p}\n\
+                "  probed http://{ip}:{port}/api/healthz (the container's own address)\n    -> {p}\n\
                  \nNeither address answered, so this is Forgejo rather than the route. Its logs \n\
                  follow.\n\nlogs:\n{}",
                 self.logs()
@@ -516,15 +519,20 @@ impl Instance {
     /// The address this instance reaches **itself** at, from inside its own container.
     ///
     /// Not the same as [`Instance::base_url`], and the difference is the whole point.
-    /// `base_url` is the published port on the *host*; a process inside the container cannot
-    /// reach it, so a clone URL built from it fails with
-    /// `fatal: unable to access ... Connection refused` a long way from the cause.
+    /// `base_url` is where the port is published, which with a remote daemon or a sibling
+    /// container is another machine's address, and a process inside the container need not reach
+    /// it.
     ///
     /// The one caller that needs this is migration: `POST /repos/migrate` makes **Forgejo**
-    /// clone the address, so the URL has to make sense where Forgejo is standing. Measured:
-    /// with `base_url` the migration is a 422, and with this it is a 201.
+    /// clone the address, so the URL has to make sense where Forgejo is standing.
     pub fn internal_url(&self) -> String {
-        format!("http://localhost:{FORGEJO_PORT}")
+        format!("http://localhost:{}", self.port())
+    }
+
+    /// The port Forgejo listens on, inside its container and out.
+    pub fn port(&self) -> u16 {
+        let port = self.base_url.rsplit_once(':').and_then(|(_, port)| port.parse().ok());
+        port.unwrap_or(DEFAULT_PORT)
     }
 
     pub fn api_base(&self) -> String {
@@ -834,14 +842,14 @@ fn probe(url: &str) -> Probe {
 ///
 /// The two questions the old harness never asked, answered by the library rather than assumed:
 /// which address reaches the daemon's published ports, and which port did this one land on.
-fn reachable_url(container: &Container<GenericImage>) -> Result<String, String> {
+fn reachable_url(container: &Container<GenericImage>, inside: u16) -> Result<String, String> {
     let host = container
         .get_host()
         .map_err(|e| format!("could not work out where the container is reachable: {e}"))?
         .to_string();
-    let port = container.get_host_port_ipv4(ContainerPort::Tcp(FORGEJO_PORT)).map_err(|e| {
-        format!("could not work out which port {FORGEJO_PORT} was published on: {e}")
-    })?;
+    let port = container
+        .get_host_port_ipv4(ContainerPort::Tcp(inside))
+        .map_err(|e| format!("could not work out which port {inside} was published on: {e}"))?;
     // A bare IPv6 address needs brackets before it is a URL authority.
     if host.contains(':') {
         Ok(format!("http://[{host}]:{port}"))
@@ -857,7 +865,7 @@ fn pick_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0")
         .and_then(|l| l.local_addr())
         .map(|a| a.port())
-        .unwrap_or(3000)
+        .unwrap_or(DEFAULT_PORT)
 }
 
 /// Why no instance could be obtained, for the skip message.
@@ -1129,6 +1137,40 @@ impl Instance {
             cmd.env(k, v);
         }
         let out = cmd.output().expect("the fjo binary should be executable");
+        Run {
+            code: out.status.code(),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        }
+    }
+
+    /// As [`Instance::fjo`], with `stdin` piped into the child: for the commands that read a
+    /// secret or a body from a pipe (`--auth-token-file -`). Same environment as [`Instance::fjo`].
+    pub fn fjo_stdin<I, S>(&self, args: I, stdin: &str) -> Run
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        use std::io::Write;
+
+        let mut cmd = Command::new(fjo_bin());
+        cmd.args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .env_remove("FORGEJO_HOST")
+            .env_remove("FORGEJO_TOKEN")
+            .env_remove("FJO_REPO")
+            .env_remove("FORGEJO_REPO");
+        for (k, v) in self.child_env() {
+            cmd.env(k, v);
+        }
+        let mut child = cmd.spawn().expect("the fjo binary should be executable");
+        if let Some(mut pipe) = child.stdin.take() {
+            // A child that exits before reading closes the pipe; that is its answer, not ours.
+            let _ = pipe.write_all(stdin.as_bytes());
+        }
+        let out = child.wait_with_output().expect("the command should finish");
         Run {
             code: out.status.code(),
             stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
