@@ -685,12 +685,12 @@ mod tests {
         }
     }
 
-    /// The instance the pull request is on.
     /// `them/proj` on [`host`], as `finish` is handed it.
     fn repo() -> RepoRef {
         RepoRef { host: Some(host().key().into()), slug: RepoSlug::new("them", "proj") }
     }
 
+    /// The instance the pull request is on.
     fn host() -> Instance {
         Instance::alone("forgejo.example.org").expect("a host")
     }
