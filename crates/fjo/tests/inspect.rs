@@ -659,8 +659,8 @@ fn a_login_that_no_store_is_asked_for_is_said_to_be_there() {
     assert_eq!(row(&rows, "account").0, "ok", "{rows}");
 }
 
-/// A web session that cannot be read is said to be there, by the doctor and by a command that
-/// needs one.
+/// A web session that cannot be read is said to be there, by the doctor, by `auth status` and by a
+/// command that needs one, in the same words.
 #[test]
 fn a_web_session_that_cannot_be_read_is_not_taken_for_none() {
     let dir = tempfile::tempdir().unwrap();
@@ -673,8 +673,23 @@ fn a_web_session_that_cannot_be_read_is_not_taken_for_none() {
         assert!(!text(&out.stderr).contains("c00k1e"), "{}", text(&out.stderr));
         text(&out.stderr)
     };
+    let auth_status = |vars: &[(&str, &str)], flags: &[&str]| {
+        let mut c = cmd(dir.path());
+        let out = c.envs(vars.iter().copied()).args(["auth", "status"]).args(flags).output();
+        let said = text(&out.unwrap().stdout);
+        assert!(!said.contains("c00k1e"), "{said}");
+        said
+    };
 
     write_hosts(dir.path(), &stub, &[entry.trim_end().to_owned() + "\nweb_session = 'c00k1e'\n"]);
+    let again = format!("fjo auth login --with-password --host {}", stub.name());
+    let unread = format!("the saved web session cannot be read; make a new one: `{again}`");
+    assert!(auth_status(&[], &[]).contains(&format!("  - Web session: {unread}\n")));
+    let json: serde_json::Value =
+        serde_json::from_str(&auth_status(&[], &["--json", "web_session"])).unwrap();
+    let web = &json[0]["web_session"];
+    assert_eq!((&web["error"], &web["expires_at"]), (&unread.into(), &serde_json::Value::Null));
+    assert!(web["source"].as_str().is_some_and(|s| s.contains("hosts.toml")), "{json}");
     let (rows, _) = doctor(dir.path(), dir.path(), &[], &[]);
     let (status, detail, fix) = row(&rows, "account");
     assert_eq!(status, "warning", "{rows}");
@@ -689,6 +704,9 @@ fn a_web_session_that_cannot_be_read_is_not_taken_for_none() {
     assert!(!rows.to_string().contains("c00k1e"), "{rows}");
     assert_eq!(rows.to_string().matches("is not a session").count(), 1, "{rows}");
     assert_eq!(row(&rows, "environment").2, "unset FJO_WEB_SESSION");
+    let shown = auth_status(&vars, &[]);
+    assert!(shown.contains("Web session: $FJO_WEB_SESSION is not a session"), "{shown}");
+    assert!(shown.contains("`unset FJO_WEB_SESSION`"), "{shown}");
     let said = boards(&vars);
     assert!(said.contains("$FJO_WEB_SESSION is not a session"), "{said}");
 }
@@ -1357,7 +1375,9 @@ fn hostile_labels() -> Stub {
 /// that ran anything would leave a file in `dir`.
 #[cfg(unix)]
 fn last_argument(shell: &str, script: &str, dir: &Path, line: &str) -> String {
+    let bare: &[&str] = if shell == "fish" { &["--no-config"] } else { &[] };
     let out = fjo_testenv::command(shell)
+        .args(bare)
         .args(["-c", script, line])
         .current_dir(dir)
         .env("HOME", dir)
@@ -1367,11 +1387,12 @@ fn last_argument(shell: &str, script: &str, dir: &Path, line: &str) -> String {
     text(&out.stdout)
 }
 
-/// Whether `shell` is here to be asked; the tests that ask it say so when it is not.
+/// Whether `shell` is here to be asked; the tests that ask it say so when it is not. It is asked
+/// for its version alone, which runs nothing of the user's own configuration.
 #[cfg(unix)]
 fn has_shell(shell: &str) -> bool {
-    let found =
-        fjo_testenv::command(shell).args(["-c", "exit 0"]).status().is_ok_and(|s| s.success());
+    let found = fjo_testenv::command(shell).arg("--version").output();
+    let found = found.is_ok_and(|out| out.status.success());
     if !found {
         eprintln!("skipped: no {shell} on this machine");
     }

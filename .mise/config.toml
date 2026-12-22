@@ -62,7 +62,21 @@ set -eu
 # it would boot — and mutually destroy — one container per test. They did not
 # stop running: `mise run itest` runs them on the process model they were
 # written for, and CI's `integration` job already did exactly that.
-cargo nextest run --workspace --locked
+#
+# The tests get a temporary directory of their own, and leaving anything in it
+# fails the gate. A create that fails keeps the user's draft in the temporary
+# directory, for `--recover`: a test that does that where it looks nowhere puts
+# hundreds of them beside a user's own. Each belongs in the test's `TempDir`
+# (`common::kept_in` for one that runs `fjo`).
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/fjo-test.XXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+TMPDIR=$tmp cargo nextest run --workspace --locked
+left=$(ls -A "$tmp")
+if [ -n "$left" ]; then
+  echo "error: the tests left files in the temporary directory:" >&2
+  echo "$left" >&2
+  exit 1
+fi
 echo "note: the crates/fjo-itest integration tests are not in this gate; run 'mise run itest' (needs Docker)."
 """
 
