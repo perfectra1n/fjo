@@ -22,11 +22,10 @@ Options:
           
           [possible values: read, write, admin]
 
-      --unit <UNIT>
-          A unit the team can reach, e.g. `repo.code`; repeatable
-          
-          [possible values: repo.code, repo.issues, repo.ext_issues, repo.pulls, repo.releases,
-          repo.wiki, repo.ext_wiki, repo.projects, repo.packages, repo.actions]
+      --unit <UNIT[=LEVEL]>
+          A unit and its level, e.g. `repo.code=write`, or a bare `repo.code` at --permission's
+          level; repeatable. The units are repo.code, repo.issues, repo.ext_issues, repo.pulls,
+          repo.releases, repo.wiki, repo.ext_wiki, repo.projects, repo.packages and repo.actions
 
       --all-repositories
           Give the team every repository in the organization, including future ones

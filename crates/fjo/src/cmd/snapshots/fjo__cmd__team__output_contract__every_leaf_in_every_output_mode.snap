@@ -49,7 +49,7 @@ $ fjo team view acme core --json name,permission
 {"name":"core","permission":"write"}
 -> ok
 
-$ fjo team create acme core --jq .id
+$ fjo team create acme core --unit code=write --jq .id
 3
 -> ok
 

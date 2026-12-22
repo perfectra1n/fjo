@@ -101,6 +101,13 @@ impl Drop for TestOrg<'_> {
     }
 }
 
+/// A team as the server has it, by id.
+fn team_by_id(inst: &Instance, id: i64) -> serde_json::Value {
+    let (code, body) = inst.api("GET", &format!("teams/{id}"), None);
+    assert_eq!(code, 200, "{body}");
+    serde_json::from_str(&body).expect("a team")
+}
+
 /// Create a team through `fjo raw org create-team` and return the id the server assigned.
 ///
 /// The id is the whole reason a helper exists: every other team route is addressed by it, and
@@ -667,14 +674,9 @@ fn editing_a_team_keeps_the_units_and_permission_it_was_not_asked_to_change() {
     // And the two flags that change access do change it. Forgejo derives a below-admin team's
     // level from `units_map` and ignores the `units` list beside one, so before fjo sent the map
     // carrying the change, both of these exited 0 and changed nothing.
-    let read_team = |id: i64| -> serde_json::Value {
-        let (code, body) = inst.api("GET", &format!("teams/{id}"), None);
-        assert_eq!(code, 200, "{body}");
-        serde_json::from_str(&body).expect("a team")
-    };
     inst.fjo(["team", "edit", org.name(), "Dev", "--permission", "read"])
         .assert_ok("fjo team edit --permission read");
-    let after = read_team(id);
+    let after = team_by_id(inst, id);
     assert_eq!(after["permission"], "read", "--permission was ignored: {after}");
     assert_eq!(
         reachable_units(&after),
@@ -685,15 +687,44 @@ fn editing_a_team_keeps_the_units_and_permission_it_was_not_asked_to_change() {
         "--permission did not re-level the units the team reaches: {after}"
     );
 
-    inst.fjo(["team", "edit", org.name(), "Dev", "--unit", "repo.wiki", "--permission", "write"])
-        .assert_ok("fjo team edit --unit --permission");
-    let after = read_team(id);
-    assert_eq!(after["permission"], "write", "{after}");
+    inst.fjo(["team", "edit", org.name(), "Dev", "--permission", "write"])
+        .assert_ok("fjo team edit --permission write");
+
+    // `--unit` changes the units it names and keeps the others.
+    inst.fjo(["team", "edit", org.name(), "Dev", "--unit", "repo.issues=read"])
+        .assert_ok("fjo team edit --unit repo.issues=read");
+    let after = team_by_id(inst, id);
+    assert_eq!(after["units_map"]["repo.issues"], "read", "the unit level did not stick: {after}");
+    assert_eq!(after["units_map"]["repo.code"], "write", "an unnamed unit changed: {after}");
+
+    inst.fjo(["team", "edit", org.name(), "Dev", "--unit", "issues=none", "--no-can-create-repos"])
+        .assert_ok("fjo team edit --unit issues=none --no-can-create-repos");
+    let after = team_by_id(inst, id);
     assert_eq!(
         reachable_units(&after),
-        BTreeMap::from([("repo.wiki".to_owned(), "write".to_owned())]),
-        "--unit did not replace the units the team reaches: {after}"
+        BTreeMap::from([("repo.code".to_owned(), "write".to_owned())]),
+        "none did not take the unit away: {after}"
     );
+    assert_eq!(after["can_create_org_repo"], false, "--no-can-create-repos: {after}");
+
+    // The owners team: Forgejo marks it, and only it, `owner`; narrowing, renaming or deleting it
+    // is refused before anything is sent.
+    let owners = teams
+        .as_array()
+        .and_then(|t| t.iter().find(|t| t["name"] == "Owners"))
+        .unwrap_or_else(|| panic!("no Owners team in {teams}"))
+        .clone();
+    assert_eq!(owners["permission"], "owner", "{owners}");
+    assert!(
+        teams.as_array().into_iter().flatten().filter(|t| t["permission"] == "owner").count() == 1,
+        "more than one team reads as the owners team: {teams}"
+    );
+    inst.fjo(["team", "edit", org.name(), "Owners", "--permission", "read"])
+        .assert_code(2, "narrowing the owners team")
+        .assert_says("owners team");
+    inst.fjo(["team", "delete", org.name(), "Owners", "--yes"])
+        .assert_code(2, "deleting the owners team");
+    assert_eq!(team_by_id(inst, owners["id"].as_i64().expect("an id"))["permission"], "owner");
 
     // Bare list, then the filtered form — which is a different route (`teamSearch`) behind one
     // command, so both are driven.

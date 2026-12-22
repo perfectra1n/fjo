@@ -25,10 +25,20 @@
 //! The two do not combine: when a body carries a map, Forgejo uses the map and ignores the list,
 //! and it also recomputes a below-admin `permission` from the map (the lowest level in it), so the
 //! level the caller asked for is ignored too. A team read back from the server always has a
-//! populated map, and this command used to send it back beside the list on every edit, which
-//! silently threw away both `--unit` and `--permission`. So `--unit` is translated here: each
-//! named unit gets the `--permission` level, which is what the server itself does with `units`,
-//! and `--permission` alone re-levels the units the team can already reach.
+//! populated map, so everything goes out as the map: a `--unit` that names no level gets the
+//! `--permission` one, which is what the server itself does with `units`, and `--permission`
+//! alone re-levels the units the team can already reach.
+//!
+//! `--unit` is typed ([`UnitGrant`]): `repo.code=write`, `code=read`, `wiki=none`, or a bare
+//! `repo.code` at `--permission`'s level. On `edit` the named units are merged over the team's
+//! current map, so `--unit repo.wiki=none` takes one unit away and leaves the rest alone.
+//!
+//! # The owners team cannot be narrowed, renamed or deleted
+//!
+//! Every organization has one team with permission `owner`. Forgejo ignores access changes to it,
+//! finds it by name (so renaming it leaves the organization with no owners team), and it always
+//! reaches every repository. So `edit` of anything but its description, `delete`, and
+//! `repo remove` on it are refused before anything is changed.
 
 use clap::{Args as ClapArgs, Subcommand};
 use forgejo_client::{Api, query};
@@ -39,7 +49,10 @@ use forgejo_model::{
 };
 use std::collections::BTreeMap;
 
-use crate::args::{DefaultOwner, RepoArg, UserArg, YesArg, known_enum};
+use crate::args::team_unit::{merge_units, relevel};
+use crate::args::{
+    DefaultOwner, RepoArg, Switch, UnitGrant, UnitLevel, UserArg, YesArg, known_enum,
+};
 use crate::cmd::support;
 use crate::cmd::support::render::YesNo;
 use crate::cmd::support::resolve;
@@ -128,9 +141,11 @@ pub struct CreateArgs {
     /// What members may do in the team's repositories
     #[arg(long, value_name = "LEVEL", value_parser = known_enum::<PermissionLevel>())]
     pub permission: Option<PermissionLevel>,
-    /// A unit the team can reach, e.g. `repo.code`; repeatable
-    #[arg(long = "unit", value_name = "UNIT", value_parser = UNITS)]
-    pub units: Vec<String>,
+    /// A unit and its level, e.g. `repo.code=write`, or a bare `repo.code` at --permission's
+    /// level; repeatable. The units are repo.code, repo.issues, repo.ext_issues, repo.pulls,
+    /// repo.releases, repo.wiki, repo.ext_wiki, repo.projects, repo.packages and repo.actions
+    #[arg(long = "unit", value_name = "UNIT[=LEVEL]")]
+    pub units: Vec<UnitGrant>,
     /// Give the team every repository in the organization, including future ones
     #[arg(long = "all-repositories")]
     pub all_repositories: bool,
@@ -148,7 +163,8 @@ pub struct EditArgs {
     #[arg(value_name = "TEAM")]
     pub team: String,
     /// Rename the team
-    #[arg(long, value_name = "NAME")]
+    // Forgejo keeps the old name when it is sent an empty one, and answers success.
+    #[arg(long, value_name = "NAME", value_parser = clap::builder::NonEmptyStringValueParser::new())]
     pub name: Option<String>,
     /// Description
     #[arg(short = 'd', long, value_name = "TEXT")]
@@ -156,15 +172,24 @@ pub struct EditArgs {
     /// What members may do in the team's repositories
     #[arg(long, value_name = "LEVEL", value_parser = known_enum::<PermissionLevel>())]
     pub permission: Option<PermissionLevel>,
-    /// Replace the team's units, e.g. `--unit repo.code --unit repo.issues`
-    #[arg(long = "unit", value_name = "UNIT", value_parser = UNITS)]
-    pub units: Vec<String>,
+    /// Change one unit's level, e.g. `--unit repo.code=write` or `--unit repo.wiki=none`; the
+    /// units you do not name keep theirs. A bare `--unit repo.code` takes --permission's level.
+    /// The units are repo.code, repo.issues, repo.ext_issues, repo.pulls, repo.releases,
+    /// repo.wiki, repo.ext_wiki, repo.projects, repo.packages and repo.actions
+    #[arg(long = "unit", value_name = "UNIT[=LEVEL]")]
+    pub units: Vec<UnitGrant>,
     /// Give the team every repository in the organization
-    #[arg(long = "all-repositories", conflicts_with = "no_all_repositories")]
+    #[arg(long = "all-repositories", overrides_with = "no_all_repositories")]
     pub all_repositories: bool,
     /// Stop giving the team every repository in the organization
-    #[arg(long = "no-all-repositories")]
+    #[arg(long = "no-all-repositories", overrides_with = "all_repositories")]
     pub no_all_repositories: bool,
+    /// Let members create repositories in the organization
+    #[arg(long = "can-create-repos", overrides_with = "no_can_create_repos")]
+    pub can_create_repos: bool,
+    /// Stop members creating repositories in the organization
+    #[arg(long = "no-can-create-repos", overrides_with = "can_create_repos")]
+    pub no_can_create_repos: bool,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -209,20 +234,24 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     let Prepared::Ready(emit) = Emit::prepare(globals, fields_for(&args.command))? else {
         return Ok(());
     };
+    if let Cmd::Create(a) = &args.command {
+        new_units(a)?;
+    }
     support::in_runtime(globals, emit, async |rt, emit| {
         let api = support::api(rt);
+        let reach = support::Reach::of(globals);
         match &args.command {
             Cmd::List(a) => list(emit, globals, &api, a).await,
             Cmd::View(a) => view(emit, &api, a).await,
             Cmd::Create(a) => create(rt, emit, &api, a).await,
-            Cmd::Edit(a) => edit(emit, &api, a).await,
-            Cmd::Delete(a) => delete(rt, &api, a).await,
+            Cmd::Edit(a) => edit(emit, &api, a, &reach).await,
+            Cmd::Delete(a) => delete(rt, &api, a, &reach).await,
             Cmd::Member(MemberCmd::List(a)) => member_list(emit, globals, &api, a).await,
             Cmd::Member(MemberCmd::Add(a)) => member_change(rt, &api, a, true).await,
             Cmd::Member(MemberCmd::Remove(a)) => member_change(rt, &api, a, false).await,
             Cmd::Repo(RepoCmd::List(a)) => repo_list(emit, globals, &api, a).await,
-            Cmd::Repo(RepoCmd::Add(a)) => repo_change(rt, &api, a, true).await,
-            Cmd::Repo(RepoCmd::Remove(a)) => repo_change(rt, &api, a, false).await,
+            Cmd::Repo(RepoCmd::Add(a)) => repo_change(rt, &api, a, true, &reach).await,
+            Cmd::Repo(RepoCmd::Remove(a)) => repo_change(rt, &api, a, false, &reach).await,
         }
     })
 }
@@ -313,24 +342,31 @@ fn detail(emit: &mut Emit, team: &Team) -> Result<()> {
 
 // ----------------------------------------------------------------------------- create / edit
 
+/// The units of a new team; `None` for one with admin access, which covers them all.
+fn new_units(args: &CreateArgs) -> Result<Option<BTreeMap<String, String>>> {
+    let admin = args.permission.as_ref().is_some_and(|p| p.as_str() == "admin");
+    if !args.units.is_empty() {
+        let default = unit_level(args.permission.as_ref())?;
+        return merge_units(&BTreeMap::new(), &args.units, default).map(Some);
+    }
+    if admin {
+        return Ok(None);
+    }
+    // Forgejo answers a team with neither with a 500.
+    Err(support::usage(
+        "a team needs a unit it can reach: name each with --unit, as in --unit code=write \
+         --unit issues=read, or pass --permission admin for all of them",
+    ))
+}
+
 async fn create(rt: &Runtime, emit: &mut Emit, api: &Api, args: &CreateArgs) -> Result<()> {
-    let units_map = if args.units.is_empty() {
-        None
-    } else {
-        let level = args.permission.as_ref().map(PermissionLevel::as_str).ok_or_else(|| {
-            forgejo_core::error::usage(
-                "--unit needs --permission, to say what the team may do in those units",
-            )
-        })?;
-        Some(units_at(&args.units, level))
-    };
     let body = CreateTeamOption {
         name: args.name.clone(),
         description: args.description.clone(),
         permission: args.permission.clone(),
         includes_all_repositories: Some(args.all_repositories),
         can_create_org_repo: Some(args.can_create_repos),
-        units_map,
+        units_map: new_units(args)?,
         ..Default::default()
     };
     let team = api.org().create_team(&args.org, &body).await?;
@@ -341,8 +377,16 @@ async fn create(rt: &Runtime, emit: &mut Emit, api: &Api, args: &CreateArgs) -> 
     detail(emit, &team)
 }
 
-async fn edit(emit: &mut Emit, api: &Api, args: &EditArgs) -> Result<()> {
+async fn edit(
+    emit: &mut Emit,
+    api: &Api,
+    args: &EditArgs,
+    reach: &support::Reach<'_>,
+) -> Result<()> {
     let current = resolve::team(api, &args.org, &args.team).await?;
+    if is_owners(&current) && narrows(args, &current) {
+        return Err(owners_refusal(reach, &args.org, &current));
+    }
     let team = api.org().edit_team(current.id.get(), &merge_edit(args, current)?).await?;
     detail(emit, &team)
 }
@@ -351,41 +395,40 @@ async fn edit(emit: &mut Emit, api: &Api, args: &EditArgs) -> Result<()> {
 ///
 /// Note `units`: an empty `--unit` list means "leave them alone", not "remove them all". Removing
 /// every unit from a team makes its repositories invisible to its members, which is not something
-/// to do by omission.
+/// to do by omission; named units are merged over the current map ([`merge_units`]).
 ///
 /// The units go out as `units_map` only (see the module docs), and the server derives a
-/// below-admin level from the map whenever one is present, so `--permission` without `--unit` is
-/// applied by re-levelling the units the team can already reach. Units at `none` stay at `none`:
-/// changing a level must not quietly grant access to a unit the team was kept out of.
+/// below-admin level from the map whenever one is present, so `--permission` is applied by
+/// re-levelling the units the team can already reach ([`relevel`]), before any `--unit` is merged.
 fn merge_edit(args: &EditArgs, current: Team) -> Result<EditTeamOption> {
     let team_level = Some(&current.permission)
         .filter(|p| **p != TeamPermission::None)
         .map(TeamPermission::as_str);
     let level = args.permission.as_ref().map(PermissionLevel::as_str).or(team_level);
+    let relevelled = match args.permission.as_ref().map(PermissionLevel::as_str) {
+        Some(new) if !current.units_map.is_empty() => Some(relevel(&current.units_map, new)),
+        Some(_) | None => None,
+    };
+    // Forgejo works the level out from the units, so with none to give it to it stays as it was.
+    let reaches = |map: &BTreeMap<String, String>| map.values().any(|level| level != "none");
+    if args.permission.as_ref().is_some_and(|p| p.as_str() != "admin")
+        && args.units.is_empty()
+        && !reaches(&current.units_map)
+    {
+        return Err(support::usage(format!(
+            "team {} reaches no unit, so --permission changes nothing on its own; name the units \
+             too, as in --unit code",
+            current.name
+        )));
+    }
     let units_map = if !args.units.is_empty() {
-        let level = level.ok_or_else(|| {
-            support::usage(format!(
-                "the team {} sets its access per unit, so --unit needs --permission to say what \
-                 the team may do in those units",
-                current.name
-            ))
-        })?;
-        Some(units_at(&args.units, level))
+        let default = edit_unit_default(args, level, &current.name)?;
+        let base = relevelled.as_ref().unwrap_or(&current.units_map);
+        Some(merge_units(base, &args.units, default)?)
     } else if current.units_map.is_empty() {
         None
-    } else if let Some(new) = args.permission.as_ref().map(PermissionLevel::as_str) {
-        Some(
-            current
-                .units_map
-                .iter()
-                .map(|(unit, old)| {
-                    let access = if old == "none" { old.as_str() } else { new };
-                    (unit.clone(), access.to_owned())
-                })
-                .collect(),
-        )
     } else {
-        Some(current.units_map)
+        Some(relevelled.unwrap_or(current.units_map))
     };
     Ok(EditTeamOption {
         name: args.name.clone().unwrap_or(current.name),
@@ -395,39 +438,86 @@ fn merge_edit(args: &EditArgs, current: Team) -> Result<EditTeamOption> {
         // on a team whose units are all `none`. With a map present, Forgejo recomputes a
         // below-admin level from the map anyway.
         permission: Some(PermissionLevel::from(level.unwrap_or("none"))),
-        includes_all_repositories: if args.all_repositories {
-            Some(true)
-        } else if args.no_all_repositories {
-            Some(false)
-        } else {
-            Some(current.includes_all_repositories)
-        },
-        can_create_org_repo: Some(current.can_create_org_repo),
+        includes_all_repositories: Some(
+            Switch::from_flags(args.all_repositories, args.no_all_repositories)
+                .get()
+                .unwrap_or(current.includes_all_repositories),
+        ),
+        can_create_org_repo: Some(
+            Switch::from_flags(args.can_create_repos, args.no_can_create_repos)
+                .get()
+                .unwrap_or(current.can_create_org_repo),
+        ),
         units_map,
         ..Default::default()
     })
 }
 
-/// The unit keys Forgejo knows (`models/unit` at v17.0.1). Checked by clap: Forgejo stores an
-/// unknown key in `units_map` as an invalid unit rather than refusing it, so a typo would exit 0
-/// and leave the team with a nameless unit.
-const UNITS: [&str; 10] = [
-    "repo.code",
-    "repo.issues",
-    "repo.ext_issues",
-    "repo.pulls",
-    "repo.releases",
-    "repo.wiki",
-    "repo.ext_wiki",
-    "repo.projects",
-    "repo.packages",
-    "repo.actions",
-];
+/// The level a bare `--unit` on `team edit` takes: the level being set (`level`, the new
+/// `--permission` or else the team's own). Units beside admin access are refused, in the terms of
+/// whichever set it: `--permission admin`, or the team (Forgejo ignores units on an admin team). The
+/// level is read only when some grant names none, so explicit `UNIT=LEVEL` grants never depend
+/// on it.
+fn edit_unit_default(
+    args: &EditArgs,
+    level: Option<&str>,
+    team: &str,
+) -> Result<Option<UnitLevel>> {
+    if args.permission.is_none() && level == Some("admin") {
+        return Err(support::usage(format!(
+            "team {} has admin access, which covers every unit; pass --permission read or \
+             --permission write to set units one by one",
+            team
+        )));
+    }
+    if args.units.iter().all(|g| g.level.is_some()) && level != Some("admin") {
+        return Ok(None);
+    }
+    unit_level(level.map(PermissionLevel::from).as_ref())
+}
 
-/// Every named unit at one access level — what Forgejo itself makes of the deprecated `units`
-/// list.
-fn units_at(units: &[String], level: &str) -> BTreeMap<String, String> {
-    units.iter().map(|u| (u.clone(), level.to_owned())).collect()
+/// The level a bare `--unit` takes from `permission`: `read` or `write`, or none (which
+/// [`merge_units`] refuses for a bare grant). `admin` covers every unit, so units beside it are
+/// refused.
+fn unit_level(permission: Option<&PermissionLevel>) -> Result<Option<UnitLevel>> {
+    // The level's own word: `PermissionLevel` is an open enum that may grow.
+    match permission.map(PermissionLevel::as_str) {
+        None => Ok(None),
+        Some("admin") => Err(support::usage(
+            "admin access covers every unit, so it takes no --unit; give --permission read or \
+             write to set units one by one",
+        )),
+        Some(word) => {
+            word.parse().map(Some).map_err(|r: crate::args::Refusal| support::usage(r.to_string()))
+        }
+    }
+}
+
+/// The organization's owners team: Forgejo marks it, and only it, with permission `owner`.
+fn is_owners(team: &Team) -> bool {
+    team.permission == TeamPermission::Owner
+}
+
+/// Whether an edit changes anything on the owners team beyond its description.
+fn narrows(args: &EditArgs, current: &Team) -> bool {
+    args.name.as_deref().is_some_and(|n| n != current.name)
+        || args.permission.is_some()
+        || !args.units.is_empty()
+        || args.all_repositories
+        || args.no_all_repositories
+        || args.can_create_repos
+        || args.no_can_create_repos
+}
+
+/// The refusal for narrowing, renaming or deleting the owners team, before any write.
+fn owners_refusal(reach: &support::Reach<'_>, org: &str, team: &Team) -> forgejo_core::Error {
+    support::usage(format!(
+        "{} is the owners team of {org}: it always has full access to every repository, and it \
+         cannot be renamed or deleted (only its description can change). Create another team for \
+         narrower access: `{}`",
+        team.name,
+        reach.command("team create").operand(org).operand("NAME").flag("--unit code=read"),
+    ))
 }
 
 /// The units a team can reach, for display: those whose level in `units_map` is not `none`.
@@ -436,8 +526,16 @@ fn unit_names(team: &Team) -> String {
     reachable.map(|(unit, _)| unit.as_str()).collect::<Vec<_>>().join(", ")
 }
 
-async fn delete(rt: &Runtime, api: &Api, args: &DeleteArgs) -> Result<()> {
+async fn delete(
+    rt: &Runtime,
+    api: &Api,
+    args: &DeleteArgs,
+    reach: &support::Reach<'_>,
+) -> Result<()> {
     let team = resolve::team(api, &args.org, &args.team).await?;
+    if is_owners(&team) {
+        return Err(owners_refusal(reach, &args.org, &team));
+    }
     support::confirm(
         args.yes,
         support::Action::Fragment(&format!(
@@ -512,7 +610,13 @@ async fn repo_list(
     })
 }
 
-async fn repo_change(rt: &Runtime, api: &Api, args: &TeamRepoArgs, add: bool) -> Result<()> {
+async fn repo_change(
+    rt: &Runtime,
+    api: &Api,
+    args: &TeamRepoArgs,
+    add: bool,
+    reach: &support::Reach<'_>,
+) -> Result<()> {
     // `PUT /teams/{id}/repos/{org}/{repo}` names the owner separately, and a team can only reach
     // repositories of its *own* organization — so a bare `name` is completed with the org, and an
     // `owner/name` that disagrees is a mistake worth catching here rather than as a 404. Checked
@@ -521,6 +625,9 @@ async fn repo_change(rt: &Runtime, api: &Api, args: &TeamRepoArgs, add: bool) ->
     in_org(&slug, &args.repo, &args.org)?;
     let (owner, name) = (slug.owner, slug.name);
     let team = resolve::team(api, &args.org, &args.team).await?;
+    if !add && is_owners(&team) {
+        return Err(owners_refusal(reach, &args.org, &team));
+    }
     if add {
         api.org().add_team_repository(team.id.get(), &owner, &name).await?;
         support::note(rt.term(), &format!("gave {} access to {}/{}", team.name, owner, name));
@@ -622,7 +729,7 @@ mod tests {
             name: "Dev".into(),
             description: "old".into(),
             permission: "write".into(),
-            units_map: units_at(&["repo.code".into(), "repo.issues".into()], "write"),
+            units_map: units_at(&["repo.code", "repo.issues"], "write"),
             includes_all_repositories: true,
             can_create_org_repo: true,
             ..Default::default()
@@ -636,6 +743,8 @@ mod tests {
             units: vec![],
             all_repositories: false,
             no_all_repositories: false,
+            can_create_repos: false,
+            no_can_create_repos: false,
         };
         let body = merge_edit(&args, current.clone()).unwrap();
         assert_eq!(body.name, "Dev", "an omitted --name must not rename the team to \"\"");
@@ -675,6 +784,8 @@ mod tests {
             units: vec![],
             all_repositories: false,
             no_all_repositories: false,
+            can_create_repos: false,
+            no_can_create_repos: false,
         };
         let wire = serde_json::to_value(merge_edit(&args, current.clone()).unwrap()).unwrap();
         assert!(wire.get("units").is_none(), "the deprecated list rode along: {wire}");
@@ -686,14 +797,16 @@ mod tests {
         assert_eq!(map["repo.code"], "read", "the requested level did not reach the map");
         assert_eq!(map["repo.wiki"], "none", "a level change granted access");
 
-        // --unit replaces the set at the requested level.
-        let replace = EditArgs {
+        // --unit names units at the requested level, and the others are re-levelled.
+        let named = EditArgs {
             permission: Some(PermissionLevel::Read),
-            units: vec!["repo.issues".into()],
+            units: vec![grant("repo.issues")],
             ..relevel
         };
-        let body = merge_edit(&replace, current.clone()).unwrap();
-        assert_eq!(body.units_map, Some(units_at(&["repo.issues".into()], "read")));
+        let body = merge_edit(&named, current.clone()).unwrap();
+        let mut want = units_at(&["repo.code", "repo.issues"], "read");
+        want.insert("repo.wiki".to_owned(), "none".to_owned());
+        assert_eq!(body.units_map, Some(want));
         assert_eq!(body.permission, Some(PermissionLevel::Read));
     }
 
@@ -704,30 +817,15 @@ mod tests {
     #[test]
     fn unit_without_a_level_anywhere_is_a_usage_error() {
         let current = Team { name: "Dev".into(), permission: "none".into(), ..Default::default() };
-        let args = EditArgs {
-            org: "acme".into(),
-            team: "Dev".into(),
-            name: None,
-            description: None,
-            permission: None,
-            units: vec!["repo.issues".into()],
-            all_repositories: false,
-            no_all_repositories: false,
-        };
-        assert_eq!(merge_edit(&args, current.clone()).unwrap_err().exit_code(), 2);
-        let wire = serde_json::to_value(
-            merge_edit(
-                &EditArgs { units: vec![], all_repositories: true, ..args },
-                current.clone(),
-            )
-            .unwrap(),
-        )
-        .unwrap();
+        let bare = edit_args(|a| a.units = vec![grant("repo.issues")]);
+        assert_eq!(merge_edit(&bare, current.clone()).unwrap_err().exit_code(), 2);
+        let all = edit_args(|a| a.all_repositories = true);
+        let wire = serde_json::to_value(merge_edit(&all, current).unwrap()).unwrap();
         assert_eq!(wire["permission"], "none", "{wire}");
         assert_eq!(wire["includes_all_repositories"], true, "{wire}");
     }
 
-    /// Bug this prevents: `--unit issues` (for `repo.issues`) exiting 0 and leaving the team
+    /// Bug this prevents: `--unit issue` (for `repo.issues`) exiting 0 and leaving the team
     /// with a nameless unit, because Forgejo stores an unknown key instead of refusing it.
     #[test]
     fn an_unknown_unit_is_refused_before_any_request() {
@@ -739,14 +837,235 @@ mod tests {
         }
         let parse = |argv: &[&str]| H::try_parse_from(argv.iter().copied());
         assert!(
-            parse(&["t", "create", "acme", "Dev", "--permission", "read", "--unit", "issues"])
+            parse(&["t", "create", "acme", "Dev", "--permission", "read", "--unit", "issue"])
                 .is_err()
         );
         assert!(parse(&["t", "edit", "acme", "Dev", "--unit", "repo.issue"]).is_err());
+        assert!(parse(&["t", "edit", "acme", "Dev", "--name", ""]).is_err(), "an empty name");
         assert!(
             parse(&["t", "create", "acme", "Dev", "--permission", "read", "--unit", "repo.issues"])
                 .is_ok()
         );
+    }
+
+    fn grant(s: &str) -> UnitGrant {
+        s.parse().unwrap()
+    }
+
+    /// Every named unit at one access level, for fixtures.
+    fn units_at(units: &[&str], level: &str) -> BTreeMap<String, String> {
+        units.iter().map(|u| ((*u).to_owned(), level.to_owned())).collect()
+    }
+
+    fn edit_args(f: impl FnOnce(&mut EditArgs)) -> EditArgs {
+        let mut args = EditArgs {
+            org: "acme".into(),
+            team: "Dev".into(),
+            name: None,
+            description: None,
+            permission: None,
+            units: vec![],
+            all_repositories: false,
+            no_all_repositories: false,
+            can_create_repos: false,
+            no_can_create_repos: false,
+        };
+        f(&mut args);
+        args
+    }
+
+    fn dev() -> Team {
+        Team {
+            id: TeamId::new(7),
+            name: "Dev".into(),
+            permission: "none".into(),
+            units_map: units_at(&["repo.code", "repo.issues"], "read"),
+            can_create_org_repo: true,
+            ..Default::default()
+        }
+    }
+
+    /// `--unit` changes the units it names and leaves the others at their level, where it
+    /// used to replace the whole set and silently take every other unit away.
+    #[test]
+    fn edit_merges_named_units_over_the_current_map() {
+        let args = edit_args(|a| a.units = vec![grant("repo.code=write")]);
+        let body = merge_edit(&args, dev()).unwrap();
+        let wire = serde_json::to_value(&body).unwrap();
+        assert!(wire.get("units").is_none(), "the deprecated list rode along: {wire}");
+        let units = body.units_map.unwrap();
+        assert_eq!(units["repo.code"], "write");
+        assert_eq!(units["repo.issues"], "read", "an unnamed unit lost its level");
+    }
+
+    #[test]
+    fn none_removes_a_unit() {
+        let args = edit_args(|a| a.units = vec![grant("issues=none")]);
+        let units = merge_edit(&args, dev()).unwrap().units_map.unwrap();
+        assert_eq!(units["repo.issues"], "none");
+        assert_eq!(units["repo.code"], "read");
+    }
+
+    #[test]
+    fn can_create_repos_toggle_on_edit() {
+        let off = edit_args(|a| a.no_can_create_repos = true);
+        assert_eq!(merge_edit(&off, dev()).unwrap().can_create_org_repo, Some(false));
+        let untouched = edit_args(|_| {});
+        assert_eq!(merge_edit(&untouched, dev()).unwrap().can_create_org_repo, Some(true));
+    }
+
+    /// `admin` covers every unit; units beside it would be ignored by Forgejo, so they are refused.
+    #[test]
+    fn units_beside_admin_are_refused() {
+        let args = edit_args(|a| {
+            a.permission = Some(PermissionLevel::Admin);
+            a.units = vec![grant("code")];
+        });
+        assert_eq!(merge_edit(&args, dev()).unwrap_err().exit_code(), 2);
+    }
+
+    /// A team that has admin access already: units named with no `--permission` are refused in
+    /// the team's terms (it is the team's level, not a flag, that covers every unit), and with
+    /// `--permission write` beside them they are taken, levels given explicitly needing no
+    /// default from the team at all.
+    #[test]
+    fn units_on_an_admin_team_name_its_access_and_the_way_out() {
+        let admin_team = || Team { permission: "admin".into(), ..dev() };
+        let args = edit_args(|a| a.units = vec![grant("code=write")]);
+        let e = merge_edit(&args, admin_team()).unwrap_err();
+        assert_eq!(e.exit_code(), 2, "{e}");
+        let said = e.to_string();
+        assert!(said.contains("team Dev has admin access"), "{said}");
+        assert!(said.contains("--permission read"), "{said}");
+
+        let args = edit_args(|a| {
+            a.permission = Some(PermissionLevel::Write);
+            a.units = vec![grant("code=write"), grant("issues=read")];
+        });
+        let units = merge_edit(&args, admin_team()).unwrap().units_map.unwrap();
+        assert_eq!(units["repo.code"], "write");
+        assert_eq!(units["repo.issues"], "read");
+    }
+
+    /// Bug this prevents: `team edit --permission write` exiting 0 on a team whose every unit is
+    /// `none`: the level comes from the units, so nothing changed.
+    #[test]
+    fn a_level_for_a_team_that_reaches_nothing_is_refused() {
+        let nothing = || Team { units_map: units_at(&["repo.code"], "none"), ..dev() };
+        let level = |units| {
+            edit_args(|a| {
+                a.permission = Some(PermissionLevel::Write);
+                a.units = units;
+            })
+        };
+        let e = merge_edit(&level(vec![]), nothing()).unwrap_err();
+        assert!(e.to_string().contains("--unit code"), "{e}");
+        let named = merge_edit(&level(vec![grant("code")]), nothing()).unwrap();
+        assert_eq!(named.units_map, Some(units_at(&["repo.code"], "write")));
+        // `none` goes out all the same: without a permission in the body, Forgejo ignores
+        // `includes_all_repositories`.
+        let args = edit_args(|a| a.all_repositories = true);
+        let wire = serde_json::to_value(merge_edit(&args, nothing()).unwrap()).unwrap();
+        assert_eq!(wire["permission"], "none", "{wire}");
+        assert_eq!(wire["includes_all_repositories"], true, "{wire}");
+    }
+
+    /// Bug this prevents: `team create acme Dev --permission read` answered with a 500 (`units
+    /// permission should not be empty`), and `--unit issue` (a typo Forgejo stores as a nameless
+    /// unit) exiting 0.
+    #[test]
+    fn a_new_team_needs_units_that_exist_and_nothing_is_sent_without() {
+        let fake = Arc::new(testing::transport());
+        for more in [&["--permission", "read"][..], &[], &["--unit", "code"]] {
+            let argv = [&["team", "create", "acme", "Dev"], more].concat();
+            let (result, _) = testing::run_captured(&argv, Arc::clone(&fake), testing::checkout);
+            assert_eq!(result.unwrap_err().exit_code(), 2, "{more:?}");
+        }
+        assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+        for (unit, known) in [("repo.issue", false), ("repo.issues", true), ("issues", true)] {
+            let argv = ["fjo", "team", "edit", "acme", "Dev", "--permission=read", "--unit", unit];
+            let parsed = crate::cli::command().try_get_matches_from(argv);
+            assert_eq!(parsed.is_ok(), known, "{unit}");
+        }
+    }
+
+    const OWNERS: &str =
+        r#"[{"id":1,"name":"Owners","permission":"owner","includes_all_repositories":true}]"#;
+
+    /// A change to the owners team's access, name or existence is refused before any write.
+    #[test]
+    fn owners_team_edit_of_permission_sends_nothing() {
+        let fake = Arc::new(testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/orgs/acme/teams",
+            testing::one_page(OWNERS),
+        ));
+        for argv in [
+            &["team", "edit", "acme", "Owners", "--permission", "read"][..],
+            &["team", "edit", "acme", "Owners", "--name", "Bosses"],
+            &["team", "edit", "acme", "Owners", "--unit", "code=read"],
+        ] {
+            let (result, _) = testing::run_captured(argv, Arc::clone(&fake), testing::checkout);
+            let e = result.unwrap_err();
+            assert_eq!(e.exit_code(), 2, "{e}");
+            assert!(e.to_string().contains("owners team"), "{e}");
+        }
+        assert!(fake.calls().iter().all(|c| c.method == "GET"), "{:?}", fake.calls());
+    }
+
+    /// The command the refusal suggests reaches the instance this one ran against.
+    #[test]
+    fn the_owners_refusal_suggests_a_command_on_the_same_host() {
+        let fake = Arc::new(testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/orgs/acme/teams",
+            testing::one_page(OWNERS),
+        ));
+        let (result, _) = testing::run_captured(
+            &["team", "delete", "acme", "Owners", "--yes", "--host", "forge.test"],
+            fake,
+            testing::checkout,
+        );
+        let e = result.unwrap_err();
+        assert!(
+            e.to_string()
+                .contains("`fjo team create acme NAME --host forge.test --unit code=read`"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn owners_team_delete_is_refused() {
+        let fake = testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/orgs/acme/teams",
+            testing::one_page(OWNERS),
+        );
+        let fake = Arc::new(testing::on(fake, "PATCH", "/api/v1/teams/1", Canned::json(200, "{}")));
+        let (result, _) = testing::run_captured(
+            &["team", "delete", "acme", "Owners", "--yes"],
+            Arc::clone(&fake),
+            testing::checkout,
+        );
+        assert_eq!(result.unwrap_err().exit_code(), 2);
+        let (result, _) = testing::run_captured(
+            &["team", "repo", "remove", "acme", "Owners", "anvil"],
+            Arc::clone(&fake),
+            testing::checkout,
+        );
+        assert_eq!(result.unwrap_err().exit_code(), 2);
+        assert!(fake.calls().iter().all(|c| c.method == "GET"), "{:?}", fake.calls());
+
+        // Its description is still the owners' to change.
+        let (result, _) = testing::run_captured(
+            &["team", "edit", "acme", "Owners", "-d", "the people in charge"],
+            Arc::clone(&fake),
+            testing::checkout,
+        );
+        result.unwrap();
     }
 
     /// `team repo add` completes a bare name with the organization, and refuses a name from a
@@ -795,7 +1114,7 @@ mod tests {
                 id: TeamId::new(1),
                 name: "Owners".into(),
                 permission: "owner".into(),
-                units_map: units_at(&["repo.code".into()], "owner"),
+                units_map: units_at(&["repo.code"], "owner"),
                 includes_all_repositories: true,
                 description: "the org's owners".into(),
                 ..Default::default()
@@ -804,7 +1123,7 @@ mod tests {
                 id: TeamId::new(7),
                 name: "Dev".into(),
                 permission: "write".into(),
-                units_map: units_at(&["repo.code".into(), "repo.issues".into()], "write"),
+                units_map: units_at(&["repo.code", "repo.issues"], "write"),
                 ..Default::default()
             },
         ];
@@ -901,7 +1220,7 @@ mod output_contract {
             &["team", "list", "empty", "--json", "id"],
             &["team", "view", "acme", "core"],
             &["team", "view", "acme", "core", "--json", "name,permission"],
-            &["team", "create", "acme", "core", "--jq", ".id"],
+            &["team", "create", "acme", "core", "--unit", "code=write", "--jq", ".id"],
             &["team", "edit", "acme", "core", "-d", "Maintainers"],
             &["team", "delete", "acme", "core", "--yes"],
             &["team", "delete", "acme", "core", "--yes", "--json", "id"],
