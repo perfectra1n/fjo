@@ -880,6 +880,12 @@ impl Opening<'_> {
                 self.slug
             ))
         })?;
+        crate::cmd::repo::say_where_else_it_pushes(
+            self.rt.git(),
+            self.rt.host(),
+            &remote,
+            self.slug,
+        )?;
         Ok(Route::Agit { remote, to: AgitRef::new(self.base, &topic)?, topic })
     }
 

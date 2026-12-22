@@ -338,7 +338,14 @@ pub(super) fn parse_remote_v(out: &str) -> Vec<Remote> {
         let Some((name, rest)) = line.split_once('\t') else {
             continue;
         };
-        let rest = rest.trim_end();
+        let mut rest = rest.trim_end();
+        // Of a partial clone git says which objects it leaves out: `(fetch) [blob:none]`.
+        if let Some((line, filter)) = rest.rsplit_once(" [")
+            && filter.ends_with(']')
+            && line.ends_with("(fetch)")
+        {
+            rest = line;
+        }
         let (url, kind) = match rest.rsplit_once(' ') {
             Some((u, k)) => (u.trim(), k),
             None => (rest, ""),
@@ -346,17 +353,20 @@ pub(super) fn parse_remote_v(out: &str) -> Vec<Remote> {
         let entry = by_name.entry(name.to_owned()).or_insert_with(|| Remote {
             name: name.to_owned(),
             fetch: None,
-            push: None,
+            push: Vec::new(),
         });
         match kind {
             "(fetch)" => entry.fetch = Some(url.to_owned()),
-            "(push)" => entry.push = Some(url.to_owned()),
+            // A line for each: git pushes to them all.
+            "(push)" => entry.push.push(url.to_owned()),
             // No marker at all: treat it as both, so a future git format change degrades
             // into something usable rather than into "no remotes".
             _ => {
                 let whole = rest.to_owned();
                 entry.fetch.get_or_insert_with(|| whole.clone());
-                entry.push.get_or_insert(whole);
+                if entry.push.is_empty() {
+                    entry.push.push(whole);
+                }
             }
         }
     }
@@ -770,6 +780,26 @@ mod tests {
         assert!(repo.path().join("other/notes").exists());
     }
 
+    /// Bug this prevents: of several push URLs only the last one known, or the filter of a partial
+    /// clone read as part of the URL.
+    #[test]
+    fn every_push_url_and_no_filter_is_read() {
+        let repo = tempfile::tempdir().expect("a scratch directory");
+        let git = GitCli::in_dir(repo.path());
+        git_ok(repo.path(), &["init", "-q"]);
+        let (a, b) = ("https://git.example.org/o/r.git", "https://mirror.example.org/r.git");
+        git_ok(repo.path(), &["remote", "add", "origin", a]);
+        for url in [a, b] {
+            git_ok(repo.path(), &["config", "--add", "remote.origin.pushurl", url]);
+        }
+        git_ok(repo.path(), &["config", "remote.origin.promisor", "true"]);
+        git_ok(repo.path(), &["config", "remote.origin.partialclonefilter", "blob:none"]);
+        assert!(git.stdout_of(&["remote", "-v"]).unwrap().contains("(fetch) [blob:none]"));
+        let origin =
+            Remote { name: "origin".into(), fetch: Some(a.into()), push: vec![a.into(), b.into()] };
+        assert_eq!(git.remotes().unwrap(), [origin]);
+    }
+
     #[test]
     fn parses_remote_v_with_split_urls() {
         // The triangular-workflow case: pushurl differs from the fetch URL, and reading the
@@ -782,7 +812,7 @@ mod tests {
         assert_eq!(remotes.len(), 2);
         assert_eq!(remotes[0].name, "origin");
         assert_eq!(remotes[0].fetch.as_deref(), Some("https://git.example.org/me/fork.git"));
-        assert_eq!(remotes[0].push.as_deref(), Some("ssh://git@git.example.org/me/fork.git"));
+        assert_eq!(remotes[0].push, ["ssh://git@git.example.org/me/fork.git"]);
         // Fetch is tried first.
         assert_eq!(
             remotes[0].urls().collect::<Vec<_>>(),

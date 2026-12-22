@@ -87,7 +87,8 @@ pub use trust::{GitTls, InstanceRoot, OtherHost, RedirectsOff, TrustedRoots};
 pub struct Remote {
     pub name: String,
     pub fetch: Option<String>,
-    pub push: Option<String>,
+    /// Every URL git pushes to, which for several `pushurl` is each of them.
+    pub push: Vec<String>,
 }
 
 /// A local branch: `refs/heads/<name>`, the commit at its tip, and the remote it tracks.
@@ -146,7 +147,7 @@ impl Remote {
     /// upstream; the fetch URL is the one that identifies the repository the command is
     /// *about*.
     pub fn urls(&self) -> impl Iterator<Item = &str> {
-        self.fetch.as_deref().into_iter().chain(self.push.as_deref())
+        self.fetch.as_deref().into_iter().chain(self.push.iter().map(String::as_str))
     }
 }
 
