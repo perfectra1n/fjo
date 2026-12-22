@@ -130,13 +130,12 @@ impl LabelSpec {
     }
 }
 
-/// Refuse two rows (each with its line) whose names differ only in case: Forgejo would make both
-/// labels, and every command that names one would then refuse it as ambiguous.
+/// Refuse two rows (each with its line) of one name: which of them is meant is a guess. Two that
+/// differ in case alone are two labels to Forgejo, and an exact name tells them apart.
 fn check_unique(rows: &[(usize, LabelSpec)]) -> Result<()> {
     let mut clashes = Vec::new();
     for (i, (line, spec)) in rows.iter().enumerate() {
-        if let Some((first, _)) = rows[..i].iter().find(|(_, r)| same_name_ci(&r.name, &spec.name))
-        {
+        if let Some((first, _)) = rows[..i].iter().find(|(_, r)| r.name == spec.name) {
             clashes.push(format!("{:?} (line {first} and line {line})", spec.name));
         }
     }
@@ -144,7 +143,7 @@ fn check_unique(rows: &[(usize, LabelSpec)]) -> Result<()> {
         return Ok(());
     }
     Err(support::usage(format!(
-        "the label file names a label twice, ignoring case: {}; keep one of each",
+        "the label file names a label twice: {}; keep one of each",
         clashes.join(", ")
     )))
 }
@@ -177,6 +176,40 @@ impl LabelFile {
         }
         Ok(text)
     }
+}
+
+/// What to say of `labels` that share a name, which a label file is a worse copy of: an import
+/// refuses two of one name, and one of the names that differ in case alone is easily taken for the
+/// other. `None` when there are none.
+pub fn shared_names(labels: &[Label]) -> Option<String> {
+    let (mut same, mut case) = (Vec::new(), Vec::new());
+    for (i, label) in labels.iter().enumerate() {
+        let name = label.name.as_str();
+        let before = &labels[..i];
+        if before.iter().any(|l| l.name == name) {
+            if !same.contains(&name) {
+                same.push(name);
+            }
+        } else if let Some(twin) = before.iter().find(|l| same_name_ci(&l.name, name)) {
+            case.push(format!("{:?} and {name:?}", twin.name));
+        }
+    }
+    let mut notes = Vec::new();
+    if !same.is_empty() {
+        let same: Vec<String> = same.iter().map(|name| format!("{name:?}")).collect();
+        let same = same.join(", ");
+        notes.push(format!(
+            "note: several labels are called {same}, and `label import` refuses a file that has a \
+             name twice"
+        ));
+    }
+    if !case.is_empty() {
+        notes.push(format!(
+            "note: {} differ only in case; `label import` makes each of them",
+            case.join(", ")
+        ));
+    }
+    (!notes.is_empty()).then(|| notes.join("\n"))
 }
 
 impl FromStr for LabelFile {
@@ -323,13 +356,35 @@ mod tests {
         assert!("# only a comment\n".parse::<LabelFile>().is_err(), "no labels at all");
     }
 
-    /// Bug this prevents: `bug` and `Bug` in one file creating two labels that no command can
-    /// then tell apart.
+    /// Bug this prevents: `bug` twice in one file, and the second row undoing the first.
     #[test]
     fn a_name_twice_is_refused_naming_both_lines() {
-        let e = "#00ff00 bug\n#00ff00 docs\n#ff0000 Bug\n".parse::<LabelFile>().unwrap_err();
+        let e = "#00ff00 bug\n#00ff00 docs\n#ff0000 bug\n".parse::<LabelFile>().unwrap_err();
         assert_eq!(e.exit_code(), 2);
-        assert!(e.to_string().contains("\"Bug\" (line 1 and line 3)"), "{e}");
+        assert!(e.to_string().contains("\"bug\" (line 1 and line 3)"), "{e}");
+    }
+
+    /// Bug this prevents: an export of a repository that has `bug` and `Bug`, as Forgejo lets it,
+    /// that an import then refuses, with nothing said of it.
+    #[test]
+    fn what_an_export_warns_of_is_what_an_import_does_with_it() {
+        let named = |names: &[&str]| {
+            names.iter().map(|n| label(n, "e11d21", "", false)).collect::<Vec<_>>()
+        };
+        let import = |labels: &[Label]| {
+            LabelFile::render(labels, "x").unwrap().parse::<LabelFile>().map(|f| f.specs().len())
+        };
+        let twins = named(&["bug", "docs", "Bug"]);
+        assert_eq!(import(&twins).unwrap(), 3);
+        let said = shared_names(&twins).unwrap();
+        assert!(said.contains("\"bug\" and \"Bug\" differ only in case"), "{said}");
+
+        let same = named(&["bug", "bug", "bug", "docs"]);
+        assert!(import(&same).is_err());
+        let said = shared_names(&same).unwrap();
+        assert!(said.contains("called \"bug\", and `label import` refuses"), "{said}");
+
+        assert_eq!(shared_names(&named(&["bug", "docs"])), None);
     }
 
     fn label(name: &str, color: &str, description: &str, exclusive: bool) -> Label {

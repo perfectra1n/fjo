@@ -34,6 +34,17 @@ pub enum Fields {
     Copied,
 }
 
+/// What to do with wanted labels whose names differ in case alone. Forgejo can have both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Twins {
+    /// Each is a label of its own, and stands for the one of exactly its name: `label import`,
+    /// whose file names both.
+    Both,
+    /// They are one label: `label clone`, where every name is matched ignoring case. The one the
+    /// scope has by exactly that name is written, and otherwise the first.
+    One,
+}
+
 /// What [`sync`] did.
 #[derive(Debug, Default)]
 pub struct SyncReport {
@@ -49,8 +60,9 @@ pub struct SyncReport {
 /// Create what `scope` lacks, and update or skip what it has, comparing names with
 /// [`same_name_ci`], as every lookup by name does.
 ///
-/// A wanted name given twice is written once, with a note naming the later copy (an import file
-/// refuses that earlier, with its lines). A name the scope holds several labels for is left
+/// A wanted name given twice is written once, with a note naming the copy left out (an import file
+/// refuses that earlier, with its lines); names that differ in case alone are as `twins` says. A
+/// name the scope holds several labels for is left
 /// alone, with a note: which one to update would be a guess. A label that is already as wanted is
 /// not sent. Labels are written in `wanted`'s order. A write a dry run withheld does not stop the
 /// run, so the preview shows every row; any other failure does, and says what was done before it.
@@ -62,24 +74,39 @@ pub async fn sync(
     scope: &LabelScope,
     wanted: &[LabelSpec],
     on_existing: OnExisting,
+    twins: Twins,
     verb: &str,
     retry: impl Fn() -> Command,
 ) -> Result<SyncReport> {
     let mut report = SyncReport::default();
     let mut steps = Steps::default();
     let existing = resolve::labels(&cx.api, scope).await?;
-    let mut seen: Vec<&str> = Vec::new();
-    for spec in wanted {
+    let there = |name: &str| existing.iter().any(|l| l.name == name);
+    for (i, spec) in wanted.iter().enumerate() {
         let name = &spec.name;
-        if seen.iter().any(|before| same_name_ci(before, name)) {
+        let (before, after) = (&wanted[..i], &wanted[i + 1..]);
+        let same = |s: &&LabelSpec| same_name_ci(&s.name, name);
+        let kept = match twins {
+            Twins::Both => before.iter().find(|s| s.name == *name),
+            Twins::One if there(name) => before.iter().find(|s| s.name == *name),
+            Twins::One => before
+                .iter()
+                .chain(after)
+                .filter(same)
+                .find(|s| there(&s.name))
+                .or_else(|| before.iter().find(same)),
+        };
+        if let Some(kept) = kept {
             support::warn(&format!(
-                "note: {name:?} is named twice, ignoring case; only the first is copied"
+                "note: {name:?} is named twice, ignoring case; only {:?} is written",
+                kept.name
             ));
             continue;
         }
-        seen.push(name);
         // Exact case wins; several matches ignoring case with none exact are ambiguous.
-        let hit = resolve::pick(&existing, name, |l| l.name.as_str(), Matching::IgnoreCase);
+        let twin = twins == Twins::Both && before.iter().chain(after).any(|s| same(&s));
+        let matching = if twin { Matching::Exact } else { Matching::IgnoreCase };
+        let hit = resolve::pick(&existing, name, |l| l.name.as_str(), matching);
         let (written, into, done) = match (hit, on_existing) {
             (Err(Miss::None { .. }), _) => {
                 (create(cx, scope, spec).await, &mut report.created, "created")
@@ -180,7 +207,7 @@ mod tests {
 
     async fn go(cx: &Cx, wanted: &[LabelSpec], on_existing: OnExisting) -> Result<SyncReport> {
         let scope = LabelScope::Repo(RepoSlug::new("o", "r"));
-        sync(cx, &scope, wanted, on_existing, "copy", || Command::new("again")).await
+        sync(cx, &scope, wanted, on_existing, Twins::One, "copy", || Command::new("again")).await
     }
 
     const PATH: &str = "/api/v1/repos/o/r/labels";
@@ -266,6 +293,39 @@ mod tests {
         let report = go(&cx(fake.clone(), &buf), &twice, OnExisting::Skip).await.unwrap();
         assert_eq!(report.created.len(), 1);
         assert_eq!(t::calls(&fake, "POST", PATH).len(), 1);
+    }
+
+    /// Bug this prevents: a target's `Bug` updated from the source's `bug` because that came first,
+    /// and the source's own `Bug` left out.
+    #[tokio::test]
+    async fn of_two_in_the_source_the_one_of_the_exact_name_is_copied() {
+        let file: LabelFile = "#111111 bug\n#222222 Bug\n#333333 BUG\n".parse().unwrap();
+        let mut both = file.specs().to_vec();
+        for _ in 0..2 {
+            let (fake, buf) = (forge(), Buffer::default());
+            let update = OnExisting::Update(Fields::Copied);
+            let report = go(&cx(fake.clone(), &buf), &both, update).await.unwrap();
+            assert_eq!((report.updated.len(), report.created.len()), (1, 0));
+            assert_eq!(t::body(&fake, "PATCH", &format!("{PATH}/4"))["color"], "#222222");
+            both.reverse();
+        }
+    }
+
+    /// Bug this prevents: an import of `bug` and `Bug` that makes one of them, or writes both onto
+    /// the one label that is there.
+    #[tokio::test]
+    async fn two_of_a_file_are_the_labels_of_exactly_their_names() {
+        let file: LabelFile = "#111111 bug\n#222222 Bug\n".parse().unwrap();
+        let (fake, buf) = (forge(), Buffer::default());
+        let scope = LabelScope::Repo(RepoSlug::new("o", "r"));
+        let update = OnExisting::Update(Fields::Set);
+        let again = || Command::new("again");
+        let cx = cx(fake.clone(), &buf);
+        let report = sync(&cx, &scope, file.specs(), update, Twins::Both, "import", again).await;
+        let report = report.unwrap();
+        assert_eq!((report.updated.len(), report.created.len()), (1, 1));
+        assert_eq!(t::body(&fake, "PATCH", &format!("{PATH}/4"))["color"], "#222222");
+        assert_eq!(t::body(&fake, "POST", PATH)["name"], "bug");
     }
 
     /// Bug this prevents: patching whichever of two `bug` labels the listing returned first.
