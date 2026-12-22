@@ -1972,21 +1972,22 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             }))
             // What is known about the request decides whether a retry can repeat a write, so each
             // phase says exactly that and nothing more.
-            .todo(Line::note(match phase {
+            .todos((!ctx.says_arrival || *phase == Phase::Connect).then(|| Line::note(match phase {
                 Phase::Connect => "the connection never opened, so nothing was sent. Retrying is safe.",
                 Phase::Send => "part of the request was sent. Check the result before retrying a write.",
                 Phase::Headers => "the request was sent, so a write may have completed. Read-only requests are safe to retry.",
                 Phase::Body => "the response had started. Check the result before retrying a write.",
-            })),
+            }))),
 
         BodyCut { host, cause } => a
             .fact("host", host)
             .fact("cause", cause)
-            // What the request was is not known here: its answer is read after it was sent.
-            .todo(Line::text(
-                "the answer is incomplete. A request that only reads can be repeated. Check the \
-                 result before retrying a write.",
-            ))
+            // For a `POST`, a note of its own says what to check ([`advised`]).
+            .todo(Line::text(match ctx.says_arrival || ctx.method.as_deref() == Some("POST") {
+                true => "the answer is incomplete.",
+                false => "the answer is incomplete. A request that only reads can be repeated. \
+                          Check the result before retrying a write.",
+            }))
             .todo(
                 Line::step(1, is_up(ctx, Some(host)))
                     .and_text("  (check server availability)"),
@@ -4990,6 +4991,54 @@ mod tests {
         let named: std::collections::BTreeSet<&str> =
             all_warning_fixes().iter().map(fix_name).collect();
         assert_eq!(named.len(), 15, "a fix has no fixture in all_warning_fixes: {named:?}");
+    }
+
+    /// Bug this prevents: "check the result before retrying a write" beside "the request may have
+    /// arrived: check …", and either of them once more after the command has said so itself.
+    #[test]
+    fn that_a_write_may_have_arrived_is_said_once() {
+        let host = || "git.example.org".to_owned();
+        let timeout = |phase| ErrorKind::Timeout {
+            host: host(),
+            after: Duration::from_secs(1),
+            phase,
+            stalled: false,
+        };
+        let decode = || ErrorKind::Decode {
+            pointer: "/id".into(),
+            expected: "a number".into(),
+            body_excerpt: "{}".into(),
+        };
+        for kind in [
+            timeout(Phase::Send),
+            timeout(Phase::Headers),
+            timeout(Phase::Body),
+            decode(),
+            ErrorKind::BodyCut { host: host(), cause: "eof".into() },
+            ErrorKind::ServerError { status: 502, server_message: String::new() },
+        ] {
+            let ctx = RequestCtx {
+                method: Some("POST".into()),
+                path: Some("/api/v1/repos/o/r/issues".into()),
+                ..RequestCtx::default()
+            };
+            let e = Error::new(kind).with_ctx(ctx);
+            let times = |e: &Error| {
+                let said = render(e, Color::Never);
+                let said = said.split_whitespace().collect::<Vec<_>>().join(" ");
+                let words = [
+                    "may have arrived",
+                    "may have completed",
+                    "may have succeeded",
+                    "before retrying a write",
+                ];
+                (words.iter().map(|w| said.matches(w).count()).sum::<usize>(), said)
+            };
+            let (once, said) = times(&e);
+            assert_eq!(once, 1, "{said}");
+            let (never, said) = times(&e.having_said_arrival());
+            assert_eq!(never, 0, "{said}");
+        }
     }
 
     /// Bug this prevents: a problem whose remedy is the generic `fjo --help`, which names no fix.

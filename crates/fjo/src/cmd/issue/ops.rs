@@ -179,14 +179,14 @@ async fn create(cx: &mut Cx, rt: &mut Runtime, a: &CreateArgs) -> Result<()> {
                 support::interact::delivered();
                 let shown = path.display().to_string();
                 let retry = recover(cx, &shown);
-                support::warn(&match support::arrival(&e) {
+                return Err(support::say_kept(e, |arrival| match arrival {
                     None => format!(
                         "the issue was not created; your draft is at {shown} — retry with `{retry}`"
                     ),
                     Some(arrival) => format!(
                         "the issue {arrival}. Your draft is at {shown}, and `{retry}` sends it"
                     ),
-                });
+                }));
             }
             return Err(e);
         }

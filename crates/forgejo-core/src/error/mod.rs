@@ -137,9 +137,15 @@ impl Error {
     /// [`Error::with_hint`] for a write that may have been carried out though it failed
     /// ([`Error::may_have_arrived`]): `hint` says so, and what to look for and where, and stands in
     /// for the general advice to check.
-    pub fn with_arrival(mut self, hint: impl Into<String>) -> Self {
+    pub fn with_arrival(self, hint: impl Into<String>) -> Self {
+        self.with_hint(hint).having_said_arrival()
+    }
+
+    /// For a caller that has told the user already that the write may have been carried out, and
+    /// where to look: the error does not say it again.
+    pub fn having_said_arrival(mut self) -> Self {
         self.ctx.says_arrival = true;
-        self.with_hint(hint)
+        self
     }
 
     /// Record the saved name of the instance the command ran against, unless one is already

@@ -265,11 +265,15 @@ fn removal_words(before: forgejo_core::Result<()>, absent: &str) -> Option<Strin
     }
 }
 
-/// [`render::arrival`](forgejo_core::error::render::arrival) of `e`, on the instance this command
-/// runs against.
-pub fn arrival(e: &Error) -> Option<String> {
+/// Say on stderr where what the user wrote is kept, now that sending it failed with `e`: `say` has
+/// the words, given that the write may have arrived all the same and how to find out
+/// ([`render::arrival`](forgejo_core::error::render::arrival)), which it has to repeat. The error
+/// that comes back does not say that a second time.
+pub fn say_kept(e: Error, say: impl FnOnce(Option<&str>) -> String) -> Error {
     let instance = crate::session::instance().map(String::from);
-    forgejo_core::error::render::arrival(e, instance.as_deref())
+    let arrival = forgejo_core::error::render::arrival(&e, instance.as_deref());
+    warn(&say(arrival.as_deref()));
+    if arrival.is_some() { e.having_said_arrival() } else { e }
 }
 
 /// `fjo <words>` on the instance this command runs against, acting as it does: a command for a

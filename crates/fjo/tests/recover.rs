@@ -119,6 +119,7 @@ fn the_retry_a_failed_create_prints_works_as_printed() {
             .assert()
             .failure();
         let stderr = String::from_utf8_lossy(&failed.get_output().stderr).into_owned();
+        assert_eq!(times_arrived(&stderr), 1, "{stderr}");
         let retry = stderr
             .split('`')
             .find(|s| s.starts_with("fjo ") && s.contains("--recover"))
@@ -141,6 +142,32 @@ fn the_retry_a_failed_create_prints_works_as_printed() {
         assert_eq!(second.0, posted);
         assert!(second.1.contains("My title") && second.1.contains("[7]"), "{second:?}");
     }
+}
+
+/// How often `said` has that the write may have arrived all the same, however it is wrapped.
+fn times_arrived(said: &str) -> usize {
+    let said = said.split_whitespace().collect::<Vec<_>>().join(" ");
+    ["may have arrived", "may have completed", "may have succeeded", "before retrying a write"]
+        .iter()
+        .map(|words| said.matches(words).count())
+        .sum()
+}
+
+/// Bug this prevents: that a comment may have arrived said twice, where the text is saved and again
+/// in the error itself.
+#[test]
+fn a_comment_from_the_editor_that_may_have_arrived_is_said_to_once() {
+    let server = Server::start();
+    let (_dir, home) = home(&server);
+    let failed = hermetic(fjo(), &home)
+        .args(["issue", "comment", "4", "-e", "--no-retry", "--host", &server.url, "-R", "o/r"])
+        .env("FORGEJO_HOST", &server.url)
+        .env("FJO_EDITOR", "echo hello >>")
+        .assert()
+        .failure();
+    let stderr = String::from_utf8_lossy(&failed.get_output().stderr).into_owned();
+    assert!(stderr.contains("what you wrote in the editor may have arrived"), "{stderr}");
+    assert_eq!(times_arrived(&stderr), 1, "{stderr}");
 }
 
 /// Bug this prevents: a retry that leaves out the branch the checkout supplied, so it is refused
