@@ -852,3 +852,135 @@ fn run_list_filters_are_applied_by_the_server_rather_than_by_the_client() {
     inst.fjo(["run", "cancel", &id.to_string(), "-R", &slug]).assert_ok("fjo run cancel");
     inst.fjo(["run", "delete", &id.to_string(), "--yes", "-R", &slug]).assert_ok("fjo run delete");
 }
+
+/// Bug this prevents: a runner reported created, named or unregistered on fjo's word alone, and a
+/// repository told it unregistered a runner of the instance, which Forgejo answers with the 404 it
+/// gives a runner that does not exist. None of these runners has a process behind it.
+#[test]
+fn a_runner_is_created_named_and_unregistered_at_the_scope_it_belongs_to() {
+    let inst = instance_or_skip!();
+    let repo = TestRepo::create_initialized(inst, "runner-life");
+    if !actions_or_skip(inst, &repo, "the runner lifecycle") {
+        return;
+    }
+    cover!(
+        porcelain: ["runner create", "runner list", "runner view", "runner delete", "runner token"],
+        hits: [
+            "registerRepoRunner", "getRepoRunners", "getRepoRunner", "deleteRepoRunner",
+            "repoGetRunnerRegistrationToken", "registerAdminRunner", "deleteAdminRunner",
+        ],
+    );
+    let slug = repo.slug();
+    let name = inst.unique_repo_name("runner");
+
+    let created = inst
+        .fjo(["runner", "create", &name, "-d", "Builds", "--json", "id,uuid,token", "-R", &slug])
+        .assert_ok("fjo runner create")
+        .json();
+    let id = created["id"].as_i64().unwrap_or_else(|| panic!("a runner id: {created}"));
+    for secret in ["uuid", "token"] {
+        assert!(created[secret].as_str().is_some_and(|s| !s.is_empty()), "{secret}: {created}");
+    }
+    let (code, body) = repo.api("GET", &format!("actions/runners/{id}"), None);
+    assert_eq!(code, 200, "the runner is there: {body}");
+
+    let owned = ["runner", "list", "--owned-only", "--json", "id,name,status", "-R", &slug];
+    let want = serde_json::json!([{"id": id, "name": name, "status": "offline"}]);
+    assert_eq!(inst.fjo(owned).assert_ok("fjo runner list --owned-only").json(), want);
+    let idle = [&owned[..3], &["--status", "idle"], &owned[3..]].concat();
+    assert_eq!(inst.fjo(idle).assert_ok("fjo runner list --status").json(), serde_json::json!([]));
+    let shouted = name.to_uppercase();
+    let seen = inst.fjo(["runner", "view", &shouted, "--json", "id,description", "-R", &slug]);
+    seen.assert_ok("fjo runner view by name, in any case");
+    assert_eq!(seen.json(), serde_json::json!({"id": id, "description": "Builds"}));
+
+    // One of the instance: the repository can use it, so it is listed there, and only `--admin`
+    // unregisters it.
+    let shared = inst.unique_repo_name("shared-runner");
+    inst.fjo(["runner", "create", &shared, "--admin"]).assert_ok("fjo runner create --admin");
+    inst.fjo(["runner", "list", "-R", &slug]).assert_ok("fjo runner list").assert_says(&shared);
+    inst.fjo(["runner", "delete", &shared, "--yes", "-R", &slug])
+        .assert_code(USAGE, "fjo runner delete of the instance's runner, from a repository")
+        .assert_says("--admin");
+    inst.fjo(["runner", "delete", &shared, "--yes", "--admin"])
+        .assert_ok("fjo runner delete --admin");
+    inst.fjo(["runner", "view", &shared, "--admin"])
+        .assert_code(USAGE, "fjo runner view of a name no runner has");
+
+    inst.fjo(["runner", "delete", &name, "--yes", "-R", &slug]).assert_ok("fjo runner delete");
+    let (code, body) = repo.api("GET", &format!("actions/runners/{id}"), None);
+    assert_eq!(code, 404, "the runner should be gone: {body}");
+
+    let token = inst.fjo(["runner", "token", "-R", &slug]);
+    token.assert_ok("fjo runner token");
+    assert_eq!(token.stdout.split_whitespace().count(), 1, "the token and nothing else");
+}
+
+/// Bug this prevents: half of an environment file sent before a name Forgejo refuses is reached,
+/// and a value that is changed on its way: quotes, `=` and spaces. A secret cannot be read back,
+/// so the values are checked on variables, which go through the same reader.
+#[test]
+fn an_env_file_sets_every_name_in_it_or_none() {
+    let inst = instance_or_skip!();
+    let repo = TestRepo::create_initialized(inst, "env-file");
+    if !actions_or_skip(inst, &repo, "setting from an environment file") {
+        return;
+    }
+    cover!(
+        porcelain: ["secret set", "variable set"],
+        hits: ["updateRepoSecret", "createRepoVariable", "updateRepoVariable"],
+    );
+    let slug = repo.slug();
+    let dir = tempfile::tempdir().expect("a scratch directory");
+    let file = |name: &str, text: &str| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, text).expect("write the file");
+        path.to_str().expect("a UTF-8 path").to_owned()
+    };
+    let good = file("good.env", "# two\nREGION=eu=west 1\nexport GREETING=\"hello there\"\n");
+    // Forgejo's own rule, read back from it: a name with this prefix is refused.
+    let (code, body) =
+        repo.api("PUT", "actions/secrets/FORGEJO_KEY", Some(r#"{"data":"not-a-secret"}"#));
+    assert_eq!(code, 400, "the premise, a reserved prefix: {body}");
+    let bad = file("bad.env", "FIRST=one\nFORGEJO_KEY=two\n");
+
+    for kind in ["secret", "variable"] {
+        let refused = inst.fjo([kind, "set", "--env-file", &bad, "-R", &slug]);
+        refused.assert_code(USAGE, "fjo set of a file with a reserved name");
+        refused.assert_says("FORGEJO_KEY");
+        let listed = inst.fjo([kind, "list", "--json", "name", "-R", &slug]).json();
+        assert_eq!(listed, serde_json::json!([]), "nothing of the refused file was set");
+
+        let set = inst.fjo([kind, "set", "--env-file", &good, "-R", &slug]);
+        set.assert_ok("fjo set --env-file");
+        assert!(!format!("{}{}", set.stdout, set.stderr).contains("eu=west"), "no value is shown");
+        inst.fjo([kind, "set", "--env-file", &good, "-R", &slug]).assert_ok("and once more");
+        let (code, body) = repo.api("GET", &format!("actions/{kind}s"), None);
+        assert_eq!(code, 200, "{body}");
+        for name in ["REGION", "GREETING"] {
+            assert!(body.contains(name), "{name} is there: {body}");
+        }
+    }
+    for (name, value) in [("REGION", "eu=west 1"), ("GREETING", "hello there")] {
+        let (_, body) = repo.api("GET", &format!("actions/variables/{name}"), None);
+        let stored: serde_json::Value = serde_json::from_str(&body).expect("a variable");
+        assert_eq!(stored["data"], value, "{body}");
+    }
+}
+
+/// Bug this prevents: "not found" for a repository that is there and only has Actions off, which
+/// Forgejo answers with the same bare 404.
+#[test]
+fn a_repository_with_actions_off_is_said_to_have_them_off() {
+    let inst = instance_or_skip!();
+    let repo = TestRepo::create_initialized(inst, "actions-off");
+    cover!(porcelain: ["run list"], hits: ["ListActionRuns", "repoGet"]);
+    let (code, body) =
+        inst.api("PATCH", &format!("repos/{}", repo.slug()), Some(r#"{"has_actions":false}"#));
+    assert_eq!(code, 200, "{body}");
+    let (code, body) = repo.api("GET", "actions/runs", None);
+    assert_eq!(code, 404, "the premise: {body}");
+    inst.fjo(["run", "list", "-R", &repo.slug()])
+        .assert_code(USAGE, "fjo run list with Actions off")
+        .assert_says("switched off");
+}

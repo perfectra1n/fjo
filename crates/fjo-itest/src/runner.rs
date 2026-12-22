@@ -419,6 +419,42 @@ pub fn echo_unseen(marker: &str) -> String {
     format!("printf '%s%s\\n' '{a}' '{b}'")
 }
 
+/// A shell script that stores `contents` as `path` in the run's artifact `name`.
+///
+/// What `actions/upload-artifact` does, for a runner image with no Node to run it: the version-3
+/// artifact routes, over busybox `nc`, with the token the runner hands every step. `name`, `path`
+/// and `contents` go into single quotes and a URL, so they are kept to plain characters. A
+/// refused request prints the answer and fails the step. The `sleep` holds `nc`'s input open:
+/// it closes its half of the connection at the end of it, which cancels the request in Forgejo.
+pub fn store_artifact(name: &str, path: &str, contents: &str) -> String {
+    format!(
+        r#"base="${{ACTIONS_RUNTIME_URL%/}}/_apis/pipelines/workflows/$GITHUB_RUN_ID/artifacts"
+hostport="${{base#http://}}"; hostport="${{hostport%%/*}}"
+route="/${{base#http://*/}}"
+printf '%s' '{contents}' > "$HOME/part"
+len=$(wc -c < "$HOME/part" | tr -d ' ')
+sum=$(md5sum "$HOME/part" | cut -c1-32 | xxd -r -p | base64)
+hash=$(printf '%s' '{name}' | md5sum | cut -c1-32)
+send() {{
+  {{ printf '%s %s HTTP/1.1
+Host: %s
+Authorization: Bearer %s
+Connection: close
+' "$1" "$2" "$hostport" "$ACTIONS_RUNTIME_TOKEN"
+    printf 'Content-Length: %s
+Content-Range: bytes 0-%s/%s
+x-actions-results-md5: %s
+
+' "$3" "$((len-1))" "$len" "$sum"
+    [ "$3" = 0 ] || cat "$HOME/part"
+    sleep 1; }} | nc "${{hostport%:*}}" "${{hostport#*:}}" > "$HOME/answer"
+  head -n 1 "$HOME/answer" | grep -q ' 200 ' || {{ cat "$HOME/answer"; exit 1; }}
+}}
+send PUT "$route/$hash/upload?itemPath={name}/{path}" "$len"
+send PATCH "$route?artifactName={name}" 0"#
+    )
+}
+
 /// Statuses after which a Forgejo run or job will not change on its own. Forgejo has no
 /// `completed` status with a separate `conclusion`, as Gitea does: the status *is* the outcome.
 pub fn is_finished(status: &str) -> bool {
