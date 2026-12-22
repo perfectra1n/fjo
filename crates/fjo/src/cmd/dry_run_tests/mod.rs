@@ -556,6 +556,49 @@ fn webhook_edit_previews_the_stored_header_without_showing_it() {
     assert!(!report.to_string().contains("stored-header"), "{report}");
 }
 
+/// Bug this prevents: a preview that stops at the first of several writes that do not need one
+/// another: `delete --cleanup-tag` without the tag, `upload a b` with `a` alone, `--clobber`
+/// without the delete of what it replaces.
+#[test]
+fn a_release_preview_shows_every_write_it_can() {
+    let writes = |argv: &'static [&'static str]| {
+        const V1: &str = r#"{"id":5,"tag_name":"v1","assets":[{"id":9,"name":"Cargo.toml"}]}"#;
+        const V2: &str = r#"{"id":6,"tag_name":"v2"}"#;
+        let o = run(&Case {
+            argv,
+            reads: &[
+                ("/api/v1/repos/o/r/releases/tags/v1", V1),
+                ("/api/v1/repos/o/r/releases/tags/v2", V2),
+            ],
+            git: checkout,
+        });
+        assert!(o.sent.is_empty(), "{:?}", o.sent);
+        assert!(o.result.as_ref().is_err_and(forgejo_core::dry_run::withheld), "{:?}", o.result);
+        let report = crate::dry_run::to_json(&o.withheld);
+        let requests = report["requests"].as_array().expect("requests").clone();
+        requests
+            .iter()
+            .map(|r| {
+                let url = r["url"].as_str().unwrap_or_default();
+                let at = url.split_once("/repos/o/r/").map_or(url, |(_, at)| at);
+                format!("{} {at}", r["method"].as_str().unwrap_or_default())
+            })
+            .collect::<Vec<String>>()
+    };
+    assert_eq!(
+        writes(&["release", "delete", "v1", "v2", "--cleanup-tag", "--yes", "-R", "o/r"]),
+        ["DELETE releases/5", "DELETE tags/v1", "DELETE releases/6", "DELETE tags/v2"]
+    );
+    assert_eq!(
+        writes(&["release", "upload", "v1", "Cargo.toml", "src/lib.rs", "--clobber", "-R", "o/r"]),
+        [
+            "POST releases/5/assets?name=fjo-replacing-Cargo.toml",
+            "DELETE releases/5/assets/9",
+            "POST releases/5/assets?name=lib.rs",
+        ]
+    );
+}
+
 /// The JSON report's contract, through whole commands: under `--json` a write that has nothing
 /// to do withholds nothing and succeeds (its report is the empty one, which `exit::report`
 /// always prints in this mode), and a read made a write by its flag reports every write.

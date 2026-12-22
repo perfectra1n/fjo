@@ -84,6 +84,11 @@ pub const CASES: &[Case] = &[
         git: checkout,
     },
     Case {
+        argv: &["release", "edit-asset", "v1", "a.bin", "--name", "b.bin", "-R", "o/r"],
+        reads: &[("/api/v1/repos/o/r/releases/tags/v1", RELEASE)],
+        git: checkout,
+    },
+    Case {
         argv: &["release", "upload", "v1", ASSET, "-R", "o/r"],
         reads: &[("/api/v1/repos/o/r/releases/tags/v1", RELEASE)],
         git: checkout,

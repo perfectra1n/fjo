@@ -429,12 +429,24 @@ pub async fn release_by_tag(cx: &Cx, tag: &str) -> Result<Release> {
         .map_err(|e| e.retarget_not_found(Resource::Release, tag, cx.repo().ok()))
 }
 
-/// An asset of a release, by name.
-pub fn asset_by_name<'a>(
-    release: &'a Release,
-    name: &str,
-) -> Option<&'a forgejo_model::Attachment> {
-    release.assets.iter().find(|a| a.name == name)
+/// A release by tag, or the latest one, saying which.
+pub async fn release_for(cx: &Cx, tag: Option<&str>) -> Result<Release> {
+    if let Some(tag) = tag {
+        return release_by_tag(cx, tag).await;
+    }
+    let latest = cx.api.repo().get_latest_release(cx.owner()?, cx.name()?).await.map_err(|e| {
+        if !e.answered_not_found() {
+            return e;
+        }
+        let list = cx.command("release list");
+        e.retarget_not_found(Resource::Release, "latest", cx.repo().ok()).with_hint(format!(
+            "no release is published, drafts and prereleases aside; `{list}` shows what there is, \
+             and a tag names one"
+        ))
+    })?;
+    // Not only on a terminal: a script that left the tag out has to be able to tell.
+    support::warn(&format!("using the latest release, {}", latest.tag_name));
+    Ok(latest)
 }
 
 pub fn attachment_id(asset: &forgejo_model::Attachment) -> AttachmentId {
