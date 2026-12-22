@@ -219,7 +219,7 @@ A bot that has only a password can get a scoped token without a browser: `printf
 
 Instead of a token, a login can sign every API request with an SSH key that is on your account: `fjo auth login --host git.example.org --ssh-key ~/.ssh/id_ed25519`, or `--ssh-agent-key` to have ssh-agent sign (RSA keys too). Git over HTTPS, the package registries and private release attachments still need a token.
 
-`fjo auth setup-git` registers a Git credential helper so Git can use your saved token. The helper ignores Git's credential-removal requests, so a rejected push does not remove your `fjo` login.
+`fjo auth setup-git` registers a Git credential helper so Git can use your saved token. The helper ignores Git's credential-removal requests, so a rejected push does not remove your `fjo` login. `--all` configures every host you have a login for, `--local` writes the current repository's configuration instead of your global one, and `--keep-helpers` keeps the host's other helpers and adds fjo's after them.
 
 ## Forgejo features
 

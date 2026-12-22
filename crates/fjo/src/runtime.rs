@@ -642,6 +642,13 @@ fn guarded(cli: GitCli, shown_dir: Option<crate::session::ResolvedPath>) -> Box<
     }
 }
 
+/// Git in the work directory (`--cwd`, or the current directory), for a command without a
+/// [`Runtime`]: one that reaches no instance, so with none's TLS settings.
+pub fn work_dir_git() -> Box<dyn GitCtx> {
+    let dir = crate::session::checkout_path(None);
+    guarded(checkout_git(dir.as_ref()), dir)
+}
+
 /// `fjo/0.1.0 (forgejo-api 17.0.2)`, so an instance's logs can attribute the traffic.
 pub fn user_agent() -> String {
     format!("fjo/{} (forgejo-api {})", env!("CARGO_PKG_VERSION"), crate::spec_version())

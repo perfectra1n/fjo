@@ -752,6 +752,80 @@ fn git_clones_a_private_repository_with_the_credential_helper_setup_git_wrote() 
     assert!(remote.trim() == url, "the remote should be exactly what was cloned: {remote}");
 }
 
+/// `setup-git --local --keep-helpers` writes only the checkout's `.git/config`, keeps a helper
+/// that was there first (fjo's goes after it), and is then enough for git to fetch a private
+/// repository. `--all` configures every host with a login, without touching the network.
+#[test]
+fn setup_git_local_keeps_other_helpers_and_still_clones() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["auth setup-git", "auth git-credential"]);
+
+    let repo = TestRepo::create_initialized(inst, "setupgitlocal");
+    let cfg = Config::new("setupgitlocal");
+    let home = Scratch::new("setupgitlocal-home");
+    let home_path = home.path().to_string_lossy().into_owned();
+    let mut env = cfg.env();
+    env.push(("HOME", &home_path));
+    env.push(("XDG_CONFIG_HOME", &home_path));
+    let git_env: Vec<(&str, &str)> = vec![
+        ("HOME", &home_path),
+        ("XDG_CONFIG_HOME", &home_path),
+        ("FJO_CONFIG_DIR", &cfg.path),
+        ("FJO_CREDENTIAL_STORE", "file"),
+    ];
+    inst.fjo_env(
+        Path::new("."),
+        &env,
+        ["auth", "login", "--host", &inst.base_url, "--token", &inst.token],
+    )
+    .assert_ok("fjo auth login");
+
+    // A checkout with a token-less remote and a helper of its own that answers nothing.
+    let checkout = home.path().join("checkout");
+    std::fs::create_dir_all(&checkout).unwrap();
+    let url = format!("{}/{}.git", inst.base_url, repo.slug());
+    let section = format!("credential.{}.helper", inst.base_url.trim_end_matches('/'));
+    for args in [
+        vec!["init", "--quiet"],
+        vec!["remote", "add", "origin", &url],
+        vec!["config", "--local", &section, "!true"],
+    ] {
+        let (ok, text) = git_try(&checkout, &git_env, &args);
+        assert!(ok, "git {args:?}: {text}");
+    }
+    let (ok, text) = git_try(&checkout, &git_env, &["fetch", "--quiet", "origin"]);
+    assert!(!ok, "the fetch succeeded before setup-git, so the one below proves nothing:\n{text}");
+
+    let checkout_arg = checkout.to_string_lossy().into_owned();
+    inst.fjo_env(
+        Path::new("."),
+        &env,
+        ["auth", "setup-git", "--local", "--keep-helpers", "--cwd", &checkout_arg],
+    )
+    .assert_ok("fjo auth setup-git --local --keep-helpers");
+
+    let (_, helpers) = git_try(&checkout, &git_env, &["config", "--local", "--get-all", &section]);
+    let helpers: Vec<&str> = helpers.lines().collect();
+    assert_eq!(helpers.len(), 2, "{helpers:?}");
+    assert_eq!(helpers[0], "!true", "the helper that was there stays first: {helpers:?}");
+    assert!(helpers[1].ends_with("auth git-credential"), "fjo's comes last: {helpers:?}");
+    assert!(!home.path().join(".gitconfig").exists(), "--local wrote the global configuration");
+
+    let (ok, text) = git_try(&checkout, &git_env, &["fetch", "--quiet", "origin"]);
+    assert!(ok, "git could not fetch with fjo's helper after the kept one:\n{text}");
+
+    // `--all`: the live host and one that cannot be reached; both are configured, offline.
+    let hosts = cfg.read("hosts.toml");
+    let unreachable = "\n[[hosts]]\nname = \"localhost:1\"\nurl = \"http://localhost:1\"\n\
+                       active_login = \"nobody\"\n\n[[hosts.logins]]\nuser = \"nobody\"\n";
+    std::fs::write(cfg.dir.join("hosts.toml"), format!("{hosts}{unreachable}")).unwrap();
+    let all = inst.fjo_env(Path::new("."), &env, ["auth", "setup-git", "--all"]);
+    all.assert_ok("fjo auth setup-git --all");
+    let gitconfig = std::fs::read_to_string(home.path().join(".gitconfig")).unwrap_or_default();
+    assert!(gitconfig.contains("http://localhost:1"), "{gitconfig}");
+    assert!(gitconfig.contains(inst.base_url.trim_end_matches('/')), "{gitconfig}");
+}
+
 // ------------------------------------------------------------------------------------ config
 
 /// `config` is a file round trip, and its one observable consequence against a live instance is
