@@ -26,6 +26,12 @@ impl Steps {
         self.done.retain(|s| s != step);
     }
 
+    /// Whether [`Steps::failed`] reports the steps done, rather than `e` alone: asked first by a
+    /// caller whose `retry` is more than words (a body saved in a file).
+    pub fn reports(&self, e: &Error) -> bool {
+        !self.done.is_empty() && !forgejo_core::dry_run::withheld(e)
+    }
+
     /// The error of the command that ends because `step` (`close #5`) failed with `e`. `retry`
     /// is what does the rest, without any step already done; with none, the report says that
     /// running the command again would repeat them.
@@ -37,10 +43,9 @@ impl Steps {
         e: Error,
         retry: impl IntoIterator<Item = Carried>,
     ) -> Error {
-        let Some((what, done)) = self.done.split_first() else { return e };
-        if forgejo_core::dry_run::withheld(&e) {
+        let Some((what, done)) = self.done.split_first().filter(|_| self.reports(&e)) else {
             return e;
-        }
+        };
         // What `e` says to do names the instance, as it would have on its own.
         let e = match crate::session::instance() {
             Some(instance) => e.on_instance(instance),
@@ -457,7 +462,16 @@ mod tests {
                 assert!(matches!(e.kind(), ErrorKind::Forbidden { .. }), "{argv:?}: {e:?}");
                 continue;
             }
-            let (code, was_done, failed, with) = stopped(&argv, routes, git);
+            let (code, was_done, failed, mut with) = stopped(&argv, routes, git);
+            for retry in &mut with {
+                // A body that fits on no command line is in a file, and there whole.
+                if let Some((_, rest)) = retry.split_once("--body-file ") {
+                    let file = rest.split(' ').next().unwrap_or_default().to_owned();
+                    assert_eq!(std::fs::read_to_string(&file).expect(&file), "one\ntwo");
+                    std::fs::remove_file(&file).expect(&file);
+                    *retry = retry.replace(&file, "FILE");
+                }
+            }
             assert_eq!(was_done, *done, "{argv:?}");
             assert_eq!(failed, *step, "{argv:?}");
             assert_eq!(with, *retry, "{argv:?}");

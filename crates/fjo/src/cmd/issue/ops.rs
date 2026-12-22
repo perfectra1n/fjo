@@ -750,8 +750,8 @@ async fn apply_edit(cx: &mut Cx, a: &EditArgs) -> Result<(Issue, Vec<String>)> {
         })?
     } else {
         let issue = shared::patch_issue(cx, number, &patch).await.map_err(|e| {
-            let retry = rest_of_edit(cx, a, &[], &patch);
-            steps.failed(format!("make the other changes to #{number}"), e, [retry.into()])
+            let retry = steps.reports(&e).then(|| rest_of_edit(cx, a, &[], &patch).into());
+            steps.failed(format!("make the other changes to #{number}"), e, retry)
         })?;
         support::interact::delivered();
         steps.done(format!("the other changes were made to #{number}"));
@@ -767,8 +767,8 @@ fn label_removed(label: &Label) -> String {
 }
 
 /// The command that does what is left of the edit `a` once its new labels are on: take `labels`
-/// off, and make the changes of `patch`. A body that is not on the command line or in a file (it
-/// came from the editor or a pipe, or has several lines) is left for the user to name.
+/// off, and make the changes of `patch`. A body that is in no file and does not fit on the
+/// command line (it came from the editor or a pipe, or has several lines) is saved in one.
 fn rest_of_edit(cx: &Cx, a: &EditArgs, labels: &[Label], patch: &IssuePatch) -> Command {
     let mut cmd = cx.command("issue edit").operand(&a.target.number.to_string());
     for label in labels {
@@ -784,7 +784,14 @@ fn rest_of_edit(cx: &Cx, a: &EditArgs, labels: &[Label], patch: &IssuePatch) -> 
             None if a.body.is_some() && !a.editor && !body.contains('\n') => {
                 cmd.flag_value("--body", body)
             }
-            None => cmd.flag("--body-file FILE"),
+            None => match support::interact::save_body(body, support::Ext::Markdown) {
+                Some(saved) => {
+                    support::interact::delivered();
+                    cmd.flag_value("--body-file", &saved)
+                }
+                // Long, but whole.
+                None => cmd.flag_value("--body", body),
+            },
         };
     }
     if let Some(title) = &a.milestone {
@@ -911,8 +918,9 @@ async fn edit_labels(
     }
     for (i, label) in labels.removing.iter().enumerate() {
         shared::detach_label(cx, a.target.number, label, &labels.attached).await.map_err(|e| {
-            let retry = rest_of_edit(cx, a, &labels.removing[i..], patch);
-            steps.failed(format!("remove label {}", label.name), e, [retry.into()])
+            let left = &labels.removing[i..];
+            let retry = steps.reports(&e).then(|| rest_of_edit(cx, a, left, patch).into());
+            steps.failed(format!("remove label {}", label.name), e, retry)
         })?;
         steps.done(label_removed(label));
     }
