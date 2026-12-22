@@ -24,6 +24,7 @@ use forgejo_core::context::git::GitCtx;
 use forgejo_core::context::{
     RESOLVED_BASE, RESOLVED_NONE, RESOLVED_SUFFIX, RemoteOn, remote_score, resolved_key,
 };
+use forgejo_core::error::render::Carried;
 use forgejo_core::http::redact;
 use forgejo_core::types::RepoSlug;
 use forgejo_core::{Error, Result};
@@ -129,7 +130,11 @@ fn view(rt: &Runtime, globals: &GlobalOpts, emit: &mut Emit) -> Result<()> {
 
 /// Every choice saved in this checkout: the key and its value.
 fn saved(git: &dyn GitCtx) -> Result<Vec<(String, String)>> {
-    git.config_get_regexp(&format!(r"^remote\..*\.{RESOLVED_SUFFIX}$"))
+    git.config_get_regexp(&saved_pattern())
+}
+
+fn saved_pattern() -> String {
+    format!(r"^remote\..*\.{RESOLVED_SUFFIX}$")
 }
 
 /// The steps that make `value`, saved on `remote`, the one default of this checkout: it is
@@ -144,24 +149,56 @@ pub(super) fn default_is<'a>(
     renamed: Option<&str>,
 ) -> Result<Vec<Local<'a>>> {
     let key = resolved_key(remote);
+    let mut before = saved(git)?;
+    let check = !before.is_empty();
+    // Git does not replace two values with one.
+    let twice = before.iter().filter(|(saved, _)| *saved == key).count() > 1;
     let kept = [Some(key.clone()), renamed.map(resolved_key)];
-    let others = saved(git)?.into_iter().map(|(other, _)| other);
-    let others = others.filter(|other| !kept.contains(&Some(other.clone())));
-    let removals: Vec<Local<'a>> = others
-        .map(|other| Local {
-            doing: format!("remove the older {other}, which may still be the one that counts"),
-            done: format!("{other} was removed"),
-            by: steps::git(None, &["config", "--local", "--unset", &other]),
-            act: Box::new(move || git.config_unset_local(&other)),
-        })
-        .collect();
-    let write = Local {
+    before.retain(|(other, _)| !kept.contains(&Some(other.clone())));
+    before.dedup_by(|a, b| a.0 == b.0);
+    let removal = |other: String| Local::<'a> {
+        doing: format!("remove the older {other}, which may still be the one that counts"),
+        done: format!("the older {other} was removed from .git/config"),
+        by: steps::git(None, &["config", "--local", "--unset-all", &other]),
+        act: Box::new(move || git.config_unset_local(&other)),
+    };
+    let mut plan: Vec<Local<'a>> = twice.then(|| removal(key.clone())).into_iter().collect();
+    let wrote = key.clone();
+    plan.push(Local {
         doing: format!("save the default repository on remote {remote}"),
         done: format!("the default repository was saved on remote {remote}"),
         by: steps::git(None, &["config", "--local", &key, value]),
-        act: Box::new(move || git.config_set_local(&key, value)),
-    };
-    Ok(std::iter::once(write).chain(removals).collect())
+        act: Box::new(move || git.config_set_local(&wrote, value)),
+    });
+    plan.extend(before.into_iter().map(|(other, _)| removal(other)));
+    if check {
+        plan.push(Local {
+            doing: "leave no other default".to_owned(),
+            done: "it is the only one".to_owned(),
+            by: where_it_is(),
+            act: Box::new(move || none_left(git, Some((&key, value)))),
+        });
+    }
+    Ok(plan)
+}
+
+/// The command that says which file each choice is in.
+fn where_it_is() -> Carried {
+    let pattern = saved_pattern();
+    steps::git(None, &["config", "--show-origin", "--get-regexp", &pattern])
+}
+
+/// Refuse to call it done while git still reads a choice other than `only` from a file this
+/// command does not write: `config.worktree`, or the configuration of the user.
+fn none_left(git: &dyn GitCtx, only: Option<(&str, &str)>) -> Result<()> {
+    let left = saved(git)?.into_iter().find(|(key, value)| Some((&**key, &**value)) != only);
+    match left {
+        None => Ok(()),
+        Some((key, value)) => Err(usage(format!(
+            "{key} is still {value}, in a file other than this checkout's .git/config; remove it \
+             there"
+        ))),
+    }
 }
 
 /// Save `value` on `remote` as this checkout's only default.
@@ -175,10 +212,13 @@ fn unset(rt: &Runtime) -> Result<()> {
         support::note(rt.term(), "no default repository saved for this checkout");
         return Ok(());
     }
+    let mut steps = Steps::default();
     for (key, _) in &existing {
         rt.git().config_unset_local(key)?;
-        support::note(rt.term(), &format!("unset {key}"));
     }
+    steps.done("no default is left in this checkout's .git/config");
+    none_left(rt.git(), None).map_err(|e| steps.failed("leave no default", e, [where_it_is()]))?;
+    support::note(rt.term(), "unset the default repository of this checkout");
     Ok(())
 }
 
@@ -392,7 +432,7 @@ mod tests {
             watch_git(None);
             done.unwrap_or_else(|e| panic!("{argv:?}: {e:?}"));
             let removed = removed.iter().filter(|r| !r.is_empty());
-            let removed = removed.map(|r| format!("--unset {}", resolved_key(r)));
+            let removed = removed.map(|r| format!("--unset-all {}", resolved_key(r)));
             let wanted: Vec<String> =
                 std::iter::once(format!("{} {RESOLVED_BASE}", resolved_key(saved)))
                     .chain(removed)

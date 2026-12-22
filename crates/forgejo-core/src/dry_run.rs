@@ -444,7 +444,7 @@ impl<G: GitCtx> GitCtx for DryRunGit<G> {
     }
 
     fn config_unset_local(&self, key: &str) -> Result<()> {
-        Err(self.withhold(&os(&["config", "--local", "--unset", key])))
+        Err(self.withhold(&os(&["config", "--local", "--unset-all", key])))
     }
 
     fn current_branch(&self) -> Result<Option<String>> {

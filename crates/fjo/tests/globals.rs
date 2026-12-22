@@ -2324,6 +2324,62 @@ fn a_failure_after_the_editor_closed_keeps_what_was_typed() {
     }
 }
 
+/// Bug this prevents: `repo set-default` failing on a choice saved twice, or saying that an older
+/// one is gone while git still reads it from another file, where it is what counts.
+#[cfg(unix)]
+#[test]
+fn a_saved_default_is_removed_wherever_git_reads_it_or_said_to_be_left() {
+    let (origin, upstream) = ("remote.origin.fjo-resolved", "remote.upstream.fjo-resolved");
+    let twice: &[&[&str]] =
+        &[&["config", "--add", upstream, "x/y"], &["config", "--add", upstream, "base"]];
+    let own_twice: &[&[&str]] =
+        &[&["config", "--add", origin, "x/y"], &["config", "--add", origin, "z/z"]];
+    let elsewhere: &[&[&str]] = &[
+        &["config", "extensions.worktreeConfig", "true"],
+        &["config", "--worktree", upstream, "x/y"],
+    ];
+    let own_elsewhere: &[&[&str]] = &[
+        &["config", "extensions.worktreeConfig", "true"],
+        &["config", "--worktree", origin, "x/y"],
+    ];
+    let unset = &["repo", "set-default", "--unset"][..];
+    let set = &["repo", "set-default", "o/r"][..];
+    for (setup, argv, code, left) in [
+        (twice, unset, 0, ""),
+        (twice, set, 0, "remote.origin.fjo-resolved base"),
+        (own_twice, set, 0, "remote.origin.fjo-resolved base"),
+        (elsewhere, unset, 1, "remote.upstream.fjo-resolved x/y"),
+        (elsewhere, set, 1, "remote.origin.fjo-resolved base remote.upstream.fjo-resolved x/y"),
+        (own_elsewhere, set, 1, "remote.origin.fjo-resolved base remote.origin.fjo-resolved x/y"),
+    ] {
+        let (home, checkout) = (tmp(), tmp());
+        let git = |args: &[&str]| {
+            let mut git = std::process::Command::new("git");
+            git.env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1");
+            let out = git.current_dir(checkout.path()).args(args).output().expect("git runs");
+            String::from_utf8_lossy(&out.stdout).split_whitespace().collect::<Vec<_>>().join(" ")
+        };
+        git(&["init", "-q"]);
+        git(&["remote", "add", "origin", "https://h.test/o/r.git"]);
+        git(&["remote", "add", "upstream", "https://h.test/x/y.git"]);
+        for args in setup {
+            git(args);
+        }
+        let out = cmd(home.path())
+            .current_dir(checkout.path())
+            .envs([("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_CONFIG_NOSYSTEM", "1")])
+            .envs([("FJO_HOST", "https://h.test"), ("FJO_TOKEN", "t")])
+            .args(argv)
+            .output()
+            .expect("runs");
+        let said = String::from_utf8_lossy(&out.stderr).into_owned();
+        let now = git(&["config", "--get-regexp", "fjo-resolved"]);
+        assert_eq!((out.status.code(), now.as_str()), (Some(code), left), "{argv:?}: {said}");
+        let told = said.contains(".fjo-resolved is still x/y") && said.contains("--show-origin");
+        assert_eq!(told, code == 1, "{argv:?}: {said}");
+    }
+}
+
 /// Bug this prevents: a wiki page that comes back from a failed `wiki create -e` without the blank
 /// lines and the comment it began with, and a title the shell or fjo would read as a flag.
 #[cfg(unix)]

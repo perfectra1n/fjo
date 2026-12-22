@@ -327,9 +327,18 @@ impl GitCtx for FakeGit {
                         ));
                     }
                 }
+                // Git renames the section, and so every key in it.
+                let mut config = self.config.borrow_mut();
+                *config = std::mem::take(&mut *config)
+                    .into_iter()
+                    .map(|(key, value)| match key.strip_prefix(&format!("remote.{from}.")) {
+                        Some(rest) => (format!("remote.{to}.{rest}"), value),
+                        None => (key, value),
+                    })
+                    .collect();
                 return Ok(GitOutput::success());
             }
-            ["config", "--local", "--unset", key] => {
+            ["config", "--local", "--unset-all", key] => {
                 self.config.borrow_mut().remove(*key);
                 return Ok(GitOutput::success());
             }
@@ -396,7 +405,7 @@ impl GitCtx for FakeGit {
             argv: vec![
                 "config".to_owned(),
                 "--local".to_owned(),
-                "--unset".to_owned(),
+                "--unset-all".to_owned(),
                 key.to_owned(),
             ],
             io: GitIo::Capture,

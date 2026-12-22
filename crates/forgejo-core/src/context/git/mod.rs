@@ -128,7 +128,8 @@ pub trait GitCtx {
     /// `git config --local <key> <value>`, used by `fjo repo set-default`.
     fn config_set_local(&self, key: &str, value: &str) -> Result<()>;
 
-    /// `git config --local --unset <key>`. Idempotent: unsetting a key that was never set is
+    /// `git config --local --unset-all <key>`: a key may be there more than once, which plain
+    /// `--unset` refuses. Idempotent: unsetting a key that was never set is
     /// success, so `fjo repo set-default --unset` does not fail the second time it is run.
     fn config_unset_local(&self, key: &str) -> Result<()>;
 

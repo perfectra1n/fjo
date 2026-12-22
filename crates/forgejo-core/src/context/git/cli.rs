@@ -210,12 +210,12 @@ impl GitCtx for GitCli {
     }
 
     fn config_unset_local(&self, key: &str) -> Result<()> {
-        let out = self.try_run(&["config", "--local", "--unset", key])?;
+        let out = self.try_run(&["config", "--local", "--unset-all", key])?;
         // git exits 5 for "the key did not exist", which is success for an idempotent unset.
         // Matching on the exit code rather than on empty stderr, because a *real* failure with
         // a quiet git would otherwise be swallowed.
         if !out.ok && out.code != Some(5) {
-            return Err(super::failed(&["config", "--local", "--unset", key], &out, false));
+            return Err(super::failed(&["config", "--local", "--unset-all", key], &out, false));
         }
         Ok(())
     }

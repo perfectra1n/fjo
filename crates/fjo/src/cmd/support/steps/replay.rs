@@ -424,7 +424,7 @@ impl World {
         crate::runtime::testing::watch_git(Some(Rc::new(move |dir, words| {
             let writes = matches!(words[0].as_str(), "clone" | "push")
                 || words[0] == "remote" && words.len() > 2
-                || words[0] == "config" && words.len() == 4;
+                || words.len() == 4 && words[..2] == ["config", "--local"];
             if !writes {
                 return None;
             }
