@@ -690,6 +690,30 @@ fn a_repository_secret_can_be_set_and_named_but_never_read_back() {
     assert!(!body.contains("REGISTRY_TOKEN"), "the secret should be gone: {body}");
 }
 
+/// Bug this prevents: `secret list --user` refused as something Forgejo has no route for. An
+/// account's own secrets list as a repository's do.
+#[test]
+fn a_users_own_secret_is_listed() {
+    let inst = instance_or_skip!();
+    cover!(
+        porcelain: ["secret set", "secret list", "secret delete"],
+        hits: ["updateUserSecret", "userListActionsSecrets", "deleteUserSecret"],
+    );
+    let named = || {
+        inst.fjo(["secret", "list", "--user", "--json", "name"])
+            .assert_ok("fjo secret list --user")
+            .json()
+            .to_string()
+            .contains("USER_LIST_TOKEN")
+    };
+    inst.fjo(["secret", "set", "USER_LIST_TOKEN", "--user", "-b", "value"])
+        .assert_ok("fjo secret set --user");
+    assert!(named(), "the secret that was set");
+    inst.fjo(["secret", "delete", "USER_LIST_TOKEN", "--user", "--yes"])
+        .assert_ok("fjo secret delete --user");
+    assert!(!named(), "the secret that was deleted");
+}
+
 /// Bug this prevents: a variable's value being reported from the request rather than the server.
 ///
 /// Variables are the readable half of the pair, so unlike a secret this can be checked by

@@ -8,11 +8,6 @@
 //! usable across all of someone's repositories without copying a token into each one. So it is
 //! exposed as a first-class `--user` flag rather than left to `fjo raw`.
 //!
-//! The user scope is also **asymmetric**: Forgejo has `PUT` and `DELETE` for
-//! `/user/actions/secrets/{secretname}` and *no* `GET` for the collection. So `--user` can set
-//! and delete but not list, and `list --user` says exactly that instead of printing an empty
-//! table that would read as "you have none".
-//!
 //! # The value is never echoed
 //!
 //! Not on success, not in an error, not under `--debug`. It is read from `-b`, from a file, from
@@ -181,13 +176,6 @@ fn cannot_read(name: &str) -> Error {
     ))
 }
 
-/// Why `secret list --user` cannot work.
-fn user_list_unsupported() -> Error {
-    usage(
-        "user-level secrets cannot be listed. Use `fjo secret set --user` or `fjo secret delete --user` to manage them. To list repository or organization secrets, run in a checkout or pass --org <name>."
-            .to_owned())
-}
-
 async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) -> Result<()> {
     let scope = args.scope.resolve(rt, globals)?;
     let window = support::Window::new(globals);
@@ -200,9 +188,10 @@ async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) ->
             let q = query::OrgListActionsSecretsQuery::default();
             window.drain(api.org().list_actions_secrets(org, &q)).await?
         }
-        // Not an empty list: an empty list would read as "you have no user secrets", which is a
-        // claim this API cannot support either way.
-        Scope::User => return Err(user_list_unsupported()),
+        Scope::User => {
+            let q = query::UserListActionsSecretsQuery::default();
+            window.drain(api.user().list_actions_secrets(&q)).await?
+        }
     };
 
     let listing = Listing {
@@ -459,16 +448,19 @@ mod tests {
         assert!(msg.contains("fjo variable"), "{msg}");
     }
 
-    /// `list --user` must say the route does not exist rather than print an empty table that
-    /// reads as "you have no user secrets".
+    /// Bug this prevents: `list --user` refused as something Forgejo cannot do, which it can.
     #[test]
-    fn listing_user_secrets_says_the_api_cannot() {
-        let e = user_list_unsupported();
-        let msg = e.to_string();
-        assert!(msg.contains("user-level secrets cannot be listed"), "{msg}");
-        // And it names what *does* work, so the user is not left at a dead end.
-        assert!(msg.contains("fjo secret set --user"), "{msg}");
-        assert!(msg.contains("--org"), "{msg}");
+    fn listing_user_secrets_reads_the_users_own() {
+        use crate::cmd::support::testing;
+        let fake = std::sync::Arc::new(testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/user/actions/secrets",
+            testing::one_page(r#"[{"name":"TOKEN","created_at":"2026-09-01T00:00:00Z"}]"#),
+        ));
+        testing::run_argv(&["secret", "list", "--user"], fake.clone(), testing::checkout)
+            .expect("the listing");
+        assert_eq!(testing::calls(&fake, "GET", "/api/v1/user/actions/secrets").len(), 1);
     }
 
     #[test]

@@ -134,12 +134,12 @@ pub struct ListArgs {
     #[arg(long, value_name = "USER")]
     pub user: Option<UserArg>,
 
-    /// Only entries updated at or after this point: 2026-09-01, an RFC 3339 instant, or a
+    /// Only entries recorded at or after this point: 2026-09-01, an RFC 3339 instant, or a
     /// duration meaning "ago" (7d)
     #[arg(long, value_name = "WHEN")]
     pub from: Option<TimeBound>,
 
-    /// Only entries updated up to this point, same formats as --from; a date includes that day
+    /// Only entries recorded up to this point, same formats as --from; a date includes that day
     #[arg(long, value_name = "WHEN")]
     pub until: Option<EndBound>,
 
