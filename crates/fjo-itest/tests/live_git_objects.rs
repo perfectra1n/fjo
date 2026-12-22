@@ -361,6 +361,31 @@ fn a_branch_is_created_listed_viewed_renamed_and_deleted() {
     g(&["branch", "view", "b1"]).assert_code(5, "b1 is gone");
     g(&["branch", "delete", "main", "--yes"]).assert_code(2, "the default branch is refused");
 
+    // A deletion closes the pull requests from the branch and into it, which is said first.
+    let clone = dir.path().join("clone");
+    repo.clone_to(&clone);
+    commit_and_push(&clone, "topic", "t.txt", "t\n", "A change");
+    commit_and_push(&clone, "on-topic", "u.txt", "u\n", "Another");
+    let pull = |head: &str, base: &str| {
+        let body = serde_json::json!({"title": "t", "head": head, "base": base}).to_string();
+        let (code, said) = repo.api("POST", "pulls", Some(&body));
+        assert_eq!(code, 201, "{said}");
+        serde_json::from_str::<serde_json::Value>(&said).expect("JSON")["number"].clone()
+    };
+    let (from, into) = (pull("topic", "main"), pull("on-topic", "topic"));
+    g(&["branch", "delete", "topic"])
+        .assert_code(2, "asked first")
+        .assert_says(&format!("#{from} (from it)"))
+        .assert_says(&format!("#{into} (into it)"));
+    g(&["branch", "delete", "topic", "--yes"]).assert_ok("delete").assert_says("closes");
+    for number in [from, into] {
+        eventually(Duration::from_secs(60), || {
+            let (_, said) = repo.api("GET", &format!("pulls/{number}"), None);
+            said.contains(r#""state":"closed""#).then_some(())
+        })
+        .expect("closed with its branch");
+    }
+
     // What `branch delete` counts on when somebody else was first: Forgejo answers a 500.
     let (code, body) = repo.api("DELETE", "branches/b1", None);
     assert_eq!(code, 500, "a missing branch is not a server error any more: {body}");

@@ -1,12 +1,15 @@
 //! `fjo branch create`, `rename`, `delete`.
 
 use clap::Args as ClapArgs;
+use forgejo_client::Api;
+use forgejo_client::query::RepoListPullRequestsQuery;
 use forgejo_core::context::{GitCtx, RepoContext};
 use forgejo_core::dry_run::shell_word;
 use forgejo_core::error::{ErrorKind, Resource, Result};
-use forgejo_core::types::CommitSha;
 use forgejo_core::types::sha::abbreviate;
-use forgejo_model::{Branch, CreateBranchRepoOption, UpdateBranchRepoOption};
+use forgejo_core::types::{CommitSha, RepoSlug};
+use forgejo_model::{Branch, CreateBranchRepoOption, PullRequest, UpdateBranchRepoOption};
+use futures::{StreamExt as _, TryStreamExt as _};
 
 use super::protection_hint;
 use super::read::branch_rows;
@@ -60,6 +63,9 @@ pub struct RenameArgs {
 #[command(long_about = "\
 Delete branches on the server. Every branch is checked before any is deleted, and the default
 branch and protected ones are refused.
+
+Forgejo then closes every open pull request from the branch, in this or another repository, and
+every one into it. The ones of this repository are named before you confirm.
 
   fjo branch delete old-feature
   fjo branch delete old-a old-b --yes")]
@@ -197,8 +203,20 @@ pub async fn delete(
         |b: &Branch| b.name.clone(),
     )
     .await?;
-    plan.confirm(a.yes, |b| format!("delete branch {} of {slug}", b.name))?;
+    let open = open_pull_requests(&api, slug).await;
+    let closes = |b: &Branch| closed_with(&open, slug, &b.name);
+    plan.confirm(a.yes, |b| {
+        let closing = closes(b);
+        let and = if closing.is_empty() { "" } else { ", which" };
+        format!("delete branch {} of {slug}{and}{closing}", b.name)
+    })?;
+    // Nobody was asked, so it has not been said yet.
+    let unasked = a.yes.given() || crate::session::previews_writes();
     plan.run(async |b| {
+        let closing = closes(&b);
+        if unasked && !closing.is_empty() {
+            support::warn(&format!("note: deleting branch {}{closing}", b.name));
+        }
         let said = match delete_branch(&api, slug, &b.name).await? {
             Deleted::Now => format!("Deleted branch {} of {slug}", b.name),
             Deleted::Before => format!("Branch {} of {slug} was already gone", b.name),
@@ -207,4 +225,53 @@ pub async fn delete(
         Ok(())
     })
     .await
+}
+
+/// How many open pull requests are read to name those a deletion closes.
+const OPEN_SCAN: usize = 200;
+
+/// The repository's open pull requests, the first [`OPEN_SCAN`] of them, read once for however many
+/// branches are deleted. They are named as a courtesy, so not being able to is said and is no
+/// reason to stop.
+async fn open_pull_requests(api: &Api, slug: &RepoSlug) -> Vec<PullRequest> {
+    let query = RepoListPullRequestsQuery::default().with_state("open");
+    let listed = api.repo().list_pull_requests(&slug.owner, &slug.name, &query);
+    match listed.take(OPEN_SCAN).try_collect::<Vec<_>>().await {
+        Ok(open) => {
+            if open.len() == OPEN_SCAN {
+                support::warn(&format!(
+                    "note: {slug} may have more than {OPEN_SCAN} open pull requests; only that many \
+                     were looked at for ones this closes"
+                ));
+            }
+            open
+        }
+        // Its pull requests are switched off, so there are none.
+        Err(e) if e.answered_not_found() => Vec::new(),
+        Err(e) => {
+            support::warn(&format!("note: could not look for pull requests this closes: {e}"));
+            Vec::new()
+        }
+    }
+}
+
+/// ` closes the open pull requests #5 (from it), #7 (into it)`: what deleting `branch` does to
+/// `open`, or nothing.
+fn closed_with(open: &[PullRequest], slug: &RepoSlug, branch: &str) -> String {
+    let named: Vec<String> = open
+        .iter()
+        .filter_map(|pr| {
+            if pr.base.as_ref().is_some_and(|b| b.r#ref == branch) {
+                Some(format!("#{} (into it)", pr.number))
+            } else {
+                // A fork's branch of the same name stays where it is.
+                let own = resolve::head_matches(pr, branch) && resolve::head_is_base_repo(pr, slug);
+                own.then(|| format!("#{} (from it)", pr.number))
+            }
+        })
+        .collect();
+    if named.is_empty() {
+        return String::new();
+    }
+    format!(" closes the open pull requests {}", named.join(", "))
 }

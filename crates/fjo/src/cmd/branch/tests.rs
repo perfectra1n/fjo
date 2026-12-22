@@ -96,6 +96,7 @@ fn server_from(fake: FakeTransport) -> FakeTransport {
         "/api/v1/repos/o/r/branches",
         Canned::json(201, branch("topic", false)),
     );
+    let fake = t::on_fn(fake, "GET", "/api/v1/repos/o/r/pulls", |c| t::paged(c, "[]"));
     let fake = t::on(fake, "PATCH", "/api/v1/repos/o/r/branches/feature", t::empty());
     let fake = t::on(fake, "DELETE", "/api/v1/repos/o/r/branches/feature", t::empty());
     let fake = t::on(fake, "DELETE", "/api/v1/repos/o/r/branch_protections/main", t::empty());
@@ -225,6 +226,42 @@ fn delete_needs_yes_without_a_terminal() {
     let err = result.unwrap_err();
     assert!(err.to_string().contains("--yes"), "{err}");
     assert!(writes(&fake).is_empty());
+}
+
+/// Bug this prevents: pull requests closed by a deletion nobody said would close them.
+#[test]
+fn delete_names_the_pull_requests_it_closes() {
+    let pull = |number: u8, head: &str, repo: u8, base: &str| {
+        format!(
+            r#"{{"number":{number},"head":{{"ref":"{head}","repo_id":{repo}}},"base":{{"ref":"{base}","repo_id":1}}}}"#
+        )
+    };
+    let pulls = [
+        pull(5, "feature", 1, "main"),
+        pull(6, "x", 1, "feature"),
+        // A fork's own branch of that name.
+        pull(7, "feature", 2, "main"),
+        pull(8, "other", 1, "main"),
+    ];
+    let open = format!("[{}]", pulls.join(","));
+    let fake = t::on_fn(t::transport(), "GET", "/api/v1/repos/o/r/pulls", move |c| {
+        assert!(c.query.contains("state=open"), "{}", c.query);
+        t::paged(c, &open)
+    });
+    let fake = Arc::new(server_from(fake));
+    let argv = ["branch", "delete", "feature"];
+    let err = t::run_captured(&argv, fake.clone(), t::checkout).0.unwrap_err().to_string();
+    assert!(err.contains("closes the open pull requests #5 (from it), #6 (into it)"), "{err}");
+    assert!(!err.contains("#7") && !err.contains("#8"), "{err}");
+    assert!(writes(&fake).is_empty());
+
+    // Not being able to name them is no reason to keep the branch.
+    let broken = Canned::json(500, r#"{"message":"no"}"#);
+    let fake = t::on(t::transport(), "GET", "/api/v1/repos/o/r/pulls", broken);
+    let fake = Arc::new(server_from(fake));
+    let argv = ["branch", "delete", "feature", "--yes"];
+    t::run_captured(&argv, fake.clone(), t::checkout).0.unwrap();
+    assert_eq!(writes(&fake).len(), 1);
 }
 
 #[test]
