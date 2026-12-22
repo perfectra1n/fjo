@@ -95,16 +95,6 @@ struct Draft {
 }
 
 async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
-    if a.web {
-        let prefill: Vec<(&str, &str)> =
-            [("title", a.title.as_deref()), ("body", a.body.as_deref())]
-                .into_iter()
-                .filter_map(|(k, v)| v.filter(|v| !v.is_empty()).map(|v| (k, v)))
-                .collect();
-        let url = cx.web.clone().repo(cx.repo()?)?.path("issues/new").query(&prefill);
-        return cx.interact.open(&url);
-    }
-
     let mut draft = Draft {
         labels: a.label.clone(),
         assignees: a.assignee.clone(),
@@ -125,8 +115,12 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
         };
     }
 
-    if let Some(name) = &a.template {
-        let chosen = pick_template(cx, name).await?;
+    let template = match &a.template {
+        Some(name) => Some(pick_template(cx, name).await?),
+        None => None,
+    };
+    // The page fills in a template by itself, its labels with it.
+    if let Some(chosen) = template.clone().filter(|_| !a.web) {
         if draft.title.is_empty() {
             draft.title = chosen.title;
         }
@@ -162,6 +156,10 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
         let (title, body) = support::split_editor_text(&text).parts();
         draft.title = title;
         draft.body = body;
+    }
+
+    if a.web {
+        return open_new_issue(cx, &draft, template.as_ref()).await;
     }
 
     if draft.title.trim().is_empty() {
@@ -238,6 +236,35 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
     emit_issue(cx, &issue, "Created")
 }
 
+/// Open the page a new issue is written on, filled in as far as the page can be.
+async fn open_new_issue(
+    cx: &Cx,
+    draft: &Draft,
+    template: Option<&forgejo_model::IssueTemplate>,
+) -> Result<()> {
+    support::left_behind(
+        "new issue page",
+        &[("--label", !draft.labels.is_empty()), ("--assignee", !draft.assignees.is_empty())],
+    );
+    let milestone = match &draft.milestone {
+        Some(title) => {
+            let (repo, ids) = (cx.repo()?, IdFallback::Refuse);
+            Some(support::resolve::milestone_id(&cx.api, repo, title, ids).await?.to_string())
+        }
+        None => None,
+    };
+    let prefill: Vec<(&str, &str)> = [
+        ("template", template.map_or("", |t| t.file_name.as_str())),
+        ("title", draft.title.as_str()),
+        ("body", draft.body.as_str()),
+        ("milestone", milestone.as_deref().unwrap_or_default()),
+    ]
+    .into_iter()
+    .filter(|(_, value)| !value.is_empty())
+    .collect();
+    cx.interact.open(&cx.web.clone().repo(cx.repo()?)?.path("issues/new").query(&prefill))
+}
+
 async fn pick_template(cx: &Cx, name: &str) -> Result<forgejo_model::IssueTemplate> {
     let templates = cx.api.repo().get_issue_templates(cx.owner()?, cx.name()?).await?;
     // By the name the web UI shows, else by file name (`bug.md`).
@@ -272,12 +299,20 @@ async fn pick_template(cx: &Cx, name: &str) -> Result<forgejo_model::IssueTempla
 
 async fn list(cx: &mut Cx, globals: &GlobalOpts, a: &ListArgs) -> Result<()> {
     if a.web {
+        let filters = support::ListPage {
+            state: a.state.as_query(),
+            search: a.search.as_deref(),
+            labels: &a.label,
+            milestone: a.milestone.as_deref(),
+            author: a.author.as_ref(),
+            assignee: a.assignee.as_ref(),
+        };
         let url = cx
             .web
             .clone()
             .repo(cx.repo()?)?
             .segment("issues")?
-            .query(&[("state", a.state.as_query())]);
+            .query(&filters.query(&cx.api, cx.repo()?).await?);
         return cx.interact.open(&url);
     }
 
@@ -503,6 +538,15 @@ async fn delete(cx: &mut Cx, a: &DeleteArgs) -> Result<()> {
 
 async fn comment(cx: &mut Cx, a: &CommentArgs) -> Result<()> {
     if a.web {
+        support::left_behind(
+            "issue page",
+            &[
+                ("--body", a.body.is_some()),
+                ("--body-file", a.body_file.is_some()),
+                ("--editor", a.editor),
+                ("--edit", a.edit.is_some()),
+            ],
+        );
         let issue = shared::get_issue(cx, a.target.number).await?;
         return cx.interact.open(&support::WebUrl::from_server(&issue.html_url));
     }

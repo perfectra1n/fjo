@@ -182,6 +182,31 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
         Some(base) => base,
         None => support::resolve::default_branch(&api, &slug).await?,
     };
+    if args.web
+        && let Some(head) = &head
+    {
+        // Before anything is composed: the page takes the two branches and nothing else, and
+        // fills in the title and body itself, from the commits.
+        support::left_behind(
+            "compare page",
+            &[
+                ("--title", args.title.is_some()),
+                ("--body", args.body.body.is_some()),
+                ("--body-file", args.body.body_file.is_some()),
+                ("--editor", args.body.editor),
+                ("--fill", args.fill),
+                ("--fill-first", args.fill_first),
+                ("--draft", args.draft),
+                ("--assignee", !args.assignee.is_empty()),
+                ("--label", !args.label.is_empty()),
+                ("--milestone", args.milestone.is_some()),
+                ("--reviewer", !args.reviewer.is_empty()),
+                ("--recover", args.recover),
+                ("--agit", args.agit),
+            ],
+        );
+        return open_compare(rt, &slug, &base, head);
+    }
     // Resolved once: `--fill` needs it to find the base's remote-tracking ref, and `--agit`
     // needs it to know where to push.
     let remote = args.remote.clone().or(crate::cmd::repo::remote_for(rt, &slug)?);
@@ -201,12 +226,6 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
     };
 
     let draft = Draft::assemble(rt, args, &slug, &base, remote.as_deref(), server_base.as_deref())?;
-
-    if args.web
-        && let Some(head) = &head
-    {
-        return open_compare(rt, &slug, &base, head);
-    }
 
     // Written before anything is sent, so a 422 five lines below cannot destroy an editor
     // session. Removed again on success. A dry run sends nothing and so has nothing to lose.

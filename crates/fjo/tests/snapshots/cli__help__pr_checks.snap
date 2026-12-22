@@ -12,7 +12,7 @@ Arguments:
 
 Options:
   -w, --web
-          Open the pull request's checks in a browser
+          Open the pull request, whose page shows the checks, in a browser
 
   -h, --help
           Print help (see a summary with '-h')

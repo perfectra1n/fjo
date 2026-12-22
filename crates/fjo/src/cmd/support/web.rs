@@ -6,9 +6,13 @@
 
 use std::fmt;
 
+use forgejo_client::Api;
 use forgejo_core::Result;
 use forgejo_core::http::encode;
 use forgejo_core::types::RepoSlug;
+
+use super::resolve::{self, IdFallback};
+use crate::args::UserArg;
 
 use crate::runtime::Runtime;
 
@@ -94,9 +98,78 @@ impl From<WebUrl> for String {
     }
 }
 
+/// The filters of a repository's issue and pull request list pages, which are the same page with
+/// the same query names. They take ids where the API takes names, so building the address looks
+/// the names up, and a name that does not exist is an error rather than an unfiltered page.
+#[derive(Debug, Default)]
+pub struct ListPage<'a> {
+    pub state: &'a str,
+    pub search: Option<&'a str>,
+    pub labels: &'a [String],
+    pub milestone: Option<&'a str>,
+    pub author: Option<&'a UserArg>,
+    pub assignee: Option<&'a UserArg>,
+}
+
+impl ListPage<'_> {
+    /// The query of the page listing `slug`'s issues or pull requests under these filters.
+    pub async fn query(&self, api: &Api, slug: &RepoSlug) -> Result<Vec<(&'static str, String)>> {
+        let mut query = vec![("state", self.state.to_owned())];
+        if let Some(q) = self.search {
+            query.push(("q", q.to_owned()));
+        }
+        if !self.labels.is_empty() {
+            let ids = resolve::label_ids(api, slug, self.labels).await?;
+            let ids: Vec<String> = ids.iter().map(ToString::to_string).collect();
+            query.push(("labels", ids.join(",")));
+        }
+        if let Some(title) = self.milestone {
+            let id = resolve::milestone_id(api, slug, title, IdFallback::Accept).await?;
+            query.push(("milestone", id.to_string()));
+        }
+        for (name, user) in [("poster", self.author), ("assignee", self.assignee)] {
+            let id = match user {
+                None => continue,
+                Some(UserArg::Me) => api.user().get_current().await?.id,
+                Some(UserArg::Login(login)) => api.user().get(login).await?.id,
+            };
+            query.push((name, id.to_string()));
+        }
+        Ok(query)
+    }
+}
+
+/// Say which of the `given` flags `--web` leaves behind, because Forgejo's `page` has no query
+/// parameter for them. Always said, as [`super::warn`] is: the address alone looks as if they
+/// had been carried.
+pub fn left_behind(page: &str, given: &[(&str, bool)]) {
+    if let Some(message) = left_behind_message(page, given) {
+        super::warn(&message);
+    }
+}
+
+fn left_behind_message(page: &str, given: &[(&str, bool)]) -> Option<String> {
+    let flags: Vec<&str> = given.iter().filter(|(_, given)| *given).map(|(f, _)| *f).collect();
+    (!flags.is_empty()).then(|| {
+        format!("Forgejo's {page} cannot be given {}; set it there instead", flags.join(", "))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: `pr create --web --title t` opening a page without the title and not
+    /// saying so.
+    #[test]
+    fn the_flags_a_page_cannot_be_given_are_named() {
+        let given = [("--title", true), ("--fill", false), ("--label", true)];
+        assert_eq!(
+            left_behind_message("compare page", &given).as_deref(),
+            Some("Forgejo's compare page cannot be given --title, --label; set it there instead")
+        );
+        assert_eq!(left_behind_message("compare page", &[("--fill", false)]), None);
+    }
 
     fn root() -> WebUrl {
         WebUrl::from_server("https://git.example.org/")

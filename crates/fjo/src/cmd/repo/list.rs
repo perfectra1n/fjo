@@ -83,7 +83,7 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
             Some(o) => o.clone(),
             None => crate::args::user::me(&api).await?,
         };
-        let url = support::WebUrl::root(rt).segment(&who)?.query(&[("tab", "repositories")]);
+        let url = support::WebUrl::root(rt).segment(&who)?.query(&page_query(args));
         return support::Interact::of(rt).open(&url);
     }
 
@@ -98,6 +98,25 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
     }
     let drawn = *emit.term();
     emit.text(&table(&repos, &drawn))
+}
+
+/// The filters as the owner's repository page takes them. A user's page searches topics only with
+/// `topic`; an organization's does not know it, and searches names and topics for `q`.
+fn page_query(args: &Args) -> Vec<(&'static str, &str)> {
+    let mut query = vec![("tab", "repositories")];
+    for (name, yes, no) in [
+        ("fork", args.fork, args.source),
+        ("archived", args.archived, args.no_archived),
+        ("private", args.private, args.public),
+    ] {
+        if yes || no {
+            query.push((name, if yes { "true" } else { "false" }));
+        }
+    }
+    if let Some(topic) = &args.topic {
+        query.extend([("topic", "true"), ("q", topic.as_str())]);
+    }
+    query
 }
 
 /// Walk the right collection, filtering as we go, until the window is full.

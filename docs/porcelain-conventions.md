@@ -47,7 +47,7 @@ Copy these exactly. A flag that means something different here than in `gh` is w
 | `-b/--body <text>` | Body text inline |
 | `-F/--body-file <path>` | Body from a file; **`-` means stdin** |
 | `-e/--editor` | Open the editor (`FJO_EDITOR` → config → `GIT_EDITOR` → `core.editor` → `VISUAL` → `EDITOR` → `vi`, resolved only by `support::interact::EditorCmd`); **first line is the title, the rest is the body** |
-| `-w/--web` | Open in a browser instead of acting |
+| `-w/--web` | Open in a browser instead of acting. Prints the address in a pipe, and writes it to `--output`'s file on a terminal too (`Interact::open`). The address carries every flag Forgejo's page has a query parameter for (`support::ListPage` for issue and pull request lists); `support::left_behind` names the rest on stderr |
 | `--title` | Title. **There is no `-t`** — `-t` is the global `--template` |
 | `-l/--label` | Repeatable |
 | `-a/--assignee` | Repeatable; `@me` means the authenticated user |

@@ -410,6 +410,8 @@ mod tests {
 mod output_contract {
     use std::sync::Arc;
 
+    use forgejo_core::http::transport::{Canned, FakeTransport};
+
     use crate::cmd::support::testing as t;
 
     /// What `-n` prints, and what the output flags do to it.
@@ -527,29 +529,91 @@ mod output_contract {
         assert_eq!(printed, format!("{tree}/x.md\n"));
     }
 
-    /// The address every `--web` prints in a pipe, pinned before their URLs were built from parts.
+    const WEB_RUNS: &[&[&str]] = &[
+        &["browse", "--settings"],
+        &["browse", "src/main.rs:12", "--branch", "feat/a b"],
+        &["browse", "src/a b#c.rs", "--commit", "abc123"],
+        &["issue", "create", "--web", "--title", "a title & more", "-b", "x#y"],
+        &["issue", "create", "--web"],
+        &["issue", "create", "--web", "-T", "bug", "-m", "v1", "--title", "t"],
+        &["issue", "view", "5", "--web"],
+        &["issue", "comment", "5", "--web"],
+        &["issue", "list", "--web", "-s", "closed"],
+        &["issue", "list", "--web", "-S", "a b", "-l", "bug", "-m", "v1", "-A", "@me"],
+        &["issue", "list", "--web", "-a", "alice", "-l", "bug", "-l", "docs"],
+        &["pr", "list", "--web", "-s", "merged"],
+        &["pr", "list", "--web", "-S", "a b", "-l", "docs", "-A", "alice", "-a", "@me"],
+        &["pr", "list", "--web", "-l", "nope"],
+        &["pr", "create", "--web", "-B", "main", "-H", "feat/x", "--title", "t", "-b", "b"],
+        &["pr", "create", "--web", "-B", "main", "-H", "feat/x"],
+        &["pr", "view", "5", "--web"],
+        &["pr", "checks", "5", "--web"],
+        &["repo", "view", "--web"],
+        &["repo", "list", "acme", "--web"],
+        &["repo", "list", "--web"],
+        &["repo", "list", "--web", "--source", "--archived", "--public"],
+        &[
+            "repo",
+            "list",
+            "acme",
+            "--web",
+            "--fork",
+            "--no-archived",
+            "--private",
+            "--topic",
+            "c++",
+        ],
+        &["search", "code", "c++ & go", "--web"],
+    ];
+
+    fn web_routes() -> Arc<FakeTransport> {
+        let json = |body: &str| Canned::json(200, body);
+        let mut fake = t::transport();
+        for (path, reply) in [
+            ("user", json(r#"{"id":3,"login":"me"}"#)),
+            ("users/alice", json(r#"{"id":7,"login":"alice"}"#)),
+            (
+                "repos/o/r/labels",
+                t::one_page(r#"[{"id":11,"name":"bug"},{"id":12,"name":"docs"}]"#),
+            ),
+            ("orgs/o/labels", Canned::json(404, "{}")),
+            ("repos/o/r/milestones", t::one_page(r#"[{"id":21,"title":"v1"}]"#)),
+            (
+                "repos/o/r/issue_templates",
+                json(
+                    r#"[{"name":"Bug","file_name":".forgejo/issue_template/bug.md","title":"[bug]","content":"steps","labels":["bug"]}]"#,
+                ),
+            ),
+            (
+                "repos/o/r/pulls/5",
+                json(r#"{"number":5,"html_url":"https://forge.test/o/r/pulls/5"}"#),
+            ),
+            (
+                "repos/o/r/issues/5",
+                json(r#"{"number":5,"html_url":"https://forge.test/o/r/issues/5"}"#),
+            ),
+        ] {
+            fake = t::on(fake, "GET", &format!("/api/v1/{path}"), reply);
+        }
+        Arc::new(fake)
+    }
+
+    /// The address every `--web` prints in a pipe: the filters and the text the page takes are in
+    /// it. Bug this prevents: `pr list --web -A alice` opening everybody's pull requests, and
+    /// `pr checks --web` a page Forgejo does not have.
     #[test]
     fn every_web_flag_prints_the_address_it_would_open() {
-        let fake = Arc::new(t::on(
-            t::transport(),
-            "GET",
-            "/api/v1/user",
-            forgejo_core::http::transport::Canned::json(200, r#"{"login":"me"}"#),
-        ));
-        let runs: &[&[&str]] = &[
-            &["browse", "--settings"],
-            &["browse", "src/main.rs:12", "--branch", "feat/a b"],
-            &["browse", "src/a b#c.rs", "--commit", "abc123"],
-            &["issue", "create", "--web", "--title", "a title & more", "-b", "x#y"],
-            &["issue", "create", "--web"],
-            &["issue", "list", "--web", "-s", "closed"],
-            &["pr", "list", "--web", "-s", "merged"],
-            &["pr", "create", "--web", "-B", "main", "-H", "feat/x", "--title", "t", "-b", "b"],
-            &["repo", "view", "--web"],
-            &["repo", "list", "acme", "--web"],
-            &["repo", "list", "--web"],
-            &["search", "code", "c++ & go", "--web"],
-        ];
-        insta::assert_snapshot!(t::output_report(runs, &fake, t::checkout));
+        insta::assert_snapshot!(t::output_report(WEB_RUNS, &web_routes(), t::checkout));
+    }
+
+    /// Bug this prevents: `--web --output F` on a terminal opening the browser and leaving F as
+    /// it was, where the same command in a pipe writes the address to it.
+    #[test]
+    fn a_web_address_goes_to_output_on_a_terminal_too() {
+        for argv in WEB_RUNS.iter().filter(|argv| !argv.contains(&"nope")) {
+            let (printed, saved) = t::printed_and_saved(argv, &web_routes(), t::checkout);
+            assert!(printed.starts_with("https://forge.test/"), "{argv:?}: {printed}");
+            assert_eq!(saved, printed, "{argv:?}");
+        }
     }
 }

@@ -680,9 +680,12 @@ impl Interact {
         }
     }
 
-    /// Open a page of the instance in the browser. See [`open_url`].
+    /// Open a page of the instance in the browser, or write its address where `--output` says:
+    /// a file asked for by name gets the answer whether or not somebody is watching. See
+    /// [`open_url`].
     pub fn open(&self, url: &super::WebUrl) -> Result<()> {
-        open_url(&self.term, self.browser.as_deref(), url.as_str())
+        let term = crate::session::dest().drawn_for(&self.term);
+        open_url(&term, self.browser.as_deref(), url.as_str())
     }
 
     /// Open the editor on `seed`, as an `ext` file, and return what came back: prose without what

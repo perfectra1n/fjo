@@ -416,6 +416,15 @@ async fn view(
     // else: opening a browser tab should not also cost a job listing that is never read. Same
     // discipline `repo view` applies to its README.
     if args.web {
+        support::left_behind(
+            "run page",
+            &[
+                ("--log", args.log),
+                ("--log-failed", args.log_failed),
+                ("--job", args.job.is_some()),
+                ("--exit-status", args.exit_status),
+            ],
+        );
         let run = resolve_run(api, here, &args.run, Fallback::ToNumber).await?;
         return support::Interact::of(rt).open(&support::WebUrl::from_server(&run.html_url));
     }

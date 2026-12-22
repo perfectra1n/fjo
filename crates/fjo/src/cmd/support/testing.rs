@@ -314,6 +314,9 @@ pub fn printed_and_saved(
         color: true,
         hyperlinks: true,
     });
+    // A `--web` that ignored `--output` fails here rather than opening a page on the machine
+    // the tests run on.
+    crate::runtime::testing::configure("browser", "fjo-test-no-such-browser");
     let (result, stdout) = run_captured(&with, Arc::clone(fake), git);
     result.unwrap_or_else(|e| panic!("`fjo {}` failed: {e}", with.join(" ")));
     assert_eq!(stdout, "", "`fjo {}` printed on stdout despite --output", with.join(" "));

@@ -1919,3 +1919,40 @@ fn no_fragment_comes_back(cases: &[Vec<String>], fragments: &[&str]) {
     });
     assert!(found.is_empty(), "the password came back:\n{}", found.join("\n"));
 }
+
+/// Bug this prevents: `--web` dropping a flag its page has no parameter for, so the address looks
+/// as if it had been carried. Said on stderr, terminal or not, with the address on stdout.
+#[test]
+fn web_names_the_flags_its_page_cannot_be_given() {
+    let base = stub(&[
+        (
+            "/api/v1/repos/o/r/issues/5",
+            r#"{"number":5,"html_url":"https://forge.test/o/r/issues/5"}"#,
+        ),
+        (
+            "/api/v1/repos/o/r/actions/runs/6",
+            r#"{"id":6,"html_url":"https://forge.test/o/r/run/6"}"#,
+        ),
+    ]);
+    let compare = ["pr", "create", "--web", "-B", "main", "-H", "x"];
+    let runs: [(&[&str], &[&str], &str); 5] = [
+        (&compare, &["--title", "t", "-b", "b", "--draft"], "--title, --body, --draft"),
+        (&["pr", "list", "--web"], &["-s", "merged", "-B", "main"], "--state merged, --base"),
+        (&["issue", "create", "--web"], &["-l", "bug", "-a", "@me"], "--label, --assignee"),
+        (&["issue", "comment", "5", "--web"], &["-b", "text"], "--body"),
+        (&["run", "view", "6", "--web"], &["--log"], "--log"),
+    ];
+    for (argv, extra, named) in runs {
+        let dir = tmp();
+        let out = cmd(dir.path())
+            .args(["--host", &base, "-R", "o/r"])
+            .args(argv)
+            .args(extra)
+            .env("FJO_TOKEN", "t")
+            .assert()
+            .success();
+        let stderr = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
+        assert!(stderr.contains(&format!("cannot be given {named};")), "{argv:?}: {stderr}");
+        assert!(String::from_utf8_lossy(&out.get_output().stdout).starts_with("http"), "{argv:?}");
+    }
+}

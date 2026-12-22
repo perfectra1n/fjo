@@ -88,10 +88,26 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
 
     if args.web {
         // The web UI has no `merged` tab either; `closed` is where merged ones live.
+        support::left_behind(
+            "pull request list",
+            &[
+                ("--state merged", args.state == PrStateFilter::Merged),
+                ("--base", args.base.is_some()),
+                ("--head", args.head.is_some()),
+            ],
+        );
+        let filters = support::ListPage {
+            state: args.state.server_state().as_query(),
+            search: args.search.as_deref(),
+            labels: &args.label,
+            milestone: None,
+            author: args.author.as_ref(),
+            assignee: args.assignee.as_ref(),
+        };
         let url = support::WebUrl::root(rt)
             .repo(&slug)?
             .segment("pulls")?
-            .query(&[("state", args.state.server_state().as_query())]);
+            .query(&filters.query(&api, &slug).await?);
         return support::Interact::of(rt).open(&url);
     }
 

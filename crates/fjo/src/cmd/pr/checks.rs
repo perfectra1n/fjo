@@ -76,7 +76,7 @@ pub struct Args {
     #[arg(value_name = "PR")]
     pub pr: Option<PrSelector>,
 
-    /// Open the pull request's checks in a browser
+    /// Open the pull request, whose page shows the checks, in a browser
     #[arg(short = 'w', long)]
     pub web: bool,
 }
@@ -100,8 +100,9 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
     let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
 
     if args.web {
-        return support::Interact::of(rt)
-            .open(&support::WebUrl::from_server(&found.pr.html_url).segment("checks")?);
+        // The pull request's own page: it is where Forgejo shows the checks, and there is no
+        // page of its own for them.
+        return support::Interact::of(rt).open(&support::WebUrl::from_server(&found.pr.html_url));
     }
 
     let Some(sha) = head_sha(&found.pr) else {

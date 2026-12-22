@@ -77,7 +77,7 @@ pub use page::{
     total_if_truncated, truncation_banner,
 };
 pub use set_edit::{Compare, SetEdit};
-pub use web::WebUrl;
+pub use web::{ListPage, WebUrl, left_behind};
 
 /// A usage error: exit 2, and the message is the whole content.
 pub use forgejo_core::error::usage;
