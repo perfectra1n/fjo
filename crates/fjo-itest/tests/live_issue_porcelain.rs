@@ -492,6 +492,24 @@ fn a_due_date_a_branch_and_dependencies_are_set_and_cleared() {
     assert_eq!((blockers(&two).len(), due(&made)), (0, Value::Null));
     assert_eq!(read(&repo, &format!("issues/{made}"))["ref"], "");
 
+    let tracker = |on: bool| {
+        let body = json!({"internal_tracker": {"enable_issue_dependencies": on}});
+        let (code, said) = inst.api("PATCH", &format!("repos/{slug}"), Some(&body.to_string()));
+        assert_eq!(code, 200, "{said}");
+    };
+    tracker(false);
+    let count = || read(&repo, "issues?state=all").as_array().expect("a list").len();
+    let before = count();
+    for argv in [
+        &["issue", "create", "--title", "y", "-b", "", "--blocked-by", &one, "-R", &slug][..],
+        &["issue", "depends", "list", &made, "-R", &slug],
+    ] {
+        let run = inst.fjo(argv);
+        assert!(run.stderr.contains("switched off"), "{argv:?}: {}", run.stderr);
+    }
+    assert_eq!(count(), before, "no issue is made without the dependency asked for");
+    tracker(true);
+
     sent(&repo, "POST", "milestones", &json!({"title": "1.0"}));
     let scratch = Scratch::new("meta");
     repo.clone_to(scratch.path());

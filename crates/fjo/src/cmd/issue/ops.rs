@@ -31,7 +31,7 @@ use super::attachment::{self, Files, Host};
 use super::comment::On;
 use super::list::list;
 use super::meta::{
-    Asked, At, Change, Direction, Got, IssueRef, Link, Links, LinksArg, Rest, Written,
+    Asked, At, Change, Direction, Got, IssueRef, Link, Links, LinksArg, Rest, Written, explained,
 };
 use super::shared::{self, Cx, IssuePatch};
 use super::{
@@ -1025,7 +1025,10 @@ async fn depends_write(cx: &mut Cx, a: &DependsArgs, change: Change) -> Result<(
         owner: slug.owner.clone(),
         repo: slug.name.clone(),
     };
-    let issue = link.send(cx.at()?, this, &meta).await?;
+    let issue = match link.send(cx.at()?, this, &meta).await {
+        Ok(issue) => issue,
+        Err(e) => return Err(explained(&cx.api, cx.repo()?, e).await),
+    };
     cx.emit.one_text(&issue, |_| format!("{}\n", link.done(this)))
 }
 
@@ -1056,7 +1059,11 @@ async fn depends_list(cx: &mut Cx, globals: &GlobalOpts, a: &TargetArgs) -> Resu
     let (blockers, blocked) = futures::join!(walk_blockers, walk_blocked);
     // One list, blockers first, so that `--limit` and `--page` count the same rows in the table
     // and in the JSON.
-    let mut rows: Vec<(Direction, Issue)> = blockers?
+    let blockers = match blockers {
+        Ok(blockers) => blockers,
+        Err(e) => return Err(explained(&cx.api, cx.repo()?, e).await),
+    };
+    let mut rows: Vec<(Direction, Issue)> = blockers
         .into_iter()
         .map(|i| (Direction::BlockedBy, i))
         .chain(blocked?.into_iter().map(|i| (Direction::Blocks, i)))

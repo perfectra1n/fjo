@@ -371,6 +371,9 @@ impl Links {
         if links.iter().any(|l| Some(l.other) == this) {
             return Err(support::usage("an issue cannot depend on itself"));
         }
+        if !links.is_empty() {
+            dependencies_are_on(api, slug).await?;
+        }
         let mut found: Vec<(Link, IssueMeta)> = Vec::new();
         for link in links {
             let index = link.other.get();
@@ -438,6 +441,31 @@ impl Links {
             }
         }
         Ok(())
+    }
+}
+
+/// Refuse a repository that has issue dependencies switched off. Forgejo answers a change to one
+/// there with the 404 of an issue that does not exist, and a new issue would be made by then.
+async fn dependencies_are_on(api: &Api, slug: &RepoSlug) -> Result<()> {
+    let repo = api.repo().get(&slug.owner, &slug.name).await?;
+    match repo.internal_tracker.and_then(|tracker| tracker.enable_issue_dependencies) {
+        Some(false) => Err(support::usage(format!(
+            "issue dependencies are switched off in {slug}; an administrator of the repository \
+             can switch them on in its settings, under the issue tracker"
+        ))),
+        _ => Ok(()),
+    }
+}
+
+/// `e`, from a request about dependencies: the reason for a 404 when it is that `slug` does not
+/// use them, and `e` itself otherwise.
+pub async fn explained(api: &Api, slug: &RepoSlug, e: Error) -> Error {
+    if !e.answered_not_found() {
+        return e;
+    }
+    match dependencies_are_on(api, slug).await {
+        Err(off) if matches!(off.kind(), forgejo_core::error::ErrorKind::Usage(_)) => off,
+        _ => e,
     }
 }
 
@@ -683,6 +711,10 @@ mod tests {
     /// `o/r`, which the server spells `O/R`: issues 5, 7 and 8 and pull request 6. Issue 5 waits for 8,
     /// and every write is accepted and answered as Forgejo does for somebody who may make it.
     fn server() -> FakeTransport {
+        with_dependencies(true)
+    }
+
+    fn with_dependencies(on: bool) -> FakeTransport {
         let mut fake = t::transport().fallback(Canned::json(404, r#"{"message":"no"}"#));
         for n in [5, 7, 8] {
             let issue = json!({"id": n * 10, "number": n, "title": "T", "state": "open",
@@ -690,6 +722,8 @@ mod tests {
             fake = t::on(fake, "GET", &at(&n.to_string()), Canned::json(200, issue.to_string()));
             fake = t::on(fake, "PATCH", &at(&n.to_string()), Canned::json(201, issue.to_string()));
         }
+        let repo = format!(r#"{{"internal_tracker":{{"enable_issue_dependencies":{on}}}}}"#);
+        fake = t::on(fake, "GET", "/api/v1/repos/o/r", Canned::json(200, repo));
         for (n, waits) in [("5", r#"[{"id":80,"number":8}]"#), ("6", "[]")] {
             for (side, there) in [("dependencies", waits), ("blocks", "[]")] {
                 let path = format!("{}/{side}", at(n));
@@ -806,6 +840,29 @@ mod tests {
             let e = ran.expect_err("refused");
             assert_eq!(e.exit_code(), *exit, "{argv:?}: {e:?}");
             assert_eq!(wrote, [""; 0], "{argv:?}");
+        }
+    }
+
+    /// Bug this prevents: an issue created, and then "there is no issue 1", in a repository that
+    /// has dependencies switched off: Forgejo answers a change to one with a bare 404 there.
+    #[test]
+    fn dependencies_that_are_switched_off_are_said_before_anything_is_written() {
+        let cases: &[(&[&str], usize)] = &[
+            (&["issue", "create", "--title", "T", "-b", "x", "--blocked-by", "7"], 0),
+            (&["issue", "edit", "5", "--title", "N", "--add-blocks", "7"], 0),
+            (&["pr", "edit", "6", "--title", "N", "--remove-blocked-by", "7"], 0),
+            // These two write nothing else, so the reason is looked for only after the 404.
+            (&["issue", "depends", "list", "7"], 0),
+            (&["issue", "depends", "add", "7", "--blocks", "5"], 1),
+        ];
+        for (argv, sent) in cases {
+            let fake = Arc::new(with_dependencies(false));
+            let argv: Vec<&str> = argv.iter().copied().chain(["-R", "o/r"]).collect();
+            let (ran, ..) = t::run_heard(&argv, fake.clone(), t::checkout);
+            let e = ran.expect_err("refused");
+            assert_eq!(e.exit_code(), 2, "{argv:?}: {e:?}");
+            assert!(e.to_string().contains("switched off in o/r"), "{argv:?}: {e}");
+            assert_eq!(writes(&fake).len(), *sent, "{argv:?}");
         }
     }
 
