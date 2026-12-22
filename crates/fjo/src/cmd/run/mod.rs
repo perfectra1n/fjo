@@ -139,8 +139,9 @@ Download a run's artifacts. Each is unpacked into a directory of its own name be
 into --dir itself when one -n picks a single artifact; --zip keeps the archives as they are.
 Nothing is written unless everything can be, and nothing outside --dir.
 
---logs downloads the archive of the run's logs instead, with every attempt of every job.
-`fjo run logs` prints the logs of the latest attempts.
+--logs downloads the archive of the run's logs instead: the latest attempt of each job. A rerun
+takes the log of the attempt before it out of the archive, so download it first to keep that one.
+`fjo run logs` prints the same logs.
 
   fjo run download 6442
   fjo run download 6442 -n dist -D build

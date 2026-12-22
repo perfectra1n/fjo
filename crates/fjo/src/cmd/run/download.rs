@@ -5,8 +5,8 @@
 //!   straight into `<dir>` when `-n` picks one. `--zip` keeps the archive as `<dir>/<name>.zip`.
 //!   Within one run a name is one artifact: Forgejo puts the uploads of one name together
 //!   (`GetAggregatedArtifactByID` in `models/actions`).
-//! * **`--logs`.** `GET …/actions/runs/{id}/logs`, a ZIP of every attempt of every job, as
-//!   `run-<id>-logs.zip`. `run logs` prints them instead.
+//! * **`--logs`.** `GET …/actions/runs/{id}/logs`, a ZIP of the latest attempt of each
+//!   job, as `run-<id>-logs.zip`. `run logs` prints them instead.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -20,7 +20,7 @@ use futures::TryStreamExt;
 use super::DownloadArgs;
 use super::pick::{Pickable, run_or_pick};
 use super::run_ref::{Fallback, resolve_run};
-use crate::cmd::support::resolve::{Matching, Noun, pick};
+use crate::cmd::support::resolve::{Matching, Miss, Noun, pick};
 use crate::cmd::support::transfer::Sink;
 use crate::cmd::support::unzip::{self, Unpack};
 use crate::cmd::support::{self, Emit, usage};
@@ -99,9 +99,22 @@ fn choose<'a>(
     let mut chosen: Vec<&ActionArtifact> = Vec::with_capacity(names.len());
     let collection = format!("repos/{}/actions/artifacts", here.slug);
     for name in names {
-        let a = pick(all, name, |a| a.name.as_str(), Matching::IgnoreCase).map_err(|miss| {
-            miss.into_error(ARTIFACT, name, &place, &collection, |a| a.id.to_string())
-        })?;
+        let a =
+            pick(all, name, |a| a.name.as_str(), Matching::IgnoreCase).map_err(
+                |miss| match miss {
+                    // One name is one artifact of a run, so these differ in case, which picks one.
+                    Miss::Ambiguous { hits } => {
+                        let names: Vec<&str> = hits.iter().map(|a| a.name.as_str()).collect();
+                        let names = names.join(", ");
+                        usage(format!(
+                            "{place} has {names}; pass the one you mean in its exact case"
+                        ))
+                    }
+                    none @ Miss::None { .. } => {
+                        none.into_error(ARTIFACT, name, &place, &collection, |a| a.id.to_string())
+                    }
+                },
+            )?;
         if a.expired {
             return Err(gone(&format!("artifact {}", a.name)));
         }
@@ -367,9 +380,13 @@ mod tests {
         fails(old, &["-n", "dist"], "artifact dist of run 7 expired");
         fails(TWO, &["-n", "docs"], "has no artifact named \"docs\"; it has: dist, report");
         fails(TWO, &["-O", "x.zip"], "-O writes one file");
+        let cased: &[Upload<'_>] = &[("Dist", false, &[]), ("DIST", false, &[("a", "1")])];
+        fails(cased, &["-n", "dist"], "run 7 has Dist, DIST; pass the one you mean in its exact");
+        download(run_with(cased), &tmp.path().join("one"), &["-n", "DIST"]).0.unwrap();
+        assert_eq!(files(tmp.path()), ["one/a"]);
         // Among several, one that expired is left out and said.
         let some: &[Upload<'_>] = &[("old", true, &[]), ("new", false, &[("a", "1")])];
         download(run_with(some), tmp.path(), &[]).0.unwrap();
-        assert_eq!(files(tmp.path()), ["new/a"]);
+        assert_eq!(files(tmp.path()), ["new/a", "one/a"]);
     }
 }
