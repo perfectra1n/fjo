@@ -1386,7 +1386,10 @@ impl Hosts {
                 if token.is_some() {
                     l.token = token;
                 }
-                if !scopes.is_empty() {
+                // Another kind of credential (a token's `kind` was not always recorded) has
+                // nothing of the one it replaces: an SSH key has no scopes.
+                let replaced = kind.is_some_and(|k| k != l.kind.as_deref().unwrap_or("pat"));
+                if replaced || !scopes.is_empty() {
                     l.scopes = scopes;
                 }
                 if kind.is_some() {
@@ -2143,6 +2146,20 @@ mod tests {
         assert_eq!(entry.active_login.as_deref(), Some("a"));
         assert_eq!(reread.cached_store(&key), Some(CredentialStore::File));
         assert_eq!(entry.login("b").unwrap().scopes.len(), 1);
+    }
+
+    /// Bug this prevents: a login by SSH key, which can do all the account can, listed with the
+    /// scopes of the token it replaced.
+    #[test]
+    fn another_kind_of_credential_keeps_no_scopes() {
+        let mut h = Hosts::empty_at(Path::new("/x/hosts.toml"));
+        let key = h.add_host("git.example.org").unwrap().name.clone();
+        let scoped = || vec![Scope::from("read:repository")];
+        h.add_login(&key, "a", None, scoped(), None).unwrap();
+        for (kind, left) in [(None, 1), (Some("pat"), 1), (Some("ssh-signature"), 0)] {
+            h.add_login(&key, "a", None, vec![], kind).unwrap();
+            assert_eq!(h.get(&key).unwrap().login("a").unwrap().scopes.len(), left, "{kind:?}");
+        }
     }
 
     #[test]
