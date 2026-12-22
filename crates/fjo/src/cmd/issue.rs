@@ -185,7 +185,7 @@ pub struct CreateArgs {
     #[arg(long, value_name = "DATE")]
     pub deadline: Option<DueDay>,
 
-    /// Branch the issue refers to; a tag is refs/tags/NAME
+    /// Branch, or commit by its full SHA, the issue refers to; a tag is refs/tags/NAME
     #[arg(long = "ref", value_name = "BRANCH")]
     pub refers_to: Option<meta::IssueRef>,
 

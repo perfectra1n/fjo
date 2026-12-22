@@ -48,7 +48,7 @@ Options:
           Clear the due date
 
       --ref <BRANCH>
-          Set the branch the issue refers to; a tag is refs/tags/NAME
+          Set the branch, or commit by its full SHA, the issue refers to; a tag is refs/tags/NAME
 
       --remove-ref
           Clear the branch the issue refers to

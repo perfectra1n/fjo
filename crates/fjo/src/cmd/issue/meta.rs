@@ -11,7 +11,7 @@ use std::str::FromStr;
 
 use clap::Args as ClapArgs;
 use forgejo_client::Api;
-use forgejo_client::query::IssueListIssuesQuery;
+use forgejo_client::query::{IssueListIssuesQuery, RepoGetSingleCommitQuery};
 use forgejo_core::error::render::{Carried, Command};
 use forgejo_core::error::{Error, ErrorKind, Result, TargetsPhase};
 use forgejo_core::http::Paging;
@@ -123,7 +123,7 @@ pub async fn offset_of(api: &Api, slug: &RepoSlug, known: Option<Timestamp>) -> 
 
 // ------------------------------------------------------------------------------------ ref
 
-/// The branch or tag an issue refers to. Never empty: an empty one is how the API clears it.
+/// The branch, tag or commit an issue refers to. Never empty: an empty one is how the API clears it.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(transparent)]
 pub struct IssueRef(String);
@@ -135,10 +135,20 @@ impl IssueRef {
 }
 
 impl IssueRef {
-    /// Refuse a ref that names no branch or tag of `slug`: Forgejo stores whatever it is given, and
+    /// Refuse a ref that names no branch, tag or commit of `slug`: Forgejo stores whatever it is given, and
     /// links the issue to a page that is not there. A caller who may not read the code is not told.
     pub async fn check(&self, api: &Api, slug: &RepoSlug) -> Result<()> {
         let (owner, repo, api) = (&slug.owner, &slug.name, api.repo());
+        if is_commit(&self.0) {
+            let query = RepoGetSingleCommitQuery::default().with_files(false).with_stat(false);
+            let query = query.with_verification(false);
+            return match api.get_single_commit(owner, repo, &self.0, &query).await {
+                Err(e) if e.answered_not_found() => {
+                    Err(support::usage(format!("{slug} has no commit {}", self.0)))
+                }
+                _ => Ok(()),
+            };
+        }
         let missing = |what: &str, list: &str| {
             let list = support::command(list).with_repo(slug);
             support::usage(format!("{slug} has no {what} called {:?}; see `{list}`", self.0))
@@ -164,12 +174,21 @@ impl IssueRef {
     }
 }
 
+/// Whether Forgejo links an issue's ref to a commit: 40 digits, also where commits have 64
+/// (`RefURL` in `modules/git/ref.go`). It takes a short one for a commit too, which may be a branch's
+/// name, so that is looked up as one.
+fn is_commit(name: &str) -> bool {
+    name.len() == 40 && name.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 impl FromStr for IssueRef {
     type Err = Refusal;
 
     fn from_str(text: &str) -> std::result::Result<Self, Refusal> {
         match text.trim() {
-            "" => Err(Refusal::new("a branch or tag is needed")),
+            "" => Err(Refusal::new("a branch, tag or commit is needed")),
+            // Forgejo knows it by its small letters alone.
+            sha if is_commit(sha) => Ok(Self(sha.to_ascii_lowercase())),
             name => Ok(Self(name.to_owned())),
         }
     }
@@ -178,7 +197,7 @@ impl FromStr for IssueRef {
 /// `--ref` on `issue edit`, or its removal.
 #[derive(Debug, Default, ClapArgs)]
 pub struct RefEdit {
-    /// Set the branch the issue refers to; a tag is refs/tags/NAME
+    /// Set the branch, or commit by its full SHA, the issue refers to; a tag is refs/tags/NAME
     #[arg(long = "ref", value_name = "BRANCH")]
     pub set: Option<IssueRef>,
 
@@ -1033,6 +1052,10 @@ mod tests {
             ("main", ""),
             ("refs/heads/main", ""),
             ("refs/tags/v1", ""),
+            ("ABCDEF0123456789abcdef0123456789abcdef01", ""),
+            ("0000000000000000000000000000000000000000", "o/r has no commit 0000000"),
+            // Its start alone is looked for as a branch.
+            ("abcdef0", "has no branch called"),
             // Not told apart from one that is there.
             ("closed", ""),
         ] {
@@ -1041,6 +1064,9 @@ mod tests {
                 let fake = t::on(server(), "GET", &there("branches/main"), Canned::json(200, "{}"));
                 let fake = t::on(fake, "GET", &there("tags/v1"), Canned::json(200, "{}"));
                 let fake = t::on(fake, "GET", &there("branches/closed"), Canned::json(403, "{}"));
+                let sha = "abcdef0123456789abcdef0123456789abcdef01";
+                let commit = there(&format!("git/commits/{sha}"));
+                let fake = t::on(fake, "GET", &commit, Canned::json(200, "{}"));
                 let made = Canned::json(201, r#"{"id":90,"number":9,"title":"T"}"#);
                 let fake = Arc::new(t::on(fake, "POST", ISSUES, made));
                 let argv: Vec<&str> =

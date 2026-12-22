@@ -678,6 +678,29 @@ fn a_due_date_a_branch_and_dependencies_are_set_and_cleared() {
     assert_eq!((blockers(&two).len(), due(&made)), (0, Value::Null));
     assert_eq!(read(&repo, &format!("issues/{made}"))["ref"], "");
 
+    let sha = read(&repo, "branches/main")["commit"]["id"].as_str().expect("an id").to_owned();
+    inst.fjo(["issue", "edit", &made, "--ref", &sha, "-R", &slug]).assert_ok("a commit");
+    assert_eq!(read(&repo, &format!("issues/{made}"))["ref"], sha.as_str());
+    let none = inst.fjo(["issue", "edit", &made, "--ref", &"1".repeat(40), "-R", &slug]);
+    assert_eq!(none.code, Some(2), "{}", none.stderr);
+
+    // Of two labels of one exclusive scope Forgejo keeps the last, and says so in its answer alone.
+    let ids = ["prio/low", "prio/high"].map(|name| {
+        let label = json!({"name": name, "color": "#ff0000", "exclusive": true}).to_string();
+        let (code, body) = repo.api("POST", "labels", Some(&label));
+        assert_eq!(code, 201, "{body}");
+        serde_json::from_str::<Value>(&body).expect("JSON")["id"].as_i64().expect("an id")
+    });
+    let path = format!("issues/{made}/labels");
+    let (code, body) = repo.api("POST", &path, Some(&json!({"labels": ids}).to_string()));
+    let kept: Value = serde_json::from_str(&body).expect("JSON");
+    assert_eq!((code, kept.as_array().map(Vec::len)), (200, Some(1)), "{kept}");
+    let both = ["--add-label", "prio/low", "--add-label", "prio/high", "-R", &slug];
+    let run = inst.fjo(["issue", "edit", &made].into_iter().chain(both));
+    assert_eq!(run.code, Some(2), "{}", run.stderr);
+    inst.fjo(["issue", "edit", &made, "--add-label", "prio/low", "-R", &slug])
+        .assert_ok("the other of the scope");
+
     let tracker = |on: bool| {
         let body = json!({"internal_tracker": {"enable_issue_dependencies": on}});
         let (code, said) = inst.api("PATCH", &format!("repos/{slug}"), Some(&body.to_string()));
