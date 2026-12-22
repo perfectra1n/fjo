@@ -164,6 +164,11 @@ fn a_name_is_not_acted_on_from_a_list_that_moved() {
     // One that went away hides the next: fewer came than the first page counted.
     let shrunk = moving(move |read| if read % 2 == 0 { still() } else { (11..=80).collect() });
     assert!(delete(&shrunk, "r2").unwrap_err().to_string().contains("changed each time"));
+    // Nor is it said that there is no such runner.
+    let view = |fake: &Arc<FakeTransport>, name| {
+        t::run_captured(&["runner", "view", name], Arc::clone(fake), t::checkout).0
+    };
+    assert!(view(&shrunk, "r2").unwrap_err().to_string().contains("changed each time"));
     // It is read again before giving up, and then both are seen.
     let once = moving(move |read| if read == 1 { moved() } else { still() });
     assert!(delete(&once, "twin").unwrap_err().to_string().contains("(ids 1, 60)"));

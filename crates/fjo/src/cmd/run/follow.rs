@@ -676,6 +676,42 @@ mod tests {
         assert_eq!(out, "build\tone\ntest\ttwo\ntest\tthree\n");
     }
 
+    /// Bug this prevents: a proxy's page in place of the first look at a run without jobs ending the
+    /// follow of it, although its list of jobs was read a moment before.
+    #[test]
+    fn a_page_in_place_of_a_run_without_jobs_is_ridden_out() {
+        let fake = on(t::transport(), "GET", &format!("{RUN}/jobs"), Canned::json(200, "[]"));
+        let run = |status: &str| Canned::json(200, format!(r#"{{"id":7,"status":"{status}"}}"#));
+        let reads = vec![run("running"), Canned::html(404, "<html>"), run("failure")];
+        let fake = fake.on_sequence(method("GET"), RUN, reads);
+        let argv = ["run", "logs", "7", "-f", "-i", "1"];
+        let e = t::run_captured(&argv, Arc::new(fake), t::checkout).0.unwrap_err();
+        assert!(e.to_string().contains("run 7 ended (failure) without any job"), "{e}");
+    }
+
+    /// Bug this prevents: `workflow run --follow` failing for a proxy's page in place of the run,
+    /// once every log was printed.
+    #[tokio::test(start_paused = true)]
+    async fn a_page_in_place_of_the_run_after_its_logs_is_ridden_out() {
+        let done = r#"{"id":11,"name":"build","status":"success","task_id":1}"#;
+        let run = Canned::json(200, r#"{"id":7,"status":"success"}"#);
+        let fake =
+            t::transport().on_sequence(method("GET"), RUN, vec![Canned::html(404, "<html>"), run]);
+        let fake = on(fake, "GET", &format!("{RUN}/jobs"), Canned::json(200, format!("[{done}]")));
+        let fake = on(fake, "GET", &format!("{JOBS}/11"), Canned::json(200, done));
+        let fake = on(fake, "GET", &format!("{JOBS}/11/logs"), Canned::text(200, "a\n"));
+        let (api, here) = (t::api(Arc::new(fake)), t::here("o", "r"));
+        let (mut emit, printed) = t::buffered(
+            &Default::default(),
+            crate::cmd::support::FieldTable::Prose("logs"),
+            &t::term(),
+        );
+        follow_to_its_end(&mut emit, &api, &here, 7.into(), "1".parse().unwrap(), None)
+            .await
+            .unwrap();
+        assert_eq!(printed.text(), "a\n");
+    }
+
     /// Bug this prevents: jobs Forgejo adds while the run goes on (a matrix over another job's
     /// output) left out of a follow that ended before they existed.
     #[test]
