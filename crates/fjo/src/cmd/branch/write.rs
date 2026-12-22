@@ -78,7 +78,7 @@ pub async fn create(
     // Forgejo answers a source it cannot find with a 500, so it is looked up first, and sent as
     // the commit found.
     let source = match &a.source {
-        Some(source) => Some(resolve::commit_of(&api, slug, source).await?),
+        Some(source) => Some(resolve::commit_of(rt.git(), &api, ctx, source).await?),
         None => None,
     };
     let option = CreateBranchRepoOption {

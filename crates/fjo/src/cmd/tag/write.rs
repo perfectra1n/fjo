@@ -74,7 +74,7 @@ pub async fn create(
     // Looked up first, so that a target nothing has is named as typed, and sent as the commit
     // found.
     let target = match &a.target {
-        Some(target) => Some(resolve::commit_of(&api, slug, target).await?),
+        Some(target) => Some(resolve::commit_of(rt.git(), &api, ctx, target).await?),
         None => None,
     };
     let option = CreateTagOption {

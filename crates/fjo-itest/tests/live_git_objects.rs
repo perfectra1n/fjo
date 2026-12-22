@@ -120,6 +120,7 @@ fn commits_are_listed_viewed_diffed_and_compared() {
     git(&clone, &["checkout", "--quiet", "--detach"]);
     git(&clone, &["commit", "--quiet", "--allow-empty", "-m", "Never pushed"]);
     inst.fjo_in(&clone, ["commit", "status"]).assert_code(5, "unpushed").assert_says("push it");
+    inst.fjo_in(&clone, ["commit", "view", "HEAD"]).assert_code(5, "nor by name");
     git(&clone, &["checkout", "--quiet", "feature"]);
 
     fjo_r(inst, &repo, here, &["commit", "diff", &head])
@@ -146,6 +147,14 @@ fn commits_are_listed_viewed_diffed_and_compared() {
     let owned = fjo_r(inst, &repo, here, &["commit", "compare", &owned, "--json", "commits"]);
     let owned = owned.assert_ok("OWNER:REF").json();
     assert_eq!(owned["commits"][0]["files"][0]["filename"], "f2.txt", "{owned}");
+
+    // HEAD is the checkout's: the server's is `main`.
+    let at_head = inst.fjo_in(&clone, ["commit", "view", "HEAD", "--json", "sha"]);
+    assert_eq!(at_head.assert_ok("HEAD here").json()["sha"], head.as_str());
+    let at_head = ["commit", "compare", "main...HEAD", "--json", "total_commits"];
+    let at_head = inst.fjo_in(&clone, at_head);
+    assert_eq!(at_head.assert_ok("main...HEAD").json()["total_commits"], 2);
+    fjo_r(inst, &repo, here, &["commit", "view", "HEAD"]).assert_code(2, "no checkout");
 
     fjo_r(inst, &repo, here, &["commit", "view", "no-such-ref"]).assert_code(5, "an unknown ref");
 

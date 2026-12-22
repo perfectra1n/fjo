@@ -72,7 +72,7 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, a: &Args, emit: &mut Emit) 
     // Looked up like REF: Forgejo answers for one it lacks with a 500, or with `--path` a 404 that
     // reads as the path's.
     let not = match &a.not {
-        Some(not) => Some(resolve::commit_of(&api, slug, not).await?),
+        Some(not) => Some(resolve::commit_of(rt.git(), &api, ctx, not).await?),
         None => None,
     };
     // By id, not by name: of a branch and a tag of one name, git takes the tag.

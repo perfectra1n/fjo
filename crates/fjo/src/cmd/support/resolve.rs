@@ -674,8 +674,23 @@ pub async fn named_commit(api: &Api, slug: &RepoSlug, rev: &str) -> Result<Strin
 }
 
 /// The commit `rev` names in `slug`: a branch, a tag or a commit id, full or short, whichever the
-/// server finds. One nothing there has is `ResourceNotFound` naming it as typed.
-pub async fn commit_of(api: &Api, slug: &RepoSlug, rev: &RevArg) -> Result<CommitSha> {
+/// server finds, or `HEAD`, which is what is checked out in `git` when that is a checkout of the
+/// repository. One nothing there has is `ResourceNotFound` naming it as typed.
+pub async fn commit_of(
+    git: &dyn GitCtx,
+    api: &Api,
+    ctx: &RepoContext,
+    rev: &RevArg,
+) -> Result<CommitSha> {
+    let slug = &ctx.slug;
+    if rev.is_head() {
+        const INSTEAD: &str = "a branch, a tag or a commit SHA";
+        in_checkout_of(git, ctx, INSTEAD)?;
+        let head = local_head(git)
+            .ok_or_else(|| usage(format!("HEAD does not resolve to a commit; pass {INSTEAD}")))?;
+        pushed(api, slug, &head).await?;
+        return Ok(head);
+    }
     let missing = || not_found(ref_kind(rev), rev, slug);
     let id = match server_commit(api, slug, rev.as_str()).await {
         Ok(id) => id,
@@ -683,6 +698,21 @@ pub async fn commit_of(api: &Api, slug: &RepoSlug, rev: &RevArg) -> Result<Commi
         Err(e) => return Err(e),
     };
     id.parse().map_err(|_| missing())
+}
+
+/// Whether the server has `sha`, which is checked out here, as an error when it does not: it may be
+/// a commit nobody pushed, and Forgejo answers for the statuses of a commit it lacks with none at
+/// all, which would make `commit status` exit 0 for work CI never saw.
+pub async fn pushed(api: &Api, slug: &RepoSlug, sha: &CommitSha) -> Result<()> {
+    match server_commit(api, slug, sha.as_str()).await {
+        Ok(_) => Ok(()),
+        Err(e) if e.answered_not_found() => Err(not_found(Resource::Commit, sha.short(), slug)
+            .with_hint(format!(
+                "HEAD is at {} here, which {slug} does not have; push it, or name another commit",
+                sha.short()
+            ))),
+        Err(e) => Err(e),
+    }
 }
 
 /// What a `rev` nothing has is said to be: a commit when it is written like the id of one, else a

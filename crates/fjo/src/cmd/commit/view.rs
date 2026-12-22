@@ -39,7 +39,7 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, a: &Args, emit: &mut Emit) 
     let api = support::api(rt);
     let commit = match &a.rev {
         // The one request that shows the commit also finds it.
-        Some(rev) if !a.web => {
+        Some(rev) if !a.web && !rev.is_head() => {
             let slug = &rt.repo(globals)?.slug;
             whole(&api, slug, rev.as_str()).await.map_err(|e| {
                 if e.answered_not_found() {

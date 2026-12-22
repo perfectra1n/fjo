@@ -4,6 +4,7 @@ use std::fmt;
 use std::str::FromStr;
 
 use forgejo_core::http::redact;
+use forgejo_core::types::CommitSha;
 
 use super::Refusal;
 
@@ -15,8 +16,10 @@ use super::Refusal;
 /// with the server's. What is refused is what can never be a revision and would otherwise reach
 /// the server as a confusing 404 or be read as a flag: an empty value, an ASCII space or control
 /// character (the set git keeps out of a ref name), a leading `-`, a leading or trailing `.`,
-/// revision syntax Forgejo does not resolve (`~ ^ : ? * [ \`, `..`, `@{`), `HEAD`/`@` (the
-/// server's HEAD is its default branch, not the checkout's), and a URL.
+/// revision syntax Forgejo does not resolve (`~ ^ : ? * [ \`, `..`, `@{`), and a URL.
+///
+/// `HEAD` (or `@`) is taken, and is never sent: the server's own is its default branch, where the
+/// one typed is the commit checked out here ([`RevArg::is_head`]).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RevArg(String);
 
@@ -24,6 +27,17 @@ impl RevArg {
     /// The revision as typed.
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+
+    /// Whether this is the commit checked out here, which only the checkout can say.
+    pub fn is_head(&self) -> bool {
+        matches!(self.0.as_str(), "HEAD" | "@")
+    }
+}
+
+impl From<CommitSha> for RevArg {
+    fn from(sha: CommitSha) -> Self {
+        Self(sha.into())
     }
 }
 
@@ -61,14 +75,6 @@ impl FromStr for RevArg {
                  or a commit SHA"
             )));
         }
-        // The server resolves `HEAD` in its bare repository, where it is the default branch, not
-        // the commit checked out here: "here" is the REF left out.
-        if raw == "HEAD" || raw == "@" {
-            return Err(Refusal::new(format!(
-                "{shown:?} would name the server's default branch, not your checkout; leave the \
-                 REF out for the commit you are on, or pass its branch or SHA"
-            )));
-        }
         // Git refuses a ref that starts or ends with `.`, and a commit id holds none: such a
         // value is a range split in the wrong place (`a....b` read as `a...` and `.b`).
         if raw.starts_with('.') || raw.ends_with('.') {
@@ -94,12 +100,12 @@ mod tests {
 
     #[test]
     fn rev_arg_refuses_empty_whitespace_and_leading_dash() {
-        for ok in ["main", "feat/x", "v1.2.0", "f36d1a7", "HEADS", "release@1"] {
+        for ok in ["main", "feat/x", "v1.2.0", "f36d1a7", "HEADS", "release@1", "HEAD", "@"] {
             assert_eq!(ok.parse::<RevArg>().map(|r| r.to_string()).ok().as_deref(), Some(ok));
         }
         for bad in [
-            "", " ", "a b", "-x", "--all", "a\tb", "a\u{1b}b", " main", ".b", "a.", ".", "HEAD",
-            "@", "HEAD~2", "@^", "main~2", "v1^", "a..b", "x@{1}", ":src", "*",
+            "", " ", "a b", "-x", "--all", "a\tb", "a\u{1b}b", " main", ".b", "a.", ".", "HEAD~2",
+            "@^", "main~2", "v1^", "a..b", "x@{1}", ":src", "*",
         ] {
             let err = forgejo_core::Error::from(bad.parse::<RevArg>().expect_err(bad));
             assert_eq!(err.exit_code(), 2, "{bad:?}");

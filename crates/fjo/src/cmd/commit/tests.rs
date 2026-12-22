@@ -547,6 +547,53 @@ fn commit_list_on_an_unpushed_detached_head_is_not_found() {
     assert!(t::calls(&fake, "GET", "/api/v1/repos/o/r/commits").is_empty());
 }
 
+/// Bug this prevents: `HEAD` read as the server's, which is its default branch, or refused with
+/// advice ("leave the REF out") that fits one argument of several.
+#[test]
+fn head_is_the_commit_checked_out_here_wherever_a_ref_goes() {
+    let compared = Canned::json(200, r#"{"total_commits":0,"commits":[]}"#);
+    let server = || {
+        let path = format!("/api/v1/repos/o/r/compare/main...{SHA}");
+        let fake = t::on(server(&green()), "GET", &path, compared.clone());
+        let path = format!("/api/v1/repos/o/r/compare/{SHA}...main");
+        let fake = t::on(fake, "GET", &path, compared.clone());
+        let made =
+            |c: &str| Canned::json(201, format!(r#"{{"name":"x","commit":{{"{c}":"{SHA}"}}}}"#));
+        let fake = t::on(fake, "POST", "/api/v1/repos/o/r/branches", made("id"));
+        Arc::new(t::on(fake, "POST", "/api/v1/repos/o/r/tags", made("sha")))
+    };
+    let argvs: &[&[&str]] = &[
+        &["commit", "view", "HEAD"],
+        &["commit", "view", "@"],
+        &["commit", "list", "HEAD"],
+        &["commit", "list", "main", "--not", "HEAD"],
+        &["commit", "diff", "HEAD"],
+        &["commit", "status", "HEAD"],
+        &["commit", "compare", "main...HEAD"],
+        &["commit", "compare", "HEAD", "main"],
+        &["branch", "create", "x", "--source", "HEAD"],
+        &["tag", "create", "x", "--target", "HEAD"],
+    ];
+    for argv in argvs {
+        let fake = server();
+        let (result, _) = t::run_captured(argv, fake.clone(), detached_pushed);
+        result.unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+        let asked = t::requests(&fake);
+        assert!(asked.contains(&format!("GET /api/v1/repos/o/r/git/commits/{SHA}")), "{asked:?}");
+        assert!(!asked.iter().any(|r| r.contains("HEAD") || r.contains('@')), "{asked:?}");
+
+        // Nowhere else is there one to ask about.
+        let fake = server();
+        let argv = [argv, &["-R", "o/r"][..]].concat();
+        let err = t::run_captured(&argv, fake.clone(), elsewhere).0.expect_err("not a checkout");
+        assert_eq!(err.exit_code(), 2, "{argv:?}: {err}");
+        assert!(t::requests(&fake).iter().all(|r| r.starts_with("GET ")), "{argv:?}");
+        assert!(err.to_string().contains("pass a branch, a tag or a commit SHA"), "{err}");
+    }
+    let refused = super::compare::CompareSpec::parse(&["main...alice:HEAD".to_owned()]);
+    assert_eq!(refused.expect_err("alice's HEAD").exit_code(), 2);
+}
+
 /// An author name with a newline and tabs does not forge a row or columns of `commit list`'s TSV.
 #[test]
 fn a_subject_cannot_forge_a_row() {

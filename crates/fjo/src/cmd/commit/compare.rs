@@ -3,9 +3,9 @@
 use clap::Args as ClapArgs;
 use forgejo_client::Api;
 use forgejo_client::query::RepoCompareDiffQuery;
+use forgejo_core::context::RepoContext;
 use forgejo_core::error::{Error, Result};
 use forgejo_core::http::{encode, redact};
-use forgejo_core::types::RepoSlug;
 
 use crate::args::{RevArg, account_name, ref_name};
 use crate::cmd::support::{self, Emit, resolve, usage};
@@ -19,7 +19,8 @@ List the commits HEAD has that BASE has not, counted from their merge base.
 
 Give the two refs as BASE...HEAD, as Forgejo's compare page does, or as two arguments. Two dots
 are refused: Forgejo compares from the merge base however many it is given. HEAD may be a ref of
-the fork OWNER has, as OWNER:REF.
+the fork OWNER has, as OWNER:REF. A side called HEAD, in a checkout of the repository, is the
+commit checked out there.
 
   fjo commit compare main...feature
   fjo commit compare v1.1.0 v1.2.0
@@ -65,7 +66,13 @@ impl Head {
                 redact::typed(s)
             )));
         }
-        Ok(Self { owner: Some(account_name(owner)?), rev: rev.parse()? })
+        let rev: RevArg = rev.parse()?;
+        if rev.is_head() {
+            return Err(usage(format!(
+                "HEAD is what is checked out here, not a ref of {owner}'s fork; name its branch"
+            )));
+        }
+        Ok(Self { owner: Some(account_name(owner)?), rev })
     }
 
     /// The side as the compare page's path takes it: each part encoded, `/` and `:` kept.
@@ -137,14 +144,22 @@ pub async fn run(
     spec: &CompareSpec,
     emit: &mut Emit,
 ) -> Result<()> {
-    let slug = &rt.repo(globals)?.slug;
+    let ctx = rt.repo(globals)?;
+    let slug = &ctx.slug;
+    let api = support::api(rt);
+    // What the server is asked about: `HEAD` there is its default branch.
+    let mut sent = spec.clone();
+    for side in [&mut sent.base, &mut sent.head.rev] {
+        if side.is_head() {
+            *side = resolve::commit_of(rt.git(), &api, ctx, side).await?.into();
+        }
+    }
     if a.web {
         // The page wants a branch's `/` as it is, like `pr create`'s compare link.
-        let sides = format!("{}...{}", encode::path_like(spec.base.as_str())?, spec.head.path()?);
+        let sides = format!("{}...{}", encode::path_like(sent.base.as_str())?, sent.head.path()?);
         let url = support::WebUrl::root(rt).repo(slug)?.segment("compare")?.path(&sides);
         return support::Interact::of(rt).open(&url);
     }
-    let api = support::api(rt);
     // Per commit, so asked for only when they will be printed. `files` is every commit's together,
     // and the signature is in `commits`.
     let query = RepoCompareDiffQuery {
@@ -152,9 +167,11 @@ pub async fn run(
         verification: Some(emit.selects("commits")),
     };
     let compared =
-        match api.repo().compare_diff(&slug.owner, &slug.name, &spec.basehead(), &query).await {
+        match api.repo().compare_diff(&slug.owner, &slug.name, &sent.basehead(), &query).await {
             Ok(compared) => compared,
-            Err(e) if e.answered_not_found() => return Err(missing_side(&api, slug, spec, e).await),
+            Err(e) if e.answered_not_found() => {
+                return Err(missing_side(rt, &api, ctx, spec, e).await);
+            }
             Err(e) => return Err(e),
         };
     if !emit.machine() {
@@ -177,11 +194,17 @@ pub async fn run(
 
 /// The error for a comparison Forgejo answered 404 to, `answer`: the side that does not exist,
 /// named as typed, or the server's own words when that is not it.
-async fn missing_side(api: &Api, slug: &RepoSlug, spec: &CompareSpec, answer: Error) -> Error {
+async fn missing_side(
+    rt: &Runtime,
+    api: &Api,
+    ctx: &RepoContext,
+    spec: &CompareSpec,
+    answer: Error,
+) -> Error {
     // A fork's ref cannot be looked up here, and the server says what is wrong with it.
     let head = spec.head.owner.is_none().then_some(&spec.head.rev);
     for side in [Some(&spec.base), head].into_iter().flatten() {
-        match resolve::commit_of(api, slug, side).await {
+        match resolve::commit_of(rt.git(), api, ctx, side).await {
             Err(missing) if missing.answered_not_found() => return missing,
             Ok(_) | Err(_) => {}
         }

@@ -1,6 +1,7 @@
 //! Which commit a `fjo commit` verb is about.
 //!
-//! Every verb takes an optional REF, which the server resolves. Without one:
+//! Every verb takes an optional REF, which the server resolves, except for `HEAD`: that is the
+//! commit checked out here. Without one:
 //!
 //! | where | the commit is |
 //! | --- | --- |
@@ -14,12 +15,12 @@
 
 use forgejo_client::Api;
 use forgejo_core::context::RepoContext;
-use forgejo_core::error::{Resource, Result};
+use forgejo_core::error::Result;
 use forgejo_core::types::{CommitSha, RepoSlug};
 
 use crate::args::RevArg;
+use crate::cmd::support;
 use crate::cmd::support::resolve::{self, Here};
-use crate::cmd::support::{self, not_found};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -42,7 +43,7 @@ pub enum At {
 pub async fn at(rt: &Runtime, api: &Api, ctx: &RepoContext, rev: Option<&RevArg>) -> Result<At> {
     let slug = &ctx.slug;
     if let Some(rev) = rev {
-        return Ok(At::Commit(resolve::commit_of(api, slug, rev).await?));
+        return Ok(At::Commit(resolve::commit_of(rt.git(), api, ctx, rev).await?));
     }
     // Another repository's checkout says nothing about this one.
     if !crate::cmd::repo::is_checkout_of(rt.git(), ctx).unwrap_or(false) {
@@ -50,7 +51,7 @@ pub async fn at(rt: &Runtime, api: &Api, ctx: &RepoContext, rev: Option<&RevArg>
     }
     match resolve::here(rt.git(), INSTEAD)? {
         Here::Detached(sha) => {
-            on_server(api, slug, &sha).await?;
+            resolve::pushed(api, slug, &sha).await?;
             Ok(At::Commit(sha))
         }
         Here::Branch(branch) => {
@@ -68,7 +69,7 @@ pub struct Rev {
     pub slug: RepoSlug,
     /// The whole commit id.
     pub sha: CommitSha,
-    /// The REF as typed, or `None` for the commit "here".
+    /// The REF as typed, or `None` for the commit "here" and for `HEAD`.
     given: Option<RevArg>,
 }
 
@@ -103,20 +104,5 @@ pub async fn resolve(
             resolve::branch_tip(api, &ctx.slug, &branch).await?
         }
     };
-    Ok(Rev { slug: ctx.slug.clone(), sha, given: rev.cloned() })
-}
-
-/// Whether the server has `sha`, as an error when it does not: a detached HEAD may be a commit
-/// nobody pushed, and Forgejo answers for the statuses of a commit it lacks with none at all,
-/// which would make `commit status` exit 0 for work CI never saw.
-async fn on_server(api: &Api, slug: &RepoSlug, sha: &CommitSha) -> Result<()> {
-    match resolve::server_commit(api, slug, sha.as_str()).await {
-        Ok(_) => Ok(()),
-        Err(e) if e.answered_not_found() => Err(not_found(Resource::Commit, sha.short(), slug)
-            .with_hint(format!(
-                "HEAD is detached at {}, which {slug} does not have; push it, or pass a REF",
-                sha.short()
-            ))),
-        Err(e) => Err(e),
-    }
+    Ok(Rev { slug: ctx.slug.clone(), sha, given: rev.filter(|r| !r.is_head()).cloned() })
 }
