@@ -811,7 +811,7 @@ pub struct Command {
     words: String,
     /// `--host <host>`'s value, already spelled ([`host_word`]) and quoted.
     host: Option<String>,
-    /// `-R`'s value, quoted.
+    /// `-R` and its value, as [`flag_and_value`] writes them.
     repo: Option<String>,
     /// Flags added after the command was built, pasted as given.
     flags: Vec<String>,
@@ -856,13 +856,7 @@ impl Command {
     /// after `--host` and `-R` and before any `--` that ends the flags.
     #[must_use]
     pub fn flag_value(self, name: &str, value: &str) -> Self {
-        let quoted = crate::dry_run::shell_word(value);
-        let words = if value.starts_with('-') {
-            format!("{name}={quoted}")
-        } else {
-            format!("{name} {quoted}")
-        };
-        self.flag(&words)
+        self.flag(&flag_and_value(name, value))
     }
 
     /// [`Command::flag`] for each of `words`, in order.
@@ -885,7 +879,7 @@ impl Command {
     /// `-R owner/name`; it replaces any `-R` already set.
     #[must_use]
     pub fn with_repo(mut self, repo: &RepoSlug) -> Self {
-        self.repo = Some(crate::dry_run::shell_word(&repo.to_string()));
+        self.repo = Some(flag_and_value("-R", &repo.to_string()));
         self
     }
 
@@ -893,6 +887,13 @@ impl Command {
     pub fn has_host(&self) -> bool {
         self.host.is_some()
     }
+}
+
+/// `name value`, the value quoted where a shell would split it, or `name=value` for one that
+/// starts with `-`: see [`Command::flag_value`].
+fn flag_and_value(name: &str, value: &str) -> String {
+    let gap = if value.starts_with('-') { '=' } else { ' ' };
+    format!("{name}{gap}{}", crate::dry_run::shell_word(value))
 }
 
 impl std::fmt::Display for Command {
@@ -909,7 +910,7 @@ impl std::fmt::Display for Command {
             write!(f, " --host {h}")?;
         }
         if let Some(r) = &self.repo {
-            write!(f, " -R {r}")?;
+            write!(f, " {r}")?;
         }
         self.flags.iter().try_for_each(|w| write!(f, " {w}"))?;
         if flag_like {
@@ -4444,6 +4445,10 @@ mod tests {
         // Before the `--` that ends the flags, like any flag.
         let dashed = command_with("ci", &["-wip"], None, None).flag_value("-R", "-o/r");
         assert_eq!(dashed.to_string(), "fjo ci -R=-o/r -- -wip");
+        // The repository a command is about is such a value too.
+        let slug = RepoSlug::new("-o", "r");
+        assert_eq!(command_with("ci", &[], None, Some(&slug)).to_string(), "fjo ci -R=-o/r");
+        assert_eq!(command("ci", Some("h"), Some(&slug)), "fjo ci --host h -R=-o/r");
     }
 
     /// Every line of git's stderr survives, one physical line each.
