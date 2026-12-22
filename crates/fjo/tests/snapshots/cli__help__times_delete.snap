@@ -2,7 +2,9 @@
 source: crates/fjo/tests/cli.rs
 expression: help
 ---
-Delete one recorded entry
+Delete a time entry.
+
+Use the entry ID from `fjo times list`, not the issue number.
 
 Usage: fjo times delete [OPTIONS] <ISSUE> <ID>
 

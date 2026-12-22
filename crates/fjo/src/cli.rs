@@ -28,10 +28,10 @@ pub enum Cmd {
     #[command(long_about = API_LONG_ABOUT)]
     Api(crate::api::ApiArgs),
 
-    /// Call a route under the instance's web root, with a signed-in session
-    ///
-    /// Layer 0: for the parts of Forgejo that have no REST API at all. Listed after `api`
-    /// because it is the rarer answer -- anything reachable under `/api/v1` should go there.
+    // For the parts of Forgejo that have no REST API at all. Listed after `api` because it is the
+    // rarer answer: anything reachable under `/api/v1` should go there. No doc comment, which
+    // would hide the long help of the arguments.
+    #[command(about = "Call a route under the instance's web root, with a signed-in session")]
     Web(crate::web::WebArgs),
 
     /// Call any Forgejo API operation directly

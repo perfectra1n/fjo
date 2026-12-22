@@ -479,16 +479,13 @@ async fn rerun(
     let underway = reruns.underway;
     // The reruns that went through are worth watching even when another was refused, or the
     // token or the connection failed on a later one.
-    let printed = if reruns.reran > 0 {
-        emit.line(&format!("next: {}", hint("watch", &resolved, globals, workflow)))
-    } else {
-        Ok(())
-    };
-    // What stopped a rerun comes before a line that could not be printed: that error says the
-    // command itself succeeded.
+    let reran = reruns.reran;
     let repo = repo_flag(&resolved, globals, FollowUp::Ci);
-    let reran = reruns.into_result(&resolved, repo.as_ref(), workflow)?;
-    printed?;
+    let ended = reruns.into_result(&resolved, repo.as_ref(), workflow).map(|_| ());
+    support::print_and_end(ended, || match reran {
+        0 => Ok(()),
+        _ => emit.line(&format!("next: {}", hint("watch", &resolved, globals, workflow))),
+    })?;
     if reran == 0 {
         // Nothing printed, but `--output`'s file must still hold this run's empty answer.
         emit.nothing()?;

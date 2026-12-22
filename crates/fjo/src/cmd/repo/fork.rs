@@ -112,8 +112,7 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
     };
 
     // The fork is there whatever failed after it, so it is printed before the error.
-    super::create::report(emit, &fork)?;
-    done
+    support::print_and_end(done, || super::create::report(emit, &fork))
 }
 
 /// What the network half of the command produced.

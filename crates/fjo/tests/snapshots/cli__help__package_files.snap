@@ -2,7 +2,10 @@
 source: crates/fjo/tests/cli.rs
 expression: help
 ---
-A package version's files
+List the files of a package version.
+
+The type and version are selected automatically when only one matches.
+If several match, specify one from the listed candidates.
 
 Usage: fjo package files [OPTIONS] <NAME> [VERSION]
 

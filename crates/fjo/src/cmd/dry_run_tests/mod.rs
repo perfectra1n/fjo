@@ -212,15 +212,16 @@ fn a_write_with_fields_prints_its_document() {
     // What a canned server cannot give them: a password, a timer that has started running, a
     // key that is verified (whose document `user/keys.rs` tests), a rule with the settings it was
     // sent (`branch/tests.rs`), an issue that has changed its milestone (`milestone.rs`), the
-    // commits of a backport (`pr/backport/tests.rs`), an account with the settings
-    // (`user/profile.rs`) or the address (`user/emails.rs`) it was sent, and a token's value
-    // (`admin/user/token/tests.rs`).
+    // commits of a backport (`pr/backport/tests.rs`), a review that is dismissed
+    // (`pr/review/lifecycle.rs`), an account with the settings (`user/profile.rs`) or the address
+    // (`user/emails.rs`) it was sent, and a token's value (`admin/user/token/tests.rs`).
     const NOT_HERE: &[&str] = &[
         "admin user token create",
         "branch protect",
         "milestone issue add",
         "milestone issue remove",
         "pr backport",
+        "pr review dismiss",
         "stopwatch start",
         "user edit",
         "user email add",
@@ -1013,7 +1014,7 @@ fn required_args(leaf: &str) -> Vec<std::ffi::OsString> {
 }
 
 /// The porcelain leaves, as `porcelain_inventory.rs` counts them.
-fn porcelain_leaves() -> Vec<String> {
+pub(super) fn porcelain_leaves() -> Vec<String> {
     let root = crate::cli::command();
     let mut out = Vec::new();
     for group in root.get_subcommands() {

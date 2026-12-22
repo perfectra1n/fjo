@@ -361,11 +361,12 @@ async fn send(
         comments: (!placed.is_empty()).then_some(placed),
         commit_id: shown.commit,
     };
-    let review = post(api, found, &options, &comments).await?;
+    let (review, ended) = post(api, found, &options, &comments).await?;
     as_asked(found, &options, &review, older);
     if emit.machine() {
-        return emit.json(&review);
+        return support::print_and_end(ended, || emit.json(&review));
     }
+    ended?;
     support::note(
         rt.term(),
         &format!("{} review submitted on #{}", event.as_str(), found.pr.number),
@@ -490,13 +491,14 @@ fn as_asked(
     }
 }
 
-/// Send a review that is not part of another, and say where the answer is not what was asked for.
+/// Send a review that is not part of another. The answer is what Forgejo made of it, and the error
+/// where that is not all that was asked for.
 pub(super) async fn post(
     api: &Api,
     found: &common::Found,
     options: &CreatePullReviewOptions,
     comments: &[LineComment],
-) -> Result<PullReview> {
+) -> Result<(PullReview, Result<()>)> {
     let sent = comments.len();
     let (owner, name, n) = (&found.slug.owner, &found.slug.name, found.pr.number);
     let review = match api.repo().create_pull_review(owner, name, found.index(), options).await {
@@ -505,21 +507,22 @@ pub(super) async fn post(
         Err(e) => return Err(e),
     };
     interact::delivered();
-    if let Some(event) = &options.event
-        && review.state != *event
-    {
-        support::warn(&format!(
-            "Forgejo recorded review {} on #{n} as {}, not {}",
-            review.id,
-            review.state.as_str(),
-            event.as_str()
-        ));
+    let (id, mut missing) = (review.id, Vec::new());
+    if let Some(event) = options.event.as_ref().filter(|event| **event != review.state) {
+        let (is, asked) = (review.state.as_str(), event.as_str());
+        missing.push(format!("Forgejo recorded review {id} on #{n} as {is}, not {asked}"));
     }
     let filed = count(review.comments_count);
     if filed < sent {
-        support::warn(&format!("Forgejo filed {filed} of the {} sent", super::inline(sent)));
+        let sent = super::inline(sent);
+        missing.push(format!("Forgejo filed {filed} of the {sent} sent in review {id}"));
     }
-    Ok(review)
+    let ended = if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(support::not_made(missing.join("; ")).look_with(super::read::view(found, id)))
+    };
+    Ok((review, ended))
 }
 
 fn count(n: impl TryInto<usize>) -> usize {
@@ -564,8 +567,7 @@ pub(super) async fn with_what_is_left(
         };
         format!("{kept}; delete it with `{delete}` before you try again")
     } else {
-        let view =
-            found.command("pr review view").operand(&n).flag_value("--review", &id.to_string());
+        let view = super::read::view(found, id);
         format!(
             "you have a pending review on #{n} now, {id}, and not all in it is of this one: \
              `{view}` shows it"
@@ -657,9 +659,11 @@ mod tests {
     use std::sync::Arc;
 
     use forgejo_core::http::FakeTransport;
-    use forgejo_core::http::transport::Canned;
+    use forgejo_core::http::transport::{Canned, RecordedCall};
 
-    use super::super::testing::{DIFF, DRAFT, HEAD, OWN_REF, PR, PULL, REVIEWS, own_ref, review};
+    use super::super::testing::{
+        DIFF, DRAFT, HEAD, OWN_REF, PR, PULL, REVIEWS, own_ref, review, taken,
+    };
     use super::*;
     use crate::cmd::support::testing;
 
@@ -740,25 +744,28 @@ mod tests {
         assert!(e.to_string().contains("--comments-file"), "{e}");
     }
 
-    const REVIEW: &str = r#"{"id":10,"state":"COMMENT","comments_count":2,"user":{"login":"me"}}"#;
-
     fn fake() -> Arc<FakeTransport> {
-        fake_with("[]", Canned::json(200, REVIEW))
+        fake_with("[]")
     }
 
-    /// Pull request 42 with `reviews`, where sending one gets `answer`.
-    fn fake_with(reviews: &str, answer: Canned) -> Arc<FakeTransport> {
-        fake_over(testing::transport(), reviews, answer)
+    /// Pull request 42 with `reviews`, where one that is sent is [`taken`].
+    fn fake_with(reviews: &str) -> Arc<FakeTransport> {
+        fake_over(testing::transport(), reviews)
+    }
+
+    /// [`fake`], where sending a review gets `answer`.
+    fn fake_answering(answer: Canned) -> Arc<FakeTransport> {
+        fake_over(testing::on(testing::transport(), "POST", REVIEWS, answer), "[]")
     }
 
     /// [`fake_with`], after the routes of `first`.
-    fn fake_over(first: FakeTransport, reviews: &str, answer: Canned) -> Arc<FakeTransport> {
+    fn fake_over(first: FakeTransport, reviews: &str) -> Arc<FakeTransport> {
         let f = testing::on(first, "GET", PULL, Canned::json(200, PR));
         let f = testing::on(f, "GET", &format!("{PULL}.diff"), Canned::text(200, DIFF));
         let f = testing::on(f, "GET", OWN_REF, own_ref(HEAD));
         let f = testing::on(f, "GET", "/api/v1/user", Canned::json(200, r#"{"login":"me"}"#));
         let f = testing::on(f, "GET", REVIEWS, testing::one_page(reviews));
-        let f = testing::on(f, "POST", REVIEWS, answer);
+        let f = testing::on_fn(f, "POST", REVIEWS, taken);
         let commits = r#"[{"sha":"abc1234000000000000000000000000000000000"},{"sha":"fff1111000000000000000000000000000000000"}]"#;
         let f = testing::on(f, "GET", &format!("{PULL}/commits"), testing::one_page(commits));
         Arc::new(f)
@@ -855,7 +862,7 @@ mod tests {
     /// part of its author's pending one, comments and all.
     #[test]
     fn a_verdict_never_publishes_the_draft_you_have() {
-        let fake = fake_with(DRAFT, Canned::json(200, REVIEW));
+        let fake = fake_with(DRAFT);
         for words in [&["-a"][..], &["-c", "-b", "x"], &["--line", "README.md:2=x"]] {
             let e = review(words, &fake).result.unwrap_err();
             assert_eq!(e.exit_code(), 1, "{e}");
@@ -871,7 +878,7 @@ mod tests {
         assert_eq!(posts(&fake), 0);
         // Somebody else's draft, which an administrator is shown, is in nobody's way.
         let theirs = DRAFT.replace(r#""me""#, r#""alice""#);
-        let fake = fake_with(&theirs, Canned::json(200, REVIEW));
+        let fake = fake_with(&theirs);
         review(&["-a"], &fake).result.unwrap();
         assert_eq!(posts(&fake), 1);
     }
@@ -918,7 +925,7 @@ mod tests {
         const EMPTY: &str =
             r#"[{"id":9,"state":"PENDING","comments_count":0,"user":{"login":"me"}}]"#;
         let blame = Canned::json(500, r#"{"message":"blame"}"#);
-        let fake = answering(&[HEAD], &["[]", "[]", EMPTY], blame);
+        let fake = answering(&[HEAD], &["[]", "[]", EMPTY], move |_| blame.clone());
         let fake = Arc::into_inner(fake).expect("one owner");
         let fake = Arc::new(testing::on(fake, "GET", OF_9, Canned::json(200, "[]")));
         let e = review(&["-c", "--line", "README.md:2=x", "-b", "y"], &fake).result.unwrap_err();
@@ -931,10 +938,18 @@ mod tests {
     #[test]
     fn an_answer_that_is_not_what_was_asked_is_said() {
         let odd = Canned::json(200, r#"{"id":10,"state":"PENDING","comments_count":0}"#);
-        let said = review(&["--line", "README.md:2=x"], &fake_with("[]", odd));
-        said.result.unwrap();
-        assert!(said.err.contains("as PENDING, not COMMENT"), "{}", said.err);
-        assert!(said.err.contains("filed 0 of the one inline comment sent"), "{}", said.err);
+        for more in [&[][..], &["--json=id"]] {
+            let words = [&["--line", "README.md:2=x"], more].concat();
+            let said = review(&words, &fake_answering(odd.clone()));
+            let e = said.result.unwrap_err();
+            assert_eq!(e.exit_code(), 1, "{e}");
+            let text = rendered(&e);
+            assert!(text.contains("as PENDING, not COMMENT"), "{text}");
+            assert!(text.contains("filed 0 of the one inline comment sent"), "{text}");
+            assert!(!said.err.contains("submitted"), "{}", said.err);
+            // The review is there, and a script needs its id.
+            assert_eq!(said.out.contains("10"), !more.is_empty(), "{}", said.out);
+        }
     }
 
     /// Bug this prevents: a review of a commit the pull request does not have, which Forgejo takes
@@ -956,14 +971,14 @@ mod tests {
         heads: &'static [&'static str],
         drafts: &'static [&'static str],
     ) -> Arc<FakeTransport> {
-        answering(heads, drafts, Canned::json(200, REVIEW))
+        answering(heads, drafts, taken)
     }
 
     /// [`moving`], where a review sent gets `answer`.
     fn answering(
         heads: &'static [&'static str],
         drafts: &'static [&'static str],
-        answer: Canned,
+        answer: impl Fn(&RecordedCall) -> Canned + Send + Sync + 'static,
     ) -> Arc<FakeTransport> {
         let nth = |all: &'static [&'static str]| {
             let reads = std::sync::atomic::AtomicUsize::new(0);
@@ -980,7 +995,7 @@ mod tests {
         let f = testing::on(f, "GET", OWN_REF, own_ref(HEAD));
         let f = testing::on(f, "GET", "/api/v1/user", Canned::json(200, r#"{"login":"me"}"#));
         let f = testing::on_fn(f, "GET", REVIEWS, move |_| testing::one_page(draft()));
-        Arc::new(testing::on(f, "POST", REVIEWS, answer))
+        Arc::new(testing::on_fn(f, "POST", REVIEWS, answer))
     }
 
     fn rendered(e: &Error) -> String {
@@ -1079,7 +1094,7 @@ mod tests {
         let first = testing::on(testing::transport(), "GET", PULL, Canned::json(200, pr));
         let refs = refs.iter().map(|sha| own_ref(sha)).collect();
         let first = first.on_sequence(testing::method("GET"), OWN_REF, refs);
-        fake_over(first, "[]", Canned::json(200, REVIEW.replace("COMMENT\"", "APPROVED\"")))
+        fake_over(first, "[]")
     }
 
     /// Bug this prevents: an approval of a head whose diff was never shown. The diff is of the pull
@@ -1119,7 +1134,7 @@ mod tests {
             (format!(r#""commit_id":"{HEAD}","stale":true"#), "as stale"),
         ] {
             let answer = format!(r#"{{"id":10,"state":"APPROVED",{more}}}"#);
-            let said = review(&["-a"], &fake_with("[]", Canned::json(200, answer)));
+            let said = review(&["-a"], &fake_answering(Canned::json(200, answer)));
             said.result.unwrap();
             assert!(said.err.contains(why), "{}", said.err);
             let back = "fjo pr review delete 42 --host forge.test -R o/r --review 10";
@@ -1131,7 +1146,7 @@ mod tests {
     #[test]
     fn a_draft_with_other_comments_is_not_advised_to_be_deleted() {
         let blame = Canned::json(500, r#"{"message":"blame"}"#);
-        let fake = answering(&[HEAD], &["[]", "[]", DRAFT], blame);
+        let fake = answering(&[HEAD], &["[]", "[]", DRAFT], move |_| blame.clone());
         let theirs = Canned::json(200, r#"[{"id":1,"body":"a"},{"id":2,"body":"from the web"}]"#);
         let fake = Arc::into_inner(fake).expect("one owner");
         let fake = Arc::new(testing::on(fake, "GET", OF_9, theirs));

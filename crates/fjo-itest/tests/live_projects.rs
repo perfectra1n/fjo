@@ -453,7 +453,9 @@ fn boards_can_be_edited_and_cards_removed() {
     refused(&["project", "create", "plan"]);
     run(&["project", "create", "plan", "--update-existing", "--card-type", "images-and-text"]);
     holds("Plan", described, "images_and_text");
-    run(&["project", "edit", "PLAN", "--title", "Plan B"]);
+    // A change to a board takes its exact title.
+    refused(&["project", "edit", "PLAN", "--title", "Plan B"]);
+    run(&["project", "edit", "Plan", "--title", "Plan B"]);
     holds("Plan B", described, "images_and_text");
 
     // If this ever clears it, the refusal of an empty description can go.

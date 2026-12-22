@@ -2,7 +2,17 @@
 source: crates/fjo/tests/cli.rs
 expression: help
 ---
-Create a new repository
+Create a repository.
+
+Choose --public or --private, or answer the visibility prompt.
+--mirror-from, --object-format, and --trust-model can only be set at creation.
+
+  fjo repo create my-thing --private --add-readme --license MIT
+  fjo repo create acme/service --public --clone
+  fjo repo create --source . --push --private
+  fjo repo create backup --private --mirror-from https://github.com/o/r
+  fjo repo create acme/service --private --team developers --label-set Default
+  fjo repo create svc --private --from-template acme/tmpl --no-copy labels --copy webhooks
 
 Usage: fjo repo create [OPTIONS] [OWNER/NAME]
 

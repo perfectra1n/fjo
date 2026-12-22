@@ -753,7 +753,9 @@ fn a_schedule_that_failed_is_explained_like_a_merge() {
     let (code, said, _) = ran(&["--squash", "--auto"], &fake);
     assert_eq!(code, 7, "{said}");
     assert!(
-        said.contains("may be scheduled all the same") && said.contains("--disable-auto"),
+        said.contains("may be scheduled all the same")
+            && said.contains("--disable-auto")
+            && !said.contains("may have arrived"),
         "{said}"
     );
 

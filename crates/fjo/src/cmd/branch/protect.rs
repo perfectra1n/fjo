@@ -39,7 +39,7 @@ use crate::cmd::protection::{
 use crate::cmd::support::set_edit::{Compare, SetEdit};
 use crate::cmd::support::steps::Steps;
 use crate::cmd::support::targets::Plan;
-use crate::cmd::support::{self, Emit, resolve, usage};
+use crate::cmd::support::{self, Emit, not_made, resolve, usage};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -612,8 +612,9 @@ impl Work<'_> {
         }
         let name = &rule.rule_name;
         let view = self.ctx.command_with("branch protection view", &[name.as_str()]);
-        let e = usage(format!("Forgejo answered with other settings: {}", otherwise.join(", ")));
-        Err(steps.failed(format!("give {name} the settings asked for"), e, [view.into()]))
+        let e = not_made(format!("Forgejo answered with other settings: {}", otherwise.join(", ")))
+            .look_with(view);
+        Err(steps.failed(format!("give {name} the settings asked for"), e, []))
     }
 
     /// Check that `rule`, just written, is the one Forgejo applies to `branch`: a rule made
@@ -629,24 +630,24 @@ impl Work<'_> {
         let Some(branch) = branch else { return Ok(()) };
         let slug = &self.ctx.slug;
         let step = format!("protect {branch} with it");
-        let view = || [self.ctx.command_with("branch view", &[branch.as_str()]).into()];
+        let view = self.ctx.command_with("branch view", &[branch.as_str()]);
         let now = match self.api.repo().get_branch(&slug.owner, &slug.name, branch).await {
             Ok(now) => now,
             // Deleted meanwhile, so there is nothing to protect.
             Err(e) if e.answered_not_found() => return Ok(()),
-            Err(e) => return Err(steps.failed(step, e, view())),
+            Err(e) => return Err(steps.failed(step, e, [view.into()])),
         };
         let applied = &now.effective_branch_protection_name;
         let e = match (now.protected, applied.as_str()) {
             (true, name) if name == rule.rule_name => return Ok(()),
             // It names the rule to administrators alone.
             (true, "") => return Ok(()),
-            (true, other) => usage(format!("Forgejo applies the rule {other} to {branch}")),
-            (false, _) => usage(format!("Forgejo says that {branch} is not protected")),
+            (true, other) => not_made(format!("Forgejo applies the rule {other} to {branch}")),
+            (false, _) => not_made(format!("Forgejo says that {branch} is not protected")),
         };
         let undo = self.ctx.command_with("branch unprotect", &[rule.rule_name.as_str()]);
         let e = if new { e.with_hint(format!("`{undo}` removes the new rule again")) } else { e };
-        Err(steps.failed(step, e, view()))
+        Err(steps.failed(step, e.look_with(view), []))
     }
 }
 
@@ -792,7 +793,7 @@ pub async fn unprotect(
     let all = rules(&api, &slug).await?;
     let plan = Plan::resolve(
         &a.rules,
-        async |typed: &String| match protection::require(
+        async |typed: &String| match protection::require_exact(
             &all,
             RuleLookup::LiteralBranch(typed),
             &slug,

@@ -275,6 +275,86 @@ fn a_replacement_is_uploaded_before_the_old_asset_is_deleted() {
     );
 }
 
+/// Bug this prevents: nothing on standard output for a release, or an asset of it, that is there,
+/// because an asset after it was refused or the release could not be read back: a script lost its
+/// address and its id.
+#[test]
+fn what_was_made_is_printed_when_a_later_step_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let [one, two] = ["one", "two"].map(|name| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, name).unwrap();
+        path.display().to_string()
+    });
+    let page = "https://forge.test/o/r/releases/tag/v3";
+    let made = |assets: &str| {
+        format!(r#"{{"id":3,"tag_name":"v3","html_url":"{page}","assets":[{assets}]}}"#)
+    };
+    let one_there = r#"{"id":20,"name":"one","size":3}"#;
+    let releases = "/api/v1/repos/o/r/releases";
+    let create = ["create", "v3", &one, &two];
+    let id = ["--jq", ".id"];
+    let text = format!("Created release v3\n{page}\nUploaded one\n");
+    for (argv, back, printed) in [
+        (create.to_vec(), true, text.as_str()),
+        ([&create[..], &["--jq", ".assets[].name"]].concat(), true, "one\n"),
+        ([&create[..], &id].concat(), false, "3\n"),
+        ([&create[..2], &id].concat(), false, "3\n"),
+        (vec!["upload", "v1", &one, &two], true, "Uploaded one (3 B)\n"),
+        (["upload", "v1", &one, &two, "--jq", ".[].id"].to_vec(), true, "20\n"),
+    ] {
+        let fake = t::on(forge(), "GET", "/api/v1/repos/o/r/tags", Canned::json(200, "[]"));
+        let fake = t::on(fake, "POST", releases, Canned::json(201, made("")));
+        let fake = t::on_fn(fake, "POST", ASSETS, move |c| match c.query_param("name") {
+            Some("two") => Canned::json(422, NO),
+            _ => Canned::json(201, one_there),
+        });
+        let read = if back { Canned::json(200, made(one_there)) } else { Canned::json(500, NO) };
+        let fake = t::on(fake, "GET", &format!("{releases}/3"), read);
+        let (result, out, _) = run(&argv, fake);
+        let e = result.expect_err("a step failed");
+        assert!(matches!(e.kind(), ErrorKind::PartlyDone { .. }), "{argv:?}: {e:?}");
+        assert_eq!(out, printed, "{argv:?}");
+    }
+}
+
+/// Bug this prevents: a filter that fails on what was made taking the place of the step that
+/// failed: "the command itself succeeded", exit 1, for a release without one of its assets.
+#[test]
+fn a_failed_print_does_not_hide_the_failed_step() {
+    let dir = tempfile::tempdir().unwrap();
+    let [one, two] = ["one", "two"].map(|name| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, name).unwrap();
+        path.display().to_string()
+    });
+    let releases = "/api/v1/repos/o/r/releases";
+    let made = r#"{"id":3,"tag_name":"v3","html_url":"https://forge.test/r/v3"}"#;
+    let bad = ["--jq", "error(\"bad\")"];
+    for (argv, back, step) in [
+        (["create", "v3", &one, &two], true, "upload"),
+        (["create", "v3", &one, &two], false, "upload"),
+        (["create", "v3", &one, "--draft"], false, "read the release back"),
+        (["upload", "v1", &one, &two], true, "upload"),
+    ] {
+        let fake = t::on(forge(), "GET", "/api/v1/repos/o/r/tags", Canned::json(200, "[]"));
+        let fake = t::on(fake, "POST", releases, Canned::json(201, made));
+        let fake = t::on_fn(fake, "POST", ASSETS, move |c| match c.query_param("name") {
+            Some("two") => Canned::json(500, NO),
+            _ => Canned::json(201, r#"{"id":20,"name":"one","size":3}"#),
+        });
+        let read = if back { Canned::json(200, made) } else { Canned::json(500, NO) };
+        let fake = t::on(fake, "GET", &format!("{releases}/3"), read);
+        let argv = [&["release"], &argv[..], &bad, &["-R", "o/r"]].concat();
+        let said = t::run_both(&argv, &std::sync::Arc::new(fake), t::checkout);
+        let e = said.result.expect_err("a step failed");
+        assert_eq!(e.exit_code(), 7, "{argv:?}: {e}");
+        let ErrorKind::PartlyDone { failed, .. } = e.kind() else { panic!("{argv:?}: {e:?}") };
+        assert!(failed[0].0.starts_with(step), "{argv:?}: {failed:?}");
+        assert!(said.err.contains("could not print what was done: "), "{argv:?}: {}", said.err);
+    }
+}
+
 /// A 413 leaves the old asset where it is. Only one that is about a quota says that deleting it
 /// could help: a proxy's limit on the size of a file refuses the new one all the same.
 #[test]

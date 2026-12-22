@@ -17,7 +17,6 @@ use std::sync::Arc;
 use clap::parser::ValueSource;
 use forgejo_client::{meta, meta_types};
 use forgejo_core::context::git::FakeGit;
-use forgejo_core::error::ErrorKind;
 use forgejo_core::types::{RepoRef, RepoSlug};
 
 use super::{all_cases, lists, parse, transport};
@@ -25,9 +24,17 @@ use crate::args::RepoArg;
 use crate::cmd::support::testing::run_argv;
 use crate::runtime::testing as seam;
 
-/// A checkout that is on either host.
+/// A checkout that is on either host: by a remote on the name both have.
 fn tied() -> FakeGit {
     FakeGit::repo().with_branch("feature").with_remote("origin", "git@forge.test:o/r.git")
+}
+
+/// The same by two remotes, neither of which ranks above the other.
+fn two_remotes() -> FakeGit {
+    FakeGit::repo()
+        .with_branch("feature")
+        .with_remote("aa", "https://forge.test/o/r.git")
+        .with_remote("bb", "https://forge.test:3000/o/r.git")
 }
 
 type Line = (&'static [&'static str], &'static [(&'static str, &'static str)]);
@@ -83,10 +90,14 @@ fn lines() -> Vec<Line> {
 const NAMED_BY_THE_SERVER: &[&str] = &["stopwatch stop", "stopwatch cancel"];
 
 /// What `argv` asked for in a tied checkout, and how it ended.
-fn asked(argv: &[&str], reads: Line) -> (Vec<String>, forgejo_core::Result<()>) {
+fn asked(
+    argv: &[&str],
+    reads: Line,
+    checkout: fn() -> FakeGit,
+) -> (Vec<String>, forgejo_core::Result<()>) {
     seam::tie();
     let fake = Arc::new(transport(reads.1));
-    let result = run_argv(argv, fake.clone(), tied);
+    let result = run_argv(argv, fake.clone(), checkout);
     let calls = fake.calls().into_iter().map(|c| format!("{} {}", c.method, c.path)).collect();
     (calls, result)
 }
@@ -104,18 +115,27 @@ fn names_a_repository(call: &str) -> bool {
 /// delete o/r` erased the directory of another instance's.
 #[test]
 fn no_command_asks_the_active_host_for_a_repository() {
+    in_a_checkout(tied);
+}
+
+/// The same in a checkout with two remotes of one rank, each on its own instance.
+#[test]
+fn no_command_asks_the_active_host_when_two_remotes_disagree() {
+    in_a_checkout(two_remotes);
+}
+
+fn in_a_checkout(checkout: fn() -> FakeGit) {
     let mut wrong = Vec::new();
     for line in lines() {
         let said = line.0.join(" ");
-        let (calls, result) = asked(line.0, line);
+        let (calls, result) = asked(line.0, line, checkout);
         if calls.iter().any(|c| names_a_repository(c))
             && !NAMED_BY_THE_SERVER.iter().any(|leaf| said.starts_with(leaf))
         {
             wrong.push(format!("{said}: {calls:?}"));
         }
         if MORE.contains(&line.0) {
-            let refused =
-                result.is_err_and(|e| matches!(e.kind(), ErrorKind::RemoteOnSeveralHosts(_)));
+            let refused = result.is_err_and(|e| e.kind().tie().is_some());
             if !refused || !calls.is_empty() {
                 wrong.push(format!("{said}: not refused, {calls:?}"));
             }
@@ -123,7 +143,7 @@ fn no_command_asks_the_active_host_for_a_repository() {
         // The same about a typed `-R`, which a command may read for itself.
         if !line.0.contains(&"-R") && !matches!(line.0[0], "raw" | "api" | "web") {
             let argv = [line.0, &["-R", "o/r"]].concat();
-            let (calls, _) = asked(&argv, line);
+            let (calls, _) = asked(&argv, line, checkout);
             if !calls.is_empty() {
                 wrong.push(format!("{said} -R o/r: {calls:?}"));
             }

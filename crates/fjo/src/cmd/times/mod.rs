@@ -47,8 +47,8 @@ the timer stops. Durations require units: 1h25m, 90m, 2h, 45s, 1.5h, or 3d.
   fjo times add 42 1h25m              # record on issue #42 of this repository
   fjo times list 42                   # what has been recorded on #42
   fjo times list --total              # this repository's total, all issues, all users
-  fjo times list --all --mine --total everything you have recorded, in every repository
-  fjo times list --from 7d --user bob what bob logged here in the last week";
+  fjo times list --all --mine --total  # everything you have recorded, in every repository
+  fjo times list --from 7d --user bob  # what bob logged here in the last week";
 
 /// Fields of the document `--total` produces.
 ///
@@ -81,13 +81,13 @@ pub struct Args {
 
 #[derive(Debug, Subcommand)]
 pub enum Cmd {
-    /// Record time already spent on an issue
+    #[command(about = "Record time already spent on an issue")]
     Add(AddArgs),
-    /// List recorded time, for an issue, a repository, or every repository
+    #[command(about = "List recorded time, for an issue, a repository, or every repository")]
     List(ListArgs),
-    /// Delete one recorded entry
+    #[command(about = "Delete one recorded entry")]
     Delete(DeleteArgs),
-    /// Delete every entry on an issue
+    #[command(about = "Delete every entry on an issue")]
     Reset(ResetArgs),
 }
 

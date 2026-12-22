@@ -2,7 +2,7 @@
 source: crates/fjo/tests/cli.rs
 expression: help
 ---
-Delete every entry on an issue
+Delete all time entries on an issue, for every user. This cannot be undone.
 
 Usage: fjo times reset [OPTIONS] <ISSUE>
 

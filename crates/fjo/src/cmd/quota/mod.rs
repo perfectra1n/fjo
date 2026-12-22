@@ -78,7 +78,7 @@ pub struct Args {
 
 #[derive(Debug, Subcommand)]
 pub enum Cmd {
-    /// Usage against the rules that apply
+    #[command(about = "Usage against the rules that apply")]
     Status(StatusArgs),
     /// Quota rules: a limit and the subjects it covers
     #[command(subcommand, visible_alias = "rule")]
@@ -128,7 +128,9 @@ pub enum RulesCmd {
     List(RulesListArgs),
     /// One rule (admin)
     View(NameArgs),
+    #[command(about = "Create a rule (admin)")]
     Create(RuleCreateArgs),
+    #[command(about = "Change a rule's limit or subjects (admin)")]
     Edit(RuleEditArgs),
     /// Delete a rule, removing it from every group that used it (admin)
     Delete(DeleteNameArgs),
@@ -158,7 +160,6 @@ pub struct DeleteNameArgs {
     pub yes: YesArg,
 }
 
-/// Create a rule (admin)
 #[derive(Debug, ClapArgs)]
 #[command(long_about = "\
 Create a quota rule (admin required).
@@ -188,7 +189,6 @@ pub struct RuleCreateArgs {
     pub subject: Vec<String>,
 }
 
-/// Change a rule's limit or subjects (admin)
 #[derive(Debug, ClapArgs)]
 #[command(long_about = "\
 Edit a quota rule (admin required).

@@ -2,7 +2,9 @@
 source: crates/fjo/tests/cli.rs
 expression: help
 ---
-Stop the timer and discard the elapsed time
+Stop the timer and discard the elapsed time. This cannot be undone.
+
+Use `fjo stopwatch stop` to save the time instead.
 
 Usage: fjo stopwatch cancel [OPTIONS]
 

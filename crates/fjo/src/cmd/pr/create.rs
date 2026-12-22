@@ -221,9 +221,8 @@ pub async fn run(
             }
         }
     }
-    // It is there whatever failed after it, so it is printed before the error.
-    emit.one_text(&pr, |_| format!("{}\n", pr.html_url))?;
-    rest.finish()
+    // It is there whatever failed after it, so it is printed all the same.
+    support::print_and_end(rest.finish(), || emit.one_text(&pr, |_| format!("{}\n", pr.html_url)))
 }
 
 /// Everything `pr create` does but its board, which is `board`, for a report that names it.
@@ -319,8 +318,7 @@ async fn open(
     {
         Ok(opened) => opened,
         Err(e) => {
-            recovery.offer(&e, &repo.command(&replay(args, head.as_deref())));
-            return Err(e);
+            return Err(recovery.offer(e, &repo.command(&replay(args, head.as_deref()))));
         }
     };
     recovery.discard();
@@ -508,16 +506,16 @@ impl<'a> Recovery<'a> {
     }
 
     /// Say where the text is and that `retry` sends it, for the run that ends with `e`.
-    fn offer(&self, e: &Error, retry: &str) {
-        if let Some(path) = self.path.as_ref().filter(|_| !forgejo_core::dry_run::withheld(e)) {
-            let saved = format!("your title and body were saved ({})", path.display());
-            support::warn(&match support::arrival(e) {
-                None => format!("{saved}; retry with `{retry}`"),
-                Some(arrival) => {
-                    format!("the pull request {arrival}; {saved}, and `{retry}` sends them")
-                }
-            });
-        }
+    fn offer(&self, e: Error, retry: &str) -> Error {
+        let kept = self.path.as_ref().filter(|_| !forgejo_core::dry_run::withheld(&e));
+        let Some(path) = kept else { return e };
+        let saved = format!("your title and body were saved ({})", path.display());
+        support::say_kept(e, |arrival| match arrival {
+            None => format!("{saved}; retry with `{retry}`"),
+            Some(arrival) => {
+                format!("the pull request {arrival}; {saved}, and `{retry}` sends them")
+            }
+        })
     }
 
     fn discard(self) {

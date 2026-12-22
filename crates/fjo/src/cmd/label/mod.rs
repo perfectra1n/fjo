@@ -675,11 +675,12 @@ fn scope_command(scope: &LabelScope, words: &str) -> Command {
     }
 }
 
-/// The one label of `all` (`scope`'s) that `name` names, by the lookup rule. Several of one name
-/// get the shared by-id advice: `fjo label edit` and `delete` take a name, so they cannot be how
-/// two labels of the very same name are told apart.
+/// The one label of `all` (`scope`'s) called exactly `name`, for a command that renames or deletes
+/// it: Forgejo keeps `bug` and `Bug` apart, so a `delete` typed twice would otherwise take the
+/// other. Several of one name get the shared by-id advice: `fjo label edit` and `delete` take a
+/// name, so they cannot be how two labels of the very same name are told apart.
 fn named<'a>(scope: &LabelScope, all: &'a [Label], name: &str) -> Result<&'a Label> {
-    resolve::pick(all, name, |l| l.name.as_str(), Matching::IgnoreCase)
+    resolve::pick(all, name, |l| l.name.as_str(), Matching::Exact)
         .map_err(|miss| miss_in(scope, name, miss))
 }
 

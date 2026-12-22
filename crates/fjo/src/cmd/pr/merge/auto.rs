@@ -104,19 +104,21 @@ pub fn already(e: &Error) -> bool {
 /// The error of a merge that was not scheduled: one is, already, or this one may be all the same.
 pub fn explain(cx: &Merging<'_>, e: Error) -> Error {
     let disable = cx.command("pr merge").flag("--disable-auto");
-    let hint = if already(&e) {
-        format!("`{disable}` takes back the merge that is scheduled")
+    let after = |hint: String| match &e.ctx.hint {
+        Some(before) => format!("{before}. {hint}"),
+        None => hint,
+    };
+    if already(&e) {
+        let hint = after(format!("`{disable}` takes back the merge that is scheduled"));
+        e.with_hint(hint)
     } else if e.may_have_arrived() {
-        format!(
+        let hint = after(format!(
             "the merge may be scheduled all the same: `{disable}` takes it back, and says when there \
              is none"
-        )
+        ));
+        e.with_arrival(hint)
     } else {
-        return e;
-    };
-    match e.ctx.hint.clone() {
-        Some(before) => e.with_hint(format!("{before}. {hint}")),
-        None => e.with_hint(hint),
+        e
     }
 }
 

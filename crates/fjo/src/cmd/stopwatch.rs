@@ -65,11 +65,11 @@ pub struct Args {
 
 #[derive(Debug, Subcommand)]
 pub enum Cmd {
-    /// Start timing an issue
+    #[command(about = "Start timing an issue")]
     Start(StartArgs),
-    /// Stop the timer and record the elapsed time
+    #[command(about = "Stop the timer and record the elapsed time")]
     Stop(StopArgs),
-    /// Stop the timer and discard the elapsed time
+    #[command(about = "Stop the timer and discard the elapsed time")]
     Cancel(CancelArgs),
     /// What is being timed, and for how long
     Status,

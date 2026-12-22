@@ -380,8 +380,11 @@ mod output_contract {
             "/api/v1/repos/o/r/pulls/5/reviews/9/comments",
             Canned::json(200, REVIEW_COMMENTS),
         );
-        let fake =
-            t::on(fake, "POST", "/api/v1/repos/o/r/pulls/5/reviews", Canned::json(200, REVIEW));
+        let fake = t::on_fn(fake, "POST", "/api/v1/repos/o/r/pulls/5/reviews", |call| {
+            let sent: serde_json::Value = serde_json::from_str(&call.body_str()).unwrap();
+            let event = sent["event"].as_str().expect("an event");
+            Canned::json(200, REVIEW.replace("APPROVED", event))
+        });
         let fake = t::on(
             fake,
             "POST",

@@ -1,0 +1,30 @@
+---
+source: crates/forgejo-core/src/error/render.rs
+expression: "all.map(|e| render(&e, Color::Never)).join(\"\\n----\\n\")"
+---
+error: the milestone did not change
+
+what to do:
+  Forgejo answered with success, so whatever else was asked for is done.
+----
+error: the milestone did not change
+
+what to do:
+  Forgejo answered with success, so whatever else was asked for is done.
+  see how it is now before running the command again:
+  1. fjo issue view 5 --host git.example.org
+----
+error: the title was changed, but 1 step after it failed
+
+  failed: change the milestone: the milestone did not change
+
+what to do:
+  what is done stays done: running the whole command again would repeat it.
+----
+error: the title was changed, but 1 step after it failed
+
+  failed: change the milestone: the milestone did not change
+
+what to do:
+  see how it is now: fjo issue view 5 --host git.example.org
+  what is done stays done: running the whole command again would repeat it.

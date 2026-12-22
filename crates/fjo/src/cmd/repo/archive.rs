@@ -19,9 +19,9 @@ use crate::runtime::Runtime;
 
 #[derive(Debug, ClapArgs)]
 #[command(long_about = "\
-Archive or unarchive a repository.
+Archive a repository.
 
-Archived repositories are read-only.
+An archived repository is read-only until it is un-archived.
 
   fjo repo archive
   fjo repo archive them/proj --yes")]
