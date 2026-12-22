@@ -1647,11 +1647,18 @@ fn powershell_completes_what_is_typed_and_runs_none_of_it() {
     std::fs::write(here.path().join("keep.txt"), "kept").unwrap();
     let driver = r#"
 fjo completion powershell | Out-String | Invoke-Expression
+Remove-Variable LASTEXITCODE -Scope Global
+$typed = 'fjo issue cre'
+$null = [System.Management.Automation.CommandCompletion]::CompleteInput($typed, $typed.Length, $null)
+$made = Test-Path Variable:global:LASTEXITCODE
 $global:LASTEXITCODE = 7
 foreach ($line in [IO.File]::ReadAllLines("$PSScriptRoot/lines")) {
     $at = $line.IndexOf('|')
     $typed = $line.Remove($at, 1)
-    $r = [System.Management.Automation.CommandCompletion]::CompleteInput($typed, $at, $null)
+    $r = & {
+        Set-StrictMode -Version Latest
+        [System.Management.Automation.CommandCompletion]::CompleteInput($typed, $at, $null)
+    }
     $read = foreach ($match in $r.CompletionMatches) {
         $whole = $typed.Remove($r.ReplacementIndex, $r.ReplacementLength)
         $whole = $whole.Insert($r.ReplacementIndex, $match.CompletionText)
@@ -1661,7 +1668,7 @@ foreach ($line in [IO.File]::ReadAllLines("$PSScriptRoot/lines")) {
         $last = $command.CommandElements[-1]
         if ($errors) { "ERROR $whole" } elseif ($null -ne $last.Value) { $last.Value } else { $last.Extent.Text }
     }
-    ConvertTo-Json -Compress @{ line = $line; read = @($read); left = "$env:FJO_COMPLETE$env:_FJO_COMP_WORDS"; code = $LASTEXITCODE }
+    ConvertTo-Json -Compress @{ line = $line; read = @($read); left = "$env:FJO_COMPLETE$env:_FJO_COMP_WORDS"; code = $LASTEXITCODE; made = $made; errors = $global:Error.Count }
 }
 "#;
     std::fs::write(dir.path().join("driver.ps1"), driver).unwrap();
@@ -1678,6 +1685,9 @@ foreach ($line in [IO.File]::ReadAllLines("$PSScriptRoot/lines")) {
         "fjo issue list --json=title,numb|".to_owned(),
         "fjo issue cre| --title x".to_owned(),
         "fjo issue create --title \"Fix|".to_owned(),
+        "fjo issue list --json \"$x,ti|".to_owned(),
+        "fjo issue list --json=$x,ti|".to_owned(),
+        format!("{edit} --add-label \"$x|"),
     ];
     std::fs::write(dir.path().join("lines"), lines.join("\n")).unwrap();
     let bin = Path::new(env!("CARGO_BIN_EXE_fjo")).parent().unwrap().display().to_string();
@@ -1717,6 +1727,10 @@ foreach ($line in [IO.File]::ReadAllLines("$PSScriptRoot/lines")) {
     assert_eq!(read(7), ["title,number"], "{said}");
     assert_eq!(read(8), ["--json=title,number"], "{said}");
     assert!(answers[9]["read"].to_string().contains("x"), "{said}");
+    // PowerShell replaces such a string whole, and only it knows what is in the variable.
+    assert!(read(11).is_empty() && read(13).is_empty(), "{said}");
+    assert_eq!(read(12), ["--json=$x,title"], "{said}");
+    assert!(answers.iter().all(|a| a["made"] == false && a["errors"] == 0), "{said}");
     let left: Vec<_> =
         std::fs::read_dir(here.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
     assert_eq!(left, ["keep.txt"], "a TAB ran something on the line");

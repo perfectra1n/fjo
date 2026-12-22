@@ -224,7 +224,8 @@ const ELVISH: &str = r#"set edit:completion:arg-completer[fjo] = { |@words|
 ///
 /// The words travel in a variable, not as arguments: PowerShell 5.1 drops an empty argument and
 /// loses the quotes in one. In a list with commas PowerShell replaces only the last element, so
-/// what is before it goes along too, to be left out of the answer.
+/// what is before it goes along too, to be left out of the answer. A string with a variable in it
+/// it replaces whole, and what the variable holds is not for fjo to look up: no answer there.
 const POWERSHELL: &str = r#"Register-ArgumentCompleter -Native -CommandName fjo -ScriptBlock {
     param($wordToComplete, $commandAst, $cursorPosition)
 
@@ -238,6 +239,7 @@ const POWERSHELL: &str = r#"Register-ArgumentCompleter -Native -CommandName fjo 
         $after = $extent.EndOffset - $cursorPosition
         $constant = $element -is [System.Management.Automation.Language.StringConstantExpressionAst]
         $current = $after -ge 0
+        if ($current -and $element -is [System.Management.Automation.Language.ExpandableStringExpressionAst]) { return }
         if ($after -gt 0) {
             $word = $word.Substring(0, $word.Length - $after).Trim("'", '"')
         } elseif ($constant) {
@@ -250,7 +252,9 @@ const POWERSHELL: &str = r#"Register-ArgumentCompleter -Native -CommandName fjo 
     }
     if (-not $current) { $words += '' }
 
-    $before = $env:VAR, $env:_FJO_COMP_WORDS, $env:_FJO_COMP_KEPT, $global:LASTEXITCODE
+    $ran = Test-Path Variable:global:LASTEXITCODE
+    $code = if ($ran) { $global:LASTEXITCODE }
+    $before = $env:VAR, $env:_FJO_COMP_WORDS, $env:_FJO_COMP_KEPT
     $found = @()
     try {
         $env:VAR = 'powershell'
@@ -259,7 +263,12 @@ const POWERSHELL: &str = r#"Register-ArgumentCompleter -Native -CommandName fjo 
         $found = @(& fjo -- fjo 2>$null)
     } catch {
     } finally {
-        $env:VAR, $env:_FJO_COMP_WORDS, $env:_FJO_COMP_KEPT, $global:LASTEXITCODE = $before
+        $env:VAR, $env:_FJO_COMP_WORDS, $env:_FJO_COMP_KEPT = $before
+        if ($ran) {
+            $global:LASTEXITCODE = $code
+        } else {
+            Remove-Variable LASTEXITCODE -Scope Global -ErrorAction Ignore
+        }
     }
     foreach ($line in $found) {
         $value, $help = $line -split "`t", 2
