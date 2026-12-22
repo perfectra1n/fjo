@@ -107,7 +107,9 @@ pub enum RepoProbe {
 pub struct ClassifyCtx {
     pub host: String,
     pub method: String,
-    /// The request path. `/api/v1` is stripped if present, so callers may pass either form.
+    /// The request's route under the API root, `/repos/o/r/pulls/5`: without `/api/v1` and the
+    /// path an instance may be served under, which only the client can tell from the rest. A
+    /// repository or a file may be called `api/v1` too.
     pub path: String,
     /// Whether we actually presented a credential. Decides `401` → `TokenRejected` versus
     /// `NotAuthenticated`, which have completely different remedies.
@@ -344,7 +346,7 @@ fn clip(s: &str) -> String {
 pub fn classify(status: u16, headers: &HeaderMap, body: &[u8], ctx: &ClassifyCtx) -> ErrorKind {
     let sb = parse_body(headers, body);
     let msg = sb.best_message();
-    let path = api_path(&ctx.path);
+    let path = route_of(&ctx.path);
 
     match status {
         // 400: the server could not make sense of the request. Reported as `Validation`
@@ -404,7 +406,7 @@ pub fn classify(status: u16, headers: &HeaderMap, body: &[u8], ctx: &ClassifyCtx
             }
         }
 
-        404 => classify_404(&sb, &path, ctx),
+        404 => classify_404(&sb, path, ctx),
 
         // 405 reads like "this path exists but not with this method", and sometimes that is what
         // it is. But Forgejo answers a refused *operation* with it too — merging a closed or
@@ -416,11 +418,11 @@ pub fn classify(status: u16, headers: &HeaderMap, body: &[u8], ctx: &ClassifyCtx
             if sb.is_html || msg.trim().is_empty() {
                 ErrorKind::RouteNotFound {
                     method: ctx.method.clone(),
-                    path: redact::url(&path).into_owned(),
+                    path: redact::url(path).into_owned(),
                     instance: ctx.instance.clone(),
                 }
             } else {
-                let (kind, id) = named_resource(&path);
+                let (kind, id) = named_resource(path);
                 ErrorKind::StateConflict {
                     resource: (!id.is_empty()).then(|| format!("{kind} {id}")),
                     // A 405 never states the state; the message does, in prose.
@@ -443,7 +445,7 @@ pub fn classify(status: u16, headers: &HeaderMap, body: &[u8], ctx: &ClassifyCtx
         },
 
         423 => ErrorKind::Archived {
-            slug: repo_slug_of(&path).unwrap_or_default(),
+            slug: repo_slug_of(path).unwrap_or_default(),
             host: ctx.host.clone(),
         },
 
@@ -822,13 +824,13 @@ fn resource_of(routes: &[Route], segs: &[&str]) -> (Resource, String) {
     }
 }
 
-/// `owner/name` from a repository path, or `None` when the path is not repository-scoped.
+/// `owner/name` from a repository's route, or `None` when the path is not repository-scoped.
 ///
 /// Used both for classification and to populate [`super::RequestCtx::repo`], so that every error
 /// message can name the repository the request was about without the caller having to plumb it
 /// through.
 pub fn repo_slug_of(path: &str) -> Option<String> {
-    let p = api_path(path);
+    let p = route_of(path);
     let segs: Vec<&str> = p.trim_matches('/').split('/').collect();
     match segs.as_slice() {
         ["repos", owner, repo, ..] if !owner.is_empty() && !repo.is_empty() => {
@@ -846,7 +848,7 @@ pub fn probe_target(status: u16, path: &str) -> Option<(String, String)> {
     if status != 404 {
         return None;
     }
-    let p = api_path(path);
+    let p = route_of(path);
     let segs: Vec<&str> = p.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
     match segs.as_slice() {
         ["repos", owner, repo, _rest, ..] => Some(((*owner).to_owned(), (*repo).to_owned())),
@@ -854,11 +856,10 @@ pub fn probe_target(status: u16, path: &str) -> Option<(String, String)> {
     }
 }
 
-/// Strip a `/api/v1` prefix so callers may pass either the wire path or the API-relative one.
-fn api_path(path: &str) -> String {
+/// `path`, a route under the API root, without its query.
+fn route_of(path: &str) -> &str {
     let p = path.split(['?', '#']).next().unwrap_or(path);
-    let p = p.strip_prefix("/api/v1").unwrap_or(p);
-    if p.is_empty() { "/".to_owned() } else { p.to_owned() }
+    if p.is_empty() { "/" } else { p }
 }
 
 /// Derive the scope an operation probably needs, from its method and path.
@@ -868,7 +869,7 @@ fn api_path(path: &str) -> String {
 /// and the renderer presents it as one; the server's own message is always preferred when it
 /// names scopes.
 pub fn infer_scope(method: &str, path: &str) -> Option<Scope> {
-    let p = api_path(path);
+    let p = route_of(path);
     let segs: Vec<&str> = p.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
     let root = segs.first()?;
     let area = match *root {
@@ -929,6 +930,33 @@ fn mentions_two_factor(msg: &str) -> bool {
     m.contains("otp") || m.contains("two-factor") || m.contains("two factor") || m.contains("2fa")
 }
 
+/// Paths under the API root, and what a 404 to each says is missing.
+#[cfg(test)]
+pub(crate) const MISSING: &[(&str, &str)] = &[
+    ("repos/o/r/wiki/page/Release-Process", "there is no wiki page Release-Process"),
+    ("repos/o/r/push_mirrors/remote_mirror_a", "there is no push mirror remote_mirror_a"),
+    ("repos/o/r/issues/5/assets/3", "there is no attachment 3"),
+    ("repos/o/r/issues/5/labels/comments", "there is no label comments"),
+    ("repos/o/r/times/bob", "there is no user bob"),
+    ("repos/o/r/branches/feat%2Fx", "there is no branch feat/x"),
+    ("repos/o/r/wiki/pages", "referenced resource not found in o/r"),
+    ("packages/acme", "there is no user or organization acme"),
+    ("packages/acme/cargo/crate/1.0.0", "there is no package crate"),
+    ("users/bob", "there is no user bob"),
+    ("users/bob/tokens", "there is no user bob"),
+    ("users/bob/tokens/ci", "there is no token ci"),
+    ("orgs/acme/members", "there is no organization acme"),
+    ("orgs/acme/actions/runners/jobs", "there is no organization acme"),
+    ("teams/3", "there is no team 3"),
+    ("teams/3/repos/o/r", "there is no repository o/r"),
+    ("admin/users/bob/orgs", "there is no user bob"),
+    ("admin/quota/groups/g/rules/small", "there is no quota rule small"),
+    ("notifications/threads/9", "there is no notification 9"),
+    ("repos/o/r/contents/api/v1/x.rs", "there is no file api/v1/x.rs"),
+    ("user/times", "API endpoint not found"),
+    ("user/actions/runners/jobs", "API endpoint not found"),
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -953,7 +981,7 @@ mod tests {
         ClassifyCtx {
             host: "git.example.org".into(),
             method: "GET".into(),
-            path: "/api/v1/repos/perf3ct/fjo/pulls/4212".into(),
+            path: "/repos/perf3ct/fjo/pulls/4212".into(),
             had_token: true,
             settings_url: "https://git.example.org/user/settings/applications".into(),
             ..ClassifyCtx::default()
@@ -971,7 +999,7 @@ mod tests {
             ctx: Box::new(crate::error::RequestCtx {
                 host: Some(c.host.clone()),
                 method: Some(c.method.clone()),
-                path: Some(c.path.clone()),
+                path: Some(format!("/api/v1{}", c.path)),
                 repo: repo_slug_of(&c.path),
                 status: Some(status),
                 ..crate::error::RequestCtx::default()
@@ -1120,7 +1148,7 @@ mod tests {
     fn scope_inference_follows_the_tag_not_the_url_prefix() {
         // Tagged `issue` in the spec despite living under /repos/.
         assert_eq!(
-            infer_scope("POST", "/api/v1/repos/o/r/issues").map(|s| s.to_string()),
+            infer_scope("POST", "/repos/o/r/issues").map(|s| s.to_string()),
             Some("write:issue".to_owned())
         );
         assert_eq!(
@@ -1160,7 +1188,7 @@ mod tests {
     fn create_pull_ctx() -> ClassifyCtx {
         let mut c = ctx();
         c.method = "POST".into();
-        c.path = "/api/v1/repos/perf3ct/fjo/pulls".into();
+        c.path = "/repos/perf3ct/fjo/pulls".into();
         c.repo_probe = RepoProbe::Exists;
         c
     }
@@ -1323,7 +1351,7 @@ mod tests {
     #[test]
     fn a_404_on_an_unknown_root_is_a_missing_endpoint() {
         let mut c = ctx();
-        c.path = "/api/v1/quota/attachments".into();
+        c.path = "/quota/attachments".into();
         assert!(matches!(
             classify(404, &json(), br#"{"message":"Not Found"}"#, &c),
             ErrorKind::RouteNotFound { .. }
@@ -1333,7 +1361,7 @@ mod tests {
     #[test]
     fn a_404_on_the_repository_itself_needs_no_probe() {
         let mut c = ctx();
-        c.path = "/api/v1/repos/perf3ct/nope".into();
+        c.path = "/repos/perf3ct/nope".into();
         let ErrorKind::RepoNotFound { slug, .. } = classify(404, &json(), b"{}", &c) else {
             panic!("expected RepoNotFound");
         };
@@ -1343,13 +1371,10 @@ mod tests {
 
     #[test]
     fn probe_target_names_the_repo_for_inner_paths_only() {
-        assert_eq!(
-            probe_target(404, "/api/v1/repos/o/r/pulls/1"),
-            Some(("o".to_owned(), "r".to_owned()))
-        );
-        assert_eq!(probe_target(404, "/api/v1/repos/o/r"), None);
-        assert_eq!(probe_target(200, "/api/v1/repos/o/r/pulls/1"), None);
-        assert_eq!(probe_target(404, "/api/v1/user"), None);
+        assert_eq!(probe_target(404, "/repos/o/r/pulls/1"), Some(("o".to_owned(), "r".to_owned())));
+        assert_eq!(probe_target(404, "/repos/o/r"), None);
+        assert_eq!(probe_target(200, "/repos/o/r/pulls/1"), None);
+        assert_eq!(probe_target(404, "/user"), None);
     }
 
     /// Paths nest general → specific, so the *last* pair is the thing that is missing:
@@ -1433,7 +1458,7 @@ mod tests {
             // `{pageName}` is asked for as `the-pageName`.
             let path = template.replace('{', "the-").replace('}', "");
             let mut c = ctx();
-            c.path = format!("/api/v1{path}");
+            c.path = path.clone();
             c.repo_probe = RepoProbe::Exists;
             let params: Vec<&str> = path.split('/').filter(|s| s.starts_with("the-")).collect();
             let inner = path.starts_with("/repos/the-");
@@ -1466,33 +1491,11 @@ mod tests {
     fn a_404_names_the_object_and_not_a_word_of_the_route() {
         let missing = |path: &str| {
             let mut c = ctx();
-            c.path = format!("/api/v1/{path}");
+            c.path = format!("/{path}");
             c.repo_probe = RepoProbe::Exists;
             headline(&classify(404, &json(), br#"{"message":"Not Found"}"#, &c))
         };
-        for (path, want) in [
-            ("repos/o/r/wiki/page/Release-Process", "there is no wiki page Release-Process"),
-            ("repos/o/r/push_mirrors/remote_mirror_a", "there is no push mirror remote_mirror_a"),
-            ("repos/o/r/issues/5/assets/3", "there is no attachment 3"),
-            ("repos/o/r/issues/5/labels/comments", "there is no label comments"),
-            ("repos/o/r/times/bob", "there is no user bob"),
-            ("repos/o/r/branches/feat%2Fx", "there is no branch feat/x"),
-            ("repos/o/r/wiki/pages", "referenced resource not found in o/r"),
-            ("packages/acme", "there is no user or organization acme"),
-            ("packages/acme/cargo/crate/1.0.0", "there is no package crate"),
-            ("users/bob", "there is no user bob"),
-            ("users/bob/tokens", "there is no user bob"),
-            ("users/bob/tokens/ci", "there is no token ci"),
-            ("orgs/acme/members", "there is no organization acme"),
-            ("orgs/acme/actions/runners/jobs", "there is no organization acme"),
-            ("teams/3", "there is no team 3"),
-            ("teams/3/repos/o/r", "there is no repository o/r"),
-            ("admin/users/bob/orgs", "there is no user bob"),
-            ("admin/quota/groups/g/rules/small", "there is no quota rule small"),
-            ("notifications/threads/9", "there is no notification 9"),
-            ("user/times", "API endpoint not found"),
-            ("user/actions/runners/jobs", "API endpoint not found"),
-        ] {
+        for (path, want) in MISSING {
             assert_eq!(missing(path), format!("{want} (HTTP 404)"), "{path}");
         }
     }
@@ -1502,7 +1505,7 @@ mod tests {
     fn a_404_on_a_nested_file_names_the_whole_path() {
         let mut c = ctx();
         c.repo_probe = RepoProbe::Exists;
-        c.path = "/api/v1/repos/perf3ct/fjo/contents/src/main.rs".into();
+        c.path = "/repos/perf3ct/fjo/contents/src/main.rs".into();
         let ErrorKind::ResourceNotFound { kind, id, .. } =
             classify(404, &json(), br#"{"message":"Not Found"}"#, &c)
         else {
@@ -1565,7 +1568,7 @@ mod tests {
     fn topics_ctx() -> ClassifyCtx {
         let mut c = ctx();
         c.method = "PUT".into();
-        c.path = "/api/v1/repos/perf3ct/fjo/topics".into();
+        c.path = "/repos/perf3ct/fjo/topics".into();
         c
     }
 
@@ -1659,7 +1662,7 @@ mod tests {
     fn snapshot_405_merge_refusal_keeps_the_reason() {
         let mut c = ctx();
         c.method = "POST".into();
-        c.path = "/api/v1/repos/perf3ct/fjo/pulls/4212/merge".into();
+        c.path = "/repos/perf3ct/fjo/pulls/4212/merge".into();
         insta::assert_snapshot!(rendered(
             405,
             &json(),
@@ -1672,7 +1675,7 @@ mod tests {
     fn a_405_with_a_message_is_a_state_conflict_that_names_the_resource() {
         let mut c = ctx();
         c.method = "POST".into();
-        c.path = "/api/v1/repos/perf3ct/fjo/pulls/4212/merge".into();
+        c.path = "/repos/perf3ct/fjo/pulls/4212/merge".into();
         let ErrorKind::StateConflict { resource, server_message, .. } =
             classify(405, &json(), br#"{"message":"the pull request is closed"}"#, &c)
         else {
@@ -1688,7 +1691,7 @@ mod tests {
     fn a_405_with_no_message_is_still_a_missing_route() {
         let mut c = ctx();
         c.method = "DELETE".into();
-        c.path = "/api/v1/repos/perf3ct/fjo/actions/runs/12".into();
+        c.path = "/repos/perf3ct/fjo/actions/runs/12".into();
         assert!(matches!(classify(405, &json(), b"", &c), ErrorKind::RouteNotFound { .. }));
         assert!(matches!(
             classify(

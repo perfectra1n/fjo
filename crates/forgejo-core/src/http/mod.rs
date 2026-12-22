@@ -1094,7 +1094,7 @@ impl Client {
             web_root: Some(redact::url(&self.inner.web_base).into_owned()),
             login: self.inner.login.clone(),
             method: Some(req.method.to_string()),
-            repo: classify::repo_slug_of(&wire),
+            repo: classify::repo_slug_of(&req.path),
             path: Some(path),
             status,
             token_source: self.inner.token_source.clone(),
@@ -1135,11 +1135,10 @@ impl Client {
         headers: &HeaderMap,
         body: &[u8],
     ) -> Error {
-        let path = self.wire_path(req);
         let mut cctx = ClassifyCtx {
             host: self.inner.host.clone(),
             method: req.method.to_string(),
-            path: path.clone(),
+            path: req.path.clone(),
             had_token: self.inner.creds.auth.has_credential(),
             login: self.inner.login.clone(),
             // Filled immediately below from the operation identity the request carries.
@@ -1160,7 +1159,7 @@ impl Client {
         // message say "the repository exists, so only pull request #4212 is missing" instead of
         // listing three possibilities and leaving the user to guess.
         if self.inner.probe_404
-            && let Some((owner, repo)) = classify::probe_target(status, &path)
+            && let Some((owner, repo)) = classify::probe_target(status, &req.path)
         {
             cctx.repo_probe = self.probe_repo(&owner, &repo).await;
         }
@@ -2055,6 +2054,33 @@ mod tests {
         };
         assert_eq!((*kind, id.as_str()), (crate::error::Resource::PullRequest, "4212"));
         assert_eq!(t.calls_to(&Method::GET, "/api/v1/repos/o/r").len(), 1, "exactly one probe");
+    }
+
+    /// Bug this prevents: on an instance served under a path, every 404 read as an endpoint the
+    /// instance does not have, because the path was looked for behind `/api/v1` at its start. So
+    /// nothing was ever "already gone", and no repository was asked for.
+    #[tokio::test]
+    async fn a_404_says_the_same_under_a_path_prefix() {
+        let hosts = ["https://h.test", "https://h.test/sub", "https://h.test/api"];
+        for (base, (path, want)) in
+            hosts.iter().flat_map(|base| classify::MISSING.iter().map(move |case| (base, case)))
+        {
+            let there =
+                |call: &transport::RecordedCall| match call.path.ends_with("/api/v1/repos/o/r") {
+                    true => Canned::json(200, r#"{"id":1}"#),
+                    false => Canned::json(404, r#"{"message":"Not Found"}"#),
+                };
+            let t = Arc::new(FakeTransport::new().fallback_fn(there));
+            let c = Client::builder(base, Auth::token("t")).transport(t.clone()).build().unwrap();
+            let e = c.value(Request::get(format!("/{path}"))).await.unwrap_err();
+            assert_eq!(e.to_string(), format!("{want} (HTTP 404)"), "{base} {path}");
+            assert_eq!(e.answered_not_found(), !want.starts_with("API"), "{base} {path}");
+            let inner = path.starts_with("repos/o/r/");
+            assert_eq!(t.call_count(), if inner { 2 } else { 1 }, "{base} {path}");
+            assert_eq!(e.ctx.repo.as_deref(), inner.then_some("o/r"), "{base} {path}");
+            let wire = e.ctx.path.as_deref().unwrap_or_default();
+            assert!(base.ends_with(wire.trim_end_matches(&format!("/api/v1/{path}"))), "{wire}");
+        }
     }
 
     #[tokio::test]
