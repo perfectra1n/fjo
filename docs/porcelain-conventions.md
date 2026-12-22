@@ -146,7 +146,7 @@ A loop that polls until something finishes takes `-i/--interval` as `support::In
 
 The corollary `fjo milestone` established holds here too: an **ambiguous** title is refused, not guessed. Forgejo does not require titles to be unique — real testing found two milestones called `1.0` on the same repository — and `fjo milestone` answers that by listing the colliding ids and naming the `fjo api` routes that rename or delete one by id (a name-based `edit` or `delete` would be refused the same way); it will not guess which was meant. `fjo project` lists the matches the same way, and adds the one thing `fjo milestone` does not have: `--id`, on `view`, `edit`, `close`, `reopen` and `delete`, picks one of the ids the error just listed. The title is still given, and must be that board's: `--id` tells boards apart and never overrides what was typed. The commands without `--id` (`column` and `card`) print the `fjo project edit --id` that renames one of the boards.
 
-Board titles match ignoring case and an exact match wins, as labels and milestones do; column titles match exactly. A command that would give a board a title another one answers to (`create`, `edit --title`) refuses, because Forgejo would accept it.
+Board titles match ignoring case and an exact match wins, as labels do; column titles match exactly. So do the names of milestones, attachments and release assets where a command edits or deletes one: a second run must not take the one that differs only in case. A command that would give a board a title another one answers to (`create`, `edit --title`) refuses, because Forgejo would accept it.
 
 ## Flags every command shares
 

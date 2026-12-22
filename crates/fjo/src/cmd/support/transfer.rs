@@ -228,8 +228,15 @@ fn one_file_each(holder: &Holder<'_>, picked: &[&Attachment], folds: bool) -> Re
 }
 
 impl Holder<'_> {
+    /// The one of `items` called exactly `name`, for a command that changes or deletes it. Forgejo
+    /// keeps `a.txt` and `A.txt` apart, so a `delete` typed twice would otherwise take the other.
+    pub fn named<'a>(&self, items: &'a [Attachment], name: &str) -> Result<&'a Attachment> {
+        resolve::pick(items, name, |a| a.name.as_str(), Matching::Exact)
+            .map_err(|miss| self.refuse(miss, name))
+    }
+
     /// The refusal of `name`, which is not the name of exactly one attachment.
-    pub fn refuse(&self, miss: Miss<'_, Attachment>, name: &str) -> Error {
+    fn refuse(&self, miss: Miss<'_, Attachment>, name: &str) -> Error {
         miss.refusal(self.noun, name, &self.name, |a| a.id.to_string(), self.apart)
     }
 }

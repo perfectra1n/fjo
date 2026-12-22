@@ -27,7 +27,7 @@ use super::comment::{self, On};
 use super::meta::Rest;
 use crate::args::{YesArg, bytes};
 use crate::cmd::support::render::{self, Blank};
-use crate::cmd::support::resolve::{self, Matching, Noun};
+use crate::cmd::support::resolve::Noun;
 use crate::cmd::support::steps::Steps;
 use crate::cmd::support::targets::Plan;
 use crate::cmd::support::transfer::{self, Holder, Save, Sink};
@@ -320,13 +320,10 @@ impl Host<'_> {
         }
     }
 
-    /// The one attachment called exactly `name`, for a command that changes or deletes it: typed
-    /// again, `delete a.txt` would otherwise take `A.txt`.
+    /// The one attachment called exactly `name`.
     fn named<'a>(&self, there: &'a [Attachment], name: &str) -> Result<&'a Attachment> {
-        resolve::pick(there, name, |a| a.name.as_str(), Matching::Exact).map_err(|miss| {
-            let id_of = |a: &Attachment| a.id.to_string();
-            miss.refusal(ATTACHMENT, name, &self.label(), id_of, |id| self.apart(id))
-        })
+        let apart = |id: &str| self.apart(id);
+        Holder { noun: ATTACHMENT, name: &self.label(), apart: &apart }.named(there, name)
     }
 
     /// The commands that take one of several files of one name, by its id.
