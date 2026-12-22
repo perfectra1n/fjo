@@ -72,18 +72,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     else {
         return Ok(());
     };
-    if let Some(t) = &args.target
-        && (args.settings
-            || args.wiki
-            || args.releases
-            || args.actions
-            || args.issues
-            || args.pulls)
-    {
-        return Err(support::usage(format!(
-            "{t:?} and a target flag are two different destinations; pass one or the other"
-        )));
-    }
+    one_destination(args)?;
 
     support::in_runtime(globals, emit, async |rt, emit| {
         let repo = rt.repo(globals)?;
@@ -96,6 +85,35 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         }
         support::Interact::of(rt).open(&url)
     })
+}
+
+/// Refuse arguments that name two pages. A branch or a commit is one of the code alone: opening an
+/// issue, or the releases, as if it had not been given would hide that it changed nothing.
+fn one_destination(args: &Args) -> Result<()> {
+    let page = [
+        ("--settings", args.settings),
+        ("--wiki", args.wiki),
+        ("--releases", args.releases),
+        ("--actions", args.actions),
+        ("--issues", args.issues),
+        ("--pulls", args.pulls),
+    ]
+    .into_iter()
+    .find_map(|(flag, given)| given.then_some(flag));
+    if let (Some(t), Some(_)) = (&args.target, page) {
+        return Err(support::usage(format!(
+            "{t:?} and a target flag are two different destinations; pass one or the other"
+        )));
+    }
+    let at = args.commit.as_ref().map(|_| "--commit").or(args.branch.as_ref().map(|_| "--branch"));
+    let number = args.target.as_deref().filter(|t| !looks_like_path(Some(t)));
+    match (at, page.or(number)) {
+        (Some(at), Some(page)) => Err(support::usage(format!(
+            "{at} opens the code there, and {page} opens a page that is the same at every commit; \
+             pass one or the other"
+        ))),
+        _ => Ok(()),
+    }
 }
 
 /// Which branch or commit a file path is relative to.
@@ -677,6 +695,27 @@ mod output_contract {
             assert_eq!(e.exit_code(), 5, "{rev}: {e}");
         }
         assert_eq!(fake.call_count(), 0, "the server cannot answer");
+    }
+
+    /// Bug this prevents: `browse 5 -c HEAD` (or `--releases -b main`) quietly opening a page that
+    /// has nothing to do with the commit, after asking the server for its id. gh refuses these.
+    #[test]
+    fn a_ref_is_refused_where_no_page_takes_one() {
+        let fake = Arc::new(t::transport());
+        for argv in [
+            &["browse", "-n", "-R", "o/r", "5", "-c", "HEAD"][..],
+            &["browse", "-n", "-R", "o/r", "5", "-b", "main"],
+            &["browse", "-n", "-R", "o/r", "--settings", "-c", "HEAD"],
+            &["browse", "-n", "-R", "o/r", "--releases", "-b", "main"],
+        ] {
+            let (result, printed) = t::run_captured(argv, Arc::clone(&fake), t::checkout);
+            let e = result.expect_err("two different destinations");
+            assert_eq!((e.exit_code(), printed.as_str()), (2, ""), "{argv:?}: {e}");
+            let flag = argv[argv.len() - 2];
+            let flag = if flag == "-c" { "--commit" } else { "--branch" };
+            assert!(e.to_string().contains(flag), "{argv:?}: {e}");
+        }
+        assert_eq!(fake.call_count(), 0);
     }
 
     const WEB_RUNS: &[&[&str]] = &[
