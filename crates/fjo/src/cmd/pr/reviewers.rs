@@ -172,7 +172,7 @@ impl Waiting {
     }
 }
 
-/// One of the two requests [`write`] makes.
+/// One of the two requests [`write()`] makes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Way {
     Ask,
