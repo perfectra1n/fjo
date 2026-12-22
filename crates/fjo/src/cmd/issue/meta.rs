@@ -11,8 +11,10 @@ use std::str::FromStr;
 
 use clap::Args as ClapArgs;
 use forgejo_client::Api;
+use forgejo_client::query::IssueListIssuesQuery;
 use forgejo_core::error::render::{Carried, Command};
 use forgejo_core::error::{Error, ErrorKind, Result, TargetsPhase};
+use forgejo_core::http::Paging;
 use forgejo_core::types::ids::{IssueIndex, LabelId};
 use forgejo_core::types::{RepoSlug, Timestamp, same_name_ci};
 use forgejo_model::{Issue, IssueMeta, PullRequest};
@@ -95,14 +97,28 @@ impl Serialize for Due {
 }
 
 /// The UTC offset the server of `slug` writes its timestamps with: that of `known`, one it wrote, or
-/// else of one of the repository's. `None` when that cannot be read, which costs a due date half a
-/// day and nothing else.
+/// else of the repository, or of an issue of it for a token that may read those alone. `None`, which
+/// is said, when neither can be read: a due date then ends up to a day early.
 pub async fn offset_of(api: &Api, slug: &RepoSlug, known: Option<Timestamp>) -> Option<Offset> {
     if let Some(offset) = known.and_then(Timestamp::offset) {
         return Some(offset);
     }
-    let repo = api.repo().get(&slug.owner, &slug.name).await.ok()?;
-    repo.created_at?.offset()
+    let (owner, name) = (&slug.owner, &slug.name);
+    let repo = api.repo().get(owner, name).await.ok();
+    let mut offset = repo.and_then(|repo| repo.created_at?.offset());
+    if offset.is_none() {
+        let query = IssueListIssuesQuery::default().with_state("all");
+        let one = Paging { limit: Some(1), per_page: Some(1) };
+        let issues = api.issue().list_issues_page(owner, name, &query, one).await.ok();
+        offset = issues.and_then(|(issues, _)| issues.first()?.created_at?.offset());
+    }
+    if offset.is_none() {
+        support::warn(&format!(
+            "the time zone of the server could not be read from {slug}, so the due date ends up to \
+             a day early"
+        ));
+    }
+    offset
 }
 
 // ------------------------------------------------------------------------------------ ref
@@ -496,9 +512,10 @@ impl Links {
 }
 
 /// Refuse a repository that has issue dependencies switched off. Forgejo answers a change to one
-/// there with the 404 of an issue that does not exist, and a new issue would be made by then.
+/// there with the 404 of an issue that does not exist, and a new issue would be made by then. One
+/// that cannot be read, for which a token that may write issues is not enough, is not refused.
 async fn dependencies_are_on(api: &Api, slug: &RepoSlug) -> Result<()> {
-    let repo = api.repo().get(&slug.owner, &slug.name).await?;
+    let Ok(repo) = api.repo().get(&slug.owner, &slug.name).await else { return Ok(()) };
     match repo.internal_tracker.and_then(|tracker| tracker.enable_issue_dependencies) {
         Some(false) => Err(support::usage(format!(
             "issue dependencies are switched off in {slug}; an administrator of the repository \
@@ -514,10 +531,7 @@ pub async fn explained(api: &Api, slug: &RepoSlug, e: Error) -> Error {
     if !e.answered_not_found() {
         return e;
     }
-    match dependencies_are_on(api, slug).await {
-        Err(off) if matches!(off.kind(), ErrorKind::Usage(_)) => off,
-        _ => e,
-    }
+    dependencies_are_on(api, slug).await.err().unwrap_or(e)
 }
 
 fn ask(cmd: Command, link: Link) -> Command {
@@ -1110,6 +1124,30 @@ mod tests {
             assert_eq!(e.exit_code(), 2, "{argv:?}: {e:?}");
             assert!(e.to_string().contains("switched off in o/r"), "{argv:?}: {e}");
             assert_eq!(writes(&fake).len(), *sent, "{argv:?}");
+        }
+    }
+
+    /// Bug this prevents: `issue create --blocked-by` refused for a token that may write issues but
+    /// not read the repository, which only the check beforehand needs, and a due date that is half
+    /// a day early for it, with nothing said, though an issue tells the server's time zone.
+    #[test]
+    fn a_repository_that_cannot_be_read_stops_nothing() {
+        let no = r#"{"message":"token does not have at least one of required scope(s)"}"#;
+        let old = r#"[{"id":10,"number":1,"title":"T","created_at":"2026-01-02T03:04:05-05:00"}]"#;
+        for (issues, due) in
+            [(old, "2026-12-31T23:59:59-04:00"), ("[]", "2026-12-31T23:59:59+13:00")]
+        {
+            let fake = t::on(t::transport(), "GET", "/api/v1/repos/o/r", Canned::json(403, no));
+            let fake = t::on(fake, "GET", ISSUES, t::one_page(issues));
+            let fake = Arc::new(with(fake, true));
+            let argv = ["issue", "edit", "5", "--add-blocks", "7", "--deadline", "2026-12-31"];
+            let argv: Vec<&str> = argv.into_iter().chain(["-R", "o/r"]).collect();
+            let t::Said { result, err: said, .. } = t::run_both(&argv, &fake, t::checkout);
+            result.expect("both were made");
+            let wrote = writes(&fake);
+            assert_eq!(wrote[0], format!(r#"PATCH issues/5 {{"due_date":"{due}"}}"#));
+            assert!(wrote[1].starts_with("POST issues/5/blocks"), "{wrote:?}");
+            assert_eq!(said.contains("time zone of the server"), issues == "[]", "{said}");
         }
     }
 

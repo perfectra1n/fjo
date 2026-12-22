@@ -120,6 +120,9 @@ impl Forge {
             ("GET", ["user"]) => (200, json!({"id": 1, "login": "ann"})),
             ("GET", ["repos", owner, name]) => (200, repo(owner, name)),
 
+            ("GET", ["repos", "o", "r", "issues"]) => {
+                (200, json!([{"id": 10, "number": 1, "created_at": "2026-01-02T03:04:05Z"}]))
+            }
             ("GET", ["repos", "o", "r", "issues", "comments", "1"]) => {
                 // On the issue that was commented on last.
                 let last = s["comments"].as_array()?.last();
@@ -429,6 +432,7 @@ fn run(s: &Value, id: i64) -> Value {
 fn repo(owner: &str, name: &str) -> Value {
     let at = format!("https://forge.test/{owner}/{name}");
     let mut repo = json!({"id": 9, "name": name, "full_name": format!("{owner}/{name}"),
+        "created_at": "2026-01-02T03:04:05Z",
         "html_url": at, "clone_url": format!("{at}.git"), "mirror": true,
         "owner": {"login": owner}});
     if owner == "me" {
