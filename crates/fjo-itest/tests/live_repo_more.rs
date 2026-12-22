@@ -84,3 +84,43 @@ fn a_wiki_is_cloned_and_a_push_to_it_changes_the_page() {
     patch(inst, &repo.slug(), &json!({"has_wiki": false}));
     clone(&["again"]).assert_code(5, "a wiki switched off").assert_says("--enable-wiki");
 }
+
+/// Every rule `commit note` states about the server: a note replaces the one before it, a text
+/// that starts with a dash is kept, and git reads what was written.
+#[test]
+fn a_note_on_a_commit_is_written_replaced_shown_and_removed() {
+    let inst = instance_or_skip!();
+    cover!(
+        porcelain: ["commit note view", "commit note set", "commit note remove"],
+        hits: ["repoGetNote", "repoSetNote", "repoRemoveNote"]
+    );
+    let repo = TestRepo::create_initialized(inst, "notes");
+    let slug = repo.slug();
+    let note = |args: &[&str]| inst.fjo([&["commit", "note"][..], args, &["-R", &slug]].concat());
+
+    note(&["view", "main"]).assert_code(5, "no note yet").assert_says("commit note set main");
+    note(&["remove", "main", "--yes"]).assert_code(5, "no note to remove");
+    note(&["view", "nope"]).assert_code(5, "no such commit").assert_says("nope");
+
+    note(&["set", "main", "-m", "first"]).assert_ok("commit note set");
+    let shown = note(&["view", "main"]);
+    shown.assert_ok("commit note view");
+    assert_eq!(shown.stdout, "first\n");
+
+    let list = "- one\n- two\n\n# not a comment";
+    let set = note(&["set", "main", &format!("--message={list}"), "--json", "message,commit"]);
+    set.assert_ok("a note that starts with a dash, over the first");
+    assert_eq!(set.json()["message"].as_str().map(str::trim_end), Some(list));
+    let shown = note(&["view", "main"]);
+    assert_eq!(shown.assert_ok("the second note").stdout.trim_end(), list);
+
+    // What git reads.
+    let scratch = Scratch::new("notes");
+    let dir = scratch.path().join("clone");
+    repo.clone_to(&dir);
+    git(&dir, &["fetch", "-q", "origin", "refs/notes/commits:refs/notes/commits"]);
+    assert_eq!(git(&dir, &["notes", "show", "HEAD"]).trim_end(), list);
+
+    note(&["remove", "main", "--yes"]).assert_ok("commit note remove");
+    note(&["view", "main"]).assert_code(5, "the note is gone");
+}

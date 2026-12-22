@@ -41,6 +41,7 @@ const NOT_LISTS: &[(&str, &str)] = &[
     ("commit diff", "one diff"),
     ("commit pr", "one pull request"),
     ("commit status", "every check of one commit; a cut list would hide a failure"),
+    ("commit note view", "one note"),
     ("commit view", "one commit"),
     ("completion", "one script"),
     ("config get", "one value"),

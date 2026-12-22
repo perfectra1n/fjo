@@ -167,6 +167,7 @@ pub const READ_ONLY: &[Reads] = &[
     Reads::only("commit compare"),
     Reads::only("commit diff"),
     Reads::only("commit list"),
+    Reads::only("commit note view"),
     Reads::only("commit pr"),
     Reads::only("commit status"),
     Reads::only("commit view"),

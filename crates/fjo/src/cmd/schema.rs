@@ -80,6 +80,8 @@ pub const SCHEMA: &[(&str, FieldTable)] = &[
     ("ci status", super::run::RUN_FIELDS),
     ("commit compare", FieldTable::Model(f::FIELDS_COMPARE)),
     ("commit list", FieldTable::Model(f::FIELDS_COMMIT)),
+    ("commit note set", FieldTable::Model(f::FIELDS_NOTE)),
+    ("commit note view", FieldTable::Model(f::FIELDS_NOTE)),
     ("commit pr", FieldTable::Model(f::FIELDS_PULL_REQUEST)),
     ("commit status", FieldTable::Model(f::FIELDS_COMBINED_STATUS)),
     ("commit view", FieldTable::Model(f::FIELDS_COMMIT)),

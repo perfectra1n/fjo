@@ -1,0 +1,26 @@
+---
+source: crates/fjo/src/cmd/commit/tests.rs
+expression: "t::output_report(&[&[\"commit\", \"note\", \"view\", \"f36d1a7\"],\n&[\"commit\", \"note\", \"view\", \"f36d1a7\", \"--json\", \"message\"],\n&[\"commit\", \"note\", \"view\", \"f36d1a7\", \"--jq\", \".commit.author.login\"],\n&[\"commit\", \"note\", \"set\", \"f36d1a7\", \"-m\", \"slow on arm\"],\n&[\"commit\", \"note\", \"set\", \"f36d1a7\", \"-m\", \"slow on arm\", \"--jq\",\n\".message\"], &[\"commit\", \"note\", \"remove\", \"f36d1a7\", \"--yes\"],],\n&noted(Some(NOTE)), t::checkout,)"
+---
+$ fjo commit note view f36d1a7
+slow on arm
+-> ok
+
+$ fjo commit note view f36d1a7 --json message
+{"message":"slow on arm\n"}
+-> ok
+
+$ fjo commit note view f36d1a7 --jq .commit.author.login
+bob
+-> ok
+
+$ fjo commit note set f36d1a7 -m slow on arm
+-> ok
+
+$ fjo commit note set f36d1a7 -m slow on arm --jq .message
+slow on arm
+
+-> ok
+
+$ fjo commit note remove f36d1a7 --yes
+-> ok
