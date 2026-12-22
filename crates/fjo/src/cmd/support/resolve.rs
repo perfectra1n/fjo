@@ -724,6 +724,9 @@ impl SameName {
         rev: &RevArg,
         used: &CommitSha,
     ) -> Result<()> {
+        if self == Self::Refuse {
+            not_a_literal_name(api, slug, rev, used).await?;
+        }
         let two = match (self, of_one_name(api, slug, rev, Some(used)).await) {
             (_, Ok(two)) => two,
             (Self::Refuse, Err(e)) => return Err(e),
@@ -744,6 +747,39 @@ impl SameName {
             }
         }
     }
+}
+
+/// Refuse `heads/NAME` or `tags/NAME`, for which the server found `used`, when a branch or a tag is
+/// really called that, prefix and all, and is at another commit: a script that goes through the
+/// names there are would have something made from the wrong one without a word.
+async fn not_a_literal_name(
+    api: &Api,
+    slug: &RepoSlug,
+    rev: &RevArg,
+    used: &CommitSha,
+) -> Result<()> {
+    let name = rev.as_str();
+    if !["heads/", "tags/"].iter().any(|kind| name.starts_with(kind)) {
+        return Ok(());
+    }
+    let there = |found: Result<CommitSha>| match found {
+        Ok(sha) => Ok(Some(sha)),
+        Err(e) if e.answered_not_found() => Ok(None),
+        Err(e) => Err(e),
+    };
+    let branch = there(branch_tip(api, slug, name).await)?;
+    let tag = there(tag_commit(api, slug, name).await)?;
+    for (kind, dir, literal) in [("branch", "heads", branch), ("tag", "tags", tag)] {
+        if let Some(literal) = literal.filter(|sha| sha != used) {
+            return Err(usage(format!(
+                "{rev} means refs/{rev} ({}), and there is a {kind} of {slug} with that whole name \
+                 ({}); pass refs/{rev} or refs/{dir}/{rev}",
+                used.short(),
+                literal.short()
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Say on stderr that `rev` is both a branch and a tag, and that `used` is the commit of the
@@ -774,12 +810,11 @@ pub async fn of_one_name(
         return Ok(None);
     }
     // The tag first: most names are a branch's alone, and then one request has settled it.
-    let tag = match api.repo().get_tag(&slug.owner, &slug.name, name).await {
-        Ok(tag) => tag.commit.and_then(|c| c.sha.parse::<CommitSha>().ok()),
-        Err(e) if e.answered_not_found() => None,
+    let tag = match tag_commit(api, slug, name).await {
+        Ok(tag) => tag,
+        Err(e) if e.answered_not_found() => return Ok(None),
         Err(e) => return Err(e),
     };
-    let Some(tag) = tag else { return Ok(None) };
     let branch = match branch_tip(api, slug, name).await {
         Ok(tip) => tip,
         Err(e) if e.answered_not_found() => return Ok(None),
@@ -863,6 +898,17 @@ pub async fn branch_tip(api: &Api, slug: &RepoSlug, branch: &str) -> Result<Comm
         Err(e) => return Err(e),
     };
     found.commit.and_then(|c| c.id.parse::<CommitSha>().ok()).ok_or_else(missing)
+}
+
+/// The commit the tag `name` is of on the server; `ResourceNotFound` naming a tag that is not there.
+async fn tag_commit(api: &Api, slug: &RepoSlug, name: &str) -> Result<CommitSha> {
+    let missing = || not_found(Resource::Tag, name, slug);
+    let found = match api.repo().get_tag(&slug.owner, &slug.name, name).await {
+        Ok(tag) => tag,
+        Err(e) if e.answered_not_found() => return Err(missing()),
+        Err(e) => return Err(e),
+    };
+    found.commit.and_then(|c| c.sha.parse::<CommitSha>().ok()).ok_or_else(missing)
 }
 
 /// Say so on stderr when `local`, the checkout's `HEAD`, is not `server`, the server's tip of

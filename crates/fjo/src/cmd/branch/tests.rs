@@ -314,6 +314,18 @@ fn create_from_a_name_a_branch_and_a_tag_have_is_refused() {
     let create = |source: &str, fake: &Arc<FakeTransport>| {
         t::run_captured(&["branch", "create", "topic", "-s", source], fake.clone(), t::checkout).0
     };
+    // Nothing is really called `heads/both` or `tags/both`.
+    let server = |tip: &str| {
+        let gone = || Canned::json(404, r#"{"message":"The target couldn't be found."}"#);
+        ["branches", "tags"].into_iter().fold(server(tip), |fake, kind| {
+            Arc::new(t::on(
+                Arc::into_inner(fake).unwrap(),
+                "GET",
+                &format!("/api/v1/repos/o/r/{kind}/heads%2Fboth"),
+                gone(),
+            ))
+        })
+    };
     let fake = server(other);
     let err = create("both", &fake).unwrap_err();
     assert_eq!(err.exit_code(), 2);
@@ -324,6 +336,42 @@ fn create_from_a_name_a_branch_and_a_tag_have_is_refused() {
     create("heads/both", &fake).unwrap();
     // One commit, so nothing hangs on which it is.
     create("both", &server(SHA)).unwrap();
+}
+
+/// Bug this prevents: a script that goes through the branches, one of which is really called
+/// `heads/feature`, and has something made from `feature` instead.
+#[test]
+fn create_from_a_branch_whose_name_starts_with_heads_is_refused_unless_it_is_that_commit() {
+    let other = "0123456789abcdef0123456789abcdef01234567";
+    let gone = || Canned::json(404, r#"{"message":"The target couldn't be found."}"#);
+    let at = "/api/v1/repos/o/r";
+    for (kind, dir) in [("branch", "heads"), ("tag", "tags")] {
+        for (literal, refused) in [(other, true), (SHA, false)] {
+            let found = |what: &str| {
+                let has = what == kind;
+                let id = if what == "tag" { "sha" } else { "id" };
+                let body = format!(r#"{{"name":"heads/feature","commit":{{"{id}":"{literal}"}}}}"#);
+                if has { Canned::json(200, body) } else { gone() }
+            };
+            let commit = Canned::json(200, format!(r#"{{"sha":"{SHA}"}}"#));
+            let fake = t::on(server(), "GET", &format!("{at}/git/commits/heads%2Ffeature"), commit);
+            let fake =
+                t::on(fake, "GET", &format!("{at}/branches/heads%2Ffeature"), found("branch"));
+            let fake =
+                Arc::new(t::on(fake, "GET", &format!("{at}/tags/heads%2Ffeature"), found("tag")));
+            let argv = ["branch", "create", "topic", "-s", "heads/feature"];
+            let result = t::run_captured(&argv, fake.clone(), t::checkout).0;
+            assert_eq!(writes(&fake).is_empty(), refused, "{:?}", writes(&fake));
+            if refused {
+                let err = result.unwrap_err();
+                assert_eq!(err.exit_code(), 2);
+                let says = format!("pass refs/heads/feature or refs/{dir}/heads/feature");
+                assert!(err.to_string().contains(&says), "{err}");
+            } else {
+                result.unwrap();
+            }
+        }
+    }
 }
 
 /// A `--source` nothing has is the ref that is missing, not the branch being made; it is looked
