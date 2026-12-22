@@ -283,6 +283,12 @@ fn editing_a_repository_changes_only_the_settings_that_were_named() {
         "--enable-wiki",
         "--default-merge-style",
         "squash",
+        "--disallow-merge-style",
+        "rebase-merge",
+        "--allow-merge-style",
+        "fast-forward-only",
+        "--enable-projects",
+        "--autodetect-manual-merge",
     ])
     .assert_ok("fjo repo edit");
 
@@ -301,6 +307,10 @@ fn editing_a_repository_changes_only_the_settings_that_were_named() {
     );
     assert_eq!(after["has_wiki"], serde_json::json!(true), "--enable-wiki did not apply: {after}");
     assert_eq!(after["default_merge_style"], serde_json::json!("squash"), "{after}");
+    assert_eq!(after["allow_rebase_explicit"], serde_json::json!(false), "{after}");
+    assert_eq!(after["allow_fast_forward_only_merge"], serde_json::json!(true), "{after}");
+    assert_eq!(after["has_projects"], serde_json::json!(true), "{after}");
+    // `autodetect_manual_merge` is not in Forgejo's answer, so nothing here can read it back.
 
     // Untouched settings must be exactly what they were.
     for field in ["default_branch", "has_pull_requests", "has_releases", "allow_rebase"] {
@@ -309,6 +319,48 @@ fn editing_a_repository_changes_only_the_settings_that_were_named() {
             "`repo edit` rewrote {field}, which nobody named: {after}"
         );
     }
+
+    // Checked against the repository as it is: squash is now its default, so forbidding it
+    // alone is refused before anything is sent.
+    inst.fjo(["repo", "edit", &repo.slug(), "--disallow-merge-style", "squash"])
+        .assert_code(2, "disallowing the default merge style")
+        .assert_says("--default-merge-style");
+    assert_eq!(repo_json(inst, &repo.slug())["allow_squash_merge"], serde_json::json!(true));
+
+    // With pull requests off, this Forgejo turns them back on to store a merge setting, so fjo
+    // refuses unless that is asked for.
+    inst.fjo(["repo", "edit", &repo.slug(), "--disable-pull-requests"]).assert_ok("disable PRs");
+    inst.fjo(["repo", "edit", &repo.slug(), "--allow-merge-style", "rebase"])
+        .assert_code(2, "a merge setting with pull requests off")
+        .assert_says("--enable-pull-requests");
+    assert_eq!(repo_json(inst, &repo.slug())["has_pull_requests"], serde_json::json!(false));
+
+    // Turned back on, the unit starts from Forgejo's fresh defaults (every style allowed, `merge`
+    // the default): disallowing `merge` with it would leave the default disallowed, and any
+    // allowed style can be made the default.
+    inst.fjo([
+        "repo",
+        "edit",
+        &repo.slug(),
+        "--enable-pull-requests",
+        "--disallow-merge-style",
+        "merge",
+    ])
+    .assert_code(2, "disallowing the fresh default merge style")
+    .assert_says("--default-merge-style");
+    inst.fjo([
+        "repo",
+        "edit",
+        &repo.slug(),
+        "--enable-pull-requests",
+        "--default-merge-style",
+        "squash",
+    ])
+    .assert_ok("turning pull requests on with a default merge style");
+    let after = repo_json(inst, &repo.slug());
+    assert_eq!(after["has_pull_requests"], serde_json::json!(true), "{after}");
+    assert_eq!(after["default_merge_style"], serde_json::json!("squash"), "{after}");
+    assert_eq!(after["allow_squash_merge"], serde_json::json!(true), "{after}");
 }
 
 /// Archiving is the one repository setting with an externally visible consequence, so this asserts
