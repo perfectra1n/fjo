@@ -57,7 +57,7 @@ The first of these that says:
 6. `FJ_FALLBACK_HOST`, then a job's `FORGEJO_SERVER_URL`.
 
 A host that is not in hosts.toml is used only with a token, or `FJO_WEB_SESSION`, in the
-environment, only when step 1, 3 or 6 names it, and is never saved. With neither the
+environment, only when step 1, 3 or 6 names it, and is never saved. With neither, the
 last-resort variables are passed over, and a value that is not a host is passed over
 with a warning.
 

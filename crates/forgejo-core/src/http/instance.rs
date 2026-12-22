@@ -16,6 +16,7 @@
 
 use reqwest::Url;
 
+use super::redact;
 use crate::config::hosts::{longest_subpath_prefix, split_segments};
 use crate::error::{Error, ErrorKind, Result};
 
@@ -30,7 +31,10 @@ pub struct InstanceRoot {
 impl InstanceRoot {
     pub fn parse(base: &str) -> Result<Self> {
         let url = Url::parse(base).ok().filter(Url::has_host).ok_or_else(|| {
-            Error::new(ErrorKind::Usage(format!("{base:?} is not the address of an instance")))
+            Error::new(ErrorKind::Usage(format!(
+                "{:?} is not the address of an instance",
+                redact::url(base)
+            )))
         })?;
         Ok(Self { url, neighbours: Vec::new() })
     }

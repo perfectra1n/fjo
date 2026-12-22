@@ -754,6 +754,7 @@ impl Client {
 
     fn outside(&self, url: &str) -> Error {
         let base = &self.inner.web_base;
+        let url = redact::url(url);
         Error::new(ErrorKind::Usage(format!(
             "{url} is outside {base}. fjo will not send your token to this external URL. Download it separately with curl or a browser."
         )))
@@ -1314,9 +1315,12 @@ fn normalize_base(base: &str) -> Result<(String, String)> {
     let with_scheme =
         if trimmed.contains("://") { trimmed.to_owned() } else { format!("https://{trimmed}") };
     if authority_of(&with_scheme).is_empty() {
-        return Err(Error::new(ErrorKind::Usage(format!("{base:?} has no host"))));
+        return Err(Error::new(ErrorKind::Usage(format!(
+            "{:?} has no host",
+            redact::url(&with_scheme)
+        ))));
     }
-    let web = with_scheme
+    let web = redact::without_userinfo(&with_scheme)
         .trim_end_matches('/')
         .trim_end_matches("/api/v1")
         .trim_end_matches('/')
@@ -1332,8 +1336,8 @@ fn path_of(web_base: &str) -> &str {
 
 fn authority_of(url: &str) -> String {
     let rest = url.split_once("://").map_or(url, |(_, r)| r);
-    let rest = rest.split_once('@').map_or(rest, |(_, r)| r);
-    rest.split(['/', '?', '#']).next().unwrap_or("").to_owned()
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    authority.rsplit_once('@').map_or(authority, |(_, host)| host).to_owned()
 }
 
 /// Both ends, because the caller compares the result against a whole literal (`null`) as well
@@ -1960,6 +1964,33 @@ mod tests {
             );
         }
         assert_eq!(t.call_count(), 0, "a refused URL must never reach the network");
+    }
+
+    /// Bug this prevents: the refusal of a URL printing the password or token in it, or the one in
+    /// the configured address; and that password making the instance's own URLs look foreign.
+    #[tokio::test]
+    async fn a_refused_url_is_shown_without_its_secrets() {
+        let t = Arc::new(FakeTransport::new().fallback(Canned::new(200)));
+        let c = Client::builder("https://me:s3cr@et@git.example.org", Auth::token("tok"))
+            .transport(t.clone())
+            .build()
+            .unwrap();
+        let Err(e) = c.web_bytes("https://you:s3cret@evil.example/a?token=s3cret").await else {
+            panic!("a URL elsewhere was fetched");
+        };
+        assert!(e.to_string().contains("evil.example/a"), "{e}");
+        assert!(!e.to_string().contains("s3cr"), "{e}");
+        assert_eq!(t.call_count(), 0);
+        assert!(c.web_bytes("https://git.example.org/a").await.is_ok());
+
+        assert_eq!(authority_of("https://me:p@ss@h:3000/x@y"), "h:3000");
+        assert_eq!(authority_of("https://h/x@y"), "h");
+        for base in ["https://me:s3cret@", "me:s3cret@"] {
+            let Err(e) = Client::builder(base, Auth::token("tok")).build() else {
+                panic!("an address without a host was taken");
+            };
+            assert!(!e.to_string().contains("s3cret"), "{e}");
+        }
     }
 
     /// The `request:` line must name what was actually fetched. `wire_path` prefixes the API

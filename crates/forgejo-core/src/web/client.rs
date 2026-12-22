@@ -38,8 +38,8 @@ use secrecy::{ExposeSecret, SecretString};
 
 use crate::config::hosts::is_dot_segment;
 use crate::error::{Error, ErrorKind, Result};
-use crate::http::InstanceRoot;
 use crate::http::transport::{HttpRequest, OutBody, ReqwestTransport, TlsPolicy, Transport};
+use crate::http::{InstanceRoot, redact};
 
 /// One cookie to present. The value is secret: a session cookie is a bearer credential.
 #[derive(Clone)]
@@ -218,7 +218,10 @@ impl WebClient {
         );
         Self {
             transport: Arc::new(transport),
-            web_base: web_base.trim_end_matches('/').trim_end_matches("/api/v1").to_owned(),
+            web_base: redact::without_userinfo(web_base)
+                .trim_end_matches('/')
+                .trim_end_matches("/api/v1")
+                .to_owned(),
             neighbours: Vec::new(),
             headers,
         }
@@ -257,9 +260,10 @@ impl WebClient {
     /// after.
     pub fn url_for(&self, path: &str) -> Result<String> {
         let trimmed = path.trim_start_matches('/');
+        let shown = redact::url(path);
         if trimmed.contains("://") || path.starts_with("//") {
             return Err(Error::new(ErrorKind::Usage(format!(
-                "a web path must be relative to the instance, but {path} names a host"
+                "a web path must be relative to the instance, but {shown} names a host"
             ))));
         }
         // As the URL parser reads it: `%2e%2e` is `..`, and `\` separates like `/`.
@@ -267,12 +271,12 @@ impl WebClient {
         let url = format!("{}/{trimmed}", self.web_base);
         if only_path.split(['/', '\\']).any(is_dot_segment) {
             return Err(Error::new(ErrorKind::Usage(format!(
-                "a web path may not climb out of the instance with `..`: {path}"
+                "a web path may not climb out of the instance with `..`: {shown}"
             ))));
         }
         if self.root()?.admit(&url).is_none() {
             return Err(Error::new(ErrorKind::Usage(format!(
-                "{path} is not on {}, and its session goes nowhere else",
+                "{shown} is not on {}, and its session goes nowhere else",
                 self.web_base
             ))));
         }
@@ -378,6 +382,8 @@ mod tests {
             "https://evil.example/x",
         ] {
             assert!(client.url_for(climbs).is_err(), "{climbs}");
+            let e = client.url_for(&format!("{climbs}?token=s3cret")).unwrap_err();
+            assert!(!e.to_string().contains("s3cret"), "{e}");
         }
         for (path, url) in [
             ("/o/r/projects?q=a/../b", "https://h.example/f1/o/r/projects?q=a/../b"),

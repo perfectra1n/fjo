@@ -84,7 +84,7 @@ impl FromStr for RepoRef {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         // Credentials are dropped, from the error as well: it is printed.
-        let input = without_userinfo(s.trim());
+        let input = crate::http::redact::without_userinfo(s.trim()).into_owned();
         let err = |reason| ParseSlugError { input: input.clone(), reason };
         let expected = "expected owner/name or host/owner/name";
 
@@ -108,19 +108,6 @@ impl FromStr for RepoRef {
             return Err(err(expected));
         }
         Ok(Self { host, slug: RepoSlug::new(owner, name) })
-    }
-}
-
-/// `input` less any `user:password@` in front of its host.
-fn without_userinfo(input: &str) -> String {
-    let at = input.find("://").map_or(0, |i| i + 3);
-    let (scheme, rest) = input.split_at(at);
-    let authority = rest.split('/').next().unwrap_or(rest);
-    match authority.rsplit_once('@') {
-        Some((userinfo, _)) if at > 0 => {
-            format!("{scheme}{}", rest.get(userinfo.len() + 1..).unwrap_or_default())
-        }
-        _ => input.to_owned(),
     }
 }
 

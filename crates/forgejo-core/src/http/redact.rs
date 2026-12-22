@@ -708,6 +708,17 @@ fn is_ssh(u: &str) -> bool {
         || lower.starts_with("ssh+git://")
 }
 
+/// `url` less any `user:password@` in front of its host, for an address that is going to be used
+/// or stored rather than shown. Untouched without a scheme.
+pub fn without_userinfo(url: &str) -> Cow<'_, str> {
+    let Some(at) = url.find("://").map(|sep| sep + 3) else { return Cow::Borrowed(url) };
+    let (scheme, rest) = url.split_at(at);
+    match userinfo_end(rest) {
+        Some(len) => Cow::Owned(format!("{scheme}{}", &rest[len + 1..])),
+        None => Cow::Borrowed(url),
+    }
+}
+
 /// How long the userinfo is in `rest`, the part of a URL after `scheme://`, if there is one: up
 /// to the **last** `@` of the authority. A password may hold an unescaped `@`
 /// (`https://bob:p@ss@host/x.git`), and stopping at the first would print the rest of it.

@@ -323,7 +323,7 @@ fn credentials_in_address(address: &str) -> Option<String> {
     let authority = after_scheme.split('/').next().unwrap_or("");
     // `git@host:owner/name` is SSH's own syntax and carries no secret; a colon before the `@` is
     // what makes it a password.
-    let (userinfo, _) = authority.split_once('@')?;
+    let (userinfo, _) = authority.rsplit_once('@')?;
     if !userinfo.contains(':') {
         return None;
     }

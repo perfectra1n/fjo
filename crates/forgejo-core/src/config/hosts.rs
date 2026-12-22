@@ -30,6 +30,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use super::secrets::CredentialStore;
 use super::{Env, HOSTS_FILE, write_atomic};
 use crate::error::{Error, ErrorKind, Result};
+use crate::http::redact;
 use crate::types::{RepoRef, Scope};
 
 // ------------------------------------------------------------------------------ HostKey
@@ -63,7 +64,12 @@ impl HostKey {
     pub fn parse(input: &str) -> Result<Self> {
         let t = input.trim();
         let bad = |why: &str| {
-            Error::new(ErrorKind::Usage(format!("{input:?} is not a usable host: {why}")))
+            // A password can be in front of a host without a scheme too, where only a URL is
+            // looked at for one.
+            let url = if t.contains("://") { t.to_owned() } else { format!("https://{t}") };
+            let shown = redact::url(&url);
+            let shown = if t.contains("://") { &*shown } else { &shown["https://".len()..] };
+            Error::new(ErrorKind::Usage(format!("{shown:?} is not a usable host: {why}")))
         };
 
         let (scheme, rest) = match t.split_once("://") {
@@ -574,12 +580,7 @@ impl Hosts {
                 if let Some(w) = permission_warning(path) {
                     warnings.push(w);
                 }
-                toml::from_str::<HostsFile>(&text).map_err(|e| {
-                    Error::new(ErrorKind::Usage(format!(
-                        "{} is not valid TOML: {e}",
-                        path.display()
-                    )))
-                })?
+                toml::from_str::<HostsFile>(&text).map_err(|e| not_toml(path, &text, &e))?
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => HostsFile::default(),
             Err(e) => return Err(e.into()),
@@ -588,6 +589,9 @@ impl Hosts {
         // Written by an earlier version whenever a token came from the environment, which hid
         // the stored one from then on. Asking for `env` for good is `config.toml`'s to do.
         for host in &mut data.hosts {
+            // A password in an address would be printed wherever the address is, and fjo sends
+            // the token it has for the host instead.
+            host.url = redact::without_userinfo(&host.url).into_owned();
             host.credential_store = host.credential_store.filter(|s| *s != CredentialStore::Env);
         }
         Ok(Self { path: path.to_owned(), data, warnings, dirty: false })
@@ -958,10 +962,11 @@ impl Hosts {
             return Ok(None);
         };
 
-        match self.find(&NamedHost::parse(&given)?) {
+        let named = NamedHost::parse(&given)?;
+        match self.find(&named) {
             Found::Unknown => {}
             Found::Known(_) => return Ok(None),
-            Found::OtherScheme(key) => return Err(self.other_scheme(&given, &key)),
+            Found::OtherScheme(key) => return Err(self.other_scheme(&named.to_string(), &key)),
         }
         if !super::secrets::env_holds_token(env) && !super::secrets::env_holds_web_session(env) {
             return Ok(None);
@@ -1104,6 +1109,16 @@ pub fn longest_subpath_prefix<'a, T>(
         }
     }
     best
+}
+
+/// Says what is wrong with `hosts.toml` and on which line, not what the line says, as the parser
+/// does: that can be a token.
+fn not_toml(path: &Path, text: &str, e: &toml::de::Error) -> Error {
+    let before = e.span().and_then(|at| text.get(..at.start));
+    let line =
+        before.map_or(String::new(), |b| format!(" at line {}", b.matches('\n').count() + 1));
+    let why = e.message();
+    Error::new(ErrorKind::Usage(format!("{} is not valid TOML{line}: {why}", path.display())))
 }
 
 impl std::fmt::Debug for Hosts {
@@ -1479,6 +1494,33 @@ mod tests {
             hosts.add_host(url).unwrap();
         }
         hosts
+    }
+
+    /// Bug this prevents: a password in an address in `hosts.toml` printed wherever fjo prints the
+    /// address, and every request refused because the address never matched itself.
+    #[test]
+    fn a_password_in_an_address_is_dropped_on_load_and_never_said() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hosts.toml");
+        let load = |text: &str| {
+            std::fs::write(&path, text).unwrap();
+            Hosts::load_at(&path)
+        };
+        let mut hosts =
+            load("[[hosts]]\nname = \"h/f1\"\nurl = \"http://me:s3cr/e@t@h/f1\"\n").unwrap();
+        assert_eq!(hosts.urls().collect::<Vec<_>>(), ["http://h/f1"]);
+        let env = MapEnv::new().with("FJO_TOKEN", "t").with("FJO_HOST", "https://me:s3cret@h/f1");
+        for e in [
+            hosts.adopt_env_host(None, &env).unwrap_err(),
+            hosts.resolve_host(None, &env).unwrap_err(),
+            HostKey::parse("https://me:s3cret@h x/y").unwrap_err(),
+            HostKey::parse("me:s3cret@h:port").unwrap_err(),
+            load("[[hosts]]\nname = \"h\"\nurl = \"u\"\ntoken = \"s3cret\" x\n").unwrap_err(),
+        ] {
+            assert!(!e.to_string().contains("s3cr"), "{e}");
+        }
+        let e = load("a = 1\n[[hosts]]\nname = 3 3\n").unwrap_err().to_string();
+        assert!(e.contains("line 3"), "{e}");
     }
 
     /// Bug this prevents: a host named with `https://` being used in the clear because
