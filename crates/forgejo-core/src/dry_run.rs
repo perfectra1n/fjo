@@ -910,6 +910,7 @@ mod tests {
             body,
             timeout: None,
             instance: None,
+            no_redirects: false,
         }
     }
 
