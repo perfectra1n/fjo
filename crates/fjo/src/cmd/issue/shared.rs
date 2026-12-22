@@ -51,13 +51,14 @@
 
 use forgejo_client::Api;
 use forgejo_core::config::HostKey;
-use forgejo_core::error::{Error, Resource, Result};
+use forgejo_core::error::{Error, ErrorKind, Resource, Result};
 use forgejo_core::http::Request;
 use forgejo_core::types::ids::{
     AttachmentId, CommentId, IssueIndex, LabelId, MilestoneId, ReleaseId,
 };
 use forgejo_core::types::{RepoSlug, Timestamp};
 use forgejo_model::{Comment, Issue, Label, Milestone, Release};
+use futures::TryStreamExt;
 use serde::Serialize;
 
 use crate::args::OpenClosed;
@@ -420,13 +421,41 @@ pub async fn patch_label(
     cx.api.client().json(Request::patch(path).json_body(patch)?).await
 }
 
-/// A release by tag, with a message that says which tag when there is none.
+/// The release of exactly `tag`, with a message that says which tag when there is none.
+///
+/// Forgejo looks a tag up by its lower case and answers with whichever release that finds first
+/// (`GetRelease` in `models/repo/release.go`), though a repository can have both `v1` and `V1`.
+/// So an answer for another tag is not one: the release is then looked for in the list, and one
+/// that is not there is refused, naming what Forgejo found instead.
 pub async fn release_by_tag(cx: &Cx, tag: &str) -> Result<Release> {
-    cx.api
+    let (owner, name) = (cx.owner()?, cx.name()?);
+    let found = cx
+        .api
         .repo()
-        .get_release_by_tag(cx.owner()?, cx.name()?, tag)
+        .get_release_by_tag(owner, name, tag)
         .await
-        .map_err(|e| e.retarget_not_found(Resource::Release, tag, cx.repo().ok()))
+        .map_err(|e| e.retarget_not_found(Resource::Release, tag, cx.repo().ok()))?;
+    if found.tag_name == tag {
+        return Ok(found);
+    }
+    let query = forgejo_client::query::RepoListReleasesQuery::default();
+    let mut all = std::pin::pin!(cx.api.repo().list_releases(owner, name, &query));
+    while let Some(release) = all.try_next().await? {
+        if release.tag_name == tag {
+            return Ok(release);
+        }
+    }
+    let none = Error::new(ErrorKind::ResourceNotFound {
+        kind: Resource::Release,
+        id: forgejo_core::http::redact::name(tag).into_owned(),
+        slug: cx.repo().ok().cloned(),
+        org: None,
+        server_message: None,
+    });
+    Err(none.with_hint(format!(
+        "there is a release {}, whose tag differs in case; name it as it is written to use it",
+        found.tag_name
+    )))
 }
 
 /// A release by tag, or the latest one, saying which.

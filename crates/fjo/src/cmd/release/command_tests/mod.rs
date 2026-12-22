@@ -79,6 +79,7 @@ fn several_are_deleted_and_print_one_document() {
 fn a_tag_left_behind_beside_another_release_is_said() {
     let fake = t::on(forge(), "DELETE", "/api/v1/repos/o/r/releases/3", t::empty());
     let fake = t::on(fake, "DELETE", "/api/v1/repos/o/r/releases/4", t::empty());
+    let fake = t::on(fake, "GET", REFS, refs(&["v1", "v2"]));
     let fake = t::on(fake, "DELETE", "/api/v1/repos/o/r/tags/v1", Canned::json(403, NO));
     let fake = t::on(fake, "DELETE", "/api/v1/repos/o/r/tags/v2", t::empty());
     let (result, printed, _) = run(&["delete", "v1", "v2", "--cleanup-tag", "--yes"], fake);
@@ -92,22 +93,75 @@ fn a_tag_left_behind_beside_another_release_is_said() {
     );
 }
 
+const REFS: &str = "/api/v1/repos/o/r/git/refs/tags";
+
+fn refs(tags: &[&str]) -> Canned {
+    let refs: Vec<_> =
+        tags.iter().map(|t| serde_json::json!({"ref": format!("refs/tags/{t}")})).collect();
+    Canned::json(200, serde_json::Value::from(refs).to_string())
+}
+
+/// Bug this prevents: `release delete V1 --cleanup-tag` deleting `v1` and its git tag. Forgejo
+/// finds a release by the lower case of its tag, so its answer can be another one.
+#[test]
+fn a_release_is_found_by_its_exact_tag_alone() {
+    let releases = "/api/v1/repos/o/r/releases";
+    let upper = r#"{"id":9,"tag_name":"V1","assets":[{"id":11,"name":"a.tgz","size":2}]}"#;
+    // Whatever case is asked for, `v1` answers.
+    let forge = |listed: String| {
+        let fake = t::on(t::transport(), "GET", &format!("{TAGS}/V1"), Canned::json(200, V1));
+        t::on(fake, "GET", releases, t::one_page(&listed))
+    };
+    for argv in [
+        &["view", "V1"][..],
+        &["download", "V1"],
+        &["edit", "V1", "--title", "x"],
+        &["delete", "V1", "--yes"],
+        &["delete-asset", "V1", "a.tgz", "--yes"],
+        &["edit-asset", "V1", "a.tgz", "--name", "b"],
+        &["upload", "V1", "Cargo.toml"],
+    ] {
+        refused(argv, forge(format!("[{V1}]")), 5, "there is a release v1");
+    }
+
+    let fake = t::on(
+        forge(format!("[{V1},{upper}]")),
+        "DELETE",
+        "/api/v1/repos/o/r/releases/9",
+        t::empty(),
+    );
+    let (result, printed, _) = run(&["delete", "V1", "--yes"], fake);
+    result.expect("the exact one, by its id");
+    assert_eq!(printed, "Deleted release V1\n");
+}
+
+/// Bug this prevents: the deletion of the git tag of `v1` taking `V1`'s, and `create V1` making
+/// the release for the tag `v1`.
+#[test]
+fn a_tag_that_differs_in_case_alone_stops_what_goes_by_name() {
+    let fake = t::on(forge(), "GET", REFS, refs(&["V1", "v1"]));
+    refused(&["delete", "v1", "--cleanup-tag", "--yes"], fake, 2, "also has a git tag V1");
+    let fake = t::on(t::transport(), "GET", REFS, refs(&["v1"]));
+    refused(&["create", "V1"], fake, 2, "the repository has a tag v1");
+}
+
 /// Bug this prevents: `delete DRAFT --cleanup-tag` saying it deleted a git tag there never was.
 /// Forgejo makes the tag when a draft is published, and answers 204 for the tag of a deleted
 /// draft either way.
 #[test]
 fn the_tag_of_a_draft_is_asked_for_before_it_is_deleted() {
     let draft = r#"{"id":3,"tag_name":"v3","draft":true}"#;
-    for (tag, printed_line) in [
+    for (tags, printed_line) in [
         (Canned::json(404, r#"{"message":"not found"}"#), "Deleted release v3\n"),
-        (Canned::json(200, r#"{"name":"v3"}"#), "Deleted release v3 and its git tag\n"),
+        (refs(&["v2", "v3"]), "Deleted release v3 and its git tag\n"),
     ] {
-        let tagged = tag.status == 200;
+        let tagged = tags.status == 200;
         let fake = t::on(t::transport(), "GET", &format!("{TAGS}/v3"), Canned::json(200, draft));
-        let fake = t::on(fake, "GET", "/api/v1/repos/o/r/tags/v3", tag);
+        let fake = t::on(fake, "GET", REFS, tags);
         let fake = t::on(fake, "GET", "/api/v1/repos/o/r", Canned::json(200, "{}"));
         let fake = t::on(fake, "DELETE", "/api/v1/repos/o/r/releases/3", t::empty());
         let fake = t::on(fake, "DELETE", "/api/v1/repos/o/r/tags/v3", t::empty());
+        crate::runtime::testing::probe_404();
         let (result, printed, sent) = run(&["delete", "v3", "--cleanup-tag", "--yes"], fake);
         result.expect("the draft is deleted");
         assert_eq!(printed, printed_line);
@@ -116,7 +170,7 @@ fn the_tag_of_a_draft_is_asked_for_before_it_is_deleted() {
     }
     // A tag nobody could ask about stops it with the draft still there.
     let fake = t::on(t::transport(), "GET", &format!("{TAGS}/v3"), Canned::json(200, draft));
-    let fake = t::on(fake, "GET", "/api/v1/repos/o/r/tags/v3", Canned::json(403, NO));
+    let fake = t::on(fake, "GET", REFS, Canned::json(403, NO));
     refused(&["delete", "v3", "--cleanup-tag", "--yes"], fake, 1, "HTTP 403");
 }
 

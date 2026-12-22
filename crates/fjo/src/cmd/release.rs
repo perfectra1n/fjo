@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use clap::{Args as ClapArgs, Subcommand};
 use forgejo_client::query::RepoCompareDiffQuery;
 use forgejo_core::dry_run::withheld;
-use forgejo_core::error::{Error, Result};
+use forgejo_core::error::{Error, NotFound, Result};
 use forgejo_core::types::sha::abbreviate;
 use forgejo_core::types::{CommitSha, RepoSlug};
 use forgejo_model::Release;
@@ -20,6 +20,7 @@ use crate::cmd::support::editor::{BodyNames, BodySource};
 use crate::cmd::support::emit::{Emit, FieldTable, Prepared};
 use crate::cmd::support::interact::{self, Holds};
 use crate::cmd::support::render::Blank;
+use crate::cmd::support::resolve::same_name_ci;
 use crate::cmd::support::steps::{self, Steps};
 use crate::cmd::support::targets::Plan;
 use crate::cmd::support::transfer::{self, Save};
@@ -409,6 +410,25 @@ fn unverified_tag(e: Error, slug: Option<&RepoSlug>, tag: &str) -> Error {
     ))
 }
 
+/// The repository's git tags, all of them in one request.
+async fn git_tags(cx: &Cx) -> Result<Vec<String>> {
+    match cx.api.repo().list_git_refs(cx.owner()?, cx.name()?, "tags").await {
+        Ok(refs) => Ok(refs
+            .iter()
+            .filter_map(|r| r.r#ref.strip_prefix("refs/tags/").map(str::to_owned))
+            .collect()),
+        // Its answer when nothing matches.
+        Err(e) if e.not_found() == Some(NotFound::Object) => Ok(Vec::new()),
+        Err(e) => Err(e),
+    }
+}
+
+/// The tag of `tags` that Forgejo may take for `tag`: it looks a release or a tag up by the lower
+/// case of the name (`GetRelease` in `models/repo/release.go`).
+fn twin<'a>(tags: &'a [String], tag: &str) -> Option<&'a str> {
+    tags.iter().map(String::as_str).find(|t| *t != tag && same_name_ci(t, tag))
+}
+
 async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
     // Every asset is checked before the release exists. Creating a release and *then* failing on
     // a mistyped path leaves a published, empty release behind, which somebody has to clean up
@@ -424,6 +444,20 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
             .get_tag(cx.owner()?, cx.name()?, &a.tag)
             .await
             .map_err(|e| unverified_tag(e, cx.repo().ok(), &a.tag))?;
+    }
+
+    // Forgejo makes the release for the tag it already has in another case, `v1` for `V1`. Who
+    // may write releases but not read the code cannot be told beforehand.
+    let tags = git_tags(cx).await.unwrap_or_else(|e| {
+        cx.trace(&format!("could not list the git tags: {e}"));
+        Vec::new()
+    });
+    if let Some(twin) = twin(&tags, &a.tag) {
+        return Err(support::usage(format!(
+            "the repository has a tag {twin}, and Forgejo ignores case when it looks for {}: it \
+             could make the release for {twin}. Pick a tag that differs in more than case",
+            a.tag
+        )));
     }
 
     let mut notes =
@@ -458,6 +492,13 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
     };
     let release = cx.api.repo().create_release(cx.owner()?, cx.name()?, &body).await?;
     interact::delivered();
+
+    if release.tag_name != a.tag && same_name_ci(&release.tag_name, &a.tag) {
+        support::warn(&format!(
+            "note: Forgejo already knew the tag {} and made the release for it, not for {}",
+            release.tag_name, a.tag
+        ));
+    }
 
     let mut steps = Steps::default();
     steps.done(format!("release {} was created ({})", release.tag_name, release.html_url));
@@ -649,14 +690,22 @@ fn kept_as_is(what: &str, empty: &str) -> Error {
 // -------------------------------------------------------------------------------- delete
 
 async fn delete(cx: &mut Cx, a: &DeleteArgs) -> Result<()> {
+    let tags = if a.cleanup_tag { git_tags(cx).await? } else { Vec::new() };
     let plan = Plan::resolve(
         &a.tags,
         async |tag: &String| {
             let release = shared::release_by_tag(cx, tag).await?;
             // Forgejo makes a draft's tag when it is published, so one that never was has none.
             // Asked now, because deleting the tag of such a draft answers as though it had one.
-            let tagged =
-                a.cleanup_tag && (!release.draft || has_tag(cx, &release.tag_name).await?);
+            let tagged = a.cleanup_tag && (!release.draft || tags.contains(&release.tag_name));
+            // Its tag is deleted by name, which Forgejo looks up ignoring case.
+            if let Some(twin) = twin(&tags, &release.tag_name).filter(|_| tagged) {
+                return Err(support::usage(format!(
+                    "the repository also has a git tag {twin}, and Forgejo ignores case when it \
+                     looks for the tag to delete; leave out --cleanup-tag, and delete {} with git",
+                    release.tag_name
+                )));
+            }
             Ok((release, tagged))
         },
         |(release, _)| release.id,
@@ -716,21 +765,12 @@ async fn delete(cx: &mut Cx, a: &DeleteArgs) -> Result<()> {
     .await
 }
 
-/// Whether the repository has a git tag called `tag`.
-async fn has_tag(cx: &Cx, tag: &str) -> Result<bool> {
-    match cx.api.repo().get_tag(cx.owner()?, cx.name()?, tag).await {
-        Ok(_) => Ok(true),
-        Err(e) if e.answered_not_found() => Ok(false),
-        Err(e) => Err(e),
-    }
-}
-
 /// Delete the git tag `tag`, whose release was just deleted, and answer how that ends the
 /// sentence about the release.
 async fn delete_tag(cx: &Cx, tag: &str) -> Result<&'static str> {
     match cx.api.repo().delete_tag(cx.owner()?, cx.name()?, tag).await {
         Ok(()) => Ok(" and its git tag"),
-        Err(e) if e.answered_not_found() => {
+        Err(e) if e.not_found() == Some(NotFound::Object) => {
             support::note(&cx.term, &format!("there is no git tag {tag} to delete"));
             Ok("")
         }

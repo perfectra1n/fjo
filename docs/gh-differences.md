@@ -202,6 +202,7 @@ In `gh`, `--paginate` belongs to `gh api`, and a list is read in full by giving 
 ## 13. Releases: names, assets and drafts
 
 - **`fjo release view` and `fjo release download` without a tag** use the latest release that is neither a draft nor a prerelease, as in `gh`, and name it on stderr.
+- **A release is found by its exact tag.** Forgejo ignores case when it looks one up, so it can answer `V1` with `v1`. `fjo` refuses that answer and names the tag it found. For the same reason `fjo release create V1` is refused when there is a tag `v1`, and `fjo release delete --cleanup-tag` when another tag differs only in case.
 - **`fjo release edit-asset TAG NAME --name NEW-NAME`** renames an asset. `gh` has no such command.
 - **`fjo release upload --clobber`** uploads the new file under a temporary name, `fjo-replacing-NAME`, deletes the old asset and then renames the new one. `gh` deletes first, so a failed upload leaves the release without the asset. If a later step fails, `fjo` prints the commands that finish the replacement. Both files are on the server for a moment, so under a storage quota there must be room for both.
 - **`fjo release delete v1 v2` and `fjo release delete-asset v1 a.tgz b.tgz`** take several, and look all of them up before the first is deleted. An asset is found by its name whatever the case, and an exact match wins.

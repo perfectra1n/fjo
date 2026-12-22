@@ -225,6 +225,12 @@ impl Forge {
                 return if there { Some((200, json!({"name": name}))) } else { gone };
             }
 
+            ("GET", ["repos", "o", "r", "git", "refs", "tags"]) => {
+                let tags = s["tags"].as_array()?.iter();
+                let refs =
+                    tags.filter_map(|t| Some(json!({"ref": format!("refs/tags/{}", t.as_str()?)})));
+                (200, refs.collect())
+            }
             ("GET", ["repos", "o", "r", "releases", "tags", tag]) => {
                 let mut releases = s["releases"].as_array()?.iter();
                 return match releases.find(|r| r["tag_name"] == *tag) {

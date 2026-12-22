@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use forgejo_core::dry_run::withheld;
 use forgejo_core::error::render::Carried;
-use forgejo_core::error::{Error, ErrorKind, Result};
+use forgejo_core::error::{Error, ErrorKind, NotFound, Result};
 use forgejo_model::{Attachment, Release};
 
 use super::{Archive, DeleteAssetArgs, DownloadArgs, EditAssetArgs, UploadArgs};
@@ -294,7 +294,7 @@ async fn replace(
     for (i, one) in old.iter().enumerate() {
         match delete_one(cx, to.release, one).await {
             Ok(()) => steps.done(format!("the old {name} was deleted")),
-            Err(e) if withheld(&e) || e.answered_not_found() => {}
+            Err(e) if withheld(&e) || e.not_found() == Some(NotFound::Object) => {}
             Err(e) => {
                 let mut finish = delete_by_id(cx, to.release, &old[i..]);
                 finish.push(renaming.into());

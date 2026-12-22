@@ -342,6 +342,7 @@ mod tests {
                 &[
                     ("GET repos/o/r/releases/tags/v1", 200, RELEASE),
                     ("DELETE repos/o/r/releases/7", 204, ""),
+                    ("GET repos/o/r/git/refs/tags", 200, "[]"),
                     ("DELETE repos/o/r/tags/v1", 403, NO),
                 ],
                 &["release v1 was deleted"],
@@ -719,11 +720,14 @@ mod tests {
                 &[
                     ("GET repos/o/r/releases/tags/v1", 200, RELEASE),
                     ("DELETE repos/o/r/releases/7", 204, ""),
+                    ("GET repos/o/r/git/refs/tags", 200, "[]"),
+                    ("GET repos/o/r", 200, REPO),
                     ("DELETE repos/o/r/tags/v1", 404, NO),
                 ],
             ),
         ];
         for (argv, routes) in cases {
+            crate::runtime::testing::probe_404();
             let fake = serving(routes);
             let (result, said) = testing::run_captured(argv, fake.clone(), testing::checkout);
             result.unwrap_or_else(|e| panic!("{argv:?}: {e:?}"));
