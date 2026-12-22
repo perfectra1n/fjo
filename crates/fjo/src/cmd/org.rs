@@ -428,18 +428,14 @@ async fn member_remove(rt: &Runtime, api: &Api, args: &MemberRemoveArgs) -> Resu
             args.org
         )),
     )?;
-    // Forgejo answers 204 for somebody who is not a member, too.
-    if let Err(e) = api.org().is_member(&args.org, &user).await {
-        let named = async || {
-            api.org().get(&args.org).await?;
-            api.user().get(&user).await.map(drop)
-        };
-        support::absent(e, named).await?;
-        support::warn(&format!("{user} is not in {}; nothing to remove", args.org));
-        return Ok(());
-    }
+    let before = api.org().is_member(&args.org, &user).await.map(drop);
     api.org().delete_member(&args.org, &user).await?;
-    support::note(rt.term(), &format!("removed {user} from {}", args.org));
+    support::removal(
+        rt.term(),
+        before,
+        &format!("removed {user} from {}", args.org),
+        &format!("{user} is not in {}", args.org),
+    );
     Ok(())
 }
 
@@ -698,22 +694,29 @@ mod tests {
         assert!(e.to_string().contains("ada is not a member of acme"), "{e}");
     }
 
-    /// Bug this prevents: `removed ada from acme` for somebody who was not in it, or who does not
-    /// exist, or of an organization that does not: Forgejo answers 204 to the first.
+    /// Bug this prevents: "nothing to remove", exit 0, for a member whose membership is not public,
+    /// told to somebody who may not see it: the lookup is a 404 for them, and only the removal
+    /// itself says that they may not make it.
     #[test]
-    fn only_a_member_is_removed() {
+    fn a_removal_is_judged_by_its_own_answer() {
         use crate::cmd::support::testing as t;
+        let path = "/api/v1/orgs/acme/members/ada";
         let gone = || Canned::json(404, r#"{"message":"Not Found"}"#);
-        let there = || Canned::json(200, "{}");
-        for (org, user, code) in [(there(), there(), 0), (there(), gone(), 5), (gone(), there(), 5)]
-        {
-            let fake = t::on(t::transport(), "GET", "/api/v1/orgs/acme/members/ada", gone());
-            let fake = t::on(fake, "GET", "/api/v1/orgs/acme", org);
-            let fake = Arc::new(t::on(fake, "GET", "/api/v1/users/ada", user));
+        let refused = || Canned::json(403, r#"{"message":"Must be an organization owner"}"#);
+        let broken = || Canned::json(500, r#"{"message":"boom"}"#);
+        for (lookup, answer, code) in [
+            (t::empty(), t::empty(), 0),
+            (gone(), t::empty(), 0),
+            (broken(), t::empty(), 0),
+            (gone(), refused(), 1),
+            (gone(), gone(), 5),
+        ] {
+            let fake = t::on(t::transport(), "GET", path, lookup);
+            let fake = Arc::new(t::on(fake, "DELETE", path, answer));
             let argv = ["org", "member", "remove", "acme", "ada", "--yes"];
             let (result, _) = t::run_captured(&argv, Arc::clone(&fake), t::checkout);
             assert_eq!(result.map_or_else(|e| e.exit_code(), |()| 0), code);
-            assert!(fake.calls().iter().all(|c| c.method == "GET"), "{:?}", fake.calls());
+            assert_eq!(t::calls(&fake, "DELETE", path).len(), 1);
         }
     }
 

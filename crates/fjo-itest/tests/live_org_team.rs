@@ -512,6 +512,14 @@ fn org_member_add_puts_the_user_in_the_named_team_and_remove_takes_them_out() {
         );
     }
 
+    // Somebody outside the organization is told 404 of a member who is not public, and may not
+    // remove one: that is a refusal, not "nothing to remove".
+    inst.fjo_as(&member.token, ["org", "member", "conceal", org.name()])
+        .assert_ok("fjo org member conceal, as the member");
+    let outsider = inst.scoped_user("orgmemo", MEMBER_SCOPES).expect("a third account");
+    let remove = ["org", "member", "remove", org.name(), member.name.as_str(), "--yes"];
+    inst.fjo_as(&outsider.token, remove).assert_code(1, "removing a member as an outsider");
+
     inst.fjo(["org", "member", "remove", org.name(), member.name.as_str(), "--yes"])
         .assert_ok("fjo org member remove --yes");
     let (code, body) =
