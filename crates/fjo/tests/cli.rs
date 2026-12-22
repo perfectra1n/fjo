@@ -1128,6 +1128,16 @@ fn silent_host(url: &str) -> tempfile::TempDir {
     dir
 }
 
+/// Bug this prevents: `auth token` with no login linking to a page that is not there, on an
+/// instance under a path or reached over http.
+#[test]
+fn auth_token_without_a_login_links_to_the_hosts_own_token_page() {
+    let dir = silent_host("http://127.0.0.1:1/forge");
+    let out = cmd(dir.path()).args(["auth", "token"]).assert().code(4);
+    let said = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
+    assert!(said.contains("http://127.0.0.1:1/forge/user/settings/applications"), "{said}");
+}
+
 /// Bug this prevents: `raw --debug` printing the password of a URL given as a name, which the
 /// request's path has percent-encoded.
 #[test]
@@ -1141,4 +1151,27 @@ fn raw_debug_masks_a_url_given_as_a_name() {
     let said = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
     assert!(said.contains("GET /repos/o/"), "the trace names the request: {said}");
     assert!(!said.contains("s3cret"), "{said}");
+}
+
+/// Bug this prevents: runs of another directory's file of the same name shown for a workflow
+/// without a word.
+#[test]
+fn a_workflow_in_a_directory_forgejo_may_not_read_is_noted() {
+    let dir = silent_host("http://127.0.0.1:1");
+    let sha = "0123456789abcdef0123456789abcdef01234567";
+    for command in
+        [&["run", "list"][..], &["ci", "status", sha], &["ci", "logs", sha], &["ci", "watch", sha]]
+    {
+        for (given, noted) in [(".github/workflows/ci.yml", true), ("ci.yml", false)] {
+            let mut c = cmd(dir.path());
+            c.env("FJO_TOKEN", "t").args(command).args(["--workflow", given]);
+            let out = c.args(["-R", "o/r", "--no-retry"]).assert().failure();
+            let said = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
+            assert_eq!(
+                said.contains("note: Forgejo records"),
+                noted,
+                "{command:?} {given}: {said}"
+            );
+        }
+    }
 }

@@ -678,6 +678,23 @@ async fn watch_waits_for_runs_to_appear_then_gives_up() {
     assert!(said[0].contains("waiting up to 2s"), "{said:?}");
 }
 
+/// Bug this prevents: a mistyped `--workflow` waited for until `--appear-timeout`.
+#[tokio::test]
+async fn watch_does_not_wait_for_a_workflow_that_is_not_there() {
+    let fake = FakeTransport::new().fallback(Canned::json(404, "{}"));
+    let fake = Arc::new(on(fake, "GET", RUNS, Canned::json(200, runs_body(&[]))));
+    let e = follow(
+        &testing::api(fake),
+        &resolved(None),
+        &Poll { workflow: Some("nope.yml"), ..poll(60) },
+        |_| -> std::future::Ready<()> { panic!("it waited") },
+        |line| panic!("it said {line}"),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e.exit_code(), 5, "{e}");
+}
+
 /// A run that appears after a few empty polls is followed like any other.
 #[tokio::test]
 async fn watch_follows_a_run_that_appears_late() {
