@@ -594,13 +594,7 @@ async fn internal_id(
         (repo.slug.owner.clone(), repo.slug.name.clone())
     };
     let path = format!("{owner}/{name}/issues/{number}");
-    let resp = crate::web::request(
-        rt,
-        forgejo_core::http::Method::GET,
-        &path,
-        forgejo_core::web::WebBody::None,
-    )
-    .await?;
+    let resp = crate::web::page(rt, &path).await?;
     parse::parse_issue_id(&resp.text())
 }
 

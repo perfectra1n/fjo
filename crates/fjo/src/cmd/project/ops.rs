@@ -11,7 +11,7 @@
 //! willing to hold two boards called `Roadmap`, exactly as it holds two milestones called `1.0`
 //! — which real testing found, and which is why `fjo milestone` established this rule first.
 
-use forgejo_core::error::{Result, usage};
+use forgejo_core::error::{ErrorKind, Result, WebAnswer, usage};
 use forgejo_core::http::Method;
 use forgejo_core::types::ids::{ColumnId, IssueId, ProjectId};
 use forgejo_core::web::WebBody;
@@ -75,7 +75,7 @@ pub async fn list(rt: &mut Runtime, scope: &Scope, state: StateFilter) -> Result
         let mut previous: Vec<ProjectId> = Vec::new();
         for page in 1.. {
             let path = format!("{}?state={s}&page={page}", scope.index());
-            let resp = crate::web::request(rt, Method::GET, &path, WebBody::None).await?;
+            let resp = crate::web::page(rt, &path).await?;
             let boards = parse_index(&resp.text())?;
             let ids: Vec<ProjectId> = boards.iter().map(|b| b.id).collect();
             if ids.is_empty() || ids == previous {
@@ -120,7 +120,7 @@ pub async fn find(
 
 /// A board's full contents.
 pub async fn view(rt: &mut Runtime, scope: &Scope, id: ProjectId) -> Result<Board> {
-    let resp = crate::web::request(rt, Method::GET, &scope.board(id), WebBody::None).await?;
+    let resp = crate::web::page(rt, &scope.board(id)).await?;
     parse_board(id, &resp.text())
 }
 
@@ -160,7 +160,7 @@ pub async fn create(
         ("card_type".to_owned(), "images_and_text".to_owned()),
     ];
     let path = format!("{}/new", scope.index());
-    crate::web::submit(rt, Method::POST, &path, WebBody::Form(form)).await
+    crate::web::submit_form(rt, &path, form, scope.index()).await
 }
 
 pub async fn set_state(rt: &mut Runtime, scope: &Scope, id: ProjectId, action: &str) -> Result<()> {
@@ -284,18 +284,16 @@ pub async fn delete_column(
         crate::web::submit(rt, Method::DELETE, &scope.column(id, column.id), WebBody::None).await;
     // Forgejo answers this refusal with a 500 carrying no message, so if one arrives anyway --
     // the `default` flag above is read from an absence in the template and may not survive every
-    // layout -- say what it almost certainly means rather than relaying "500".
-    sent.map_err(|e| {
-        // A dry run's withheld request quotes a URL, whose ids may well contain "500".
-        if !forgejo_core::dry_run::withheld(&e) && e.to_string().contains("500") {
-            return usage(format!(
-                "Forgejo refused to delete {:?} and gave no reason (it answers a 500 here). The \
-                 usual cause is that this is the board's default column, which it will not \
-                 delete; make another column the default first.",
+    // layout -- say what it most likely means beside the error.
+    sent.map_err(|e| match e.kind() {
+        ErrorKind::WebRefused { status: 500, answer: WebAnswer::Silent, .. } => {
+            e.with_hint(format!(
+                "Forgejo gives no reason when {:?} is the board's default column, which it will \
+                 not delete; make another column the default first",
                 column.title
-            ));
+            ))
         }
-        e
+        _ => e,
     })
 }
 

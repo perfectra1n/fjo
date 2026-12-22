@@ -152,7 +152,7 @@ fn classify(
 /// Deliberately narrow: it looks only for the message element Forgejo renders, and gives up
 /// rather than scraping something that might be another part of the page. A wrong "server said"
 /// line is worse than none, because a user will believe it.
-fn flash_error(html: &str) -> Option<String> {
+pub fn flash_error(html: &str) -> Option<String> {
     // `<div ... class="... flash-error ...">` then the text up to the closing tag. Matching the
     // class rather than a phrase keeps this independent of the instance's language.
     let at = html.find("flash-error")?;

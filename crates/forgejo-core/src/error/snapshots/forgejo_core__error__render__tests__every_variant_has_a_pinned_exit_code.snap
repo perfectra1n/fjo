@@ -18,6 +18,12 @@ NotAuthenticated             4
 JobTokenElsewhere            4
 WebSessionMissing            1
 WebSessionExpired            1
+WebRefused                   1
+WebRefused                   5
+WebRefused                   7
+WebRefused                   1
+WebRefused                   1
+WebRefused                   1
 WebLoginFailed               1
 WebLoginFailed               1
 WebAuthnRequired             1

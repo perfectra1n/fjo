@@ -29,7 +29,7 @@ use super::read_back::{ReadBack, read_back};
 use super::{
     AgitRemedy, Attempt, CallbackFailure, CredentialKind, Error, ErrorKind, FailedCheck, FailedRun,
     FetchFailure, FieldError, KeyringCause, Phase, RedirectRefusal, RemoteCandidate, RequestCtx,
-    Resource, SavedNameFix, TlsProblem, TokenSource, UpgradeProblem,
+    Resource, SavedNameFix, TlsProblem, TokenSource, UpgradeProblem, WebAnswer,
 };
 use crate::types::{RepoRef, RepoSlug};
 
@@ -397,6 +397,16 @@ pub fn headline(kind: &ErrorKind) -> String {
         }
         WebSessionMissing { host } => format!("no web session for {host}"),
         WebSessionExpired { host } => format!("your web session for {host} has expired"),
+        WebRefused { path, status, answer } => match answer {
+            WebAnswer::Said(m) => {
+                format!("Forgejo refused that: {}", m.trim_end_matches('.'))
+            }
+            WebAnswer::Silent => format!("Forgejo answered HTTP {status} to {path}"),
+            WebAnswer::Moved { from, to } => format!("{from} has moved to {to}"),
+            WebAnswer::Redirected { to } => {
+                format!("Forgejo sent {path} on to {to} instead of doing it")
+            }
+        },
         WebLoginFailed { host, .. } => format!("{host} rejected the sign-in"),
         WebAuthnRequired { host } => {
             format!("the account on {host} requires WebAuthn, which needs a browser")
@@ -1191,6 +1201,55 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 "web sessions are renewed automatically; this means the remember token itself \
                  is gone.",
             )),
+
+        WebRefused { path, status, answer } => {
+            let a = a.fact("path", path).fact("status", status.to_string());
+            match answer {
+                WebAnswer::Moved { to, .. } => {
+                    let flag = if to.contains('/') { "-R" } else { "--owner" };
+                    a.todo(Line::text("nothing was changed. Name it by its new name:"))
+                        .todo(Line::text("1. repeat the command with ").and_cmd(format!(
+                            "{flag} {}",
+                            crate::dry_run::shell_word(to)
+                        )))
+                        .todo(Line::note(
+                            "a checkout whose remote has the old name can be pointed at the new \
+                             one with git remote set-url.",
+                        ))
+                }
+                WebAnswer::Redirected { .. } => a
+                    .todo(Line::text(
+                        "nothing was changed. The server wants something done in the browser \
+                         first, such as a new password or two-factor authentication.",
+                    ))
+                    .todo(Line::text("1. sign in to the web interface and do what it asks"))
+                    .todo(Line::step(2, here(ctx, None, "auth login --with-password", None)))
+                    .todo(Line::text("3. repeat the command")),
+                WebAnswer::Said(_) | WebAnswer::Silent if *status >= 500 => a
+                    .todo(Line::text(
+                        "the server failed. Whether anything was changed is not known.",
+                    ))
+                    .todo(
+                        Line::step(1, here(ctx, None, "api version", None))
+                            .and_text("  (is the instance up?)"),
+                    )
+                    .todo(
+                        Line::text(
+                            "2. if it persists, ask the server administrator to check the logs",
+                        )
+                        .hang(3),
+                    ),
+                WebAnswer::Said(_) | WebAnswer::Silent => a
+                    .todo(Line::text(
+                        "check that it exists, that its feature is turned on in the repository, \
+                         and that the account of the web session may do this.",
+                    ))
+                    .todo(
+                        Line::step(1, here(ctx, None, "auth status", None))
+                            .and_text("  (which account is it?)"),
+                    ),
+            }
+        }
 
         WebLoginFailed { host, reason } => {
             let a = a.fact("host", host);
@@ -2513,6 +2572,7 @@ mod tests {
             JobTokenElsewhere { .. } => "JobTokenElsewhere",
             WebSessionMissing { .. } => "WebSessionMissing",
             WebSessionExpired { .. } => "WebSessionExpired",
+            WebRefused { .. } => "WebRefused",
             WebLoginFailed { .. } => "WebLoginFailed",
             WebAuthnRequired { .. } => "WebAuthnRequired",
             TokenRejected { .. } => "TokenRejected",
@@ -2715,6 +2775,36 @@ mod tests {
             },
             WebSessionMissing { host: "git.example.org".into() },
             WebSessionExpired { host: "git.example.org".into() },
+            WebRefused {
+                path: "o/r/projects/3".into(),
+                status: 403,
+                answer: WebAnswer::Said("Only allowed for writers.".into()),
+            },
+            WebRefused {
+                path: "o/r/actions/disable".into(),
+                status: 404,
+                answer: WebAnswer::Silent,
+            },
+            WebRefused {
+                path: "o/r/projects/3/7".into(),
+                status: 500,
+                answer: WebAnswer::Silent,
+            },
+            WebRefused {
+                path: "o/r/actions/disable".into(),
+                status: 301,
+                answer: WebAnswer::Moved { from: "o/r".into(), to: "new/name".into() },
+            },
+            WebRefused {
+                path: "o/-/projects/new".into(),
+                status: 307,
+                answer: WebAnswer::Moved { from: "o".into(), to: "new".into() },
+            },
+            WebRefused {
+                path: "o/r/actions/disable".into(),
+                status: 303,
+                answer: WebAnswer::Redirected { to: "/user/settings/change_password".into() },
+            },
             // Both shapes: the server's message is the useful half when there is one, and its
             // absence must not produce advice with an empty fact line.
             WebLoginFailed {

@@ -175,6 +175,7 @@ impl std::error::Error for Error {
             | JobTokenElsewhere { .. }
             | WebSessionMissing { .. }
             | WebSessionExpired { .. }
+            | WebRefused { .. }
             | WebLoginFailed { .. }
             | WebAuthnRequired { .. }
             | TokenRejected { .. }
@@ -309,6 +310,22 @@ pub enum TokenSource {
     File { path: PathBuf },
     Env { var: String },
     Flag,
+}
+
+/// What a web route answered instead of doing what it was asked ([`ErrorKind::WebRefused`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WebAnswer {
+    /// The server's own words.
+    Said(String),
+    /// A page or an empty body, with no words to pass on.
+    Silent,
+    /// A redirect to the same route under a new name: the repository, or its owner, was renamed
+    /// or transferred. Nothing was done. A repository's names are `owner/name`, an owner's are
+    /// the owner's alone.
+    Moved { from: String, to: String },
+    /// A redirect elsewhere, masked: a page the user has to deal with first, such as a password
+    /// change or setting up two-factor authentication.
+    Redirected { to: String },
 }
 
 /// Why the OAuth redirect never arrived. Two shapes, one variant, because the facts differ
@@ -759,6 +776,14 @@ pub enum ErrorKind {
     /// than that it was never there.
     WebSessionExpired {
         host: String,
+    },
+    /// A web route did not do what it was asked. Those routes have no error format of their own:
+    /// `answer` is what could be read of one, and the status decides the exit code.
+    WebRefused {
+        /// The path on the instance, without its query.
+        path: String,
+        status: u16,
+        answer: WebAnswer,
     },
     /// Forgejo refused the password (or the second factor) at `/user/login`.
     ///
@@ -1297,6 +1322,12 @@ impl ErrorKind {
             Cancelled => 130,
 
             DryRunWithheld { .. } => 0,
+
+            // The code the API's answer with the same status has.
+            WebRefused { status: 500.., .. } => 7,
+            WebRefused { status: 404, .. } => 5,
+            WebRefused { status: 401, .. } => 4,
+            WebRefused { .. } => 1,
 
             // 1 is the honest answer for the rest: something the user asked for did not happen,
             // and no finer-grained code would tell a script anything it could act on. Listed

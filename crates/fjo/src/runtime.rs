@@ -494,6 +494,11 @@ impl Runtime {
             *kept = cred.clone();
             return Ok(());
         }
+        // A seam's session is made up, and is not for the developer's own keyring.
+        #[cfg(test)]
+        if testing::active() {
+            return Ok(());
+        }
         let login = self.login.clone().ok_or_else(|| {
             Error::new(ErrorKind::WebSessionMissing { host: self.host.to_string() })
         })?;

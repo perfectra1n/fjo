@@ -527,8 +527,13 @@ async fn toggle(
 
     let path = format!("{}/{}/actions/{verb}", slug.owner, slug.name);
     let form = WebBody::Form(vec![("workflow".to_owned(), filename.clone())]);
-    crate::web::submit(rt, Method::POST, &path, form).await.map_err(|e| {
-        e.with_hint(format!("switching a workflow on or off takes an administrator of {slug}"))
+    crate::web::submit(rt, Method::POST, &path, form).await.map_err(|e| match e.kind() {
+        // One answer for both: the page is not there for whoever may not use it.
+        ErrorKind::WebRefused { status: 403 | 404, .. } => e.with_hint(format!(
+            "switching a workflow on or off takes an administrator of {slug}, and Actions turned \
+             on in its settings"
+        )),
+        _ => e,
     })?;
     support::note(rt.term(), &format!("{verb}d {filename}"));
     Ok(())

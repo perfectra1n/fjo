@@ -112,7 +112,10 @@ fn run(case: &Case) -> Outcome {
 }
 
 fn run_with(case: &Case, dry_run: bool) -> Outcome {
-    let fake = Arc::new(transport(case.reads));
+    run_on(case, dry_run, Arc::new(transport(case.reads)))
+}
+
+fn run_on(case: &Case, dry_run: bool, fake: Arc<FakeTransport>) -> Outcome {
     testing::install(Seam { transport: fake.clone(), git: case.git });
     let mut argv: Vec<std::ffi::OsString> = vec!["fjo".into()];
     argv.extend(case.argv.iter().map(Into::into));
@@ -203,6 +206,125 @@ fn every_web_session_write_is_withheld_and_is_really_sent_without_the_flag() {
             real.sent,
             real.result
         );
+    }
+}
+
+/// An instance that signs the web session in again when it is asked to.
+fn signs_in(fake: FakeTransport) -> FakeTransport {
+    let signed_in = Canned::new(303)
+        .with_header("location", "/")
+        .with_header("set-cookie", "session=fresh; Path=/");
+    fake.on(Method::GET, "/user/login", signed_in)
+}
+
+/// Bug this prevents: any redirect read as success, so a board, a review thread or a workflow in
+/// a renamed repository was reported changed when Forgejo had only said where it is now. The
+/// same for an account that must change its password first, and for a session that is gone.
+#[test]
+fn a_web_write_is_done_only_when_the_route_says_so() {
+    let reply = Case {
+        argv: &["pr", "reply", "5", "-R", "o/r", "--to", "123", "-b", "done", "--resolve"],
+        reads: all_cases()
+            .iter()
+            .find(|c| c.argv.starts_with(&["pr", "resolve"]))
+            .expect("a `pr resolve` case")
+            .reads,
+        git: checkout,
+    };
+    let web = all_cases()
+        .into_iter()
+        .filter(|c| WEB_WRITES.iter().any(|w| c.argv.starts_with(w)) || c.argv[1] == "unresolve")
+        .chain([&reply]);
+    let mut wrong = Vec::new();
+    for case in web {
+        let line = case.argv.join(" ");
+        let creates = case.argv.starts_with(&["project", "create"]);
+        let sent = run_with(case, false).sent;
+        let to_web = sent.iter().find(|s| !s.contains("/api/v1/")).expect("a web write");
+        let (method, path) = to_web.split_once(' ').expect("METHOD PATH");
+        let away = |status: u16, to: &str| Canned::new(status).with_header("location", to);
+        let answers = [
+            // (the answer, the exit code or 0, what the error says)
+            (Canned::json(200, r#"{"ok":true}"#), if creates { 1 } else { 0 }, "HTTP 200"),
+            (away(303, "/o/r/projects"), if creates { 0 } else { 1 }, "/o/r/projects"),
+            (away(301, &path.replace("/o/r/", "/new/name/")), 1, "o/r has moved to new/name"),
+            (away(303, "/user/settings/change_password"), 1, "/user/settings/change_password"),
+            (away(303, "/user/login?redirect_to=x"), 1, "has expired"),
+            (Canned::json(403, r#"{"message":"No writers here."}"#), 1, "that: No writers here"),
+            (Canned::html(404, "<html></html>"), 5, "HTTP 404"),
+            (Canned::new(500), 7, "HTTP 500"),
+        ];
+        for (answer, code, says) in answers {
+            let what = format!("{line}: {} {:?}", answer.status, answer.headers);
+            let method: Method = method.parse().expect("a method");
+            let fake = signs_in(transport(case.reads)).on(method, path, answer);
+            let result = run_on(case, false, Arc::new(fake)).result;
+            let (got, said) = match &result {
+                Ok(()) => (0, String::new()),
+                Err(e) => (e.exit_code(), e.to_string()),
+            };
+            if got != code || (code != 0 && !said.contains(says)) {
+                wrong.push(format!("{what}: exit {got}, {said:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Bug this prevents: "you are not an administrator" said about a server that failed or a
+/// repository that moved, and "this is the default column" about any error whose text held a 500,
+/// such as a refusal naming column 1500.
+#[test]
+fn a_refused_web_write_is_explained_only_by_what_was_answered() {
+    let case = |words: &[&str]| {
+        all_cases().into_iter().find(|c| c.argv.starts_with(words)).expect("a case")
+    };
+    let moved = Canned::new(301).with_header("location", "/n/m/actions/disable");
+    let said = |status, words: &str| Canned::json(status, format!(r#"{{"message":"{words}"}}"#));
+    for (words, method, path, answer, hinted) in [
+        (&["workflow", "disable"][..], "POST", "/o/r/actions/disable", Canned::new(404), "Actions"),
+        (&["workflow", "disable"], "POST", "/o/r/actions/disable", Canned::new(403), "admin"),
+        (&["workflow", "disable"], "POST", "/o/r/actions/disable", Canned::new(500), ""),
+        (&["workflow", "disable"], "POST", "/o/r/actions/disable", moved, ""),
+        (
+            &["project", "column", "delete"],
+            "DELETE",
+            "/o/r/projects/1/4",
+            Canned::new(500),
+            "default column",
+        ),
+        (&["project", "column", "delete"], "DELETE", "/o/r/projects/1/4", said(500, "no"), ""),
+        (
+            &["project", "column", "delete"],
+            "DELETE",
+            "/o/r/projects/1/4",
+            said(403, "not 1500"),
+            "",
+        ),
+    ] {
+        let method: Method = method.parse().expect("a method");
+        let fake = transport(case(words).reads);
+        let fake = signs_in(fake).on(method, path, answer);
+        let e = run_on(case(words), false, Arc::new(fake)).result.expect_err("refused");
+        let hint = e.ctx.hint.clone().unwrap_or_default();
+        assert_eq!(hint.is_empty(), hinted.is_empty(), "{words:?}: {e}: {hint}");
+        assert!(hint.contains(hinted), "{words:?}: {e}: {hint}");
+    }
+}
+
+/// Bug this prevents: a redirect, or a page for something that is not there, read as a projects
+/// page with no boards on it.
+#[test]
+fn a_projects_page_that_is_not_there_is_not_an_empty_one() {
+    let list = Case { argv: &["project", "list", "-R", "o/r"], reads: &[], git: checkout };
+    for (answer, code, says) in [
+        (Canned::new(301).with_header("location", "/new/name/projects?x=1"), 1, "new/name"),
+        (Canned::html(404, "<html></html>"), 5, "HTTP 404"),
+    ] {
+        let fake = signs_in(FakeTransport::new()).on(Method::GET, "/o/r/projects", answer);
+        let e = run_on(&list, false, Arc::new(fake)).result.expect_err("no page");
+        assert_eq!(e.exit_code(), code, "{e}");
+        assert!(e.to_string().contains(says), "{e}");
     }
 }
 

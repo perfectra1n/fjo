@@ -253,6 +253,7 @@ fn transport_retryable(kind: &ErrorKind) -> bool {
         | JobTokenElsewhere { .. }
         | WebSessionMissing { .. }
         | WebSessionExpired { .. }
+        | WebRefused { .. }
         | WebLoginFailed { .. }
         | WebAuthnRequired { .. }
         | TokenRejected { .. }
