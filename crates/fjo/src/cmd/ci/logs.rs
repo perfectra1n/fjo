@@ -122,7 +122,7 @@ fn describe(p: &Picked<'_>) -> String {
 /// without a failed job (cancelled before any job ran) still exits 1, and a pending one 8.
 ///
 /// The `fjo run view` it names always carries `--host` and carries `-R repo` when
-/// [`repo_flag`](super::repo_flag) gives one, so it runs as printed from wherever the user is.
+/// [`repo_flag`] gives one, so it runs as printed from wherever the user is.
 pub(super) fn nothing_to_print(
     resolved: &Resolved,
     selected: &[&ActionRun],

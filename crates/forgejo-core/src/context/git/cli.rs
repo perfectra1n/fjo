@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use super::trust::TrustedRoots;
-use crate::error::{Error, ErrorKind, Result};
+use crate::error::{Error, ErrorKind, Result, usage};
 
 use super::spec::{GitIo, GitOutput};
 use super::{GitCtx, Remote};
@@ -210,12 +210,12 @@ impl GitCtx for GitCli {
     }
 
     fn config_unset_local(&self, key: &str) -> Result<()> {
-        let out = self.try_run(&["config", "--local", "--unset", key])?;
+        let out = self.try_run(&["config", "--local", "--unset-all", key])?;
         // git exits 5 for "the key did not exist", which is success for an idempotent unset.
         // Matching on the exit code rather than on empty stderr, because a *real* failure with
         // a quiet git would otherwise be swallowed.
         if !out.ok && out.code != Some(5) {
-            return Err(super::failed(&["config", "--local", "--unset", key], &out, false));
+            return Err(super::failed(&["config", "--local", "--unset-all", key], &out, false));
         }
         Ok(())
     }
@@ -241,11 +241,10 @@ impl GitCtx for GitCli {
 /// remedy is completely different and a caller that conflates them prints the wrong one.
 fn spawn_error(e: std::io::Error) -> Error {
     if e.kind() == std::io::ErrorKind::NotFound {
-        return Error::new(ErrorKind::Usage(
+        return usage(
             "`git` was not found on PATH; install git, or pass -R owner/name to skip repository \
-             detection"
-                .to_owned(),
-        ));
+             detection",
+        );
     }
     Error::new(ErrorKind::Io(e))
 }
@@ -454,7 +453,9 @@ mod tests {
             }
             String::new()
         });
-        let git = GitCli::new().without_prompts(true);
+        // Not the checkout the tests are run from, whose configuration and remotes git would read.
+        let dir = tempfile::tempdir().unwrap();
+        let git = GitCli::in_dir(dir.path()).without_prompts(true);
         let no_helper = git.try_run(&["-c", "credential.helper=", "ls-remote", &url]).unwrap();
         assert!(!no_helper.ok);
         assert!(no_helper.stderr.contains("terminal prompts disabled"), "{}", no_helper.stderr);

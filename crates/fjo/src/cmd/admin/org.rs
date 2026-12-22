@@ -26,11 +26,11 @@ pub enum Cmd {
     /// Create an organization owned by an existing account
     ///
     /// The owner must already exist; Forgejo has no route that creates an unowned organization.
-    Create(Create),
+    Create(CreateArgs),
 }
 
 #[derive(Debug, ClapArgs)]
-pub struct Create {
+pub struct CreateArgs {
     /// The organization name people will type
     #[arg(value_name = "NAME", value_parser = crate::args::account_name)]
     pub name: String,
@@ -162,7 +162,7 @@ mod tests {
             Canned::json(201, r#"{"username":"acme","visibility":"limited"}"#),
         ));
         let api = testing::api(fake.clone());
-        let args = Create {
+        let args = CreateArgs {
             name: "acme".into(),
             owner: "ada".parse::<UserArg>().unwrap(),
             full_name: None,

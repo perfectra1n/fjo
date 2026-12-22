@@ -26,6 +26,8 @@ const PLANTED_TOKEN: &str = "f1cc0nly-planted-token-9d2b7a4e";
 /// login keyring, which is both slow and rude.
 fn cmd(dir: &Path) -> Command {
     let mut c = Command::cargo_bin("fjo").expect("the fjo binary is built for its own tests");
+    // Never the checkout the tests are run from: a command could act on it and its remotes.
+    c.current_dir(dir);
     c.env("FJO_CONFIG_DIR", dir)
         .env("FJO_CREDENTIAL_STORE", "file")
         .env("FJO_PROMPT_DISABLED", "1")
@@ -852,6 +854,83 @@ fn config_reads_a_hand_written_section_for_a_host_that_is_not_saved() {
     assert_eq!(text.matches("browser").count(), 1, "{text}");
 }
 
+/// Bug this prevents: `config --host http://NAME` reading and writing the settings of the https
+/// instance saved under the same name, and a hand-written section for the http address applying
+/// to it.
+#[test]
+fn config_host_keeps_the_schemes_of_one_name_apart() {
+    let dir = tmp();
+    with_saved_hosts(dir.path(), &[("h.example", "https://h.example")], None);
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "[hosts.\"http://h.example\"]\npager = \"more\"\neditor = \"ed\"\n",
+    )
+    .unwrap();
+    let get =
+        |key: &str, host: &str| stdout_of(dir.path(), &["config", "get", key, "--host", host]);
+    assert_eq!(get("pager", "h.example"), "");
+    // Bug this prevents: a section that stopped applying when its host moved to https, ignored
+    // with nothing said.
+    for args in [&["config", "list"][..], &["config", "list", "--host", "h.example"]] {
+        cmd(dir.path()).args(args).assert().success().stderr(
+            contains("the settings for http://h.example in")
+                .and(contains("are not applied: fjo reaches h.example at https://h.example"))
+                .and(contains("run fjo config set editor ed --host h.example\n"))
+                .and(contains("and fjo config set pager more --host h.example\n")),
+        );
+    }
+    let set = |host: &str| {
+        cmd(dir.path()).args(["config", "set", "pager", "cat", "--host", host]).assert()
+    };
+    set("http://h.example").code(2).stderr(predicates::str::contains(
+        "http://h.example is not how fjo reaches h.example, which it knows as https://h.example",
+    ));
+    set("https://h.example").success();
+    assert_eq!(get("pager", "h.example"), "cat");
+    assert_eq!(get("editor", "https://h.example"), "");
+    // Bug this prevents: a setting made for the host since then offered to be overwritten with
+    // the one from before.
+    cmd(dir.path()).args(["config", "list"]).assert().success().stderr(
+        contains("run fjo config set editor ed --host h.example\n")
+            .and(contains("config set pager").not()),
+    );
+    cmd(dir.path())
+        .args(["config", "set", "editor", "vi", "--host", "h.example"])
+        .assert()
+        .success();
+    cmd(dir.path()).args(["config", "list"]).assert().success().stderr("");
+    let text = std::fs::read_to_string(dir.path().join("config.toml")).unwrap();
+    assert!(text.contains("pager = \"more\""), "{text}");
+}
+
+/// Bug this prevents: for a host that is not saved, `config get --host https://NAME` reading the
+/// section written for `http://NAME`, and `config set --host http://NAME` writing the section of
+/// the https one. Get, set and unset name one section, and it says which instance it is for.
+#[test]
+fn config_host_keeps_the_schemes_of_an_unsaved_name_apart() {
+    let dir = tmp();
+    let run = |args: &[&str]| cmd(dir.path()).args(args).assert().success();
+    let get = |host: &str| stdout_of(dir.path(), &["config", "get", "pager", "--host", host]);
+    run(&["config", "set", "pager", "cat", "--host", "http://Git.lan/"]);
+    let text = std::fs::read_to_string(dir.path().join("config.toml")).unwrap();
+    assert!(text.contains("[hosts.\"http://git.lan\"]"), "{text}");
+    assert_eq!(get("http://git.lan"), "cat");
+    assert_eq!(get("https://git.lan"), "");
+    assert_eq!(get("git.lan"), "", "fjo would reach it over https");
+
+    run(&["config", "set", "pager", "more", "--host", "https://git.lan"]);
+    assert_eq!(get("https://git.lan"), "more");
+    assert_eq!(get("git.lan"), "more");
+    assert_eq!(get("http://git.lan"), "cat");
+    run(&["config", "unset", "pager", "--host", "https://git.lan"]);
+    assert_eq!(get("git.lan"), "");
+    assert_eq!(get("http://git.lan"), "cat");
+
+    // Saved over http, it is the instance the section was written for.
+    with_saved_hosts(dir.path(), &[("git.lan", "http://git.lan")], None);
+    assert_eq!(get("git.lan"), "cat");
+}
+
 /// Bug this prevents: `active` written under another spelling of a saved host compared as
 /// written, so `auth status` marked no host active and logging it out left `active` naming a
 /// host that is gone.
@@ -1177,4 +1256,105 @@ fn local_leaves_write_to_output_what_they_would_print() {
             args.join(" ")
         );
     }
+}
+
+/// Bug this prevents: a user name and password typed into `--host` printed in the command a
+/// message suggests, on the screen and in a CI log. Every command here suggests one, before the
+/// host is looked up, after it, and for a host that is not saved.
+#[test]
+fn a_password_typed_into_host_is_in_no_suggested_command() {
+    const SAVED: &str = "http://u:s3cretpw@127.0.0.1:9/sub";
+    const UNSAVED: &str = "http://u:s3cretpw@127.0.0.1:19/other";
+    let run = |host: &str, args: &[&str]| {
+        let dir = tmp();
+        with_saved_hosts(dir.path(), &[("127.0.0.1:9/sub", "http://127.0.0.1:9/sub")], None);
+        let mut c = cmd(dir.path());
+        c.args(args).args(["--host", host]).write_stdin("");
+        if args.contains(&"token") {
+            c.env("FJO_FORCE_TTY", "200");
+        }
+        let out = c.output().expect("fjo runs");
+        format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))
+    };
+    let commands: &[(&[&str], &str)] = &[
+        (&["git-hook", "delete", "update", "-R", "o/r"], "git-hook disable update"),
+        (&["auth", "import", "--web"], "auth export --web"),
+        (&["auth", "export"], "auth export"),
+        (&["auth", "token"], "auth token"),
+        (&["auth", "login", "--web", "--no-input"], "auth login --with-token"),
+        (&["auth", "login", "--with-password"], "auth export --web"),
+        (&["auth", "status"], "auth token"),
+        (&["pr", "reply", "42", "-b", "x", "-R", "o/r"], "pr threads"),
+        (&["pr", "resolve", "42", "-R", "o/r"], "pr threads"),
+        (&["repo", "rename", "o/r", "x/y"], "transfer start"),
+        (&["secret", "get", "TOKEN", "-R", "o/r"], "secret list"),
+        (&["secret", "list", "--user"], "auth login"),
+        (&["project", "card", "move", "3", "--to", "Done", "-R", "o/r"], "--with-password"),
+        (&["stopwatch", "stop"], ""),
+        (&["api", "user"], ""),
+        (&["repo", "view", "o/r"], ""),
+        (&["config", "get", "pager"], ""),
+    ];
+    for (args, suggests) in commands {
+        for host in [SAVED, UNSAVED] {
+            let said = run(host, args);
+            assert!(!said.contains("s3cretpw"), "{args:?} {host}: {said}");
+            if host == SAVED {
+                assert!(said.contains(suggests), "{args:?}: suggests nothing: {said}");
+            }
+        }
+    }
+}
+
+/// Bug this prevents: `auth status` naming a command that fails. The account of a credential in
+/// the environment is saved nowhere, so `--login` cannot name it; and an address the host's name
+/// alone would not read back to is given with its scheme. The suggestion, run, prints the token.
+#[test]
+fn auth_status_suggests_a_command_that_works_for_a_token_in_the_environment() {
+    const HOST: &str = "https://127.0.0.1:9/sub";
+    let dir = tmp();
+    let with_token = || {
+        let mut c = cmd(dir.path());
+        c.envs([("FJO_HOST", HOST), ("FJO_TOKEN", "t0ken-from-env"), ("FORGEJO_USER", "me")]);
+        c
+    };
+    let out = with_token().args(["auth", "status"]).output().expect("fjo runs");
+    let said = String::from_utf8_lossy(&out.stdout);
+    let suggested = said
+        .split('`')
+        .find(|said| said.starts_with("fjo auth token"))
+        .unwrap_or_else(|| panic!("no suggestion: {said}"));
+    assert_eq!(suggested, format!("fjo auth token --host {HOST}"));
+    let args: Vec<&str> = suggested.split(' ').skip(1).collect();
+    let out = with_token().args(args).output().expect("fjo runs");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "t0ken-from-env", "{out:?}");
+}
+
+/// Bug this prevents: a failure on an instance served under a path, run as a chosen account,
+/// advising commands for the root instance and the default account. Following the login advice
+/// replaced the root instance's token.
+#[test]
+fn a_failure_advises_commands_for_the_same_address_and_account() {
+    let dir = tmp();
+    with_saved_hosts(dir.path(), &[("127.0.0.1:9/sub", "http://127.0.0.1:9/sub")], None);
+    let said = |args: &[&str]| {
+        let out = cmd(dir.path())
+            .args(args)
+            .args(["--host", "127.0.0.1:9/sub", "--login", "perf3ct", "--sudo", "bob"])
+            .output()
+            .expect("fjo runs");
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    let refused = said(&["repo", "view", "o/r"]);
+    assert!(refused.contains(" http://127.0.0.1:9/sub/api/v1/version\n"), "{refused}");
+    assert!(
+        refused.contains("fjo auth login --host http://127.0.0.1:3000/sub --login perf3ct\n"),
+        "{refused}"
+    );
+    let no_session = said(&["project", "list", "-R", "o/r"]);
+    assert!(
+        no_session
+            .contains("fjo auth login --host 127.0.0.1:9/sub --login perf3ct --with-password\n"),
+        "{no_session}"
+    );
 }

@@ -91,13 +91,13 @@ impl Cx {
     /// For a command that needs a repository. Resolution happens here, once.
     pub fn in_repo(rt: &Runtime, globals: &GlobalOpts, emit: Emit) -> Result<Self> {
         let slug = rt.repo(globals)?.slug.clone();
-        Ok(Self { repo: Some(slug), ..Self::global(rt, globals, emit) })
+        Ok(Self { repo: Some(slug), ..Self::global(rt, emit) })
     }
 
     /// For a command that works without one — `fjo label list --org acme`.
-    pub fn global(rt: &Runtime, _globals: &GlobalOpts, emit: Emit) -> Self {
+    pub fn global(rt: &Runtime, emit: Emit) -> Self {
         Self {
-            api: Api::new(rt.client().clone()),
+            api: support::api(rt),
             term: *rt.term(),
             emit: emit.bind(rt.term()),
             web: support::WebUrl::root(rt),
@@ -124,6 +124,7 @@ impl Cx {
         else {
             panic!("a test's output flags resolve, and are not a bare --json")
         };
+        forgejo_core::error::render::act_as(globals.identity());
         Self {
             web: support::WebUrl::from_server("https://git.example.org"),
             host: HostKey::parse("git.example.org").expect("a host"),
@@ -150,6 +151,16 @@ impl Cx {
 
     pub fn name(&self) -> Result<&str> {
         Ok(self.repo()?.name.as_str())
+    }
+
+    /// `fjo <words>` on this instance and repository, as this caller: a retry or a next step to
+    /// print. The caller adds data in parts, so a value is quoted.
+    pub fn command(&self, words: &str) -> forgejo_core::error::render::Command {
+        let cmd = support::command(words);
+        match &self.repo {
+            Some(repo) => cmd.with_repo(repo),
+            None => cmd,
+        }
     }
 
     pub fn trace(&self, message: &str) {

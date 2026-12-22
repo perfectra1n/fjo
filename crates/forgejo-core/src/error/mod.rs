@@ -51,7 +51,50 @@ impl Error {
         let hint = ctx.hint.or_else(|| self.ctx.hint.take());
         let instance = ctx.instance.or_else(|| self.ctx.instance.take());
         let withheld_body = ctx.withheld_body.or_else(|| self.ctx.withheld_body.take());
-        self.ctx = Box::new(RequestCtx { hint, instance, withheld_body, ..ctx });
+        let batch = ctx.batch.or_else(|| self.ctx.batch.take());
+        let unsent = ctx.unsent || self.ctx.unsent;
+        self.ctx = Box::new(RequestCtx { hint, instance, withheld_body, batch, unsent, ..ctx });
+        self
+    }
+
+    /// Record that the connection never opened, so the request did not go out.
+    pub fn unsent(mut self) -> Self {
+        self.ctx.unsent = true;
+        self
+    }
+
+    /// Whether the request certainly did not go out: no address for the host, or no connection
+    /// to it. Any other failure may have come after the server had done what was asked.
+    pub fn never_sent(&self) -> bool {
+        self.ctx.unsent
+            || matches!(
+                *self.kind,
+                ErrorKind::Dns { .. } | ErrorKind::Timeout { phase: Phase::Connect, .. }
+            )
+    }
+
+    /// Whether this is about a write that the server may have carried out all the same: the
+    /// connection was lost before the answer came, the answer could not be read, or the server
+    /// failed (5xx) at a point it does not say.
+    pub fn may_have_arrived(&self) -> bool {
+        let writes = self.ctx.method.as_deref().is_some_and(|m| !matches!(m, "GET" | "HEAD"));
+        writes
+            && !self.never_sent()
+            && match &*self.kind {
+                ErrorKind::Connect { .. }
+                | ErrorKind::Timeout { .. }
+                | ErrorKind::Decode { .. } => true,
+                ErrorKind::ServerError { status, .. }
+                | ErrorKind::UnexpectedStatus { status, .. }
+                | ErrorKind::WebRefused { status, .. } => *status >= 500,
+                _ => false,
+            }
+    }
+
+    /// Record that this failure ended a command acting on several targets before it reached them
+    /// all, and what became of each.
+    pub fn ending(mut self, batch: Batch) -> Self {
+        self.ctx.batch = Some(Box::new(batch));
         self
     }
 
@@ -140,6 +183,12 @@ impl Error {
     pub fn exit_code(&self) -> i32 {
         self.kind.exit_code()
     }
+
+    /// Whether a command acting on several things in turn should stop at this error rather
+    /// than go on to the next: see [`ErrorKind::stops_a_batch`].
+    pub fn stops_a_batch(&self) -> bool {
+        self.kind.stops_a_batch()
+    }
 }
 
 impl From<ErrorKind> for Error {
@@ -185,7 +234,7 @@ impl std::error::Error for Error {
             | TwoFactorRequired { .. }
             | KeyringUnavailable { .. }
             | CredFilePermissions { .. }
-            | SavedHostName { .. }
+            | Warning { .. }
             | TlsVerificationDisabled
             | InsecureRedirectRefused { .. }
             | RedirectedBodyRefused { .. }
@@ -214,6 +263,7 @@ impl std::error::Error for Error {
             | RunFailed { .. }
             | CiFailed { .. }
             | CiPending { .. }
+            | CiNoRuns { .. }
             | PaginationDidNotTerminate { .. }
             | RateLimited { .. }
             | Forbidden { .. }
@@ -228,7 +278,9 @@ impl std::error::Error for Error {
             | AgitRefused { .. }
             | UpdateAvailable { .. }
             | Upgrade(_)
-            | Cancelled
+            | TargetsFailed { .. }
+            | PartlyDone { .. }
+            | Cancelled { .. }
             | DryRunWithheld { .. } => None,
         }
     }
@@ -247,6 +299,102 @@ pub enum NotFound {
     Repository,
     /// The endpoint: this server has no such route ([`ErrorKind::RouteNotFound`]).
     Route,
+}
+
+/// When a [`ErrorKind::TargetsFailed`] failed: before anything was changed, or after.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetsPhase {
+    /// Checking each target before any is changed: nothing was changed.
+    Check,
+    /// Acting on each checked target: the targets that did not fail are done.
+    Act,
+}
+
+/// Why one step of a [`ErrorKind::PartlyDone`] failed: the reason, and what the error that
+/// stopped it carried — the request it was answering, its hint, and its exit code — so a partial
+/// report loses none of what the error alone would have said.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StepFailure {
+    /// One line: the error's message, with the last thing git said for a git command and the
+    /// scopes a token is short of.
+    pub reason: String,
+    /// The server's own words, on one line, where it sent any: for most refusals the only
+    /// place the cause is named.
+    pub server_message: Option<String>,
+    /// `PUT /api/packages/…`, when the step was a request.
+    pub request: Option<String>,
+    /// The HTTP status the server answered with, if it answered.
+    pub status: Option<u16>,
+    /// The command's own explanation, as [`Error::with_hint`] attached it.
+    pub hint: Option<String>,
+    /// What to do about it, from [`StepFailure::with_remedy`].
+    pub remedy: render::Remedy,
+    /// Where the step may have been done all the same, that and how to find out
+    /// ([`render::arrival`]).
+    pub arrival: Option<String>,
+    /// The error's exit code.
+    pub exit: i32,
+}
+
+impl StepFailure {
+    /// The failure `err` describes, with `reason` as its one line.
+    pub fn new(reason: impl Into<String>, err: &Error) -> Self {
+        let request = match (&err.ctx.method, &err.ctx.path) {
+            (Some(method), Some(path)) => Some(format!("{method} {path}")),
+            (None, _) | (_, None) => None,
+        };
+        Self {
+            reason: reason.into(),
+            server_message: err.kind.server_message(),
+            request,
+            status: err.ctx.status,
+            hint: err.ctx.hint.clone(),
+            remedy: render::Remedy::default(),
+            arrival: render::arrival(err, None),
+            exit: err.exit_code(),
+        }
+    }
+
+    /// The failure `err` describes, and what `err` alone would have said to do about it.
+    pub fn with_remedy(err: &Error) -> Self {
+        Self { remedy: render::remedy(err), ..Self::from(err) }
+    }
+}
+
+impl From<&Error> for StepFailure {
+    fn from(err: &Error) -> Self {
+        // What the full message says in a line of its own, and a one-line report would lose.
+        let detail = match err.kind() {
+            ErrorKind::GitFailed { stderr, .. } => {
+                stderr.lines().map(str::trim).rfind(|l| !l.is_empty()).map(str::to_owned)
+            }
+            ErrorKind::InsufficientScope { needed, .. } if !needed.is_empty() => {
+                Some(format!("needs {}", needed.join(", ")))
+            }
+            ErrorKind::PartlyDone { failed, .. } => {
+                let steps = failed.iter().map(|(step, why)| format!("{step}: {}", why.reason));
+                Some(steps.collect::<Vec<_>>().join("; "))
+            }
+            _ => None,
+        };
+        Self::new(detail.map_or_else(|| err.to_string(), |d| format!("{err}: {d}")), err)
+    }
+}
+
+impl From<&str> for StepFailure {
+    /// A reason with no error behind it: exit 1, nothing more to show.
+    fn from(reason: &str) -> Self {
+        Self {
+            reason: reason.to_owned(),
+            server_message: None,
+            request: None,
+            status: None,
+            hint: None,
+            remedy: render::Remedy::default(),
+            arrival: None,
+            exit: 1,
+        }
+    }
 }
 
 /// What we know about the request that failed. Every field is optional because errors can
@@ -277,9 +425,24 @@ pub struct RequestCtx {
     /// The body of a write a dry run withheld, masked as the dry run shows it: what lets the
     /// remedy show the whole request as the report does. `None` for every other error.
     pub withheld_body: Option<crate::dry_run::WithheldBody>,
+    /// The targets of a command this failure ended, from [`Error::ending`]. Said on stderr by
+    /// the command, and in the JSON error report.
+    pub batch: Option<Box<Batch>>,
+    /// Whether the connection never opened, from [`Error::unsent`]. See [`Error::never_sent`].
+    pub unsent: bool,
     /// Which root the request was sent under: what decides whether a remedy can name a
     /// `fjo api` command for it.
     pub route: Route,
+}
+
+/// What became of several targets when a failure every later one would meet
+/// ([`Error::stops_a_batch`]) ended the command: that failure alone names none of them.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Batch {
+    /// Each target that failed, as the user named it, the one it ended at last.
+    pub failed: Vec<(String, StepFailure)>,
+    /// The targets after it, never tried.
+    pub not_tried: Vec<String>,
 }
 
 /// The root a request is sent under.
@@ -395,26 +558,46 @@ pub enum KeyringCause {
     Other(String),
 }
 
-/// What clears an [`ErrorKind::SavedHostName`] warning.
+/// What clears an [`ErrorKind::Warning`].
 ///
-/// The warning carries its own remedy, rendered as its `what to do`, because the generic one
-/// (`fjo --help`) cannot clear a problem in a file: only editing that file, or the command that
-/// rewrites the entry, does.
+/// A warning carries its own remedy, rendered as its `what to do`, because the generic one
+/// (`fjo --help`) clears none of them: a problem in a file is cleared by editing that file or by
+/// the command that rewrites it, one in the environment by the shell that set it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SavedNameFix {
-    /// The name carries credentials: remove them from the name, shown `masked`, in the file at
-    /// `path`. A token for `host`, the name as fjo uses it, is saved by `fjo auth login`.
+pub enum WarningFix {
+    /// A saved host name carries credentials: remove them from the name, shown `masked`, in the
+    /// file at `path`. A token for `host`, the name as fjo uses it, is saved by `fjo auth login`.
     RemoveCredentials { masked: String, host: String, path: PathBuf },
-    /// The name does not read as a host: the `fjo auth logout` commands that remove the entry,
-    /// one per login and the last taking the entry with it, or the one that removes an entry
-    /// with no login.
+    /// A saved host name does not read as a host: the `fjo auth logout` commands that remove
+    /// the entry, one per login and the last taking the entry with it, or the one that removes
+    /// an entry with no login.
     LogOut(Vec<String>),
-    /// The name carries credentials and is kept as written (without them it names an instance
-    /// another entry is saved for, or it does not read as a host): remove them from the name,
-    /// shown `masked`, in the file at `path`, or remove the entry with the `fjo auth logout`
-    /// commands in `logout` (as [`SavedNameFix::LogOut`]'s). `logout` is empty when another
-    /// entry is printed alike, so no command can select this one.
+    /// A saved host name carries credentials and is kept as written (without them it names an
+    /// instance another entry is saved for, or it does not read as a host): remove them from the
+    /// name, shown `masked`, in the file at `path`, or remove the entry with the `fjo auth logout`
+    /// commands in `logout` (as [`WarningFix::LogOut`]'s). `logout` is empty when another entry is
+    /// printed alike, so no command can select this one.
     RemoveCredentialsOrEntry { masked: String, path: PathBuf, logout: Vec<String> },
+    /// An imported alias was skipped because one by that name exists: importing `file` again
+    /// with `--clobber` replaces it. `file` is as given, `-` for stdin, which is read once and so
+    /// is saved to a file before importing again.
+    ReplaceAlias { file: String },
+    /// An imported alias was refused: correct `name` in `file`, then import it again.
+    CorrectAlias { name: String, file: String },
+    /// `fjo auth login --login asked` was given a token that authenticates as someone else:
+    /// a token filed under `asked` is one `asked` created, logged in with on `host`.
+    LogInAs { asked: String, host: String },
+    /// Environment variables fjo reads that only the shell that set them can clear.
+    Unset(Vec<String>),
+    /// The environment variable `var` holds a value fjo does not read: set it to one of
+    /// `values`, the ones it does.
+    SetOneOf { var: String, values: Vec<String> },
+    /// `config.toml` at `path` holds keys this build does not know: a newer fjo applies them,
+    /// and deleting them from the file drops them.
+    UpgradeOrDelete { path: PathBuf },
+    /// The section of `config.toml` at `path` named `section` is about an address fjo does not
+    /// use: the `fjo config set` commands that make its settings for the saved host it names.
+    SetForHost { section: String, commands: Vec<String>, path: PathBuf },
 }
 
 /// A single field-level complaint from a 422 response.
@@ -828,12 +1011,12 @@ pub enum ErrorKind {
         path: PathBuf,
         mode: u32,
     },
-    /// A warning, never a failure: a name `hosts.toml` saves a host under that fjo can use only
-    /// in part. Every other saved host still works, so the file loads and says so. `problem` is
-    /// the headline; `fix` is what clears it.
-    SavedHostName {
+    /// A warning, never a failure: something fjo worked around and carried on past, such as a
+    /// name `hosts.toml` saves a host under that fjo can use only in part, or an alias an import
+    /// skipped. `problem` is the headline; `fix` is what clears it.
+    Warning {
         problem: String,
-        fix: SavedNameFix,
+        fix: WarningFix,
     },
     /// A warning, never a failure: `--insecure-skip-tls-verify` turned certificate verification
     /// off for this invocation, so the token travels over a connection nothing authenticates.
@@ -978,7 +1161,9 @@ pub enum ErrorKind {
     Conflict {
         server_message: String,
     },
+    /// A 400 or a 422: a value in the request was refused.
     Validation {
+        status: u16,
         fields: Vec<FieldError>,
         server_message: Option<String>,
     },
@@ -1100,6 +1285,20 @@ pub enum ErrorKind {
         /// commit, not only the one the user was looking at.
         workflow: Option<String>,
     },
+    /// Forgejo Actions made no run for one commit in the time `fjo ci watch` waits for one.
+    ///
+    /// Not success, as the empty list is for `fjo ci status`: `fjo ci watch && fjo pr merge` must
+    /// not merge a commit CI never looked at.
+    CiNoRuns {
+        /// As for [`ErrorKind::CiPending`].
+        repo: Option<RepoRef>,
+        /// What the user asked about, as `fjo ci` would accept it back; `None` means "here".
+        target: Option<String>,
+        /// The full commit SHA the runs were listed for.
+        sha: CommitSha,
+        /// The `--workflow` filter, when only its runs were waited for.
+        workflow: Option<String>,
+    },
     /// Pagination hit its own ceiling: every page came back full and the instance never once
     /// said the collection had ended.
     ///
@@ -1208,7 +1407,48 @@ pub enum ErrorKind {
     /// `fjo upgrade` could not, or would not, replace the running binary.
     Upgrade(UpgradeProblem),
     Io(std::io::Error),
-    Cancelled,
+    /// A command given several targets (`fjo issue close 3 4 5`) could not act on all of them.
+    ///
+    /// `phase` says when: every target is checked before any is changed, so after a failed
+    /// [`TargetsPhase::Check`] nothing was changed and the whole command is run again, while a
+    /// failure while acting ([`TargetsPhase::Act`]) leaves the other targets done and only the
+    /// failed ones are run again. `failed` holds each target that failed, as the user named it,
+    /// with why ([`StepFailure`]); `total` is how many distinct targets there were. `retry` is the
+    /// command that runs it again (the whole command after a failed check; after a failed act,
+    /// the failed targets, or a command that redoes only what is still undone, as `fjo ci rerun`
+    /// for the same commit does), when the caller can build one; without it the advice says
+    /// which in words. With a single target the command returns that target's own error instead, so
+    /// its exit code (5 for a not-found, 2 for a refusal) is what a script already branches on;
+    /// with several, the exit code is the one their failures share (every target missing is still
+    /// 5), or 1 when they differ.
+    TargetsFailed {
+        phase: TargetsPhase,
+        failed: Vec<(String, StepFailure)>,
+        total: usize,
+        retry: Option<render::Command>,
+    },
+    /// The command's main write happened (`what`, e.g. `acme/x was created`), and some of the
+    /// steps after it did not. `done` names the steps that ran, `failed` each one that failed
+    /// with why ([`StepFailure`]: its reason, the request and hint of the error that stopped it,
+    /// and that error's exit code), and `retry` the commands, in order, that finish the job (the
+    /// failed steps and those that needed them). The exit code is the first failed step's, so a
+    /// missing scope still exits 4; never a usage error's 2, because what the command line asked
+    /// for is partly in place, so that (and an unknown cause) is 1. The rendering adds `--host`
+    /// for the instance the command ran against to each `fjo` retry that names none
+    /// ([`render::Carried::Fjo`]); another program's ([`render::Carried::Other`]) prints as
+    /// written, and those that each need the one before ([`render::Carried::Then`]) are one line.
+    PartlyDone {
+        what: String,
+        done: Vec<String>,
+        failed: Vec<(String, StepFailure)>,
+        retry: Vec<render::Carried>,
+    },
+    /// The user answered no, left a prompt, or gave nothing to go on with. `after_write` says
+    /// whether the command had sent a write by then: what it changed may be in place, which
+    /// running it again would repeat.
+    Cancelled {
+        after_write: bool,
+    },
     /// `--dry-run` withheld a write instead of performing it; `what` is the one-line form,
     /// `POST https://…` or `git push …`.
     ///
@@ -1285,7 +1525,8 @@ impl ErrorKind {
     /// [`ErrorKind::CiFailed`] and [`ErrorKind::CiPending`] are **1 and 8**, the same pair as
     /// [`ErrorKind::ChecksFailed`] and [`ErrorKind::ChecksPending`], so a script written against
     /// `fjo pr checks` reads `fjo ci` the same way: 1 means look at a log, 8 means wait.
-    ///
+    /// [`ErrorKind::CiNoRuns`] is 8 too: there is no result yet, and the one cause that is no
+    /// misconfiguration, a push Forgejo has not processed, is cured by waiting.
     pub fn exit_code(&self) -> i32 {
         use ErrorKind::*;
         match self {
@@ -1323,9 +1564,9 @@ impl ErrorKind {
                 FetchFailure::Other => 1,
             },
 
-            RateLimited { .. } | ChecksPending { .. } | CiPending { .. } => 8,
+            RateLimited { .. } | ChecksPending { .. } | CiPending { .. } | CiNoRuns { .. } => 8,
 
-            Cancelled => 130,
+            Cancelled { .. } => 130,
 
             DryRunWithheld { .. } => 0,
 
@@ -1352,6 +1593,25 @@ impl ErrorKind {
             | CiFailed { .. }
             | GitFailed { .. }
             | AgitRefused { .. } => 1,
+            // Some of several targets failed: the exit class they share, so a script that
+            // branches on one target's code reads the same code for several, or 1 when they
+            // differ. A usage refusal is 2 only while nothing was changed: once the rest are
+            // done, what the command line asked for is partly in place.
+            TargetsFailed { phase, failed, .. } => {
+                let mut exits = failed.iter().map(|(_, f)| f.exit);
+                let first = exits.next();
+                match first.filter(|&c| exits.all(|other| other == c)) {
+                    Some(2) if *phase == TargetsPhase::Act => 1,
+                    Some(code) if code != 0 => code,
+                    Some(_) | None => 1,
+                }
+            }
+            // The main write is done; what is left is listed with its retry, under the exit
+            // class of what stopped it (a usage refusal cannot describe a half-done write).
+            PartlyDone { failed, .. } => match failed.first().map(|(_, f)| f.exit) {
+                Some(code) if code != 0 && code != 2 => code,
+                Some(_) | None => 1,
+            },
             // A credential store or web session that needs attention, which is not the
             // token-was-refused condition 4 reports.
             WebSessionMissing { .. }
@@ -1360,7 +1620,7 @@ impl ErrorKind {
             | WebAuthnRequired { .. }
             | KeyringUnavailable { .. }
             | CredFilePermissions { .. }
-            | SavedHostName { .. } => 1,
+            | Warning { .. } => 1,
             // Certificate verification turned off: a warning about it, or a redirect it would
             // not follow to another origin.
             TlsVerificationDisabled | InsecureRedirectRefused { .. } => 1,
@@ -1386,6 +1646,143 @@ impl ErrorKind {
                 | UpgradeProblem::ContainerImage { .. }
                 | UpgradeProblem::Replace { .. },
             ) => 1,
+        }
+    }
+
+    /// What the server said, on one line: its message, each field complaint of a 422, or the
+    /// start of a body that was neither. `None` when it said nothing, or was not asked.
+    pub fn server_message(&self) -> Option<String> {
+        use ErrorKind::*;
+        let said = match self {
+            RepoNotFound { server_message, .. } | ResourceNotFound { server_message, .. } => {
+                server_message.clone()?
+            }
+            Conflict { server_message }
+            | QuotaExceeded { server_message, .. }
+            | StateConflict { server_message, .. }
+            | Forbidden { server_message }
+            | ServerError { server_message, .. } => server_message.clone(),
+            Validation { fields, server_message, .. } => {
+                let mut parts: Vec<String> = fields
+                    .iter()
+                    .map(|f| match &f.field {
+                        Some(name) => format!("{name}: {}", f.message),
+                        None => f.message.clone(),
+                    })
+                    .collect();
+                // The server's sentence is often one of the complaints again.
+                if let Some(m) = server_message
+                    && !parts.iter().any(|p| p.contains(m.trim()))
+                {
+                    parts.push(m.clone());
+                }
+                parts.join("; ")
+            }
+            UnexpectedStatus { body_excerpt, .. } | Decode { body_excerpt, .. } => {
+                body_excerpt.clone()
+            }
+            PartlyDone { failed, .. } => {
+                failed.iter().find_map(|(_, why)| why.server_message.clone())?
+            }
+            // The server refused the push: its reply is in what git printed.
+            AgitRefused { stderr, .. } => stderr.clone(),
+            _ => return None,
+        };
+        let line = said.split_whitespace().collect::<Vec<_>>().join(" ");
+        (!line.is_empty()).then_some(line)
+    }
+
+    /// Whether every later request of a batch would meet this error too, so a command acting on
+    /// several things in turn stops here instead of sending the rest: the credential refused or
+    /// short of a scope, a credential store or session that needs attention, the instance not
+    /// reached (DNS, connect, TLS, timeout, proxy, a refused redirect), a gateway before it
+    /// failing (502, 503, 504), the rate limit, Ctrl-C.
+    ///
+    /// The rest can be about the one thing the request named, so the next thing may fare
+    /// better: it is not there, it is in a state that refuses this, the request about it was
+    /// invalid, and also a 403 (the caller may not touch *this* object: another repository's
+    /// issue, a protected one) and a plain 500 (the server could not handle *this* object). The
+    /// target executor stops by this; `fjo ci rerun`, whose permission is the repository's,
+    /// adds a 403 and every 5xx to it.
+    pub fn stops_a_batch(&self) -> bool {
+        use ErrorKind::*;
+        match self {
+            // The credential, or the way to get one: the same for every request.
+            NotAuthenticated { .. }
+            | TokenRejected { .. }
+            | InsufficientScope { .. }
+            | TwoFactorRequired { .. }
+            | NoHostConfigured
+            | UnknownHost { .. }
+            | JobTokenElsewhere { .. }
+            | OauthNotSupported { .. }
+            | OauthAuthorizationDenied { .. }
+            | OauthStateMismatch { .. }
+            | OauthCallbackUnavailable { .. }
+            | OauthTokenExchangeFailed { .. }
+            | OauthRefreshFailed { .. }
+            | OauthEntropyUnavailable { .. }
+            | WebSessionMissing { .. }
+            | WebSessionExpired { .. }
+            | WebLoginFailed { .. }
+            | WebAuthnRequired { .. }
+            | KeyringUnavailable { .. }
+            | CredFilePermissions { .. } => true,
+            // The instance not reached, or reached in a way fjo refuses.
+            Dns { .. }
+            | Connect { .. }
+            | Tls { .. }
+            | Timeout { .. }
+            | Proxy { .. }
+            | TlsVerificationDisabled
+            | InsecureRedirectRefused { .. }
+            | RedirectedBodyRefused { .. }
+            | RedirectRefused { .. }
+            | RateLimited { .. } => true,
+            // A gateway before the instance failing, or the instance down behind it: the next
+            // request meets it too.
+            ServerError { status, .. } => matches!(status, 502..=504),
+            // A 403 can be about the one object: the caller may not touch this one.
+            Forbidden { .. } => false,
+            // A status the classifier did not name, read the same way.
+            UnexpectedStatus { status, .. } | WebRefused { status, .. } => {
+                matches!(status, 401 | 407 | 429 | 502..=504)
+            }
+            Cancelled { .. } => true,
+            // About the one thing the request named, or not a request's answer at all.
+            RepoNotFound { .. }
+            | ResourceNotFound { .. }
+            | RouteNotFound { .. }
+            | Conflict { .. }
+            | Validation { .. }
+            | QuotaExceeded { .. }
+            | Archived { .. }
+            | StateConflict { .. }
+            | PaginationDidNotTerminate { .. }
+            | Decode { .. }
+            | Io(_)
+            | ChecksPending { .. }
+            | ChecksFailed { .. }
+            | RunFailed { .. }
+            | CiFailed { .. }
+            | CiPending { .. }
+            | CiNoRuns { .. }
+            | NotAGitRepo
+            | RepoNotResolved { .. }
+            | AmbiguousRemote { .. }
+            | RemoteHostUnknown { .. }
+            | Usage(_)
+            | UnknownJsonField { .. }
+            | JqCompile { .. }
+            | Template { .. }
+            | GitFailed { .. }
+            | AgitRefused { .. }
+            | UpdateAvailable { .. }
+            | Upgrade(_)
+            | TargetsFailed { .. }
+            | PartlyDone { .. }
+            | Warning { .. }
+            | DryRunWithheld { .. } => false,
         }
     }
 
@@ -1432,6 +1829,28 @@ pub fn local_failure(what: &str, cause: impl fmt::Display) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only a write can have been done, and only when no answer says it was not.
+    #[test]
+    fn a_write_with_no_answer_or_a_5xx_may_have_arrived() {
+        let host = || "h".to_owned();
+        let lost = || {
+            let (host, cause, scheme) = (host(), "closed".to_owned(), "https".to_owned());
+            Error::new(ErrorKind::Connect { host, port: 0, cause, scheme })
+        };
+        let status =
+            |status| Error::new(ErrorKind::ServerError { status, server_message: String::new() });
+        let by = |e: Error, m: &str| {
+            e.with_ctx(RequestCtx { method: Some(m.to_owned()), ..Default::default() })
+        };
+        assert!(by(lost(), "POST").may_have_arrived());
+        assert!(by(status(502), "PATCH").may_have_arrived());
+        assert!(!by(lost(), "GET").may_have_arrived());
+        assert!(!by(lost().unsent(), "POST").may_have_arrived());
+        assert!(!by(Error::new(ErrorKind::Dns { host: host() }), "POST").may_have_arrived());
+        assert!(!by(usage("no"), "POST").may_have_arrived());
+        assert!(!lost().may_have_arrived());
+    }
 
     fn full_sha() -> CommitSha {
         "a".repeat(40).parse().expect("a whole commit id")
@@ -1702,8 +2121,151 @@ mod tests {
         );
     }
 
-    /// None of the new variants may be retried by the transport: they describe a settled
-    /// outcome, not a flaky one.
+    /// A partial success keeps the exit class of what stopped it (a missing scope is still 4),
+    /// except a usage refusal, which cannot describe a write that is half done: that is 1.
+    #[test]
+    fn partly_done_exits_with_its_first_failure_and_never_as_usage() {
+        let partly = |exit: i32| {
+            Error::new(ErrorKind::PartlyDone {
+                what: "x".into(),
+                done: vec![],
+                failed: vec![("y".into(), StepFailure { exit, ..StepFailure::from("z") })],
+                retry: vec![],
+            })
+        };
+        assert_eq!(partly(4).exit_code(), 4);
+        assert_eq!(partly(2).exit_code(), 1);
+        let scope = Error::new(ErrorKind::Usage("u".into())).with_hint("h");
+        let why = StepFailure::from(&scope);
+        assert_eq!((why.hint.as_deref(), why.exit), (Some("h"), 2));
+    }
+
+    /// Bug this prevents: `issue delete 4 5 6` with all three missing exiting 1, when one of them
+    /// alone exits 5 and a script branches on that. Failures all of one exit class keep it;
+    /// mixed classes are 1. A usage refusal is 2 only while nothing was changed.
+    #[test]
+    fn targets_failed_keeps_the_exit_class_its_failures_share() {
+        let failed = |phase: TargetsPhase, exits: &[i32]| {
+            let failed = exits
+                .iter()
+                .map(|&exit| {
+                    let why = StepFailure { exit, ..StepFailure::from("r") };
+                    ("t".to_owned(), why)
+                })
+                .collect();
+            Error::new(ErrorKind::TargetsFailed { phase, failed, total: 3, retry: None })
+                .exit_code()
+        };
+        for phase in [TargetsPhase::Check, TargetsPhase::Act] {
+            assert_eq!(failed(phase, &[5, 5, 5]), 5, "{phase:?}");
+            assert_eq!(failed(phase, &[4, 4]), 4, "{phase:?}");
+            assert_eq!(failed(phase, &[5, 1]), 1, "{phase:?}");
+            assert_eq!(failed(phase, &[5, 6]), 1, "{phase:?}");
+        }
+        assert_eq!(failed(TargetsPhase::Check, &[2, 2]), 2, "nothing changed: a usage refusal");
+        assert_eq!(failed(TargetsPhase::Act, &[2, 2]), 1, "the rest are done: never usage");
+    }
+
+    /// Bug this prevents: one of several targets failing with only `the server rejected the
+    /// values (HTTP 422)`, when the server had said why and the same failure alone shows it.
+    #[test]
+    fn a_failed_step_keeps_what_the_server_said() {
+        let failed = |status: u16, body: &str| {
+            let ctx = classify::ClassifyCtx {
+                method: "POST".into(),
+                path: "/repos/o/r/actions/runs/7/jobs/1/rerun".into(),
+                ..classify::ClassifyCtx::default()
+            };
+            let headers = http::HeaderMap::new();
+            let kind = classify::classify(status, &headers, body.as_bytes(), &ctx);
+            StepFailure::from(&Error::new(kind))
+        };
+        for status in [400, 403, 404, 405, 409, 413, 418, 500, 503] {
+            let why = failed(status, r#"{"message":"the workflow\nis disabled"}"#);
+            let said = why.server_message.unwrap_or_default();
+            assert!(said.contains("the workflow"), "{status}: {said}");
+            assert!(!said.contains('\n'), "{status}: one line: {said}");
+        }
+        let why = failed(422, r#"{"message":"bad","color":"is not a colour"}"#);
+        assert_eq!(why.server_message.as_deref(), Some("color: is not a colour; bad"));
+        assert_eq!(failed(500, "").server_message, None);
+
+        let git = Error::new(ErrorKind::GitFailed {
+            command: "git branch -D x".into(),
+            stderr: "hint: x\nerror: branch 'x' is checked out\n\n".into(),
+            status: Some(1),
+            unverified: false,
+        });
+        assert!(StepFailure::from(&git).reason.ends_with(": error: branch 'x' is checked out"));
+        let scope = Error::new(ErrorKind::InsufficientScope {
+            host: "h".into(),
+            needed: vec!["write:issue".into()],
+            have: None,
+            settings_url: String::new(),
+        });
+        assert!(StepFailure::from(&scope).reason.ends_with(": needs write:issue"));
+    }
+
+    /// What stops a batch is what every later target would meet too: the credential refused or
+    /// short of a scope, the instance not reached or a gateway before it failing, the rate limit,
+    /// Ctrl-C. A 403 or a plain 500 can be about the one object the request named (a target
+    /// the caller may not touch, one the server cannot handle), so the next may fare better,
+    /// as it may after a refusal of one target (not found, a conflict, an invalid request).
+    #[test]
+    fn a_batch_stops_on_what_every_target_would_meet() {
+        let host = || "git.example.org".to_owned();
+        let stops = [
+            ErrorKind::TokenRejected { host: host(), login: None, settings_url: String::new() },
+            ErrorKind::InsufficientScope {
+                host: host(),
+                needed: vec!["write:issue".into()],
+                have: None,
+                settings_url: String::new(),
+            },
+            ErrorKind::Dns { host: host() },
+            ErrorKind::Connect {
+                host: host(),
+                port: 443,
+                cause: "refused".into(),
+                scheme: "https".into(),
+            },
+            ErrorKind::RateLimited { host: host(), retry_after: None },
+            ErrorKind::UnexpectedStatus { status: 401, body_excerpt: String::new() },
+            ErrorKind::UnexpectedStatus { status: 407, body_excerpt: String::new() },
+            ErrorKind::UnexpectedStatus { status: 429, body_excerpt: String::new() },
+            ErrorKind::Cancelled { after_write: false },
+            // A gateway before the instance failing, or the instance down behind it.
+            ErrorKind::ServerError { status: 502, server_message: String::new() },
+            ErrorKind::ServerError { status: 503, server_message: String::new() },
+            ErrorKind::ServerError { status: 504, server_message: String::new() },
+            ErrorKind::UnexpectedStatus { status: 502, body_excerpt: String::new() },
+            ErrorKind::UnexpectedStatus { status: 503, body_excerpt: String::new() },
+            ErrorKind::UnexpectedStatus { status: 504, body_excerpt: String::new() },
+        ];
+        for kind in stops {
+            let name = format!("{kind:?}");
+            assert!(Error::new(kind).stops_a_batch(), "{name} should stop");
+        }
+        let goes_on = [
+            ErrorKind::Conflict { server_message: String::new() },
+            ErrorKind::Validation { status: 422, fields: Vec::new(), server_message: None },
+            ErrorKind::UnexpectedStatus { status: 410, body_excerpt: String::new() },
+            ErrorKind::Usage("x".into()),
+            // About the one object: the caller may not touch this one, or the server could not
+            // handle this one.
+            ErrorKind::Forbidden { server_message: "you may not delete this issue".into() },
+            ErrorKind::UnexpectedStatus { status: 403, body_excerpt: String::new() },
+            ErrorKind::ServerError { status: 500, server_message: String::new() },
+            ErrorKind::ServerError { status: 501, server_message: String::new() },
+            ErrorKind::UnexpectedStatus { status: 500, body_excerpt: String::new() },
+            ErrorKind::UnexpectedStatus { status: 505, body_excerpt: String::new() },
+        ];
+        for kind in goes_on {
+            let name = format!("{kind:?}");
+            assert!(!Error::new(kind).stops_a_batch(), "{name} should not stop");
+        }
+    }
+
     #[test]
     fn the_new_variants_are_not_transient() {
         assert!(

@@ -115,6 +115,9 @@ jobs:
       - name: No new reach-ins to cmd/admin/support
         run: mise run support-check
 
+      - name: No new bypasses of the shared porcelain plumbing
+        run: mise run plumbing-check
+
       # Needs a clippy pass, so it runs last in this job.
       - name: No new over-complex functions
         run: mise run complexity-check

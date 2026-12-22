@@ -26,6 +26,7 @@ use std::borrow::Cow;
 use std::io::Write;
 
 use clap::{ArgMatches, Args};
+use forgejo_core::error::classify::excerpt;
 use forgejo_core::error::{Error, ErrorKind, Result, usage};
 use forgejo_core::http::{Accept, Body, Client, Mime, RawResponse, Request, encode, redact};
 use serde_json::Value;
@@ -225,12 +226,13 @@ async fn single(
     let failure = rt.client().classify_raw(&req, &resp).await;
 
     // On a plain failure the diagnostic already carries the server's message, and printing the
-    // body as well would double it. `-i` is the explicit request to see it regardless.
-    if args.include || failure.is_none() {
+    // body as well would double it. `-i` is the explicit request to see it regardless. Nor is the
+    // body of a 404 that means the deletion was done an answer to print.
+    if args.include || (failure.is_none() && !resp.gone) {
         let written = write_response(rt, globals, args, pipeline, &resp);
         let answered = || serde_json::from_slice(&resp.body).ok();
         match failure {
-            None => return crate::cmd::support::emit::printed(globals, written, answered),
+            None => return crate::cmd::support::emit::printed(written, answered),
             Some(_) => written?,
         }
     }
@@ -274,7 +276,7 @@ fn write_response(
             Error::new(ErrorKind::Decode {
                 pointer: "/".to_owned(),
                 expected: e.to_string(),
-                body_excerpt: String::from_utf8_lossy(body).chars().take(400).collect(),
+                body_excerpt: excerpt(&String::from_utf8_lossy(body)),
             })
         })?;
         pipeline.render(value, &dest.drawn_for(rt.term()), &mut text)?;
@@ -508,18 +510,9 @@ fn strip_api_prefix(endpoint: &str) -> String {
 /// a repository whose name contains a `/` (rejected by Forgejo, but reachable through `-R`)
 /// would otherwise silently address a different route.
 fn substitute(endpoint: &str, rt: &Runtime, globals: &GlobalOpts) -> Result<String> {
-    use crate::cmd::support::resolve::{current_branch, current_branch_of};
-    if !endpoint.contains('{') {
-        return Ok(endpoint.to_owned());
-    }
-    let mut out = String::with_capacity(endpoint.len() + 16);
-    let mut rest = endpoint;
-    while let Some(open) = rest.find('{') {
-        out.push_str(&rest[..open]);
-        let Some(close) = rest[open..].find('}').map(|i| i + open) else {
-            return Err(usage(format!("{endpoint:?} has an unclosed '{{'")));
-        };
-        let name = &rest[open + 1..close];
+    use support::resolve::{current_branch, current_branch_of};
+    let unclosed = || usage(format!("{endpoint:?} has an unclosed '{{'"));
+    encode::fill_placeholders(endpoint, unclosed, |name| {
         let value = match name {
             "owner" => rt.repo(globals)?.slug.owner.clone(),
             "repo" => rt.repo(globals)?.slug.name.clone(),
@@ -539,16 +532,13 @@ fn substitute(endpoint: &str, rt: &Runtime, globals: &GlobalOpts) -> Result<Stri
                 )));
             }
         };
-        out.push_str(&encode::seg(&value)?);
-        rest = &rest[close + 1..];
-    }
-    out.push_str(rest);
-    Ok(out)
+        Ok(encode::seg(&value)?.into_owned())
+    })
 }
 
 fn read_input(source: &str, stdin: &mut dyn std::io::Read) -> Result<Vec<u8>> {
     if source == "-" {
-        return crate::cmd::support::read_stdin_bytes("--input -", stdin);
+        return support::read_stdin_bytes("--input -", stdin);
     }
     std::fs::read(source).map_err(|e| usage(format!("--input {source}: {e}")))
 }
@@ -589,11 +579,8 @@ fn trace_request(client: &Client, req: &Request, headers: &[String]) {
     support::warn(&format!("> {} {}", req.method, redact::url(&request_line(client, req))));
     for h in headers {
         if let Some((name, value)) = h.split_once(':') {
-            support::warn(&format!(
-                "> {}: {}",
-                name.trim(),
-                redact::header_value(name.trim(), value.trim())
-            ));
+            let value = redact::header_value(name.trim(), value.trim());
+            support::warn(&format!("> {}: {value}", name.trim()));
         }
     }
     support::warn(">");

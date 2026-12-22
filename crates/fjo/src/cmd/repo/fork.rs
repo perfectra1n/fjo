@@ -15,6 +15,9 @@
 //! prefer `upstream` over `origin`, but writing it down means the answer does not change if
 //! somebody later adds a third remote.
 
+use std::borrow::Cow;
+use std::path::{Path, PathBuf};
+
 use clap::Args as ClapArgs;
 use forgejo_client::Api;
 use forgejo_core::context::git::{CloneSpec, FetchSpec};
@@ -25,6 +28,7 @@ use forgejo_model::{CreateForkOption, Repository};
 
 use super::clone::clone_url;
 use crate::args::RepoArg;
+use crate::cmd::support::steps::{self, Local, Steps};
 use crate::cmd::support::usage;
 use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
@@ -80,17 +84,32 @@ pub struct Args {
 pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emit) -> Result<()> {
     let api = support::api(rt);
     let source_slug = super::target(rt, globals, &api, args.repo.as_ref()).await?;
+    // Settled before the fork exists, so a checkout that cannot be rewired leaves none behind.
+    let rewiring = match args.remote && !args.clone {
+        true => Some(Rewiring::plan(rt, args, &source_slug)?),
+        false => None,
+    };
+    if args.clone {
+        let name = args.fork_name.as_deref().unwrap_or(&source_slug.name);
+        let instead = "move it away, run this in another directory, or pass --fork-name";
+        super::clone::can_land_in(name, instead)?;
+    }
     let Forked { fork, adopted, source } = forked(&api, args, &source_slug).await?;
     if adopted {
         support::note(rt.term(), &format!("{} already exists; using it", fork.full_name));
     }
 
+    // What fails from here on says that the fork was made, and how to do the rest.
+    let mut steps = Steps::default();
+    if !adopted {
+        steps.done(format!("fork {} was created ({})", fork.full_name, fork.html_url));
+    }
     // `source` is `Some` exactly when `--clone` was given, which is the only thing that reads
     // it — so this is the same branch as before, expressed through the value it needs.
     if let Some(source) = &source {
-        clone_the_fork(rt, args, &fork, source)?;
-    } else if args.remote {
-        rewire_here(rt, args, &fork, &source_slug)?;
+        clone_the_fork(rt, args, &fork, source, steps)?;
+    } else if let Some(rewiring) = &rewiring {
+        rewire_here(rt, args, &fork, rewiring, steps)?;
     }
 
     if emit.machine() {
@@ -138,44 +157,90 @@ pub(crate) async fn forked(api: &Api, args: &Args, source_slug: &RepoSlug) -> Re
 /// failure would make `--clone` unusable the second time round: the fork the user wants exists,
 /// and the only reason the command failed is that it succeeded earlier. `gh` adopts the existing
 /// fork for the same reason, and says so. If the 409 came from something *else*, the lookup fails
-/// too and the original error is what gets reported — never a made-up one.
+/// too and the original error is what gets reported — never a made-up one. It stands as well when
+/// the repository of that name is not a fork of the source.
 pub(crate) async fn fork(api: &Api, args: &Args, source: &RepoSlug) -> Result<(Repository, bool)> {
     let body = CreateForkOption { name: args.fork_name.clone(), organization: args.org.clone() };
     match api.repo().create_fork(&source.owner, &source.name, &body).await {
         Ok(repo) => Ok((repo, false)),
         Err(e) if matches!(e.kind(), ErrorKind::Conflict { .. }) => {
             let owner = match &args.org {
-                Some(org) => org.clone(),
-                None => crate::args::user::me(api).await?,
+                Some(org) => Cow::Borrowed(org.as_str()),
+                None => Cow::Owned(crate::args::user::me(api).await?),
             };
-            let name = args.fork_name.clone().unwrap_or_else(|| source.name.clone());
-            let existing = api.repo().get(&owner, &name).await.map_err(|_| e)?;
-            Ok((existing, true))
+            let name = args.fork_name.as_deref().unwrap_or(&source.name);
+            let Ok(existing) = api.repo().get(&owner, name).await else { return Err(e) };
+            if is_fork_of(api, &existing, source).await? {
+                return Ok((existing, true));
+            }
+            Err(e.with_hint(format!(
+                "{} is there already and is not a fork of {source}; pass --fork-name for another \
+                 name, or --org for another owner",
+                existing.full_name
+            )))
         }
         Err(e) => Err(e),
     }
 }
 
-fn clone_the_fork(rt: &Runtime, args: &Args, fork: &Repository, source: &Repository) -> Result<()> {
+/// Whether `repo` was forked from `source`, which may have been renamed since it was typed.
+async fn is_fork_of(api: &Api, repo: &Repository, source: &RepoSlug) -> Result<bool> {
+    let Some(parent) = repo.parent.as_deref().filter(|_| repo.fork) else { return Ok(false) };
+    if source.is_full_name(&parent.full_name) {
+        return Ok(true);
+    }
+    Ok(api.repo().get(&source.owner, &source.name).await?.id == parent.id)
+}
+
+fn clone_the_fork(
+    rt: &Runtime,
+    args: &Args,
+    fork: &Repository,
+    source: &Repository,
+    steps: Steps,
+) -> Result<()> {
     // The directory is named explicitly rather than left to git, so that the remotes below are
     // wired into the directory the clone actually landed in — see `repo clone`, which does the
     // same for the same reason.
     let url = clone_url(fork, args.ssh);
-    let spec = CloneSpec::new(&url).into_dir(&fork.name);
+    let dir = Path::new(&fork.name);
     rt.learn_instance_root(fork);
-    let dir = rt.git().clone_repo(&spec)?;
-    let git = rt.git_in(&dir);
-    let upstream = &args.upstream_name;
-    if !git.remote_exists(upstream)? {
-        git.remote_add(upstream, &clone_url(source, args.ssh))?;
-        if git.fetch(&FetchSpec::new(upstream).quiet()).is_err() {
-            support::note(
-                rt.term(),
-                &format!("could not fetch {upstream}; the remote is configured"),
-            );
-        }
-    }
-    git.config_set_local(&resolved_key(upstream), RESOLVED_BASE)?;
+    let upstream = args.upstream_name.as_str();
+    let source_url = clone_url(source, args.ssh);
+    let landed = std::cell::OnceCell::new();
+    // Where the clone landed. The steps that ask run after the one that says.
+    let there = || rt.git_in(landed.get().map_or(dir, PathBuf::as_path));
+    steps.take(vec![
+        Local {
+            doing: "clone it".to_owned(),
+            done: format!("it was cloned into ./{}", fork.name),
+            by: steps::git(None, &["clone", &url, &fork.name]),
+            act: Box::new(|| {
+                let _ = landed.set(rt.git().clone_repo(&CloneSpec::new(&url).into_dir(dir))?);
+                Ok(())
+            }),
+        },
+        Local {
+            doing: format!("add remote {upstream}"),
+            done: format!("remote {upstream} is there"),
+            by: steps::git(Some(dir), &["remote", "add", upstream, &source_url]),
+            act: Box::new(|| {
+                let git = there();
+                if git.remote_exists(upstream)? {
+                    return Ok(());
+                }
+                git.remote_add(upstream, &source_url)?;
+                if git.fetch(&FetchSpec::new(upstream).quiet()).is_err() {
+                    support::note(
+                        rt.term(),
+                        &format!("could not fetch {upstream}; the remote is configured"),
+                    );
+                }
+                Ok(())
+            }),
+        },
+        base_is(dir, upstream, || there().config_set_local(&resolved_key(upstream), RESOLVED_BASE)),
+    ])?;
     support::note(
         rt.term(),
         &format!(
@@ -186,48 +251,140 @@ fn clone_the_fork(rt: &Runtime, args: &Args, fork: &Repository, source: &Reposit
     Ok(())
 }
 
-/// `--remote`, run inside a clone of the repository being forked.
+/// The step that records `upstream` as the base repository of the new clone in `dir`.
+pub(super) fn base_is<'a>(
+    dir: &Path,
+    upstream: &str,
+    act: impl FnOnce() -> Result<()> + 'a,
+) -> Local<'a> {
+    Local {
+        doing: format!("make {upstream} the base repository"),
+        done: format!("{upstream} is the base repository"),
+        by: steps::git(Some(dir), &["config", "--local", &resolved_key(upstream), RESOLVED_BASE]),
+        act: Box::new(act),
+    }
+}
+
+/// How `--remote`, run inside a clone of the repository being forked, makes that repository
+/// `--upstream-name`.
 ///
 /// The rename is conditional on the remote actually pointing at the source: renaming somebody's
 /// `origin` because they happened to type `fjo repo fork other/thing` in an unrelated checkout
 /// would be a genuinely destructive surprise, and `git remote rename` also rewrites every
 /// `branch.*.remote` that referred to it.
-fn rewire_here(rt: &Runtime, args: &Args, fork: &Repository, source: &RepoSlug) -> Result<()> {
-    forgejo_core::context::require_git_repo(rt.git())?;
-    let git = rt.git();
-    let upstream = &args.upstream_name;
+struct Rewiring {
+    upstream: Upstream,
+    /// Whether another remote has `--remote-name` already, or will, and so keeps it.
+    taken: bool,
+}
 
-    match super::remote_for(rt, source)? {
-        Some(existing) if existing == *upstream => {}
-        Some(existing) => {
-            if git.remote_exists(upstream)? {
-                return Err(usage(format!(
-                    "remote {existing} points at {source} and should become {upstream}, but a \
-                     remote called {upstream} already exists; sort the remotes out by hand, or \
-                     pass --upstream-name"
-                )));
+/// How the repository being forked comes to be `--upstream-name`.
+enum Upstream {
+    /// It has that name already.
+    Named,
+    /// This remote points at it.
+    Rename(String),
+    /// No remote does, so one is added, for this URL.
+    Add { source: RepoSlug, url: String },
+}
+
+impl Rewiring {
+    fn plan(rt: &Runtime, args: &Args, source: &RepoSlug) -> Result<Self> {
+        forgejo_core::context::require_git_repo(rt.git())?;
+        let upstream = &args.upstream_name;
+        // Of several remotes that are the source, one of that name already is all that is needed.
+        let named = super::remotes_in(rt.git(), rt.host(), source)?.contains(upstream);
+        let existing = match named {
+            true => Some(upstream.clone()),
+            false => super::remote_for(rt, source)?,
+        };
+        if existing.as_ref() != Some(upstream) && rt.git().remote_exists(upstream)? {
+            let wanted = match existing {
+                Some(existing) => format!("remote {existing} points at {source} and should become"),
+                None => format!("the remote for {source} is to be"),
+            };
+            return Err(usage(format!(
+                "{wanted} {upstream}, but a remote called {upstream} already exists and is \
+                 another repository; sort the remotes out by hand, or pass --upstream-name"
+            )));
+        }
+        let upstream = match existing {
+            Some(existing) if existing == *upstream => Upstream::Named,
+            Some(existing) => Upstream::Rename(existing),
+            None => {
+                let url = source_url(rt, source, args.ssh)?;
+                Upstream::Add { source: source.clone(), url }
             }
-            git.remote_rename(&existing, upstream)?;
-            support::note(rt.term(), &format!("renamed remote {existing} to {upstream}"));
-        }
-        None => {
-            support::note(
-                rt.term(),
-                &format!("no remote in this checkout points at {source}; adding {upstream}"),
-            );
-            git.remote_add(upstream, &source_url(rt, source, args.ssh)?)?;
-        }
+        };
+        // A rename frees the name it takes.
+        let name = &args.remote_name;
+        let freed = matches!(&upstream, Upstream::Rename(existing) if existing == name);
+        let taken = *name == args.upstream_name || !freed && rt.git().remote_exists(name)?;
+        Ok(Self { upstream, taken })
     }
+}
 
-    let name = &args.remote_name;
-    if git.remote_exists(name)? {
+/// `--remote`: give this checkout the fork and the project as remotes, as `rewiring` settled.
+fn rewire_here(
+    rt: &Runtime,
+    args: &Args,
+    fork: &Repository,
+    rewiring: &Rewiring,
+    steps: Steps,
+) -> Result<()> {
+    let git = rt.git();
+    let upstream = args.upstream_name.as_str();
+    let name = args.remote_name.as_str();
+    let url = clone_url(fork, args.ssh);
+    let done = format!("remote {upstream} is there");
+    let mut plan: Vec<Local<'_>> = Vec::new();
+    match &rewiring.upstream {
+        Upstream::Named => {}
+        Upstream::Rename(existing) => plan.push(Local {
+            doing: format!("rename remote {existing} to {upstream}"),
+            done,
+            by: steps::git(None, &["remote", "rename", existing, upstream]),
+            act: Box::new(move || {
+                git.remote_rename(existing, upstream)?;
+                support::note(rt.term(), &format!("renamed remote {existing} to {upstream}"));
+                Ok(())
+            }),
+        }),
+        Upstream::Add { source, url } => plan.push(Local {
+            doing: format!("add remote {upstream}"),
+            done,
+            by: steps::git(None, &["remote", "add", upstream, url]),
+            act: Box::new(move || {
+                support::note(
+                    rt.term(),
+                    &format!("no remote in this checkout points at {source}; adding {upstream}"),
+                );
+                git.remote_add(upstream, url)
+            }),
+        }),
+    }
+    // No step at all, so that the commands left by one that fails do not add a remote that is
+    // there.
+    if rewiring.taken {
         support::note(rt.term(), &format!("remote {name} already exists; leaving it alone"));
     } else {
-        git.remote_add(name, &clone_url(fork, args.ssh))?;
-        support::note(rt.term(), &format!("added remote {name} -> {}", clone_url(fork, args.ssh)));
+        plan.push(Local {
+            doing: format!("add remote {name}"),
+            done: format!("remote {name} is there"),
+            by: steps::git(None, &["remote", "add", name, &url]),
+            act: Box::new(|| {
+                git.remote_add(name, &url)?;
+                support::note(rt.term(), &format!("added remote {name} -> {url}"));
+                Ok(())
+            }),
+        });
     }
-    git.config_set_local(&resolved_key(upstream), RESOLVED_BASE)?;
-    Ok(())
+    let renamed = match &rewiring.upstream {
+        Upstream::Rename(existing) => Some(existing.as_str()),
+        Upstream::Named | Upstream::Add { .. } => None,
+    };
+    plan.extend(super::set_default::default_is(git, upstream, RESOLVED_BASE, renamed)?);
+    steps.take(plan)
 }
 
 /// A clone URL for the source repository built from the instance's own web base, for the rare
@@ -396,7 +553,10 @@ mod tests {
             t,
             "GET",
             "/api/v1/repos/me/proj",
-            Canned::json(200, r#"{"full_name":"me/proj","name":"proj","fork":true}"#),
+            Canned::json(
+                200,
+                r#"{"full_name":"me/proj","name":"proj","fork":true,"parent":{"full_name":"Them/proj"}}"#,
+            ),
         );
         let api = testing::api_at(testing::EXAMPLE, Arc::new(t));
 
@@ -405,6 +565,42 @@ mod tests {
             .expect("the existing fork is adopted");
         assert_eq!(repo.full_name, "me/proj");
         assert!(adopted);
+    }
+
+    /// Bug this prevents: a repository of the user's that happens to have the name taken for the
+    /// fork, and cloned or added as a remote as one.
+    #[tokio::test]
+    async fn a_repository_of_that_name_is_adopted_only_as_a_fork_of_the_source() {
+        let source = r#"{"id":7,"full_name":"new/name","name":"name"}"#;
+        for (there, adopts) in [
+            (r#"{"full_name":"me/proj","name":"proj"}"#, false),
+            (
+                r#"{"full_name":"me/proj","fork":true,"parent":{"id":9,"full_name":"z/proj"}}"#,
+                false,
+            ),
+            // The source was renamed, and is asked for by its old name.
+            (
+                r#"{"full_name":"me/proj","fork":true,"parent":{"id":7,"full_name":"new/name"}}"#,
+                true,
+            ),
+        ] {
+            let t = testing::transport();
+            let taken = Canned::json(409, r#"{"message":"already exists"}"#);
+            let t = testing::on(t, "POST", "/api/v1/repos/them/proj/forks", taken);
+            let t = testing::on(t, "GET", "/api/v1/user", Canned::json(200, r#"{"login":"me"}"#));
+            let t = testing::on(t, "GET", "/api/v1/repos/me/proj", Canned::json(200, there));
+            let t = testing::on(t, "GET", "/api/v1/repos/them/proj", Canned::json(200, source));
+            let api = testing::api_at(testing::EXAMPLE, Arc::new(t));
+            let done = fork(&api, &args(&["fjo"]), &RepoSlug::new("them", "proj")).await;
+            match done {
+                Ok((_, adopted)) => assert!(adopts && adopted, "{there}"),
+                Err(e) => {
+                    assert!(!adopts && matches!(e.kind(), ErrorKind::Conflict { .. }), "{e:?}");
+                    let hint = e.ctx.hint.as_deref().unwrap_or_default();
+                    assert!(hint.contains("me/proj") && hint.contains("--fork-name"), "{hint}");
+                }
+            }
+        }
     }
 
     /// Bug this prevents: a 409 that is *not* "already forked" being reported as some invented

@@ -183,7 +183,7 @@ pub fn raw_command(
             "Commands for every operation in the bundled Forgejo API specification.\n\n\
              Path parameters are accepted positionally or as flags; `--body-file -` reads a \
              JSON request body from stdin, and individual body flags override it. Use \
-             `fjo raw search <words>` to find an operation by name, summary, or URL path.",
+             `fjo raw search WORDS` to find an operation by name, summary, or URL path.",
         )
         .subcommand_required(true)
         .arg_required_else_help(true);
@@ -643,7 +643,7 @@ mod tests {
         assert_eq!(raw.get_subcommands().count(), GROUPS.len() + 1);
     }
 
-    /// `fjo raw search <words>` must exist whenever no group was named, or discoverability
+    /// `fjo raw search WORDS` must exist whenever no group was named, or discoverability
     /// depends on already knowing the group.
     #[test]
     fn search_is_reachable_from_the_bare_raw_command() {

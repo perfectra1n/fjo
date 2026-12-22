@@ -84,28 +84,28 @@ pub enum Cmd {
     /// List the repository's git hooks and which ones are active
     List,
     /// Print one hook's script, verbatim
-    View(View),
+    View(ViewArgs),
     /// Replace one hook's script
-    Edit(Edit),
+    Edit(EditArgs),
     /// Empty one hook's script, so it stops running
-    Disable(Disable),
+    Disable(DisableArgs),
     /// Not a real operation; explains why and points at `disable`
     ///
     /// Hidden on purpose: it exists so that the obvious-but-wrong command answers with the truth
     /// instead of "unrecognized subcommand".
     #[command(hide = true)]
-    Delete(Disable),
+    Delete(DisableArgs),
 }
 
 #[derive(Debug, ClapArgs)]
-pub struct View {
+pub struct ViewArgs {
     /// Hook name: pre-receive, update or post-receive
     #[arg(value_name = "HOOK")]
     pub hook: String,
 }
 
 #[derive(Debug, ClapArgs)]
-pub struct Edit {
+pub struct EditArgs {
     /// Hook name: pre-receive, update or post-receive
     #[arg(value_name = "HOOK")]
     pub hook: String,
@@ -124,7 +124,7 @@ pub struct Edit {
 }
 
 #[derive(Debug, ClapArgs)]
-pub struct Disable {
+pub struct DisableArgs {
     /// Hook name: pre-receive, update or post-receive
     #[arg(value_name = "HOOK")]
     pub hook: String,
@@ -137,7 +137,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     // Answered before anything else: no runtime, no configuration, no request. Somebody reaching
     // for `delete` deserves the explanation immediately, not after a failed auth lookup.
     if let Cmd::Delete(a) = &args.command {
-        return Err(delete_is_not_what_it_sounds_like(&a.hook));
+        return Err(delete_is_not_what_it_sounds_like(globals, &a.hook));
     }
 
     let table = match &args.command {
@@ -154,23 +154,22 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     // file rather than behind a complaint about configuration, a blocking stdin read does not
     // belong inside the async block, and — the part that matters — `edit` with no script at all
     // must fail **before** it spends a request finding out.
-    let given = match &args.command {
-        Cmd::Edit(a) => Some(Source::read(a, &mut std::io::stdin())?),
-        _ => None,
-    };
+    let ready = Ready::read(globals, &args.command, &mut std::io::stdin())?;
 
     support::in_runtime(globals, emit, async |rt, emit| {
         // Settled again now that the host's `prompt` setting is in the session, and still before
         // any request.
-        let given = match (given, &args.command) {
-            (Some(source), Cmd::Edit(a)) => Some(source.settle(support::can_prompt(rt), &a.hook)?),
-            (given, _) => given,
+        let ready = match ready {
+            Ready::Edit(a, source) => {
+                Ready::Edit(a, source.settle(support::can_prompt(rt), &a.hook)?)
+            }
+            ready => ready,
         };
         let api = support::api(rt);
         let slug = rt.repo(globals)?.slug.clone();
 
-        match &args.command {
-            Cmd::List => {
+        match ready {
+            Ready::List => {
                 let hooks = api.repo().list_git_hooks(&slug.owner, &slug.name).await?;
                 // Not paginated: the route answers with the whole fixed set in one response.
                 let hooks = support::Window::whole(globals).of_whole(hooks);
@@ -184,7 +183,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 })
             }
 
-            Cmd::View(a) => {
+            Ready::View(a) => {
                 let hook = api.repo().get_git_hook(&slug.owner, &slug.name, &a.hook).await?;
                 if emit.machine() {
                     return emit.one(&hook, |t| detail(t, &hook));
@@ -197,9 +196,9 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 emit.text(&verbatim(&hook.content))
             }
 
-            Cmd::Edit(a) => {
-                let content = match given.as_ref().expect("Edit always resolves a source") {
-                    Source::Text(t) => t.clone(),
+            Ready::Edit(a, given) => {
+                let content = match given {
+                    Source::Text(t) => t,
                     // Both the explicit `-e` and the interactive fallback need what is there
                     // now, which is the second call that makes this more than a renamed PATCH.
                     // (`settle` has turned the fallback into one or the other.)
@@ -207,17 +206,22 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                         let current =
                             api.repo().get_git_hook(&slug.owner, &slug.name, &a.hook).await?;
                         // `.sh`, so the editor highlights what is, in fact, a shell script.
-                        support::Interact::of(rt).edit(&seed(&current), support::Ext::Shell)?
+                        support::Interact::of(rt).edit(
+                            &seed(&current),
+                            support::Ext::Shell,
+                            support::interact::Holds::Body,
+                        )?
                     }
                 };
                 let body = EditGitHookOption { content: Some(content) };
                 let hook =
                     api.repo().edit_git_hook(&slug.owner, &slug.name, &a.hook, &body).await?;
+                support::interact::delivered();
                 emit.done(&format!("{} is now {} ({})", hook.name, active(&hook), summary(&hook)));
                 emit.one(&hook, |t| detail(t, &hook))
             }
 
-            Cmd::Disable(a) => {
+            Ready::Disable(a) => {
                 // Worded as what it is. "delete the pre-receive hook" would be a confirmation
                 // for something that is not about to happen.
                 support::confirm(
@@ -234,11 +238,30 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 ));
                 Ok(())
             }
-
-            // Refused above, before any of this ran.
-            Cmd::Delete(a) => Err(delete_is_not_what_it_sounds_like(&a.hook)),
         }
     })
+}
+
+/// A subcommand with what it reads locally already read, so `edit` with no script fails before
+/// the runtime starts.
+enum Ready<'a> {
+    List,
+    View(&'a ViewArgs),
+    Edit(&'a EditArgs, Source),
+    Disable(&'a DisableArgs),
+}
+
+impl<'a> Ready<'a> {
+    fn read(globals: &GlobalOpts, command: &'a Cmd, stdin: &mut dyn std::io::Read) -> Result<Self> {
+        Ok(match command {
+            Cmd::List => Self::List,
+            Cmd::View(a) => Self::View(a),
+            Cmd::Edit(a) => Self::Edit(a, Source::read(a, stdin)?),
+            Cmd::Disable(a) => Self::Disable(a),
+            // `run` refuses this before reading anything; the same refusal if it ever gets here.
+            Cmd::Delete(a) => return Err(delete_is_not_what_it_sounds_like(globals, &a.hook)),
+        })
+    }
 }
 
 /// Where `edit`'s new script comes from, settled from the flags alone, then again once the
@@ -264,7 +287,7 @@ impl Source {
     /// launched from a CI job either fails oddly or waits for a keystroke nobody will type. Doing
     /// this here rather than after the `GET` is the difference between a usage error and a usage
     /// error charged to the user's rate limit.
-    fn read(args: &Edit, stdin: &mut dyn std::io::Read) -> Result<Self> {
+    fn read(args: &EditArgs, stdin: &mut dyn std::io::Read) -> Result<Self> {
         if let Some(text) = &args.body {
             return Ok(Self::Text(text.clone()));
         }
@@ -350,10 +373,13 @@ fn detail(table: &mut Table, h: &GitHook) {
 }
 
 /// The whole point of the hidden `delete` subcommand.
-fn delete_is_not_what_it_sounds_like(hook: &str) -> forgejo_core::Error {
+/// Answered before the runtime, so the command it names carries the `--host` and `-R` typed.
+fn delete_is_not_what_it_sounds_like(globals: &GlobalOpts, hook: &str) -> forgejo_core::Error {
     support::usage(format!(
-        "Git hooks cannot be deleted (fixed hooks: {}). Disable {hook:?} with `fjo git-hook disable {hook}`. This clears the script; the hook remains listed with active=false.",
-        KNOWN_HOOKS.join(", ")
+        "Git hooks cannot be deleted (fixed hooks: {}). Disable {hook:?} with `{}`. This clears \
+         the script; the hook remains listed with active=false.",
+        KNOWN_HOOKS.join(", "),
+        support::Reach::of(globals).typed("git-hook disable").operand(hook)
     ))
 }
 
@@ -382,10 +408,22 @@ mod tests {
     /// name `disable` and say the hook survives.
     #[test]
     fn delete_is_refused_with_the_truth_about_what_the_api_does() {
-        let e = delete_is_not_what_it_sounds_like("pre-receive");
+        let e = delete_is_not_what_it_sounds_like(&GlobalOpts::default(), "pre-receive");
         assert_eq!(e.exit_code(), 2);
         let text = e.to_string();
         assert!(text.contains("fjo git-hook disable pre-receive"), "{text}");
+        // Bug this prevents: the command named without the `--host` and `-R` typed, so pasted
+        // anywhere else it disabled the hook of another repository, or of none.
+        let typed = GlobalOpts {
+            host: Some("forge.test".into()),
+            repo: Some("o/r".parse().unwrap()),
+            ..GlobalOpts::default()
+        };
+        let text = delete_is_not_what_it_sounds_like(&typed, "pre-receive").to_string();
+        assert!(
+            text.contains("`fjo git-hook disable pre-receive --host forge.test -R o/r`"),
+            "{text}"
+        );
         assert!(text.contains("fixed hooks"), "{text}");
         assert!(text.contains("clears the script"), "{text}");
         for name in KNOWN_HOOKS {
@@ -512,13 +550,13 @@ mod tests {
     fn a_hook_name_is_sent_as_typed_so_a_newer_forgejo_stays_reachable() {
         // No allowlist: `proc-receive` is not in KNOWN_HOOKS and must still be expressible.
         assert!(!KNOWN_HOOKS.contains(&"proc-receive"));
-        let e = delete_is_not_what_it_sounds_like("proc-receive");
+        let e = delete_is_not_what_it_sounds_like(&GlobalOpts::default(), "proc-receive");
         assert!(e.to_string().contains("fjo git-hook disable proc-receive"), "{e}");
     }
 
     #[test]
     fn body_and_body_file_are_read_before_anything_else_and_dash_means_stdin() {
-        let args = Edit {
+        let args = EditArgs {
             hook: "update".into(),
             body: Some("echo hi\n".into()),
             body_file: None,
@@ -529,8 +567,12 @@ mod tests {
             Source::Text("echo hi\n".to_owned())
         );
 
-        let args =
-            Edit { hook: "update".into(), body: None, body_file: Some("-".into()), editor: false };
+        let args = EditArgs {
+            hook: "update".into(),
+            body: None,
+            body_file: Some("-".into()),
+            editor: false,
+        };
         let mut stdin = SCRIPT.as_bytes();
         assert_eq!(
             Source::read(&args, &mut stdin).unwrap(),
@@ -549,7 +591,7 @@ mod tests {
         if support::interact::streams_are_terminals() {
             return;
         }
-        let args = Edit { hook: "update".into(), body: None, body_file: None, editor: false };
+        let args = EditArgs { hook: "update".into(), body: None, body_file: None, editor: false };
         let e = Source::read(&args, &mut std::io::empty()).unwrap_err();
         assert_eq!(e.exit_code(), 2);
         for flag in ["-b/--body", "-F/--body-file", "-e/--editor"] {
@@ -558,7 +600,7 @@ mod tests {
 
         // An explicit `-e` is honoured without a terminal (a GUI editor needs none), and refused
         // only for the reasons every editor is, each naming itself.
-        let args = Edit { hook: "update".into(), body: None, body_file: None, editor: true };
+        let args = EditArgs { hook: "update".into(), body: None, body_file: None, editor: true };
         assert!(matches!(Source::read(&args, &mut std::io::empty()), Ok(Source::Editor)));
         crate::session::begin(&crate::global::GlobalOpts { no_input: true, ..Default::default() });
         let e = Source::read(&args, &mut std::io::empty()).unwrap_err();

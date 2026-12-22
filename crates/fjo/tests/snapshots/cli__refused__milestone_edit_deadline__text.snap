@@ -7,4 +7,4 @@ error: "nope" is not a date; write it as YYYY-MM-DD (e.g. 2026-12-31) or as a fu
 
 what to do:
   1. fjo --help
-  2. fjo raw search <words>  (find the operation you want)
+  2. fjo raw search issue  (find an API operation by its words)

@@ -47,6 +47,7 @@ pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
         }
     };
     common::same_host(globals, &setup.hosts, &key)?;
+    crate::runtime::settle_on(&setup.hosts, &key);
 
     let logins: Vec<String> = setup
         .hosts
@@ -56,7 +57,7 @@ pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
     if logins.is_empty() {
         return Err(support::usage(format!(
             "no logins are recorded for {key}; run `{}` first",
-            forgejo_core::error::render::login_command(&key.to_string(), "")
+            support::command("auth login")
         )));
     }
 

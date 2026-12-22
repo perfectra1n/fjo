@@ -7,7 +7,8 @@
 //! is testing to know when to start looking.
 //!
 //! Exit codes are asserted exactly, because they are the interface a script reads: 0 passed,
-//! 1 failed (`CiFailed`), 2 usage, 8 still running (`CiPending`).
+//! 1 failed (`CiFailed`), 2 usage, 8 still running (`CiPending`) or never
+//! started (`CiNoRuns`).
 //!
 //! Job logs contain each step's command text as well as its output, so the markers asserted on
 //! are printed in two halves (`echo_unseen`): a marker in the log proves the step ran, not merely
@@ -88,6 +89,60 @@ impl Pushed {
         self.repo.wait_for_runs_finished(&self.sha, at_least, RUN_DEADLINE).unwrap_or_else(fail)
     }
 
+    /// Wait for what finished runs leave behind after the runs themselves are finished,
+    /// which Forgejo writes from queues: the pushed commit's statuses, one per job, all settled
+    /// (not `pending`), which `pr checks` reads, and every one of `markers` in one of `runs`' job
+    /// logs, which `ci logs` and `run logs` print. Panics with what it last saw, and the runner's
+    /// logs, when either never comes.
+    fn settled(
+        &self,
+        runs: &[Value],
+        markers: &[&str],
+        runner: &fjo_itest::runner::RunnerGuard<'_>,
+    ) {
+        let jobs: usize = runs.iter().map(|run| self.jobs(id_of(run)).len()).sum();
+        let mut seen = String::new();
+        let statuses = fjo_itest::eventually(RUN_DEADLINE, || {
+            let (code, body) = self.repo.api("GET", &format!("commits/{}/status", self.sha), None);
+            let v: Value = serde_json::from_str(&body).unwrap_or_default();
+            let all = v["statuses"].as_array().cloned().unwrap_or_default();
+            seen = format!("HTTP {code}: {body}");
+            (code == 200 && all.len() >= jobs && all.iter().all(|s| s["status"] != "pending"))
+                .then_some(())
+        });
+        assert!(
+            statuses.is_some(),
+            "the statuses of {} never settled; last seen: {seen}\nrunner logs:\n{}",
+            self.sha,
+            runner.logs()
+        );
+        let mut missing: Vec<&str> = markers.to_vec();
+        let logged = fjo_itest::eventually(RUN_DEADLINE, || {
+            let logs: Vec<String> = runs
+                .iter()
+                .flat_map(|run| self.jobs(id_of(run)))
+                .filter_map(|job| {
+                    let (code, log) =
+                        self.repo.api("GET", &format!("actions/jobs/{}/logs", job["id"]), None);
+                    (code == 200).then_some(log)
+                })
+                .collect();
+            missing = markers
+                .iter()
+                .copied()
+                .filter(|m| !logs.iter().any(|log| log.contains(m)))
+                .collect();
+            missing.is_empty().then_some(())
+        });
+        assert!(
+            logged.is_some(),
+            "no job log of {} ever held {}\nrunner logs:\n{}",
+            self.sha,
+            missing.join(", "),
+            runner.logs()
+        );
+    }
+
     /// The run's jobs as the API has them now.
     fn jobs(&self, id: i64) -> Vec<Value> {
         let (code, body) = self.repo.api("GET", &format!("actions/runs/{id}/jobs"), None);
@@ -152,6 +207,7 @@ fn a_failed_push_run_is_reported_and_logged_through_fjo_ci() {
     let runs = p.wait(1, runner);
     assert_eq!(runs.len(), 1, "one push, one workflow: {runs:?}");
     let id = id_of(&runs[0]);
+    p.settled(&runs, &[&marker_bad], runner);
 
     inst.fjo(["ci", "watch", &branch, "-i", "1", "-R", &slug])
         .assert_code(1, "fjo ci watch on a finished, failed run");
@@ -388,6 +444,7 @@ fn run_view_and_logs_accept_numbers_urls_and_job_names() {
     );
     let slug = p.slug();
     let runs = p.wait(1, runner);
+    p.settled(&runs, &[&ma, &mb, &mbad], runner);
     let run = &runs[0];
     let id = id_of(run);
     let number = run["index_in_repo"].as_i64().expect("a run number");
@@ -487,7 +544,9 @@ fn pr_checks_on_a_failing_pull_request_exits_1_and_points_at_fjo_ci_logs() {
     let p = Pushed::new(inst, "ci-checks", "feature-checks", "[pull_request]", &as_refs(&jobs));
     let slug = p.slug();
     let pr = open_pr(&p.repo, &p.branch).to_string();
-    p.wait(1, runner);
+    let runs = p.wait(1, runner);
+    // A run reads finished before its commit status and its log upload catch up.
+    p.settled(&runs, &[&marker_bad], runner);
 
     let checks = inst.fjo(["pr", "checks", &pr, "-R", &slug]);
     checks.assert_code(1, "fjo pr checks on a failing pull request");
@@ -550,6 +609,21 @@ fn bare_fjo_ci_in_a_checkout_shows_the_branch_and_warns_when_local_head_is_ahead
         "the mismatch is warned about even when piped:\n{}",
         ahead.stderr
     );
+}
+
+/// Bug this prevents: `fjo ci watch` on a commit no workflow ever ran on exiting 0, which
+/// `fjo ci watch && fjo pr merge` reads as green.
+#[test]
+fn ci_watch_on_a_branch_with_no_workflow_gives_up_with_exit_8() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["ci watch"], hits: ["ListActionRuns", "repoGetBranch"]);
+    let repo = TestRepo::create_initialized(inst, "ci-none");
+    let slug = repo.slug();
+    inst.fjo(["ci", "watch", "main", "--appear-timeout", "2", "-i", "1", "-R", &slug])
+        .assert_code(8, "fjo ci watch on a commit no workflow ran on")
+        .assert_says("no Actions run appeared for commit");
+    inst.fjo(["ci", "status", "main", "-R", &slug])
+        .assert_ok("fjo ci status on a commit with no runs");
 }
 
 /// Bug this prevents: `fjo ci watch` returning while a run is still going — the one thing

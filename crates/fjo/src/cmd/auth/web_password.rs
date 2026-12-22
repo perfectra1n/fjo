@@ -14,7 +14,8 @@
 //! the prompt (or stdin) straight into [`forgejo_core::web::password`] and is dropped. Nothing
 //! in this file should ever read `let password = ...`.
 
-use forgejo_core::config::{EnvSecrets, HostKey, Slot};
+use forgejo_core::config::{EnvSecrets, Grant, HostKey, Slot};
+use forgejo_core::error::render::Command;
 use forgejo_core::error::{Error, ErrorKind, Result};
 use forgejo_core::http::TlsPolicy;
 use forgejo_core::web::{LoginStep, WebClient, WebCredential, login, session};
@@ -56,10 +57,10 @@ pub fn run(globals: &GlobalOpts, mut setup: Setup, ctx: Ctx<'_>) -> Result<()> {
         "✓ web session for {} on {} stored; it lapses on {when}",
         cred.user, ctx.key
     ))?;
-    emit.line(&format!(
-        "  renew it with `{}`",
-        forgejo_core::error::render::login_command(&ctx.key.to_string(), "--with-password")
-    ))
+    let renew = Command::new("auth login --with-password")
+        .with_host(&ctx.key.to_string())
+        .with_login(&cred.user);
+    emit.line(&format!("  renew it with `{renew}`"))
 }
 
 /// The two legs of a sign-in, with the second only when Forgejo asks for it.
@@ -105,12 +106,12 @@ fn ask_user(ctx: &Ctx<'_>) -> Result<String> {
         return Ok(named.to_owned());
     }
     if !ctx.interactive {
-        return Err(usage(
-            "no username to sign in as: pass --login <USER>, or run this on a terminal. In CI, \
+        return Err(usage(format!(
+            "no username to sign in as: pass --login USER, or run this on a terminal. In CI, \
              prefer setting FJO_WEB_SESSION from a session exported with \
-             `fjo auth export --web`."
-                .to_owned(),
-        ));
+             `{}`.",
+            Command::new("auth export --web").with_host(&ctx.key.to_string())
+        )));
     }
     crate::cmd::support::interact::ask(
         crate::cmd::support::interact::Needed::Flag("--login"),
@@ -121,20 +122,30 @@ fn ask_user(ctx: &Ctx<'_>) -> Result<String> {
 }
 
 /// Hidden on a terminal, a line from stdin otherwise, so CI can pipe one in.
+///
+/// Signing in sends the password for real (the leaves that do it refuse a dry run as a whole), so
+/// it is read even in a dry run ([`InDryRun::Read`](crate::cmd::support::interact::InDryRun::Read))
+/// rather than masked.
 fn read_password(ctx: &Ctx<'_>) -> Result<String> {
-    crate::cmd::support::interact::secret_or_stdin(
-        ctx.interactive,
-        crate::cmd::support::interact::Needed::Value("the password"),
-        "Password:",
-        "no password: pipe one in, or run this on a terminal",
-        crate::cmd::support::interact::Piped::Line,
+    use crate::cmd::support::interact::{Ask, InDryRun, Needed, SecretAsk, read_secret};
+    read_secret(
+        None,
+        &SecretAsk {
+            may_prompt: ctx.interactive,
+            needed: Needed::Value("the password"),
+            prompt: "Password:",
+            missing: "no password: pipe one in, or run this on a terminal",
+            piped: crate::cmd::support::Shape::FirstLine,
+            ask: Ask::Once,
+            in_dry_run: InDryRun::Read,
+        },
     )
 }
 
 pub(crate) fn store(setup: &mut Setup, key: &HostKey, cred: &WebCredential) -> Result<()> {
     let mut creds = setup.credentials(key, EnvSecrets::default());
     let doc = cred.to_json()?;
-    creds.store_in(&mut setup.hosts, key, &cred.user, Slot::Web, &doc, Vec::new(), None)?;
+    creds.store_in(&mut setup.hosts, key, &cred.user, Slot::Web, &doc, Grant::default())?;
     for kind in creds.take_warnings() {
         warn(&forgejo_core::Error::new(kind));
     }

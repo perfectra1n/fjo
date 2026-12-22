@@ -44,7 +44,9 @@ use super::instance::{InstanceRoot, is_upgrade, origin_of};
 use super::multipart::{self, Part, Progress};
 use super::{Source, encode, redact};
 use crate::config::hosts;
-use crate::error::{Error, ErrorKind, Phase, RedirectRefusal, Result, TlsProblem, local_failure};
+use crate::error::{
+    Error, ErrorKind, Phase, RedirectRefusal, Result, TlsProblem, local_failure, usage,
+};
 
 /// A stream of response body chunks.
 ///
@@ -241,6 +243,36 @@ impl<T: Transport + ?Sized> Transport for std::sync::Arc<T> {
     }
 }
 
+/// `inner`, calling `on_write` for each write as it goes out. Under a
+/// [`DryRunTransport`](crate::dry_run::DryRunTransport) it is called for none, as none does.
+pub(crate) fn telling(
+    inner: std::sync::Arc<dyn Transport>,
+    on_write: Option<super::Signal>,
+) -> std::sync::Arc<dyn Transport> {
+    match on_write {
+        Some(on_write) => std::sync::Arc::new(Telling { inner, on_write }),
+        None => inner,
+    }
+}
+
+struct Telling {
+    inner: std::sync::Arc<dyn Transport>,
+    on_write: super::Signal,
+}
+
+impl Transport for Telling {
+    fn execute(&self, req: HttpRequest) -> BoxFuture<'_, Result<Response>> {
+        if !crate::dry_run::is_read(&req.method, &req.url) {
+            (self.on_write)();
+        }
+        self.inner.execute(req)
+    }
+
+    fn name(&self) -> &'static str {
+        self.inner.name()
+    }
+}
+
 // ---------------------------------------------------------------------------------- reqwest
 
 /// Whether the production transport verifies TLS certificates.
@@ -347,7 +379,10 @@ impl ReqwestTransport {
             }
         };
 
-        let resp = rb.send().await.map_err(|e| classify_reqwest(&e, &host, &scheme))?;
+        let resp = rb.send().await.map_err(|e| {
+            let error = classify_reqwest(&e, &host, &scheme);
+            if e.is_connect() { error.unsent() } else { error }
+        })?;
         let status = resp.status();
         let headers = resp.headers().clone();
         // `bytes_stream` keeps large downloads out of RAM. A mid-body failure becomes a
@@ -732,14 +767,21 @@ pub struct Canned {
     pub status: StatusCode,
     pub headers: Vec<(String, String)>,
     pub body: Bytes,
+    lost: bool,
 }
 
 impl Canned {
+    /// The connection closes with the request sent and no answer to it.
+    pub fn lost() -> Self {
+        Self { lost: true, ..Self::new(500) }
+    }
+
     pub fn new(status: u16) -> Self {
         Self {
             status: StatusCode::from_u16(status).expect("test used an invalid status code"),
             headers: Vec::new(),
             body: Bytes::new(),
+            lost: false,
         }
     }
 
@@ -821,7 +863,7 @@ struct Route {
 /// branch on `?page=`.
 pub struct FakeTransport {
     routes: Vec<Route>,
-    fallback: Option<Canned>,
+    fallback: Option<Handler>,
     calls: Mutex<Vec<RecordedCall>>,
 }
 
@@ -874,8 +916,17 @@ impl FakeTransport {
 
     /// Answer anything unmatched. Without this, an unmatched request is a loud error naming the
     /// registered routes.
-    pub fn fallback(mut self, canned: Canned) -> Self {
-        self.fallback = Some(canned);
+    pub fn fallback(self, canned: Canned) -> Self {
+        self.fallback_fn(move |_| canned.clone())
+    }
+
+    /// Answer anything unmatched from a closure that sees the whole request: a server that keeps
+    /// what it is sent, where paths made up as it goes (`…/labels/7`) cannot be listed first.
+    pub fn fallback_fn<F>(mut self, f: F) -> Self
+    where
+        F: Fn(&RecordedCall) -> Canned + Send + Sync + 'static,
+    {
+        self.fallback = Some(Box::new(f));
         self
     }
 
@@ -931,18 +982,25 @@ impl Transport for FakeTransport {
             .iter()
             .find(|r| r.method == req.method && r.path == path)
             .map(|r| (r.handler)(&call))
-            .or_else(|| self.fallback.clone());
+            .or_else(|| self.fallback.as_ref().map(|f| f(&call)));
 
         Box::pin(async move {
             let Some(reply) = reply else {
                 let known: Vec<String> =
                     self.routes.iter().map(|r| format!("{} {}", r.method, r.path)).collect();
-                return Err(Error::new(ErrorKind::Usage(format!(
+                return Err(usage(format!(
                     "FakeTransport has no canned response for {} {path}; registered: [{}]",
                     req.method,
                     known.join(", ")
-                ))));
+                )));
             };
+            if reply.lost {
+                let (scheme, rest) = req.url.split_once("://").unwrap_or_default();
+                let (host, port) = split_port(rest.split('/').next().unwrap_or_default());
+                let cause = "connection closed before message completed".to_owned();
+                let scheme = scheme.to_owned();
+                return Err(Error::new(ErrorKind::Connect { host, port, cause, scheme }));
+            }
             let mut headers = HeaderMap::new();
             for (n, v) in &reply.headers {
                 headers.append(
@@ -1161,6 +1219,28 @@ mod tests {
         let policy = crate::http::retry::RetryPolicy::default();
         let decision = policy.on_transport(&http::Method::GET, err.kind(), 1, true, 0.5);
         assert!(!decision.is_retry(), "{decision:?}");
+    }
+
+    /// A refused connection sent nothing, and one that closes once the request is in may have
+    /// been sent anything: what decides whether a repeated `DELETE`'s 404 means it worked.
+    #[tokio::test]
+    async fn only_a_connection_that_never_opened_sent_nothing() {
+        use std::io::Read;
+        let t =
+            ReqwestTransport::with_tls("forgejo-core/test", TlsPolicy::Verify).expect("transport");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("a connection");
+            let _ = stream.read(&mut [0u8; 512]);
+        });
+        let url = format!("http://127.0.0.1:{port}/");
+        let lost = t.execute(get(&url)).await.expect_err("no answer");
+        assert!(!lost.never_sent(), "{lost:?}");
+        // The listener is gone with its thread, so nothing answers there now.
+        server.join().expect("the server");
+        let refused = t.execute(get(&url)).await.expect_err("refused");
+        assert!(refused.never_sent(), "{refused:?}");
     }
 
     /// Bug this prevents: a connection that never finished opening reported as a timeout waiting

@@ -106,18 +106,9 @@ fn collaborator(inst: &Instance, repo: &TestRepo<'_>, prefix: &str) -> ScopedUse
 /// request's `head.sha` moves synchronously while the commit list served for it is recomputed by a
 /// background job. Polling is the honest way to wait for that — a fixed sleep is flaky on a loaded
 /// runner and wasted on an idle one, and dropping the assertion would leave the operation untested.
-fn eventually<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    loop {
-        if let Some(value) = f() {
-            return value;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "waited twenty seconds for {what} and it never happened"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(250));
-    }
+fn eventually<T>(what: &str, f: impl FnMut() -> Option<T>) -> T {
+    fjo_itest::eventually(std::time::Duration::from_secs(20), f)
+        .unwrap_or_else(|| panic!("waited twenty seconds for {what} and it never happened"))
 }
 
 /// The pull request, straight from the server.
@@ -341,6 +332,22 @@ fn editing_closing_and_reopening_a_pull_request_leaves_everything_else_alone() {
 /// That makes the round trip the only real test: `--undo` writes `WIP:` and the server must answer
 /// `draft: true` for it, and stripping it must flip the flag back. A mock returning a hand-written
 /// `draft` would pass whichever prefix we invented, including one this instance does not recognise.
+#[test]
+fn closing_with_the_branch_already_deleted_is_not_a_failure() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["pr close"], hits: ["repoDeleteBranch", "repoGetBranch"]);
+    let repo = TestRepo::create_initialized(inst, "pr-close-twice");
+    let scratch = Scratch::new("closetwice");
+    let index = open_pull_request(&repo, scratch.path(), "feature", "f.txt", "close me");
+    let close = ["pr", "close", &index.to_string(), "-d", "-R", &repo.slug()];
+
+    inst.fjo(close).assert_ok("fjo pr close -d");
+    let (code, _) = repo.api("GET", "branches/feature", None);
+    assert_eq!(code, 404, "-d should have removed the head branch");
+
+    inst.fjo(close).assert_ok("fjo pr close -d, with the branch gone");
+}
+
 #[test]
 fn the_work_in_progress_prefix_is_the_only_thing_that_makes_a_pull_request_a_draft() {
     let inst = instance_or_skip!();

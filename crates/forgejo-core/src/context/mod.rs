@@ -39,17 +39,12 @@
 //!    scoring, the same walk and the same order this module uses for the repository.
 //! 4. `active`, or the sole configured host.
 
-// See the note in `crate::config`: `crate::Error` exceeds clippy's 128-byte threshold because
-// `RequestCtx` is stored inline, so this fires on every fallible function here. The fix
-// belongs in `error/mod.rs`.
-#![allow(clippy::result_large_err)]
-
 pub mod git;
 mod remote_on;
 pub mod remote_url;
 
 use crate::config::{Env, HostKey, Hosts, Instance, NamedHost};
-use crate::error::{Attempt, Error, ErrorKind, RemoteCandidate, Result};
+use crate::error::{Attempt, Error, ErrorKind, RemoteCandidate, Result, usage};
 use crate::http::redact;
 use crate::types::{RepoRef, RepoSlug};
 
@@ -322,9 +317,8 @@ fn find_repo(
             tried.push(Attempt::new(label, "not set"));
             continue;
         };
-        let r: RepoRef = value.parse().map_err(|e| {
-            Error::new(ErrorKind::Usage(format!("${var} is not a repository: {e}")))
-        })?;
+        let r: RepoRef =
+            value.parse().map_err(|e| usage(format!("${var} is not a repository: {e}")))?;
         let host = repo_host(hosts, &r, label, &host_pref, opts.default_host, git, env)?;
         let var: &'static str = if var == "FJO_REPO" { "FJO_REPO" } else { "FORGEJO_REPO" };
         return finish(hosts, host, login_pref.as_deref(), r.slug, RepoSource::Env { var });
@@ -430,11 +424,11 @@ fn find_repo(
         // exactly why `set-default` is the documented escape hatch for SSH aliases and for
         // any URL shape this parser gets wrong.
         let r: RepoRef = value.parse().map_err(|e| {
-            Error::new(ErrorKind::Usage(format!(
+            usage(format!(
                 "git config {key} is {:?}, which is not `{RESOLVED_BASE}`, \
                  `{RESOLVED_NONE}`, `owner/name`, or `host/owner/name`: {e}",
                 redact::typed(value)
-            )))
+            ))
         })?;
         let named_by = format!("git config {key}");
         let host = repo_host(hosts, &r, &named_by, &host_pref, opts.default_host, git, env)?;
@@ -561,10 +555,10 @@ fn repo_host(
 
 fn disagree(named_by: &str, named: &NamedHost, label: &str, from_host: &str) -> Error {
     let from_host = redact::typed(from_host);
-    Error::new(ErrorKind::Usage(format!(
+    usage(format!(
         "{named_by} names host {named}, but {label} says {from_host}; they must agree, so drop \
          one of them, or name the repository with -R owner/name"
-    )))
+    ))
 }
 
 /// The repository the URLs of `remote` name, and the known instance it is on, when nothing else
@@ -624,11 +618,11 @@ fn remote_elsewhere(
         Some((host, label)) => (redact::typed(host), *label),
         None => (String::new(), ""),
     };
-    Error::new(ErrorKind::Usage(format!(
+    usage(format!(
         "this checkout's remote {remote} is on {there}, but {label} says {from_host}; pass \
          -R owner/name to name a repository there, or add a remote for it and choose it with \
          `fjo repo set-default`"
-    )))
+    ))
 }
 
 /// The host to use when the repository itself did not name one: the `--host`/env preference if

@@ -23,13 +23,16 @@ use clap::Args as ClapArgs;
 use forgejo_client::Api;
 use forgejo_core::types::RepoSlug;
 use forgejo_core::types::ids::LabelId;
-use forgejo_core::{Error, ErrorKind, Result, http::Request, http::encode};
+use forgejo_core::{Error, Result, http::Request, http::encode};
 use forgejo_model::{CreateIssueCommentOption, PullRequest};
 use serde_json::{Map, Value};
 
 use super::common;
 use crate::args::{PrSelector, UserArg, resolve_users};
+use crate::cmd::support::branch::{self, Deleted};
 use crate::cmd::support::resolve::IdFallback;
+use crate::cmd::support::steps::{self, Steps};
+use crate::cmd::support::targets::Plan;
 use crate::cmd::support::{self, BodyOpts, Compare, Emit, SetEdit, usage};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
@@ -74,59 +77,124 @@ pub struct ReopenArgs {
 
 pub async fn run_close(rt: &Runtime, globals: &GlobalOpts, args: &CloseArgs) -> Result<()> {
     let api = support::api(rt);
-    let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
-    if found.pr.merged {
-        return Err(usage(format!("#{} is merged, so there is nothing to close", found.pr.number)));
-    }
-    // The comment goes first, so a failure to close does not leave an explanation for something
-    // that is still open — and so the explanation is never lost to a failed close.
-    if let Some(text) = &args.comment {
-        let body = CreateIssueCommentOption { body: text.clone(), ..Default::default() };
-        api.issue()
-            .create_comment(&found.slug.owner, &found.slug.name, found.index(), &body)
-            .await?;
-    }
-    patch(rt, &found.slug, found.index(), serde_json::json!({ "state": "closed" })).await?;
-    support::note(rt.term(), &format!("Closed #{}", found.pr.number));
+    let plan = Plan::resolve(
+        &[Named(args.pr.as_ref())],
+        async |named: &Named<'_>| {
+            let found = common::find(rt, globals, &api, named.0).await?;
+            if found.pr.merged {
+                return Err(usage(format!(
+                    "#{} is merged, so there is nothing to close",
+                    found.pr.number
+                )));
+            }
+            Ok(found)
+        },
+        |found| found.pr.id,
+    )
+    .await?;
+    plan.run(async |found| {
+        let mut steps = Steps::default();
+        let number = found.pr.number;
+        // The comment goes first, so a failure to close does not leave an explanation for
+        // something that is still open — and so the explanation is never lost to a failed close.
+        if let Some(text) = &args.comment {
+            let body = CreateIssueCommentOption { body: text.clone(), ..Default::default() };
+            api.issue()
+                .create_comment(&found.slug.owner, &found.slug.name, found.index(), &body)
+                .await?;
+            steps.done(format!("the comment was added to #{number}"));
+        }
+        patch(rt, &found.slug, found.index(), serde_json::json!({ "state": "closed" }))
+            .await
+            .map_err(|e| {
+                let retry = support::Reach::of(globals)
+                    .in_repo("pr close", &found.slug)
+                    .operand(&number.to_string());
+                let retry = if args.delete_branch { retry.flag("--delete-branch") } else { retry };
+                steps.failed(format!("close #{number}"), e, [retry.into()])
+            })?;
+        support::note(rt.term(), &format!("Closed #{number}"));
+        steps.done(format!("#{number} was closed"));
 
-    if args.delete_branch {
-        delete_head_branch(rt, &api, &found.slug, &found.pr).await;
-    }
-    Ok(())
+        if args.delete_branch {
+            delete_head_branch(rt, &api, &found.slug, &found.pr, &steps).await?;
+        }
+        Ok(())
+    })
+    .await
 }
 
 pub async fn run_reopen(rt: &Runtime, globals: &GlobalOpts, args: &ReopenArgs) -> Result<()> {
     let api = support::api(rt);
-    let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
-    if found.pr.merged {
-        return Err(usage(format!(
-            "#{} was merged, and a merged pull request cannot be reopened; open a new one",
-            found.pr.number
-        )));
-    }
-    patch(rt, &found.slug, found.index(), serde_json::json!({ "state": "open" })).await?;
-    support::note(rt.term(), &format!("Reopened #{}", found.pr.number));
-    Ok(())
+    let plan = Plan::resolve(
+        &[Named(args.pr.as_ref())],
+        async |named: &Named<'_>| {
+            let found = common::find(rt, globals, &api, named.0).await?;
+            if found.pr.merged {
+                return Err(usage(format!(
+                    "#{} was merged, and a merged pull request cannot be reopened; open a new one",
+                    found.pr.number
+                )));
+            }
+            Ok(found)
+        },
+        |found| found.pr.id,
+    )
+    .await?;
+    plan.run(async |found| {
+        patch(rt, &found.slug, found.index(), serde_json::json!({ "state": "open" })).await?;
+        support::note(rt.term(), &format!("Reopened #{}", found.pr.number));
+        Ok(())
+    })
+    .await
 }
 
-/// Delete the head branch on the server after closing. Best-effort and quiet.
+/// A pull request as the user named it, for a failure report: the selector they typed, or the
+/// current branch's when they typed none.
+struct Named<'a>(Option<&'a PrSelector>);
+
+impl std::fmt::Display for Named<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            Some(selector) => selector.fmt(f),
+            None => f.write_str("the current branch's pull request"),
+        }
+    }
+}
+
+/// Delete the head branch on the server after closing, which `steps` says was done.
 ///
 /// An AGit pull request has no branch, and a fork's branch is not ours to delete — so both are
-/// skipped with a note rather than producing a 403 that looks like a failure of the close.
-async fn delete_head_branch(rt: &Runtime, api: &Api, slug: &RepoSlug, pr: &PullRequest) {
+/// skipped with a note rather than producing a 403 that looks like a failure of the close. A
+/// branch that is already gone is a note too.
+async fn delete_head_branch(
+    rt: &Runtime,
+    api: &Api,
+    slug: &RepoSlug,
+    pr: &PullRequest,
+    steps: &Steps,
+) -> Result<()> {
     if common::is_agit(pr) {
         support::note(rt.term(), "no head branch to delete: this pull request arrived over AGit");
-        return;
+        return Ok(());
     }
-    let Some(head) = pr.head.as_ref() else { return };
+    let Some(head) = pr.head.as_ref() else { return Ok(()) };
     if !common::head_in_repo(slug, pr) {
         support::note(rt.term(), "the head branch is in another repository, so it was left alone");
-        return;
+        return Ok(());
     }
-    match api.repo().delete_branch(&slug.owner, &slug.name, &head.r#ref).await {
-        Ok(()) => support::note(rt.term(), &format!("deleted branch {}", head.r#ref)),
-        Err(e) => support::note(rt.term(), &format!("could not delete branch {}: {e}", head.r#ref)),
-    }
+    let branch = &head.r#ref;
+    let said = match branch::delete_branch(api, slug, branch).await {
+        Ok(Deleted::Now) => format!("deleted branch {branch}"),
+        // By whoever owns it or with an earlier close: as asked.
+        Ok(Deleted::Before) => format!("branch {branch} was already gone"),
+        Err(e) => {
+            let retry = steps::delete_by_api(slug, "branches", branch);
+            return Err(steps.failed(format!("delete branch {branch}"), e, retry));
+        }
+    };
+    support::note(rt.term(), &said);
+    Ok(())
 }
 
 // ------------------------------------------------------------------------------------------ ready
@@ -220,7 +288,7 @@ pub async fn run_comment(
         _ => return Err(support::missing("-b/--body or -F/--body-file", "a comment body")),
     };
     if body.trim().is_empty() {
-        return Err(Error::new(ErrorKind::Cancelled));
+        return Err(support::interact::cancelled());
     }
 
     let option = CreateIssueCommentOption { body, ..Default::default() };
@@ -228,6 +296,7 @@ pub async fn run_comment(
         .issue()
         .create_comment(&found.slug.owner, &found.slug.name, found.index(), &option)
         .await?;
+    support::interact::delivered();
 
     if emit.machine() {
         return emit.json(&comment);
@@ -335,33 +404,9 @@ async fn edit(
 ) -> Result<(PullRequest, Vec<String>)> {
     let api = support::api(rt);
     let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
-    // Seeded with the current title and body, so `-e` opens what is there rather than a blank
-    // buffer — an editor that discards the existing description is a trap, not a convenience —
-    // and its first line is the title, as `-e` promises and `issue edit -e` does.
-    let title = args.title.as_deref().unwrap_or(&found.pr.title);
-    let supplied = args.body.resolve(rt, &support::editor_seed(title, &found.pr.body))?;
-    // After an editor session the buffer is the title and the whole description: its first line
-    // is the title over `--title`, which only seeded it, and a body deleted there is cleared
-    // rather than left as it was. A buffer with no title is refused, as `issue edit -e` refuses
-    // it, before anything is sent.
-    let (title, text) = if args.body.editor {
-        let (title, text) = supplied.edited()?;
-        (Some(title), Some(text))
-    } else {
-        (args.title.clone(), supplied.body)
-    };
-    let mut body = Map::new();
-    if let Some(title) = title {
-        body.insert("title".to_owned(), Value::String(title));
-    }
-    if let Some(text) = text {
-        body.insert("body".to_owned(), Value::String(text));
-    }
-    if let Some(base) = &args.base {
-        body.insert("base".to_owned(), Value::String(base.clone()));
-    }
     // The milestone title, the label names and the `@me` assignees are three independent
-    // read-only lookups made before the patch is sent, so they run at the same time.
+    // read-only lookups made before the patch is sent, so they run at the same time, and before
+    // an editor opens, so that a name that is not there costs no text.
     //
     // `join!` with a fixed unwrap order rather than `try_join!`: today a bad milestone title
     // always beats a bad label name because the milestone was looked up first, and
@@ -408,19 +453,45 @@ async fn edit(
         Ok(Some(names))
     };
     let resolved = futures::join!(resolve_milestone, resolve_labels, resolve_assignees);
+    let (milestone, label_ids, assignee_names) = (resolved.0?, resolved.1?, resolved.2?);
 
+    // Seeded with the current title and body, so `-e` opens what is there rather than a blank
+    // buffer — an editor that discards the existing description is a trap, not a convenience —
+    // and its first line is the title, as `-e` promises and `issue edit -e` does.
+    let title = args.title.as_deref().unwrap_or(&found.pr.title);
+    let supplied = args.body.resolve(rt, &support::editor_seed(title, &found.pr.body))?;
+    // After an editor session the buffer is the title and the whole description: its first line
+    // is the title over `--title`, which only seeded it, and a body deleted there is cleared
+    // rather than left as it was. A buffer with no title is refused, as `issue edit -e` refuses
+    // it, before anything is sent.
+    let (title, text) = if args.body.editor {
+        let (title, text) = supplied.edited()?;
+        (Some(title), Some(text))
+    } else {
+        (args.title.clone(), supplied.body)
+    };
+    let mut body = Map::new();
+    if let Some(title) = title {
+        body.insert("title".to_owned(), Value::String(title));
+    }
+    if let Some(text) = text {
+        body.insert("body".to_owned(), Value::String(text));
+    }
+    if let Some(base) = &args.base {
+        body.insert("base".to_owned(), Value::String(base.clone()));
+    }
     // Inserted in the order the serial version inserted them, so the patch body is
     // byte-identical.
-    if let Some(id) = resolved.0? {
+    if let Some(id) = milestone {
         body.insert("milestone".to_owned(), Value::from(id));
     }
     let mut notes = Vec::new();
-    if let Some((ids, label_notes)) = resolved.1? {
+    if let Some((ids, label_notes)) = label_ids {
         let ids: Vec<i64> = ids.into_iter().map(LabelId::get).collect();
         body.insert("labels".to_owned(), Value::from(ids));
         notes = label_notes;
     }
-    if let Some(names) = resolved.2? {
+    if let Some(names) = assignee_names {
         body.insert("assignees".to_owned(), Value::from(names));
     }
 
@@ -431,6 +502,7 @@ async fn edit(
     }
 
     let updated = patch(rt, &found.slug, found.index(), Value::Object(body)).await?;
+    support::interact::delivered();
     Ok((updated, notes))
 }
 

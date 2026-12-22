@@ -3,4 +3,4 @@ source: crates/fjo/tests/cli.rs
 expression: shown
 ---
 exit Some(2)
-{"error":{"code":2,"kind":"usage","message":"other.example/o/r names host other.example, but this command is talking to 127.0.0.1:1; add --host other.example","detail":"error: other.example/o/r names host other.example, but this command is talking to 127.0.0.1:1; add --host other.example\n\nwhat to do:\n  1. fjo --help\n  2. fjo raw search <words>  (find the operation you want)"}}
+{"error":{"code":2,"kind":"usage","message":"other.example/o/r names host other.example, but this command is talking to 127.0.0.1:1; add --host other.example","detail":"error: other.example/o/r names host other.example, but this command is talking to 127.0.0.1:1; add --host other.example\n\nwhat to do:\n  1. fjo --help\n  2. fjo raw search issue  (find an API operation by its words)"}}

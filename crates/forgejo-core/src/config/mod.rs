@@ -11,13 +11,6 @@
 //! Keeping them apart means `fjo config list` can be pasted into an issue without a
 //! redaction pass, which is the whole reason `gh` splits them too.
 
-// `crate::Error` is 168 bytes: `kind` is boxed, but `RequestCtx` is inline and holds seven
-// owned fields. Clippy's 128-byte threshold therefore fires on every fallible function in
-// the crate. The right fix is to shrink `Error` in `error/mod.rs` (box `RequestCtx`, or move
-// it behind the boxed kind); until then, allowing it here beats sprinkling per-function
-// attributes over a whole module tree.
-#![allow(clippy::result_large_err)]
-
 pub mod hosts;
 mod instance;
 pub mod secrets;
@@ -26,12 +19,13 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use crate::error::{Error, ErrorKind, Result, local_failure};
+use crate::error::render::Command;
+use crate::error::{Error, ErrorKind, Result, WarningFix, local_failure, usage};
 
 pub use hosts::longest_subpath_prefix;
-pub use hosts::{HostEntry, HostKey, HostPart, Hosts, Login, NamedHost, Origin};
+pub use hosts::{HostEntry, HostFlag, HostKey, HostPart, Hosts, Login, NamedHost, Origin};
 pub use instance::Instance;
-pub use secrets::{CredStore, CredentialStore, Credentials, EnvSecrets, Slot, Token};
+pub use secrets::{CredStore, CredentialStore, Credentials, EnvSecrets, Grant, Slot, Token};
 
 /// The preferences file, relative to the config directory.
 pub const CONFIG_FILE: &str = "config.toml";
@@ -175,9 +169,7 @@ pub fn config_dir(env: &dyn Env) -> Result<PathBuf> {
         return Ok(PathBuf::from(dir).join("fjo"));
     }
     let base = etcetera::choose_base_strategy().map_err(|e| {
-        Error::new(ErrorKind::Usage(format!(
-            "cannot locate a configuration directory ({e}); set FJO_CONFIG_DIR"
-        )))
+        usage(format!("cannot locate a configuration directory ({e}); set FJO_CONFIG_DIR"))
     })?;
     Ok(etcetera::BaseStrategy::config_dir(&base).join("fjo"))
 }
@@ -204,11 +196,7 @@ pub(crate) fn invalid_toml(path: &Path, text: &str, e: &toml::de::Error) -> Erro
     } else {
         unechoed(e.message())
     };
-    crate::error::usage(format!(
-        "{} is not valid TOML: {}{what}",
-        path.display(),
-        at.unwrap_or_default()
-    ))
+    usage(format!("{} is not valid TOML: {}{what}", path.display(), at.unwrap_or_default()))
 }
 
 /// What is wrong at a spanned value, in words that carry nothing of it: the kind of error, read
@@ -396,6 +384,9 @@ pub struct Config {
     dir: PathBuf,
     path: PathBuf,
     table: toml::Table,
+    /// The per-host sections [`Config::for_hosts`] found to be about another address than the
+    /// host of that name is reached at.
+    elsewhere: Vec<String>,
 }
 
 impl Config {
@@ -419,12 +410,69 @@ impl Config {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => toml::Table::new(),
             Err(e) => return Err(e.into()),
         };
-        Ok(Self { dir: dir.to_owned(), path, table })
+        Ok(Self { dir: dir.to_owned(), path, table, elsewhere: Vec::new() })
     }
 
     /// An empty in-memory config rooted at `dir`. Used by tests and by `fjo config init`.
     pub fn empty_at(dir: &Path) -> Self {
-        Self { dir: dir.to_owned(), path: dir.join(CONFIG_FILE), table: toml::Table::new() }
+        Self {
+            dir: dir.to_owned(),
+            path: dir.join(CONFIG_FILE),
+            table: toml::Table::new(),
+            elsewhere: Vec::new(),
+        }
+    }
+
+    /// Leave out of every reading the sections written with a scheme fjo does not reach that
+    /// host over: `[hosts."http://git.example.org"]` says nothing of the instance `hosts` has at
+    /// `https://git.example.org`, as `--host http://git.example.org` does not name it either. A
+    /// host's name alone cannot tell the two apart, so the hosts are asked. The section stays in
+    /// the file.
+    pub fn for_hosts(&mut self, hosts: &Hosts) {
+        let sections = self.table.get("hosts").and_then(toml::Value::as_table);
+        let names = sections.into_iter().flat_map(toml::Table::keys);
+        self.elsewhere = names.filter(|n| hosts.is_elsewhere(n)).cloned().collect();
+    }
+
+    /// A warning for each per-host section that names a host in `hosts` over a scheme fjo does not
+    /// reach it over, as one written before the host moved to https does: it applies to nothing.
+    ///
+    /// Only its settings that the host has none of its own for: one made since is not to be
+    /// replaced by the old one.
+    pub fn ignored_sections(&self, hosts: &Hosts) -> Vec<ErrorKind> {
+        let sections = self.table.get("hosts").and_then(toml::Value::as_table);
+        let mut warnings = Vec::new();
+        for (name, settings) in sections.into_iter().flatten() {
+            let (Some(host), Some(settings)) = (hosts.meant_by(name), settings.as_table()) else {
+                continue;
+            };
+            let current = self.host_sections(host.name.as_str());
+            let set_since = |key: &str| {
+                current.iter().any(|(n, set)| !hosts.is_elsewhere(n) && set.contains_key(key))
+            };
+            let known =
+                settings.iter().filter(|(key, _)| KEYS.contains(&key.as_str()) && !set_since(key));
+            let commands: Vec<String> = known
+                .map(|(key, value)| {
+                    let set =
+                        Command::new("config set").operand(key).operand(&render_scalar(value));
+                    set.with_host(&host.name.to_string()).into()
+                })
+                .collect();
+            if commands.is_empty() {
+                continue;
+            }
+            let section = crate::http::redact::typed(name);
+            let problem = format!(
+                "the settings for {section} in {} are not applied: fjo reaches {} at {}",
+                self.path.display(),
+                host.name,
+                crate::http::redact::typed(&host.url),
+            );
+            let fix = WarningFix::SetForHost { section, commands, path: self.path.clone() };
+            warnings.push(ErrorKind::Warning { problem, fix });
+        }
+        warnings
     }
 
     pub fn dir(&self) -> &Path {
@@ -458,7 +506,7 @@ impl Config {
     }
 
     /// Sets a top-level key, or a per-host override in the section named `host` when it is given:
-    /// a saved host's name as saved, else the host as [`HostKey::parse`] spells it, which is
+    /// a saved host's name as saved, else the host's shortest spelling, which is
     /// [`Hosts::config_key`](hosts::Hosts::config_key)'s answer for a typed `--host`.
     ///
     /// Validates against [`KEYS`] and against each key's value vocabulary, so a typo like
@@ -477,17 +525,13 @@ impl Config {
                     .entry("hosts".to_owned())
                     .or_insert_with(|| toml::Value::Table(toml::Table::new()));
                 let Some(hosts) = hosts.as_table_mut() else {
-                    return Err(Error::new(ErrorKind::Usage(
-                        "config.toml: `hosts` is not a table".into(),
-                    )));
+                    return Err(usage("config.toml: `hosts` is not a table"));
                 };
                 let entry = hosts
                     .entry(h.as_str().to_owned())
                     .or_insert_with(|| toml::Value::Table(toml::Table::new()));
                 let Some(entry) = entry.as_table_mut() else {
-                    return Err(Error::new(ErrorKind::Usage(format!(
-                        "config.toml: `hosts.{h}` is not a table"
-                    ))));
+                    return Err(usage(format!("config.toml: `hosts.{h}` is not a table")));
                 };
                 entry.insert(key.to_owned(), toml::Value::String(value));
             }
@@ -561,8 +605,15 @@ impl Config {
             return Vec::new();
         };
         let named = sections.get_key_value(exact);
+        // Asked for with its scheme, the host is not a saved one, and its scheme decides. Without
+        // one, the scheme is what the saved hosts say it is.
+        let asked = NamedHost::parse(exact).ok().filter(|_| exact.contains("://"));
+        let applies = |n: &String| match &asked {
+            Some(asked) => NamedHost::parse(n).map_or(true, |named| named.agrees_with(asked)),
+            None => !self.elsewhere.contains(n),
+        };
         let same = sections.iter().filter(|(n, _)| {
-            n.as_str() != exact && HostKey::saved(n).same_host(host, HostPart::Site)
+            n.as_str() != exact && applies(n) && HostKey::saved(n).same_host(host, HostPart::Site)
         });
         named
             .into_iter()
@@ -654,18 +705,14 @@ impl Config {
     /// belongs to the binary, which is the only place that knows the command tree.
     pub fn set_alias(&mut self, name: &str, expansion: &str) -> Result<()> {
         if name.trim().is_empty() || name.starts_with('-') {
-            return Err(Error::new(ErrorKind::Usage(format!(
-                "{name:?} is not a usable alias name"
-            ))));
+            return Err(usage(format!("{name:?} is not a usable alias name")));
         }
         let t = self
             .table
             .entry("aliases".to_owned())
             .or_insert_with(|| toml::Value::Table(toml::Table::new()));
         let Some(t) = t.as_table_mut() else {
-            return Err(Error::new(ErrorKind::Usage(
-                "config.toml: `aliases` is not a table".into(),
-            )));
+            return Err(usage("config.toml: `aliases` is not a table"));
         };
         t.insert(name.to_owned(), toml::Value::String(expansion.to_owned()));
         Ok(())
@@ -682,19 +729,16 @@ impl Config {
 
 fn check_key(key: &str) -> Result<&'static str> {
     KEYS.iter().find(|&&k| k == key).copied().ok_or_else(|| {
-        Error::new(ErrorKind::Usage(format!(
-            "unknown config key {key:?}; known keys: {}",
-            KEYS.join(", ")
-        )))
+        usage(format!("unknown config key {key:?}; known keys: {}", KEYS.join(", ")))
     })
 }
 
 fn check_value(key: &'static str, value: &str) -> Result<String> {
     let bad = |allowed: &[&str]| {
-        Error::new(ErrorKind::Usage(format!(
+        usage(format!(
             "{value:?} is not a valid value for {key}; expected one of: {}",
             allowed.join(", ")
-        )))
+        ))
     };
     match key {
         "prompt" => {
@@ -736,6 +780,7 @@ fn render_scalar(v: &toml::Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::ErrorKind;
 
     fn tmp() -> tempfile::TempDir {
         tempfile::tempdir().unwrap()
@@ -941,6 +986,44 @@ mod tests {
         // A saved name that no longer reads as a host still has its own section.
         assert_eq!(c.editor(Some("not a host")).as_deref(), Some("joe"));
         assert_eq!(c.editor(Some("not  a host")).as_deref(), Some("vim"));
+    }
+
+    /// Bug this prevents: a section written with a scheme read as its bare host, so the settings
+    /// for an address over http applied to the instance fjo reaches over https at that name.
+    #[test]
+    fn a_section_with_a_scheme_is_for_the_instance_on_that_scheme() {
+        let dir = tmp();
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "editor = \"vim\"\n[hosts.\"https://a.example\"]\neditor = \"hx\"\n\
+             [hosts.\"http://b.example\"]\neditor = \"nano\"\n\
+             [hosts.\"http://c.example\"]\neditor = \"ed\"\n\
+             [hosts.\"http://d.example\"]\neditor = \"joe\"\n\
+             [hosts.\"d.example\"]\npager = \"cat\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("hosts.toml"),
+            "version = 1\n\
+             [[hosts]]\nname = \"a.example\"\nurl = \"https://a.example\"\n\
+             [[hosts]]\nname = \"b.example\"\nurl = \"http://b.example\"\n\
+             [[hosts]]\nname = \"c.example\"\nurl = \"https://c.example\"\n\
+             [[hosts]]\nname = \"d.example\"\nurl = \"https://d.example\"\n",
+        )
+        .unwrap();
+        let mut c = Config::load_from_dir(dir.path()).unwrap();
+        c.for_hosts(&Hosts::load_from_dir(dir.path()).unwrap());
+        assert_eq!(c.editor(Some("a.example")).as_deref(), Some("hx"));
+        assert_eq!(c.editor(Some("b.example")).as_deref(), Some("nano"));
+        assert_eq!(c.editor(Some("c.example")).as_deref(), Some("vim"));
+        // Nor does it hide the one written under the host's own name, and it is kept in the file.
+        assert_eq!(c.editor(Some("d.example")).as_deref(), Some("vim"));
+        assert_eq!(c.pager(Some("d.example")).as_deref(), Some("cat"));
+        c.set(Some(&HostKey::parse("c.example").unwrap()), "editor", "hx").unwrap();
+        c.save().unwrap();
+        let text = std::fs::read_to_string(dir.path().join("config.toml")).unwrap();
+        assert!(text.contains("[hosts.\"http://c.example\"]\neditor = \"ed\""), "{text}");
+        assert!(text.contains("[hosts.\"c.example\"]\neditor = \"hx\""), "{text}");
     }
 
     /// Bug this prevents: a key read from the first section that names the host, and from none

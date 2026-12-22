@@ -66,7 +66,7 @@ const WRITE_ONLY: &[(&str, Read)] = &[
     ("repos/{owner}/{repo}/diffpatch", Read::Nothing),
     ("repos/{template_owner}/{template_repo}/generate", Read::Nothing),
     ("repos/migrate", Read::Nothing),
-    ("repos/{owner}/{repo}/wiki/new", Read::Nothing),
+    ("repos/{owner}/{repo}/wiki/new", Read::At("repos/{owner}/{repo}/wiki/pages")),
     ("org/{org}/repos", Read::At("orgs/{org}/repos")),
     // Issues.
     (

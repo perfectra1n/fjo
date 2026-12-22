@@ -44,17 +44,17 @@ pub struct Args {
 #[derive(Debug, Subcommand)]
 pub enum Cmd {
     /// List who reacted, and with what
-    List(Target),
+    List(TargetArgs),
     /// Add your reaction
-    Add(Content),
+    Add(ContentArgs),
     /// Take your reaction back
-    Remove(Content),
+    Remove(ContentArgs),
 }
 
 /// Which object to act on. Exactly one of the two, always spelled out.
 #[derive(Debug, Clone, ClapArgs)]
 #[group(required = true, multiple = false)]
-pub struct Target {
+pub struct TargetArgs {
     /// The issue or pull request number, as in `#42`
     #[arg(value_parser = crate::args::refusing::<IssueIndex>, long, value_name = "NUMBER")]
     pub issue: Option<IssueIndex>,
@@ -65,7 +65,7 @@ pub struct Target {
 }
 
 #[derive(Debug, ClapArgs)]
-pub struct Content {
+pub struct ContentArgs {
     /// The reaction, as Forgejo names it: +1, -1, laugh, confused, heart, hooray, rocket, eyes
     ///
     /// `allow_hyphen_values` because `-1` is one of the two most-used reactions and would
@@ -74,7 +74,7 @@ pub struct Content {
     pub content: String,
 
     #[command(flatten)]
-    pub target: Target,
+    pub target: TargetArgs,
 }
 
 /// The resolved target, so no code below this point can reach for the wrong id.
@@ -88,7 +88,7 @@ impl On {
     /// clap's argument group has already guaranteed exactly one, but the group is a *parser*
     /// constraint and this function is called from tests too, so the impossible case is named
     /// rather than unwrapped.
-    fn resolve(target: &Target) -> Result<Self> {
+    fn resolve(target: &TargetArgs) -> Result<Self> {
         match (target.issue, target.comment) {
             (Some(index), None) => Ok(Self::Issue(index)),
             (None, Some(id)) => Ok(Self::Comment(id)),
@@ -304,9 +304,9 @@ mod tests {
     /// make an ambiguous command line silently pick an endpoint.
     #[test]
     fn a_target_must_be_named_exactly_once() {
-        let both = Target { issue: Some(IssueIndex::new(1)), comment: Some(CommentId::new(2)) };
+        let both = TargetArgs { issue: Some(IssueIndex::new(1)), comment: Some(CommentId::new(2)) };
         assert_eq!(On::resolve(&both).unwrap_err().exit_code(), 2);
-        let neither = Target { issue: None, comment: None };
+        let neither = TargetArgs { issue: None, comment: None };
         let e = On::resolve(&neither).unwrap_err();
         assert!(e.to_string().contains("--issue"), "{e}");
         assert!(e.to_string().contains("--comment"), "{e}");

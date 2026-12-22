@@ -35,29 +35,29 @@ use crate::global::GlobalOpts;
 #[derive(Debug, Subcommand)]
 pub enum Cmd {
     /// Show git directories on the server's disk that Forgejo has no record of
-    List(List),
+    List(ListArgs),
 
     /// Register an unadopted directory as a repository owned by an existing account
     ///
     /// The owner in OWNER/NAME must already exist as an account or organization; adoption does
     /// not create one.
-    Adopt(One),
+    Adopt(OneArgs),
 
     /// Delete an unadopted directory from the server's disk
     ///
     /// This erases files. Nothing in Forgejo undoes it.
-    Delete(One),
+    Delete(OneArgs),
 }
 
 #[derive(Debug, ClapArgs)]
-pub struct List {
+pub struct ListArgs {
     /// Only paths matching this substring
     #[arg(value_name = "PATTERN")]
     pub pattern: Option<String>,
 }
 
 #[derive(Debug, ClapArgs)]
-pub struct One {
+pub struct OneArgs {
     /// The directory, as `fjo admin adopt list` prints it: owner/name
     #[arg(value_name = "OWNER/NAME", value_parser = owner_name)]
     pub path: RepoRef,
@@ -202,7 +202,7 @@ mod tests {
                 &api,
                 &globals,
                 &mut emit,
-                &Cmd::List(List { pattern: None }),
+                &Cmd::List(ListArgs { pattern: None }),
             )
             .await
             .unwrap();
@@ -236,7 +236,7 @@ mod tests {
             &buf,
         );
 
-        let one = |yes| One { path: "ada/restored".parse().unwrap(), yes: YesArg { yes } };
+        let one = |yes| OneArgs { path: "ada/restored".parse().unwrap(), yes: YesArg { yes } };
         run(
             &Instance::alone(testing::BASE).unwrap(),
             &api,
@@ -281,7 +281,7 @@ mod tests {
             &buf,
         );
         let cmd =
-            Cmd::Delete(One { path: "ada/restored".parse().unwrap(), yes: YesArg::default() });
+            Cmd::Delete(OneArgs { path: "ada/restored".parse().unwrap(), yes: YesArg::default() });
         let e = run(&Instance::alone(testing::BASE).unwrap(), &api, &globals, &mut emit, &cmd)
             .await
             .unwrap_err();

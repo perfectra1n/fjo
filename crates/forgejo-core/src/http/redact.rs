@@ -28,7 +28,9 @@
 //!    or `#` can only be a host: one with a dot, a port or brackets, or one that a query follows.
 //!    `https://h.example/src/a@b` is an address and kept; `https://u:a/b@h`, `https://Ab3/Cd4@h`
 //!    and, without a scheme, `feature/a@b` are masked up to the `@`. Every URL written inside the
-//!    value is read again on its own.
+//!    value is read again on its own. A space ends the URL in free text ([`urls_in_text`]); where
+//!    the whole value is one ([`url()`], [`argument`]) a password may hold that too, so the `@` is
+//!    then the last one before the first `/`: `https://u:pa ss@h/o/r`.
 
 use std::borrow::Cow;
 use std::ops::Range;
@@ -215,7 +217,21 @@ pub fn body_value(cx: BodyContext<'_>, key: &str, value: &str) -> String {
     if names_a_url(key) {
         return foreign_urls_masked(cx.instance, value);
     }
+    if names_an_address(key) {
+        return argument(value).into_owned();
+    }
+    // One URL whose password has a space in it, and not a text that starts with a URL.
+    let ends_in_url = value.rsplit_once('@').is_some_and(|(_, h)| !h.contains(char::is_whitespace));
+    if scheme_len(value) > 0 && ends_in_url {
+        return argument(value).into_owned();
+    }
     url_or_urls_in(value).into_owned()
+}
+
+/// Whether a body key says its value is the address of a repository and nothing else: a
+/// migration's `clone_addr`, a push mirror's `remote_address`.
+fn names_an_address(key: &str) -> bool {
+    matches!(&*key.to_ascii_lowercase(), "clone_addr" | "remote_address")
 }
 
 /// Whether a body key says its value is a URL, or a list of them.
@@ -237,10 +253,17 @@ pub fn is_single_url(s: &str) -> bool {
         && !s.chars().any(char::is_whitespace)
 }
 
-/// Redact `s` as one URL when it is one, else every URL inside it. One argument of a command
-/// line is read this way too, so a delimiter inside a password does not end the URL early.
+/// Redact `s` as one URL when it is one, else every URL inside it, so a delimiter inside a
+/// password does not end the URL early.
 pub fn url_or_urls_in(s: &str) -> Cow<'_, str> {
     if is_single_url(s) { url(s) } else { urls_in_text(s) }
+}
+
+/// Redact one argument of a command line, or another value that is a URL if it holds one at all:
+/// [`url_or_urls_in`], but a space inside a password does not end the URL either.
+pub fn argument(s: &str) -> Cow<'_, str> {
+    let spaced = spaced_userinfo(s).into_iter().collect();
+    then(masked(s, spaced), url_or_urls_in)
 }
 
 /// Redact every `scheme://` URL embedded in free text, leaving the rest byte-for-byte alone.
@@ -559,6 +582,7 @@ pub fn header_map(map: &http::HeaderMap) -> Vec<(String, String)> {
 /// `user:pass@host/owner/name`); free text belongs to [`urls_in_text`].
 pub fn url(u: &str) -> Cow<'_, str> {
     let mut spans = secret_query_spans(u);
+    spans.extend(spaced_userinfo(u));
     spans.extend(userinfo_spans(u));
     spans.extend(encoded_userinfo_spans(u));
     masked(u, spans)
@@ -568,7 +592,7 @@ pub fn url(u: &str) -> Cow<'_, str> {
 /// URL in it. A label or a milestone may be called anything, a URL included, and `pkg@1.2` is a
 /// name and not a login on a host.
 pub fn name(typed: &str) -> Cow<'_, str> {
-    if typed.contains("://") { url_or_urls_in(typed) } else { Cow::Borrowed(typed) }
+    if typed.contains("://") { argument(typed) } else { Cow::Borrowed(typed) }
 }
 
 /// The userinfo of every URL written percent-encoded in `value`, as it is when a name that is a
@@ -770,7 +794,21 @@ pub fn typed(value: &str) -> String {
     let core = value.trim();
     let start = value.len() - value.trim_start().len();
     let (lead, trail) = (&value[..start], &value[start + core.len()..]);
-    format!("{lead}{}{trail}", url(core))
+    let spaced = spaced_userinfo(core).or_else(|| typed_login(core)).into_iter().collect();
+    format!("{lead}{}{trail}", then(masked(core, spaced), url))
+}
+
+/// The userinfo of a typed value with whitespace in it, scheme or not: all up to the last `@`,
+/// when there is a `:` in it with a password after it. `h:3000/a b@c` has a port there, and
+/// `a/b: c@d` starts with a path.
+fn typed_login(value: &str) -> Option<Range<usize>> {
+    let start = authority_start(value);
+    let len = value[start..].rfind('@')?;
+    let userinfo = &value[start..start + len];
+    let (login, password) = userinfo.split_once(':')?;
+    let port = password.split_once('/').is_some_and(|(p, _)| p.bytes().all(|b| b.is_ascii_digit()));
+    let spaced = userinfo.contains(char::is_whitespace);
+    (spaced && !port && !login.contains(['/', '?', '#'])).then_some(start..start + len)
 }
 
 /// A URL with its credentials left out rather than masked, for a command meant to be pasted:
@@ -851,10 +889,27 @@ fn authority_start(value: &str) -> usize {
 
 /// Rule 2 for the URL `value` starts with, if it has a userinfo to mask.
 fn userinfo_span(value: &str) -> Option<Range<usize>> {
+    if let Some(spaced) = spaced_userinfo(value) {
+        return Some(spaced);
+    }
     let start = authority_start(value);
     let end = next_scheme(value, start).unwrap_or(value.len());
     let len = userinfo_len(&value[..start], &value[start..end])?;
     Some(start..start + len)
+}
+
+/// The userinfo of a `value` that is one URL, when there is whitespace in it: all up to the last
+/// `@` before the first `/`. `https://example.com or bob@example.com` is no such value: a host's
+/// name is what stands first, and nothing says that a password follows.
+fn spaced_userinfo(value: &str) -> Option<Range<usize>> {
+    let start = authority_start(value);
+    let rest = &value[start..];
+    let len = rest[..rest.find('/').unwrap_or(rest.len())].rfind('@')?;
+    let userinfo = &rest[..len];
+    let first = userinfo.split(char::is_whitespace).next().filter(|first| *first != userinfo)?;
+    let no_password = !userinfo.contains([':', '@']);
+    let other = no_password && (is_ssh(&value[..start]) || first.contains('.'));
+    (start > 0 && !other).then_some(start..start + len)
 }
 
 /// Rule 2 for every URL in `value`: the one it starts with, and each `scheme://` after it, whose
@@ -1010,7 +1065,7 @@ mod tests {
             "token=", " ",
         ];
         let try_all = |s: &str| {
-            let _ = (url(s), name(s), typed(s), userinfo(s), urls_in_text(s), url_or_urls_in(s));
+            let _ = (url(s), name(s), typed(s), userinfo(s), urls_in_text(s), argument(s));
             let _ = (without_credentials(s), without_userinfo(s), text(s, &["é"]));
             let _ = (header_value("location", s), is_actions_secret_route(s), is_single_url(s));
             let _ = (is_sensitive_query(s, s), is_sensitive_body_key(s, Some(s)));
@@ -1320,6 +1375,44 @@ mod tests {
         }
     }
 
+    /// Bug this prevents: a login with a space in its password refused with the password quoted,
+    /// because only a scheme in front said that what comes before the `@` is one.
+    #[test]
+    fn a_space_in_a_typed_password_does_not_defeat_the_masking() {
+        for (value, kept) in [
+            ("u:pass x@h", "<redacted>@h"),
+            ("u:pass x@h/o/r", "<redacted>@h/o/r"),
+            ("u:12 34@h", "<redacted>@h"),
+            ("//u:pass x@h", "//<redacted>@h"),
+            ("x u:pass@h", "<redacted>@h"),
+            ("u:pass x/y@h", "<redacted>@h"),
+            ("u:p/ss x@h", "<redacted>@h"),
+            ("https://u:pass x/y@h", "https://<redacted>@h"),
+            (" u:pass x@h ", " <redacted>@h "),
+            // No password: a host with a port and a path, a path with an `@`, plain words.
+            ("h:3000/a b@c", "h:3000/a b@c"),
+            ("https://h:3000/a b@c", "https://h:3000/a b@c"),
+            ("a/b: c@d", "a/b: c@d"),
+            ("Bob Smith <bob@h>", "Bob Smith <bob@h>"),
+        ] {
+            assert_eq!(typed(value), kept, "{value:?}");
+        }
+    }
+
+    /// Bug this prevents: a request body shown by a dry run with the password of a URL in it,
+    /// because a space in the password ended the URL.
+    #[test]
+    fn a_body_value_that_is_a_url_with_a_space_in_its_password_is_masked() {
+        let cx = BodyContext::default();
+        for (value, kept) in [
+            ("https://u:pass x@h/o/r", "https://<redacted>@h/o/r"),
+            ("https://u:pass x@h", "https://<redacted>@h"),
+            ("https://h.test: ask bob@h.test about it", "https://h.test: ask bob@h.test about it"),
+        ] {
+            assert_eq!(body_value(cx, "description", value), kept);
+        }
+    }
+
     /// Bug this prevents: an issue body pasted full of links taking quadratic time to scrub,
     /// because each URL's start was found by scanning from the beginning of the text.
     #[test]
@@ -1522,6 +1615,35 @@ mod tests {
         ] {
             assert_eq!(urls_in_text(prose), prose);
         }
+    }
+
+    /// Bug this prevents: the rest of a password with a space in it, as a remote's URL may have
+    /// one, printed after the mask or with no mask at all. In a sentence a space ends the URL.
+    #[test]
+    fn a_password_with_a_space_is_masked_where_the_value_is_one_url() {
+        for (leaky, masked) in [
+            ("https://u:LE AK@h/o/r", "https://<redacted>@h/o/r"),
+            ("https://LE AK@h.example/o/r.git", "https://<redacted>@h.example/o/r.git"),
+            ("https://u:L@E\tA K@h/o/a b@c", "https://<redacted>@h/o/a b@c"),
+            ("//u:LE AK@h/o/r", "//<redacted>@h/o/r"),
+            ("ssh://u:LE AK@h/o/r", "ssh://<redacted>@h/o/r"),
+        ] {
+            assert_eq!(url(leaky), masked);
+            assert_eq!(typed(&format!(" {leaky}\n")), format!(" {masked}\n"));
+            assert_eq!(argument(leaky), masked);
+            assert_eq!(name(leaky), if leaky.starts_with("//") { leaky } else { masked });
+            assert_eq!(body_value(BodyContext::default(), "clone_addr", leaky), masked);
+            assert_eq!(body_value(BodyContext::default(), "remote_address", leaky), masked);
+            assert!(userinfo(leaky).is_some_and(|u| u.ends_with('K')), "{leaky}");
+        }
+        assert_eq!(without_userinfo("https://u:pa ss@h/o/r"), "https://h/o/r");
+        for plain in ["https://h.example/a b@c", "https://h.example see bob", "a b@c"] {
+            assert_eq!(url(plain), plain);
+            assert_eq!(argument(plain), plain);
+        }
+        let prose = "https://example.com or email bob@example.com";
+        assert_eq!(urls_in_text(prose), prose);
+        assert_eq!(body_value(BodyContext::default(), "body", prose), prose);
     }
 
     /// Bug this prevents: `//bob:pw@host/x` and `bob:pw@host/x`, which people write and which git

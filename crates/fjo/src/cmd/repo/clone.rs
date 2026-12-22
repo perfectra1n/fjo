@@ -11,16 +11,17 @@
 //! command is what puts the `upstream` remote there for it to score.
 
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap::Args as ClapArgs;
-use forgejo_core::context::git::{CloneSpec, FetchSpec};
+use forgejo_core::context::git::{CloneSpec, FetchSpec, GitCtx};
 use forgejo_core::context::{RESOLVED_BASE, resolved_key};
 use forgejo_core::{Result, types::RepoSlug};
 use forgejo_model::Repository;
 
 use crate::args::{DefaultOwner, RepoArg};
 use crate::cmd::support;
+use crate::cmd::support::steps::{self, Local, Steps};
 use crate::runtime::Runtime;
 
 #[derive(Debug, ClapArgs)]
@@ -86,25 +87,27 @@ fn clone(rt: &Runtime, args: &Args, slug: &RepoSlug, repo: &Repository) -> Resul
         return Ok(());
     };
 
-    let upstream = &args.upstream_name;
+    // The clone is there by now, so a step that fails says that, and how to do the rest.
+    let mut done = Steps::default();
+    done.done(format!("{slug} was cloned into {}", dir.display()));
+    let upstream = args.upstream_name.as_str();
+    let url = clone_url(parent, args.ssh);
+    let mut plan: Vec<Local<'_>> = Vec::new();
     if git.remote_exists(upstream)? {
         support::note(rt.term(), &format!("remote {upstream} already exists; leaving it alone"));
     } else {
-        git.remote_add(upstream, &clone_url(parent, args.ssh))?;
-        // `--filter=blob:none` style clones do not want a full upstream fetch, and a `git fetch`
-        // that fails must not fail the clone: the remote is configured either way, and the next
-        // `git fetch upstream` will report the problem in context. Captured rather than shown,
-        // because a progress meter followed by "could not fetch" reads as a crash.
-        if git.fetch(&FetchSpec::new(upstream).quiet()).is_err() {
-            support::note(
-                rt.term(),
-                &format!("could not fetch {upstream}; the remote is configured"),
-            );
-        }
+        plan.push(Local {
+            doing: format!("add remote {upstream}"),
+            done: format!("remote {upstream} was added"),
+            by: steps::git(Some(&dir), &["remote", "add", upstream, &url]),
+            act: Box::new(|| add_upstream(rt, git.as_ref(), upstream, &url)),
+        });
     }
-
     // The point of the whole exercise: pull requests belong to the parent.
-    git.config_set_local(&resolved_key(upstream), RESOLVED_BASE)?;
+    plan.push(super::fork::base_is(&dir, upstream, || {
+        git.config_set_local(&resolved_key(upstream), RESOLVED_BASE)
+    }));
+    done.take(plan)?;
     support::note(
         rt.term(),
         &format!(
@@ -113,6 +116,36 @@ fn clone(rt: &Runtime, args: &Args, slug: &RepoSlug, repo: &Repository) -> Resul
         ),
     );
     Ok(())
+}
+
+fn add_upstream(rt: &Runtime, git: &dyn GitCtx, upstream: &str, url: &str) -> Result<()> {
+    git.remote_add(upstream, url)?;
+    // `--filter=blob:none` style clones do not want a full upstream fetch, and a `git fetch`
+    // that fails must not fail the clone: the remote is configured either way, and the next
+    // `git fetch upstream` will report the problem in context. Captured rather than shown,
+    // because a progress meter followed by "could not fetch" reads as a crash.
+    if git.fetch(&FetchSpec::new(upstream).quiet()).is_err() {
+        support::note(rt.term(), &format!("could not fetch {upstream}; the remote is configured"));
+    }
+    Ok(())
+}
+
+/// Refuse `dir` as the place of a clone when git would: it is there, and not an empty directory.
+/// Asked by a command that makes the repository first.
+pub(super) fn can_land_in(dir: &str, instead: &str) -> Result<()> {
+    let at = crate::session::checkout_path(Some(Path::new(dir)))
+        .map_or_else(|| PathBuf::from(dir), crate::session::ResolvedPath::into_path_buf);
+    let free = match std::fs::read_dir(&at) {
+        Ok(mut entries) => entries.next().is_none(),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    };
+    if free {
+        return Ok(());
+    }
+    Err(support::usage(format!(
+        "the clone would go to {}, which is there already and is not an empty directory; {instead}",
+        at.display()
+    )))
 }
 
 /// The URL to clone from.

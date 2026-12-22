@@ -20,7 +20,8 @@
 
 use clap::{Args as ClapArgs, Subcommand};
 use forgejo_client::{Api, query};
-use forgejo_core::error::Result;
+use forgejo_core::error::render::Command;
+use forgejo_core::error::{Batch, Error, ErrorKind, Result, StepFailure, TargetsPhase};
 use forgejo_core::types::ids::NotificationId;
 use forgejo_model::NotificationThread;
 use futures::StreamExt;
@@ -28,6 +29,7 @@ use futures::StreamExt;
 use crate::args::ThreadState;
 use crate::cmd::support;
 use crate::cmd::support::render::Blank;
+use crate::cmd::support::steps::Steps;
 use crate::cmd::support::{Emit, FieldTable, Prepared, Shown};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
@@ -87,7 +89,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         return Ok(());
     };
     support::in_runtime(globals, emit, async |rt, emit| {
-        let api = Api::new(rt.client().clone());
+        let api = support::api(rt);
         match &args.command {
             Cmd::List(a) => list(rt, emit, globals, &api, a).await,
             Cmd::Read(a) => mark(rt, globals, &api, a, ThreadState::Read).await,
@@ -167,10 +169,8 @@ async fn list(
         // threads, and 30 serial round trips against a self-hosted instance across a WAN is the
         // whole cost of the flag.
         //
-        // `buffered`, never `buffer_unordered`: with the unordered form the error that surfaces is
-        // whichever request *finished* first, which is nondeterministic run to run. `buffered`
-        // yields in input order, so the reported failure is the first listed thread that refused —
-        // the same one the sequential loop reported.
+        // `buffered`, never `buffer_unordered`: `buffered` yields in input order, so what was
+        // marked and what was refused are reported in the order they were listed.
         mark_each(api, threads.iter().map(|n| NotificationId::new(n.id)), ThreadState::Read)
             .await?;
         support::note(rt.term(), &format!("marked {} thread(s) read", threads.len()));
@@ -188,11 +188,9 @@ const MARK_CONCURRENCY: usize = 6;
 ///
 /// One request per id by design — see the call sites for why the collection routes are not used.
 ///
-/// Behaviour worth knowing when one of them refuses: sequentially, nothing after the first failure
-/// was attempted. Here up to `MARK_CONCURRENCY - 1` later ids may already have been marked when the
-/// error surfaces. That is benign for *this* operation — the route is idempotent and the gesture is
-/// "mark these read" — but it is a real difference from a `for` loop, and would not be acceptable
-/// for a mutation that cannot be repeated.
+/// Every id is tried, because each thread is its own, unless a failure comes that every later one
+/// would meet too ([`Error::stops_a_batch`]). What was marked by then is in the error beside what
+/// was not, with the command for the rest.
 async fn mark_each(
     api: &Api,
     ids: impl Iterator<Item = NotificationId>,
@@ -202,21 +200,81 @@ async fn mark_each(
     // per item would not outlive the future that reads it.
     let notify = api.notify();
     let q = to_status(status);
-    let mut marked = futures::stream::iter(ids)
-        .map(|id| notify.read_thread(id.get(), &q))
+    let stop = std::cell::Cell::new(false);
+    let (stop, notify, q) = (&stop, &notify, &q);
+    let mut marking = futures::stream::iter(ids)
+        .map(|id| async move {
+            if stop.get() {
+                return (id, None);
+            }
+            let result = notify.read_thread(id.get(), q).await;
+            if result.as_ref().is_err_and(Error::stops_a_batch) {
+                stop.set(true);
+            }
+            (id, Some(result))
+        })
         .buffered(MARK_CONCURRENCY);
     // A dry run withholds each PATCH; carrying on past them is what puts every one in the report.
-    // A real failure still stops at the first.
     let mut out = Vec::new();
     let mut withheld = None;
-    while let Some(result) = marked.next().await {
+    let mut steps = Steps::default();
+    let mut failed: Vec<(String, Error)> = Vec::new();
+    let (mut left, mut not_tried) = (Vec::new(), Vec::new());
+    while let Some((id, result)) = marking.next().await {
         match result {
-            Ok(thread) => out.push(thread),
-            Err(e) if forgejo_core::dry_run::withheld(&e) => withheld = withheld.or(Some(e)),
-            Err(e) => return Err(e),
+            Some(Ok(thread)) => {
+                steps.done(format!("thread {id} was marked {status}"));
+                out.push(thread);
+            }
+            Some(Err(e)) if forgejo_core::dry_run::withheld(&e) => {
+                withheld = withheld.or(Some(e));
+            }
+            Some(Err(e)) => {
+                left.push(id);
+                failed.push((format!("mark thread {id} {status}"), e));
+            }
+            None => {
+                left.push(id);
+                not_tried.push(format!("mark thread {id} {status}"));
+            }
         }
     }
-    withheld.map_or(Ok(out), Err)
+    if failed.is_empty() {
+        return withheld.map_or(Ok(out), Err);
+    }
+    let retry = left.iter().fold(support::command(&format!("notification {status}")), |c, id| {
+        c.operand(&id.to_string())
+    });
+    Err(unmarked(&steps, failed, not_tried, retry))
+}
+
+/// The error of a [`mark_each`] that could not mark every thread.
+fn unmarked(
+    steps: &Steps,
+    failed: Vec<(String, Error)>,
+    not_tried: Vec<String>,
+    retry: Command,
+) -> Error {
+    let mut failed = match steps.several(failed, [retry.clone().into()]) {
+        Ok(e) => return e.ending(Batch { failed: Vec::new(), not_tried }),
+        Err(failed) => failed,
+    };
+    // Nothing was marked. The one failure, or the one every thread met, is the answer.
+    if let Some(at) = failed.iter().position(|(_, e)| e.stops_a_batch() || failed.len() == 1) {
+        let (at, e) = failed.swap_remove(at);
+        let before = failed.iter().map(|(l, e)| (l.clone(), StepFailure::from(e))).collect();
+        return support::targets::stopped(
+            &mut |line| support::warn(line),
+            before,
+            &not_tried,
+            at,
+            e,
+        );
+    }
+    let total = failed.len();
+    let failed = failed.into_iter().map(|(l, e)| (l, StepFailure::from(&e))).collect();
+    let phase = TargetsPhase::Act;
+    Error::new(ErrorKind::TargetsFailed { phase, failed, total, retry: Some(retry) })
 }
 
 /// `-s/--state` wins over `-a/--all`, and `--all` means "every state".
@@ -458,6 +516,45 @@ mod tests {
         assert!(
             mark_each(&api, (1..=8).map(NotificationId::new), ThreadState::Read).await.is_err()
         );
+    }
+
+    /// Bug this prevents: `notification read 1 2 3` answering the refusal of one with that error
+    /// alone, as if none were marked. The threads marked and those refused are both said, with
+    /// the command for the ones left; a failure every thread would meet leaves the rest untried.
+    #[tokio::test]
+    async fn a_partly_marked_list_says_which_threads_are_left() {
+        let marking = async |status: u16, body: &'static str, refused: i64, ids: i64| {
+            let path = format!("/api/v1/notifications/threads/{refused}");
+            let fake = FakeTransport::new().on(
+                "PATCH".parse().unwrap(),
+                &path,
+                Canned::json(status, body),
+            );
+            let fake = Arc::new(fake.fallback(Canned::json(200, r#"{"id":0}"#)));
+            let ids = (1..=ids).map(NotificationId::new);
+            let e = mark_each(&api_for(fake), ids, ThreadState::Read).await.unwrap_err();
+            let not_tried = e.ctx.batch.as_ref().map(|b| b.not_tried.len()).unwrap_or_default();
+            (e, not_tried)
+        };
+        let (e, not_tried) = marking(404, r#"{"message":"not there"}"#, 2, 3).await;
+        assert_eq!((e.exit_code(), not_tried), (5, 0), "{e:?}");
+        let ErrorKind::PartlyDone { what, done, failed, retry } = e.kind() else { panic!("{e:?}") };
+        assert_eq!(what, "thread 1 was marked read");
+        assert_eq!(done, &["thread 3 was marked read"]);
+        assert_eq!((failed.len(), failed[0].0.as_str()), (1, "mark thread 2 read"));
+        assert_eq!(retry[0].to_string(), "fjo notification read 2");
+
+        let (e, not_tried) = marking(401, r#"{"message":"no"}"#, 2, 20).await;
+        assert_eq!(e.exit_code(), 4, "{e:?}");
+        let ErrorKind::PartlyDone { done, failed, retry, .. } = e.kind() else { panic!("{e:?}") };
+        assert!(not_tried > 0, "{e:?}");
+        assert_eq!(1 + done.len() + failed.len() + not_tried, 20, "{e:?}");
+        let left = retry[0].to_string().split(' ').skip(3).count();
+        assert_eq!(left, failed.len() + not_tried, "{retry:?}");
+
+        // Nothing was marked: the refusal is the command's own.
+        let (e, _) = marking(404, r#"{"message":"not there"}"#, 1, 1).await;
+        assert!(!matches!(e.kind(), ErrorKind::PartlyDone { .. }), "{e:?}");
     }
 
     #[test]

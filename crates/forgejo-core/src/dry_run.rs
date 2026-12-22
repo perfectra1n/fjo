@@ -397,7 +397,7 @@ impl<G: GitCtx> DryRunGit<G> {
             // `@` elsewhere (`user.email=a@b`, a ref) is not one to mask.
             args: args
                 .iter()
-                .map(|a| redact::url_or_urls_in(&a.to_string_lossy()).into_owned())
+                .map(|a| redact::argument(&a.to_string_lossy()).into_owned())
                 .collect(),
         }))
     }
@@ -444,7 +444,7 @@ impl<G: GitCtx> GitCtx for DryRunGit<G> {
     }
 
     fn config_unset_local(&self, key: &str) -> Result<()> {
-        Err(self.withhold(&os(&["config", "--local", "--unset", key])))
+        Err(self.withhold(&os(&["config", "--local", "--unset-all", key])))
     }
 
     fn current_branch(&self) -> Result<Option<String>> {

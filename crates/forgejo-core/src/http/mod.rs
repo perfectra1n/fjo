@@ -46,8 +46,8 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::capabilities::{self, Capabilities};
-use crate::error::classify::{self, ClassifyCtx, RepoProbe};
-use crate::error::{CredentialKind, Error, ErrorKind, RequestCtx, Result, TokenSource};
+use crate::error::classify::{self, ClassifyCtx, RepoProbe, excerpt};
+use crate::error::{CredentialKind, Error, ErrorKind, RequestCtx, Result, TokenSource, usage};
 
 /// The HTTP method type, re-exported.
 ///
@@ -300,7 +300,7 @@ impl Request {
         let bytes = serde_json::to_vec(body).map_err(|e| {
             // A model that cannot serialise is our bug, not the user's, so say so plainly
             // instead of dressing it up as a server or usage problem.
-            Error::new(ErrorKind::Usage(format!("could not serialise the request body: {e}")))
+            usage(format!("could not serialise the request body: {e}"))
         })?;
         self.body = Body::Json(bytes);
         Ok(self)
@@ -353,6 +353,9 @@ pub struct RawResponse {
     pub status: u16,
     pub headers: Vec<(String, String)>,
     pub body: Bytes,
+    /// A 404 to a `DELETE` sent again because the answer to the first was lost: the first
+    /// probably deleted it. See [`ClientBuilder::on_gone`].
+    pub gone: bool,
 }
 
 impl RawResponse {
@@ -361,7 +364,7 @@ impl RawResponse {
     }
 
     pub fn is_success(&self) -> bool {
-        (200..300).contains(&self.status)
+        (200..300).contains(&self.status) || self.gone
     }
 }
 
@@ -386,6 +389,16 @@ impl Paging {
 // -------------------------------------------------------------------------------- the client
 
 type WaitSink = Arc<dyn Fn(&WaitNotice) + Send + Sync>;
+/// Told that something happened, for the binary to remember or say.
+pub(crate) type Signal = Arc<dyn Fn() + Send + Sync>;
+type GoneSink = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// What came back for a request, after any retries.
+struct Answer {
+    resp: Response,
+    /// As [`RawResponse::gone`].
+    gone: bool,
+}
 
 struct Inner {
     /// `https://host[/subpath]/api/v1`, no trailing slash.
@@ -409,6 +422,7 @@ struct Inner {
     /// See [`Client::capabilities`] for the deadlock that conflating the two would cause.
     caps_gate: tokio::sync::Mutex<()>,
     on_wait: Option<WaitSink>,
+    on_gone: Option<GoneSink>,
     /// The user agent for a client of another host, when `transport` must not be used for one:
     /// it does not verify certificates, which was asked for this instance alone.
     verify_elsewhere: Option<String>,
@@ -442,6 +456,8 @@ pub struct ClientBuilder {
     login: Option<String>,
     probe_404: bool,
     on_wait: Option<WaitSink>,
+    on_gone: Option<GoneSink>,
+    on_write: Option<Signal>,
     tls: TlsPolicy,
     dry_run: Option<Arc<crate::dry_run::DryRunLog>>,
 }
@@ -468,6 +484,8 @@ impl Client {
             login: None,
             probe_404: true,
             on_wait: None,
+            on_gone: None,
+            on_write: None,
             tls: TlsPolicy::Verify,
             dry_run: None,
         }
@@ -525,14 +543,14 @@ impl Client {
     /// asked for. Callers decide, using [`RawResponse::is_success`] and
     /// [`Client::classify_raw`].
     pub async fn raw(&self, req: Request) -> Result<RawResponse> {
-        let resp = self.dispatch(&req, None).await?;
+        let Answer { resp, gone } = self.dispatch(&req, None).await?;
         let (status, headers, body) = resp.into_parts();
         let headers = headers
             .iter()
             .map(|(n, v)| (n.as_str().to_owned(), v.to_str().unwrap_or("<non-utf8>").to_owned()))
             .collect();
         let body = collect(body).await?;
-        Ok(RawResponse { status: status.as_u16(), headers, body })
+        Ok(RawResponse { status: status.as_u16(), headers, body, gone })
     }
 
     /// Turn a non-2xx [`RawResponse`] into the error it represents, so `-i` can print the
@@ -594,9 +612,7 @@ impl Client {
         let mut at = reqwest::Url::parse(url)
             .ok()
             .filter(|u| matches!(u.scheme(), "http" | "https") && u.has_host())
-            .ok_or_else(|| {
-                Error::new(ErrorKind::Usage(format!("{shown} is not an address to download from")))
-            })?;
+            .ok_or_else(|| usage(format!("{shown} is not an address to download from")))?;
         // These fail only for a URL without a host.
         let _ = at.set_username("");
         let _ = at.set_password(None);
@@ -609,12 +625,10 @@ impl Client {
         };
         builder.build()?.web_bytes(at.as_str()).await.map_err(|e| match e.kind() {
             // Not a host to log in to.
-            ErrorKind::NotAuthenticated { .. } | ErrorKind::Forbidden { .. } => {
-                Error::new(ErrorKind::Usage(format!(
-                    "{shown} is not on this instance and asks for a login there; fjo sends no \
+            ErrorKind::NotAuthenticated { .. } | ErrorKind::Forbidden { .. } => usage(format!(
+                "{shown} is not on this instance and asks for a login there; fjo sends no \
                      credential to it. Download it with a browser."
-                )))
-            }
+            )),
             _ => e,
         })
     }
@@ -668,7 +682,7 @@ impl Client {
         fields: Vec<(String, String)>,
     ) -> Result<RawResponse> {
         let (req, url) = self.web_form_request(url, fields)?;
-        let resp = self.dispatch(&req, Some(url.as_str())).await.map_err(|e| on_web(&req, e))?;
+        let resp = self.dispatch(&req, Some(url.as_str())).await.map_err(|e| on_web(&req, e))?.resp;
         let (status, headers, body) = resp.into_parts();
         let headers = headers
             .iter()
@@ -678,6 +692,7 @@ impl Client {
             status: status.as_u16(),
             headers,
             body: collect(body).await.map_err(|e| on_web(&req, e))?,
+            gone: false,
         })
     }
 
@@ -707,6 +722,26 @@ impl Client {
     /// This exists so that "the token exchange must not send an Authorization header" is a
     /// property of the type rather than a rule someone has to keep in mind.
     pub fn anonymous(&self) -> Client {
+        self.but(Credentials::default(), None, self.inner.retry)
+    }
+
+    /// The same client, sending each request once: for a failure that only the caller can tell
+    /// from an answer.
+    pub fn without_retries(&self) -> Client {
+        self.but(self.inner.creds.clone(), self.inner.token_source.clone(), RetryPolicy::none())
+    }
+
+    /// Whether a request that fails may be sent again.
+    pub fn retries(&self) -> bool {
+        self.inner.retry.max > 1
+    }
+
+    fn but(
+        &self,
+        creds: Credentials,
+        token_source: Option<TokenSource>,
+        retry: RetryPolicy,
+    ) -> Client {
         Client {
             inner: Arc::new(Inner {
                 api_base: self.inner.api_base.clone(),
@@ -714,14 +749,15 @@ impl Client {
                 root: self.inner.root.clone(),
                 host: self.inner.host.clone(),
                 login: self.inner.login.clone(),
-                creds: Credentials::default(),
+                creds,
                 transport: Arc::clone(&self.inner.transport),
-                retry: self.inner.retry,
-                token_source: None,
+                retry,
+                token_source,
                 probe_404: self.inner.probe_404,
                 caps: Mutex::new(None),
                 caps_gate: tokio::sync::Mutex::new(()),
                 on_wait: self.inner.on_wait.clone(),
+                on_gone: self.inner.on_gone.clone(),
                 verify_elsewhere: self.inner.verify_elsewhere.clone(),
             }),
         }
@@ -850,7 +886,7 @@ impl Client {
             return RepoProbe::NotAttempted;
         };
         let path = format!("/repos/{owner}/{repo}");
-        match self.dispatch(&Request::get(path), None).await {
+        match self.dispatch(&Request::get(path), None).await.map(|answer| answer.resp) {
             Ok(r) if r.status.is_success() => RepoProbe::Exists,
             Ok(r) if r.status.as_u16() == 404 => RepoProbe::Missing,
             // A 403 (private repository, insufficient scope) or a transport failure tells us
@@ -863,7 +899,12 @@ impl Client {
 
     /// Dispatch, then turn a non-2xx status into a classified error.
     async fn send(&self, req: &Request, url: Option<&str>) -> Result<Response> {
-        let resp = self.dispatch(req, url).await?;
+        let Answer { mut resp, gone } = self.dispatch(req, url).await?;
+        if gone {
+            // As the lost answer was: done, and nothing to read.
+            resp.status = http::StatusCode::NO_CONTENT;
+            resp.body = transport::empty_stream();
+        }
         if resp.status.is_success() {
             return Ok(resp);
         }
@@ -873,8 +914,11 @@ impl Client {
     }
 
     /// Send with retry, returning whatever status came back.
-    async fn dispatch(&self, req: &Request, url: Option<&str>) -> Result<Response> {
+    async fn dispatch(&self, req: &Request, url: Option<&str>) -> Result<Answer> {
         let mut attempt = 1u32;
+        // Whether an earlier attempt may have been carried out, its answer lost. A rate limit
+        // refuses before anything is done.
+        let mut may_be_done = false;
         loop {
             let http = self.prepare(req, url)?;
             let replayable = http.body.is_replayable();
@@ -894,10 +938,17 @@ impl Client {
                     );
                     match decision {
                         retry::Decision::Retry { after, reason } => {
+                            may_be_done |= reason != retry::RetryReason::RateLimited;
                             self.wait(attempt, after, reason).await;
                             attempt += 1;
                         }
-                        retry::Decision::Fail => return Ok(resp),
+                        retry::Decision::Fail => {
+                            let gone = may_be_done && method == Method::DELETE && status == 404;
+                            if gone && let Some(tell) = &self.inner.on_gone {
+                                tell(&req.path);
+                            }
+                            return Ok(Answer { resp, gone });
+                        }
                     }
                 }
                 Err(e) => {
@@ -910,6 +961,7 @@ impl Client {
                     );
                     match decision {
                         retry::Decision::Retry { after, reason } => {
+                            may_be_done |= !e.never_sent();
                             self.wait(attempt, after, reason).await;
                             attempt += 1;
                         }
@@ -948,9 +1000,8 @@ impl Client {
         let extra_query = self.inner.creds.apply(&mut headers)?;
 
         for (name, value) in &req.extra_headers {
-            let name = http::HeaderName::from_bytes(name.as_bytes()).map_err(|_| {
-                Error::new(ErrorKind::Usage(format!("{name:?} is not a valid header name")))
-            })?;
+            let name = http::HeaderName::from_bytes(name.as_bytes())
+                .map_err(|_| usage(format!("{name:?} is not a valid header name")))?;
             headers.insert(name, http::HeaderValue::from_str(value)?);
         }
 
@@ -1043,7 +1094,7 @@ impl Client {
             web_root: Some(redact::url(&self.inner.web_base).into_owned()),
             login: self.inner.login.clone(),
             method: Some(req.method.to_string()),
-            repo: classify::repo_slug_of(&wire),
+            repo: classify::repo_slug_of(&req.path),
             path: Some(path),
             status,
             token_source: self.inner.token_source.clone(),
@@ -1060,6 +1111,8 @@ impl Client {
             hint: None,
             // A dry run's withheld body is the dry-run transport's to attach, and survives this.
             withheld_body: None,
+            batch: None,
+            unsent: false,
             // `req.path` is under the API root; `web_send` marks a web-root request as it leaves.
             route: crate::error::Route::Api,
         }
@@ -1082,11 +1135,10 @@ impl Client {
         headers: &HeaderMap,
         body: &[u8],
     ) -> Error {
-        let path = self.wire_path(req);
         let mut cctx = ClassifyCtx {
             host: self.inner.host.clone(),
             method: req.method.to_string(),
-            path: path.clone(),
+            path: req.path.clone(),
             had_token: self.inner.creds.auth.has_credential(),
             login: self.inner.login.clone(),
             // Filled immediately below from the operation identity the request carries.
@@ -1107,7 +1159,7 @@ impl Client {
         // message say "the repository exists, so only pull request #4212 is missing" instead of
         // listing three possibilities and leaving the user to guess.
         if self.inner.probe_404
-            && let Some((owner, repo)) = classify::probe_target(status, &path)
+            && let Some((owner, repo)) = classify::probe_target(status, &req.path)
         {
             cctx.repo_probe = self.probe_repo(&owner, &repo).await;
         }
@@ -1176,7 +1228,7 @@ impl Client {
         Err(Error::new(ErrorKind::Decode {
             pointer: "/".to_owned(),
             expected: "a JSON array of items".to_owned(),
-            body_excerpt: excerpt(bytes),
+            body_excerpt: excerpt(&String::from_utf8_lossy(bytes)),
         })
         .with_ctx(self.ctx(req, None)))
     }
@@ -1191,7 +1243,7 @@ impl Client {
         Error::new(ErrorKind::Decode {
             pointer: pointer.to_owned(),
             expected: e.inner().to_string(),
-            body_excerpt: excerpt(bytes),
+            body_excerpt: excerpt(&String::from_utf8_lossy(bytes)),
         })
         .with_ctx(self.ctx(req, None))
     }
@@ -1267,6 +1319,22 @@ impl ClientBuilder {
         self
     }
 
+    /// Called with the path of a `DELETE` that was answered 404 when it was sent again because the
+    /// answer to the first was lost. The first most likely did it, so the request is taken as
+    /// done, and this is where to say on what grounds. A 404 to a first attempt is an error like
+    /// any other.
+    pub fn on_gone<F: Fn(&str) + Send + Sync + 'static>(mut self, f: F) -> Self {
+        self.on_gone = Some(Arc::new(f));
+        self
+    }
+
+    /// Called for each write as it is sent, whatever comes back: from then on the command may
+    /// have changed something. A write a dry run withholds is not sent.
+    pub fn on_write<F: Fn() + Send + Sync + 'static>(mut self, f: F) -> Self {
+        self.on_write = Some(Arc::new(f));
+        self
+    }
+
     /// Send reads, and withhold every write into `log` instead of sending it.
     ///
     /// Wraps whichever transport [`ClientBuilder::build`] ends up with — the default one or one
@@ -1289,6 +1357,7 @@ impl ClientBuilder {
             Some(t) => t,
             None => Arc::new(ReqwestTransport::with_tls(&self.user_agent, self.tls)?),
         };
+        let transport = transport::telling(transport, self.on_write);
         let transport: Arc<dyn Transport> = match self.dry_run {
             Some(log) => Arc::new(crate::dry_run::DryRunTransport::new(transport, log)),
             None => transport,
@@ -1308,6 +1377,7 @@ impl ClientBuilder {
                 caps: Mutex::new(None),
                 caps_gate: tokio::sync::Mutex::new(()),
                 on_wait: self.on_wait,
+                on_gone: self.on_gone,
                 verify_elsewhere,
             }),
         })
@@ -1362,7 +1432,7 @@ fn base_url(base: &str) -> Result<url::Url> {
 fn normalize_base(base: &str) -> Result<(String, String)> {
     let trimmed = base.trim();
     if trimmed.is_empty() {
-        return Err(Error::new(ErrorKind::Usage("the host URL is empty".to_owned())));
+        return Err(usage("the host URL is empty".to_owned()));
     }
     // No scheme: assume https. Plain http on a non-loopback host is a downgrade nobody asked
     // for, so it is never inferred — an http instance must be spelled out.
@@ -1378,7 +1448,7 @@ fn normalize_base(base: &str) -> Result<(String, String)> {
     // typed is refused, rather than sent to whatever host the standard makes of it.
     if let Err(why) = crate::types::TypedUrl::parse_site(&without_userinfo) {
         let shown = redact::typed(base);
-        return Err(Error::new(ErrorKind::Usage(format!("{shown:?} is not a usable host: {why}"))));
+        return Err(usage(format!("{shown:?} is not a usable host: {why}")));
     }
     let web = without_userinfo
         .trim_end_matches('/')
@@ -1419,17 +1489,6 @@ fn json_pointer(path: &serde_path_to_error::Path) -> String {
     if out.is_empty() { "/".to_owned() } else { out }
 }
 
-fn excerpt(bytes: &[u8]) -> String {
-    const MAX: usize = 400;
-    let s = String::from_utf8_lossy(bytes);
-    let s = s.trim();
-    if s.chars().count() <= MAX {
-        return s.to_owned();
-    }
-    let head: String = s.chars().take(MAX).collect();
-    format!("{head}…")
-}
-
 async fn collect(mut body: ByteStream) -> Result<Bytes> {
     let mut buf = bytes::BytesMut::new();
     while let Some(chunk) = body.next().await {
@@ -1442,7 +1501,7 @@ async fn collect(mut body: ByteStream) -> Result<Bytes> {
 /// must still not panic in a library.
 impl From<http::header::InvalidHeaderValue> for Error {
     fn from(e: http::header::InvalidHeaderValue) -> Self {
-        Error::new(ErrorKind::Usage(format!("invalid header value: {e}")))
+        usage(format!("invalid header value: {e}"))
     }
 }
 
@@ -1801,7 +1860,7 @@ mod tests {
     #[test]
     fn json_pointer_escapes_rfc_6901_specials() {
         // Exercised via the public behaviour above; this pins the escaping rule itself.
-        assert_eq!(excerpt(b"  hi  "), "hi");
+        assert_eq!(excerpt("  hi  "), "hi");
     }
 
     #[tokio::test]
@@ -1861,6 +1920,90 @@ mod tests {
         assert_eq!(t.call_count(), 2);
     }
 
+    /// Bug this prevents: `DELETE` carried out, its answer lost, sent again and answered 404, and
+    /// the command reporting that what it had just deleted was not found. Only after an attempt
+    /// that may have been carried out: a 404 to the first attempt is the answer, and so is one
+    /// after a rate limit, which refuses before anything is done.
+    #[tokio::test]
+    async fn a_404_to_a_repeated_delete_means_the_first_one_worked() {
+        let answers = |first: u16| {
+            let gone = Canned::json(404, r#"{"message":"not there"}"#);
+            let answers = if first == 404 { vec![gone] } else { vec![Canned::new(first), gone] };
+            let t =
+                FakeTransport::new().on_sequence(Method::DELETE, "/api/v1/user/keys/3", answers);
+            let told = Arc::new(Mutex::new(Vec::new()));
+            let said = Arc::clone(&told);
+            let c = Client::builder("https://git.example.org", Auth::token("t"))
+                .transport(Arc::new(t))
+                .retry(RetryPolicy { base: Duration::ZERO, jitter: 0.0, ..RetryPolicy::default() })
+                .on_gone(move |path| said.lock().unwrap().push(path.to_owned()))
+                .build()
+                .unwrap();
+            (c, told)
+        };
+        let delete = || Request::delete("/user/keys/3");
+
+        for first in [502, 503] {
+            let (c, told) = answers(first);
+            c.empty(delete()).await.unwrap();
+            assert_eq!(*told.lock().unwrap(), ["/user/keys/3"], "{first}");
+
+            // `fjo api -i` still shows what the server said.
+            let (c, _) = answers(first);
+            let raw = c.raw(delete()).await.unwrap();
+            assert_eq!((raw.status, raw.is_success()), (404, true));
+            assert!(c.classify_raw(&delete(), &raw).await.is_none());
+        }
+        // The connection lost after the request went out, which is the case that matters most.
+        struct LosesTheFirst(Mutex<Option<Error>>);
+        impl transport::Transport for LosesTheFirst {
+            fn execute(&self, _: HttpRequest) -> futures::future::BoxFuture<'_, Result<Response>> {
+                let lost = self.0.lock().unwrap().take();
+                Box::pin(async move {
+                    if let Some(e) = lost {
+                        return Err(e);
+                    }
+                    Ok(Response {
+                        status: http::StatusCode::NOT_FOUND,
+                        headers: HeaderMap::new(),
+                        body: transport::empty_stream(),
+                    })
+                })
+            }
+        }
+        let host = || "git.example.org".to_owned();
+        let connect = || {
+            let (cause, scheme) = ("closed".to_owned(), "https".to_owned());
+            Error::new(ErrorKind::Connect { host: host(), port: 443, cause, scheme })
+        };
+        let timeout = |phase| {
+            Error::new(ErrorKind::Timeout { host: host(), phase, after: Duration::from_secs(1) })
+        };
+        for (lost, may_be_done) in [
+            (timeout(crate::error::Phase::Headers), true),
+            (connect(), true),
+            // Nothing went out: the 404 is the answer to the only request the server saw.
+            (connect().unsent(), false),
+            (timeout(crate::error::Phase::Connect), false),
+            (Error::new(ErrorKind::Dns { host: host() }), false),
+        ] {
+            let said = format!("{lost:?}");
+            let c = Client::builder("https://git.example.org", Auth::token("t"))
+                .transport(Arc::new(LosesTheFirst(Mutex::new(Some(lost)))))
+                .retry(RetryPolicy { base: Duration::ZERO, jitter: 0.0, ..RetryPolicy::default() })
+                .build()
+                .unwrap();
+            assert_eq!(c.empty(delete()).await.is_ok(), may_be_done, "{said}");
+        }
+
+        for first in [404, 429] {
+            let (c, told) = answers(first);
+            let e = c.empty(delete()).await.unwrap_err();
+            assert_eq!(e.exit_code(), 5, "{first}: {e:?}");
+            assert!(told.lock().unwrap().is_empty(), "{first}");
+        }
+    }
+
     /// The rule, end to end: one attempt, no more, whatever the server says.
     #[tokio::test]
     async fn a_post_is_sent_exactly_once_even_on_a_503() {
@@ -1900,6 +2043,33 @@ mod tests {
         };
         assert_eq!((*kind, id.as_str()), (crate::error::Resource::PullRequest, "4212"));
         assert_eq!(t.calls_to(&Method::GET, "/api/v1/repos/o/r").len(), 1, "exactly one probe");
+    }
+
+    /// Bug this prevents: on an instance served under a path, every 404 read as an endpoint the
+    /// instance does not have, because the path was looked for behind `/api/v1` at its start. So
+    /// nothing was ever "already gone", and no repository was asked for.
+    #[tokio::test]
+    async fn a_404_says_the_same_under_a_path_prefix() {
+        let hosts = ["https://h.test", "https://h.test/sub", "https://h.test/api"];
+        for (base, (path, want)) in
+            hosts.iter().flat_map(|base| classify::MISSING.iter().map(move |case| (base, case)))
+        {
+            let there =
+                |call: &transport::RecordedCall| match call.path.ends_with("/api/v1/repos/o/r") {
+                    true => Canned::json(200, r#"{"id":1}"#),
+                    false => Canned::json(404, r#"{"message":"Not Found"}"#),
+                };
+            let t = Arc::new(FakeTransport::new().fallback_fn(there));
+            let c = Client::builder(base, Auth::token("t")).transport(t.clone()).build().unwrap();
+            let e = c.value(Request::get(format!("/{path}"))).await.unwrap_err();
+            assert_eq!(e.to_string(), format!("{want} (HTTP 404)"), "{base} {path}");
+            assert_eq!(e.answered_not_found(), !want.starts_with("API"), "{base} {path}");
+            let inner = path.starts_with("repos/o/r/");
+            assert_eq!(t.call_count(), if inner { 2 } else { 1 }, "{base} {path}");
+            assert_eq!(e.ctx.repo.as_deref(), inner.then_some("o/r"), "{base} {path}");
+            let wire = e.ctx.path.as_deref().unwrap_or_default();
+            assert!(base.ends_with(wire.trim_end_matches(&format!("/api/v1/{path}"))), "{wire}");
+        }
     }
 
     #[tokio::test]

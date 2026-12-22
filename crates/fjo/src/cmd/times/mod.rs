@@ -238,7 +238,7 @@ async fn add(
         .issue()
         .add_time(&slug.owner, &slug.name, args.issue.get(), &body)
         .await
-        .map_err(|e| explain_not_found(e, &slug.to_string()))?;
+        .map_err(|e| explain_not_found(e, &slug))?;
 
     if emit.machine() {
         return emit.json(&added);
@@ -308,7 +308,9 @@ async fn list(
         return write_total(emit, &times);
     }
 
-    let shown = Shown::counted("entries").when_empty(no_results(args)).window(window);
+    let shown = Shown::counted("entries")
+        .when_empty(no_results(args, support::Reach::of(globals)))
+        .window(window);
     emit.list(&times, shown, |t| fill_list(t, &times, args.all))?;
     if emit.machine() || times.is_empty() {
         return Ok(());
@@ -402,7 +404,7 @@ pub(crate) async fn collect(
             window.drain(api.repo().tracked_times(&slug.owner, &slug.name, &query)).await
         }
     };
-    found.map_err(|e| explain_not_found(e, &slug.to_string()))
+    found.map_err(|e| explain_not_found(e, &slug))
 }
 
 /// The `--total` document: `{duration, entries, seconds}`.
@@ -458,15 +460,18 @@ fn issue_label(entry: &TrackedTime, qualified: bool) -> String {
     }
 }
 
-fn no_results(args: &ListArgs) -> String {
+/// Nothing listed, and how to record some as this caller: tracked time and a stopwatch are
+/// per user.
+fn no_results(args: &ListArgs, reach: support::Reach<'_>) -> String {
     let scope = match (args.all, args.issue) {
         (true, _) => "any of your repositories".to_owned(),
         (false, Some(i)) => format!("issue #{i}"),
         (false, None) => "this repository".to_owned(),
     };
     format!(
-        "No tracked time on {scope}. `fjo times add <issue> <duration>` records some, and \
-         `fjo stopwatch start <issue>` times it live."
+        "No tracked time on {scope}. `{}` records some, and `{}` times it live.",
+        reach.typed("times add ISSUE DURATION"),
+        reach.typed("stopwatch start ISSUE"),
     )
 }
 
@@ -484,7 +489,7 @@ async fn delete(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &DeleteArgs
     api.issue()
         .delete_time(&slug.owner, &slug.name, args.issue.get(), args.id.get())
         .await
-        .map_err(|e| explain_not_found(e, &slug.to_string()))?;
+        .map_err(|e| explain_not_found(e, &slug))?;
     support::note(rt.term(), &format!("Deleted entry {}", args.id));
     Ok(())
 }
@@ -501,7 +506,7 @@ async fn reset(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &ResetArgs) 
     api.issue()
         .reset_time(&slug.owner, &slug.name, args.issue.get())
         .await
-        .map_err(|e| explain_not_found(e, &slug.to_string()))?;
+        .map_err(|e| explain_not_found(e, &slug))?;
     support::note(rt.term(), &format!("Cleared the timesheet on {slug}#{}", args.issue));
     Ok(())
 }
@@ -513,15 +518,15 @@ async fn reset(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &ResetArgs) 
 /// Forgejo answers *every* tracked-time endpoint with 404 when the repository has the timetracker
 /// unit disabled — indistinguishable, from the status alone, from a missing issue. `tea` reports
 /// "not found" here and users conclude they typed the wrong number.
-pub(crate) fn explain_not_found(e: Error, slug: &str) -> Error {
+pub(crate) fn explain_not_found(e: Error, slug: &forgejo_core::types::RepoSlug) -> Error {
     if !e.is_not_found() {
         return e;
     }
     e.with_hint(format!(
         "{slug} answered \"not found\" for a tracked-time request. Either the issue does not \
          exist, or time tracking is switched off for this repository — check Settings ▸ Units ▸ \
-         Enable Time Tracking, or `fjo repo view --json has_issues`. Instance-wide it is \
-         [service] ENABLE_TIMETRACKING."
+         Enable Time Tracking, or `{}`. Instance-wide it is [service] ENABLE_TIMETRACKING.",
+        support::command("repo view --json has_issues").with_repo(slug)
     ))
 }
 
@@ -529,6 +534,30 @@ pub(crate) fn explain_not_found(e: Error, slug: &str) -> Error {
 mod tests {
     use super::*;
     use crate::cmd::support::testing::example as testing;
+
+    /// Bug this prevents: the empty list's hints printed without the `--login` and `--sudo` it
+    /// ran with, so pasted they recorded time, or started a stopwatch, as the default account.
+    #[test]
+    fn the_empty_hint_records_time_as_the_caller() {
+        let globals = GlobalOpts {
+            login: Some("ops".into()),
+            repo: Some("o/r".parse().unwrap()),
+            ..GlobalOpts::default()
+        };
+        let args = ListArgs {
+            issue: None,
+            all: false,
+            mine: false,
+            user: None,
+            from: None,
+            until: None,
+            total: false,
+        };
+        let said = no_results(&args, support::Reach::of(&globals));
+        // And in the repository typed with -R: an issue number means nothing elsewhere.
+        assert!(said.contains("`fjo times add ISSUE DURATION -R o/r --login ops`"), "{said}");
+        assert!(said.contains("`fjo stopwatch start ISSUE -R o/r --login ops`"), "{said}");
+    }
     use forgejo_core::error::ErrorKind;
     use forgejo_core::http::transport::{Canned, FakeTransport};
     use std::sync::Arc;
@@ -781,7 +810,7 @@ mod tests {
                 server_message: None,
             })
             .with_ctx(forgejo_core::error::RequestCtx { status: Some(404), ..Default::default() }),
-            "them/proj",
+            &forgejo_core::types::RepoSlug::new("them", "proj"),
         );
         assert_eq!(e.exit_code(), 5);
         assert!(matches!(*e.kind, ErrorKind::ResourceNotFound { .. }), "{:?}", e.kind);

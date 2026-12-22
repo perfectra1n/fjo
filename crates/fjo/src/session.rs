@@ -39,12 +39,14 @@ struct Session {
     output: Option<PathBuf>,
     /// Whether the command itself has written to `--output`'s file. See [`note_opened`].
     output_written: bool,
+    /// Whether the command has sent a write. See [`note_write`].
+    wrote: bool,
     /// What a terminal may be sent. See [`Escapes`].
     color: Option<bool>,
     links: bool,
     escapes_allowed: bool,
     /// The saved name of the host the command ran against. See [`ran_against`].
-    instance: Option<String>,
+    instance: Option<forgejo_core::config::HostFlag>,
 }
 
 /// Which escape sequences in the output are fjo's own, and so may reach a terminal. Everything
@@ -104,7 +106,9 @@ pub fn begin(globals: &GlobalOpts) {
         effect: globals.effect,
         dest: crate::output::dest_for(globals.output.as_deref()),
     });
+    forgejo_core::error::render::act_as(globals.identity());
     let work_dir = globals.cwd.as_ref().map(|d| d.path().to_path_buf());
+    forgejo_core::error::render::work_in(work_dir.clone());
     CURRENT.with(|s| {
         *s.borrow_mut() = Session {
             dry_run,
@@ -113,6 +117,7 @@ pub fn begin(globals: &GlobalOpts) {
             work_dir,
             output: globals.output.clone(),
             output_written: false,
+            wrote: false,
             color: match globals.color {
                 Some(ColorPref::Always) => Some(true),
                 Some(ColorPref::Never) => Some(false),
@@ -174,14 +179,25 @@ pub fn note_opened(path: &Path) {
     });
 }
 
+/// Record that the command has sent a write, so that what ends it later can say that something
+/// may have changed. The clients call it ([`crate::runtime::client_builder`]).
+pub fn note_write() {
+    CURRENT.with(|s| s.borrow_mut().wrote = true);
+}
+
+/// Whether the command has sent a write.
+pub fn wrote() -> bool {
+    CURRENT.with(|s| s.borrow().wrote)
+}
+
 /// Record that the command runs against `host`, as saved, so the failure it ends in names it
 /// wherever a remedy names a repository with `-R` ([`instance`]).
 pub fn ran_against(host: &forgejo_core::config::HostKey) {
-    CURRENT.with(|s| s.borrow_mut().instance = Some(host.to_string()));
+    CURRENT.with(|s| s.borrow_mut().instance = Some(host.into()));
 }
 
 /// The saved name of the host this invocation runs against, once [`ran_against`] has said.
-pub fn instance() -> Option<String> {
+pub fn instance() -> Option<forgejo_core::config::HostFlag> {
     CURRENT.with(|s| s.borrow().instance.clone())
 }
 

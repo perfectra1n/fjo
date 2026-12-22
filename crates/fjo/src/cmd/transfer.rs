@@ -31,6 +31,7 @@
 use clap::{Args as ClapArgs, Subcommand};
 use forgejo_client::forgejo_model::{Repository, TransferRepoOption};
 use forgejo_core::error::Result;
+use forgejo_core::error::render::Command;
 use forgejo_core::types::RepoSlug;
 
 use crate::args::YesArg;
@@ -119,16 +120,16 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 // them".
                 match &repo.repo_transfer {
                     Some(_) => emit.done(&format!(
-                        "offered {slug} to {}. It stays at {slug} until they run \
-                         `fjo transfer accept -R {slug}`.",
-                        a.new_owner
+                        "offered {slug} to {}. It stays at {slug} until they run `{}`.",
+                        a.new_owner,
+                        accept_command(globals, &slug),
                     )),
                     None => emit.done(&format!(
                         "transferred {slug} to {} — no acceptance was needed",
                         a.new_owner
                     )),
                 }
-                emit.one(&repo, |t| detail(t, &repo, &slug))
+                emit.one(&repo, |t| detail(t, &repo, &accept_command(globals, &slug)))
             }
 
             Cmd::Accept(a) => {
@@ -138,7 +139,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 )?;
                 let repo = api.repo().accept_repo_transfer(&slug.owner, &slug.name).await?;
                 emit.done(&format!("accepted transfer of {slug} to {}", repo.full_name));
-                emit.one(&repo, |t| detail(t, &repo, &slug))
+                emit.one(&repo, |t| detail(t, &repo, &accept_command(globals, &slug)))
             }
 
             Cmd::Reject(a) => {
@@ -148,7 +149,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 )?;
                 let repo = api.repo().reject_repo_transfer(&slug.owner, &slug.name).await?;
                 emit.done(&format!("rejected transfer of {slug}; ownership unchanged"));
-                emit.one(&repo, |t| detail(t, &repo, &slug))
+                emit.one(&repo, |t| detail(t, &repo, &accept_command(globals, &slug)))
             }
 
             Cmd::Status => {
@@ -156,14 +157,21 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 if repo.repo_transfer.is_none() {
                     emit.done(&format!("no transfer pending for {slug}"));
                 }
-                emit.one(&repo, |t| detail(t, &repo, &slug))
+                emit.one(&repo, |t| detail(t, &repo, &accept_command(globals, &slug)))
             }
         }
     })
 }
 
-/// The two-sided view: who is offering, who is being offered to, and what is still needed.
-fn detail(table: &mut Table, repo: &Repository, slug: &RepoSlug) {
+/// How the recipient takes the repository, for them to run: on this instance, under the path it
+/// still has.
+fn accept_command(globals: &GlobalOpts, slug: &RepoSlug) -> Command {
+    support::Reach::of(globals).for_another("transfer accept").with_repo(slug)
+}
+
+/// The two-sided view: who is offering, who is being offered to, and what is still needed:
+/// `accept`, for the recipient.
+fn detail(table: &mut Table, repo: &Repository, accept: &Command) {
     table.row(["repository".to_owned(), repo.full_name.clone()]);
     match &repo.repo_transfer {
         None => {
@@ -187,10 +195,7 @@ fn detail(table: &mut Table, repo: &Repository, slug: &RepoSlug) {
             }
             table.row([
                 "next step".to_owned(),
-                format!(
-                    "the recipient runs `fjo transfer accept -R {slug}` (or `reject`) with \
-                     their own token"
-                ),
+                format!("the recipient runs `{accept}` (or `reject`) with their own token"),
             ]);
         }
     }
@@ -281,7 +286,9 @@ mod tests {
             &GlobalOpts::default(),
             crate::cmd::support::FieldTable::REPORTS,
             &crate::output::Term::tty(100),
-            |e| e.one(&repo, |t| detail(t, &repo, &slug())),
+            |e| {
+                e.one(&repo, |t| detail(t, &repo, &accept_command(&GlobalOpts::default(), &slug())))
+            },
         );
         insta::assert_snapshot!(out);
     }
@@ -304,7 +311,9 @@ mod tests {
             &GlobalOpts::default(),
             crate::cmd::support::FieldTable::REPORTS,
             &crate::output::Term::piped(),
-            |e| e.one(&repo, |t| detail(t, &repo, &slug())),
+            |e| {
+                e.one(&repo, |t| detail(t, &repo, &accept_command(&GlobalOpts::default(), &slug())))
+            },
         );
         assert_eq!(out, "repository\tada/widget\ntransfer\tnone pending\n");
     }

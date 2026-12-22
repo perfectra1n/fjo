@@ -28,7 +28,6 @@ pub(crate) mod subject;
 
 use clap::{Args as ClapArgs, Subcommand};
 use forgejo_client::Api;
-use forgejo_core::dry_run::shell_word;
 use forgejo_core::error::{Error, ErrorKind, Result};
 use forgejo_model::{QuotaGroup, QuotaInfo, QuotaRuleInfo};
 
@@ -146,7 +145,7 @@ pub struct DeleteNameArgs {
 #[command(long_about = "\
 Create a quota rule (admin required).
 
-Attach it to a group with `fjo quota groups add-rule <group> <rule>` to apply it.
+Attach it to a group with `fjo quota groups add-rule GROUP RULE` to apply it.
 
   fjo quota rules create small --bytes 1GiB --subject size:all
   fjo quota rules create no-lfs --bytes 0 --subject size:git:lfs
@@ -463,7 +462,10 @@ async fn rules(api: &Api, globals: &GlobalOpts, cmd: &RulesCmd, emit: &mut Emit)
             let empty = if a.all {
                 "No quota rules on this instance. Quotas are off unless [quota] ENABLED = true."
             } else {
-                "No quota rules apply to this account. Quotas may be disabled. Admins can list all rules with `fjo quota rules list --all`."
+                &format!(
+                    "No quota rules apply to this account. Quotas may be disabled. {}",
+                    admins_can("rules", support::Reach::of(globals))
+                )
             };
             write_rules(emit, Window::whole(globals).of_whole(rules), empty)
         }
@@ -479,7 +481,7 @@ async fn rules(api: &Api, globals: &GlobalOpts, cmd: &RulesCmd, emit: &mut Emit)
                 subjects: Some(a.subject.clone()),
             };
             let rule = api.admin().create_quota_rule(&body).await.map_err(explain)?;
-            emit.done(&created_rule(&rule));
+            emit.done(&created_rule(&support::Reach::of(globals), &rule));
             report(emit, &rule)
         }
         RulesCmd::Edit(a) => {
@@ -540,6 +542,13 @@ fn write_rules(emit: &mut Emit, rules: Fetched<QuotaRuleInfo>, empty: &str) -> R
     emit.list(&rules.items, shown, |t| fill_rules(t, &rules.items))
 }
 
+/// Where every one of `what` on the instance is listed: by an admin, so not as the account this
+/// run was told to act as.
+fn admins_can(what: &str, reach: support::Reach<'_>) -> String {
+    let all = reach.for_another(&format!("quota {what} list --all"));
+    format!("Admins can list all {what} with `{all}`.")
+}
+
 /// The `rules list` table.
 ///
 /// A rule's `name` is admin-only in the API, so a non-admin sees `-` in that column. Said in the
@@ -585,7 +594,10 @@ async fn groups(api: &Api, globals: &GlobalOpts, cmd: &GroupsCmd, emit: &mut Emi
             let empty = if a.all {
                 "No quota groups on this instance. Quotas are off unless [quota] ENABLED = true."
             } else {
-                "This account has no quota groups. Admins can list all groups with `fjo quota groups list --all`."
+                &format!(
+                    "This account has no quota groups. {}",
+                    admins_can("groups", support::Reach::of(globals))
+                )
             };
             write_groups(emit, Window::whole(globals).of_whole(groups), empty)
         }
@@ -599,7 +611,7 @@ async fn groups(api: &Api, globals: &GlobalOpts, cmd: &GroupsCmd, emit: &mut Emi
                 rules: Some(Vec::new()),
             };
             let group = api.admin().create_quota_group(&body).await.map_err(explain)?;
-            emit.done(&created_group(&group));
+            emit.done(&created_group(&support::Reach::of(globals), &group));
             report(emit, &group)
         }
         GroupsCmd::Delete(a) => {
@@ -693,11 +705,17 @@ pub(crate) fn explain(e: Error) -> Error {
     let path = e.ctx.path.as_deref();
     if matches!(*e.kind, ErrorKind::Forbidden { .. }) && path.is_none_or(|p| p.contains("/admin/"))
     {
-        return e.with_hint(
+        let command = |words| {
+            let host = crate::session::instance();
+            forgejo_core::error::render::command(words, host.as_ref().map(|h| h.as_str()), None)
+        };
+        return e.with_hint(format!(
             "that quota endpoint is administrator-only. Without admin you can still see what \
-             applies to you: `fjo quota status`, `fjo quota rules list`, \
-             `fjo quota groups list`.",
-        );
+             applies to you: `{}`, `{}`, `{}`.",
+            command("quota status"),
+            command("quota rules list"),
+            command("quota groups list")
+        ));
     }
     if !e.is_not_found() {
         return e;
@@ -741,21 +759,21 @@ fn summary(info: &QuotaInfo) -> serde_json::Value {
     })
 }
 
-fn created_rule(rule: &forgejo_model::QuotaRuleInfo) -> String {
+fn created_rule(reach: &support::Reach<'_>, rule: &forgejo_model::QuotaRuleInfo) -> String {
     format!(
-        "Created rule {} ({} on {}). Apply it with `fjo quota groups add-rule <group> {}`.",
+        "Created rule {} ({} on {}). Apply it with `{}`.",
         rule.name,
         bytes::human(rule.limit),
         rule.subjects.join(", "),
-        shell_word(&rule.name)
+        reach.command("quota groups add-rule").operand("GROUP").operand(&rule.name)
     )
 }
 
-fn created_group(group: &forgejo_model::QuotaGroup) -> String {
+fn created_group(reach: &support::Reach<'_>, group: &forgejo_model::QuotaGroup) -> String {
     format!(
-        "Created group {}. Add a rule with `fjo quota groups add-rule {} <rule>`.",
+        "Created group {}. Add a rule with `{}`.",
         group.name,
-        shell_word(&group.name)
+        reach.command("quota groups add-rule").operand(&group.name).operand("RULE")
     )
 }
 
@@ -789,9 +807,11 @@ mod tests {
     #[test]
     fn the_next_step_after_creating_is_one_word_for_the_name() {
         let rule = serde_json::from_str(r#"{"name":"no lfs","limit":0,"subjects":[]}"#).unwrap();
-        assert!(created_rule(&rule).contains("add-rule <group> 'no lfs'`"));
+        let globals = GlobalOpts::default();
+        let reach = || support::Reach::of(&globals);
+        assert!(created_rule(&reach(), &rule).contains("add-rule GROUP 'no lfs'`"));
         let group = serde_json::from_str(r#"{"name":"free tier","rules":[]}"#).unwrap();
-        assert!(created_group(&group).contains("add-rule 'free tier' <rule>`"));
+        assert!(created_group(&reach(), &group).contains("add-rule 'free tier' RULE`"));
     }
 
     fn quota() -> QuotaInfo {
@@ -963,6 +983,23 @@ mod tests {
         let msg = e.ctx.hint.as_deref().unwrap_or_default();
         assert!(msg.contains("off by default"), "{msg}");
         assert!(msg.contains("[quota] ENABLED"), "{msg}");
+    }
+
+    /// Bug this prevents: an account with no rules told that an admin can list them all with a
+    /// command that carries this account's own `--login` and `--sudo`, which is refused.
+    #[test]
+    fn what_an_admin_can_list_is_not_asked_for_as_this_account() {
+        let globals = GlobalOpts {
+            host: Some("git.example.org".into()),
+            login: Some("bot".into()),
+            sudo: Some("bob".into()),
+            ..GlobalOpts::default()
+        };
+        let said = admins_can("rules", support::Reach::of(&globals));
+        assert_eq!(
+            said,
+            "Admins can list all rules with `fjo quota rules list --all --host git.example.org`."
+        );
     }
 
     /// A 403 on an admin-only quota endpoint must name the three commands that do work without

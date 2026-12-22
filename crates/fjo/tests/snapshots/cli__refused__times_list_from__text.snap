@@ -7,4 +7,4 @@ error: "7" is not a point in time; write a date (2026-09-01), an RFC 3339 instan
 
 what to do:
   1. fjo --help
-  2. fjo raw search <words>  (find the operation you want)
+  2. fjo raw search issue  (find an API operation by its words)

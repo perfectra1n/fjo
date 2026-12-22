@@ -17,14 +17,13 @@
 // demoting them to inert code spans. The published crates (forgejo-core, -model, -client) do
 // NOT carry this allow: docs.rs renders no private items, so there a link to one is genuinely
 // broken for the only audience that sees it.
-#![allow(rustdoc::private_intra_doc_links)]
+#![allow(
+    rustdoc::private_intra_doc_links,
+    reason = "contributors read this crate's docs with --document-private-items, where links to private helpers resolve"
+)]
 #![forbid(unsafe_code)]
 // `println!` ignores `--output`; `cmd::support::Emit` does not. See `output::stdout`.
 #![deny(clippy::print_stdout, clippy::print_stderr)]
-// `forgejo_core::Error` is 16 bytes but `ErrorKind` behind it is not, and clippy measures the
-// enum rather than the handle on some paths. The right fix is upstream in `error/mod.rs`; the
-// same allow already sits at the top of `forgejo-core`'s `config` and `context` modules.
-#![allow(clippy::result_large_err)]
 
 pub mod api;
 pub mod args;
@@ -54,7 +53,7 @@ Choose a command:
   fjo raw GROUP OP          commands generated from the API specification
   fjo <noun> <verb>         common tasks such as pr list and repo clone
 
-`fjo raw search <words>` finds an operation when you do not know its name.";
+`fjo raw search WORDS` finds an operation when you do not know its name.";
 
 /// The Forgejo release the vendored API description came from, e.g. `16.0.4`.
 ///

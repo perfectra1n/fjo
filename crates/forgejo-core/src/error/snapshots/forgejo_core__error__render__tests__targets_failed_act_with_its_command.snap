@@ -1,0 +1,11 @@
+---
+source: crates/forgejo-core/src/error/render.rs
+expression: "snap(ErrorKind::TargetsFailed\n{\n    phase: TargetsPhase::Act, failed:\n    vec![(\"4\".into(),\n    crate::error::StepFailure::from(\"the server answered 403: permission denied\"))],\n    total: 3, retry: Some(Command::new(\"issue delete 4\")),\n}, RequestCtx\n{ instance: Some(\"git.example.org\".into()), ..RequestCtx::default() })"
+---
+error: 1 of 3 targets failed
+
+  failed: 4: the server answered 403: permission denied
+
+what to do:
+  the other targets are done. Fix what each failure names, then run:
+  1. fjo issue delete 4 --host git.example.org

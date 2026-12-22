@@ -174,9 +174,7 @@ impl<T> Miss<'_, T> {
 /// Not `label edit` or `milestone delete`, which look the item up by the same name and are
 /// refused the same way. The commands go to the instance this command runs against.
 fn by_id(noun: Noun, collection: &str, id: &str) -> String {
-    let api = |words: String| {
-        forgejo_core::error::render::command(&words, crate::session::instance().as_deref(), None)
-    };
+    let api = |words: String| super::command(&words);
     let item = shell_word(&format!("{collection}/{id}"));
     let field = noun.field;
     let new = shell_word(&format!("NEW {}", field.to_uppercase()));
@@ -376,7 +374,7 @@ fn label_name(label: &Label) -> &str {
 
 /// An `--add-label`/`--remove-label` edit, worked out against the labels an issue or pull request
 /// carries now.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LabelChange {
     /// The `--add-label` labels it does not carry yet, resolved as [`label_ids`] resolves them.
     pub add: Vec<LabelId>,

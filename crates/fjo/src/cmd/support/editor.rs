@@ -26,7 +26,7 @@ use forgejo_core::error::Result;
 
 use crate::runtime::Runtime;
 
-use super::interact::{Ext, Interact};
+use super::interact::{Ext, Holds, Interact};
 use super::usage;
 
 /// A title and a body, however they were supplied.
@@ -84,6 +84,13 @@ pub fn split_editor_text(text: &str) -> TitleBody {
         title: (!title.is_empty()).then(|| title.to_owned()),
         body: (!body.is_empty()).then(|| body.to_owned()),
     }
+}
+
+/// The name of a wiki page, on the first line of an editor's buffer, and the page: everything after
+/// that line, byte for byte, since it is a file in git.
+pub fn split_page(buffer: &str) -> (&str, &str) {
+    let (first, page) = buffer.split_once('\n').unwrap_or((buffer, ""));
+    (first.trim_start_matches('\u{feff}').trim(), page)
 }
 
 /// The template an editor session starts from.
@@ -146,7 +153,8 @@ impl BodyOpts {
     /// Only `--editor` can produce a title, and it always may: that is the documented contract of
     /// the flag, and it is why this returns a pair rather than just a body.
     pub fn resolve(&self, rt: &Runtime, template: &str) -> Result<TitleBody> {
-        Ok(match self.text(rt, template, Ext::Markdown)? {
+        let holds = Holds::TitleAndBody;
+        Ok(match self.text(rt, template, Ext::Markdown, holds)? {
             Some(Text::Given(body)) => TitleBody { title: None, body: Some(body) },
             Some(Text::Edited(text)) => split_editor_text(&text),
             None => TitleBody::default(),
@@ -159,10 +167,10 @@ impl BodyOpts {
     /// the editor session, which is what makes `wiki edit -e` an edit rather than a retype; `ext`
     /// is the buffer's kind, which decides whether it is tidied ([`prose`]) or kept as saved.
     pub fn read(&self, rt: &Runtime, seed: &str, ext: Ext) -> Result<Option<String>> {
-        Ok(self.text(rt, seed, ext)?.map(Text::whole))
+        Ok(self.text(rt, seed, ext, Holds::Body)?.map(Text::whole))
     }
 
-    fn text(&self, rt: &Runtime, seed: &str, ext: Ext) -> Result<Option<Text>> {
+    fn text(&self, rt: &Runtime, seed: &str, ext: Ext, holds: Holds) -> Result<Option<Text>> {
         let given = BodySource {
             text: self.body.as_deref(),
             file: self.body_file.as_deref(),
@@ -172,7 +180,7 @@ impl BodyOpts {
             return Ok(Some(Text::Given(text)));
         }
         if self.editor {
-            return Ok(Some(Text::Edited(Interact::of(rt).edit(seed, ext)?)));
+            return Ok(Some(Text::Edited(Interact::of(rt).edit(seed, ext, holds)?)));
         }
         Ok(None)
     }

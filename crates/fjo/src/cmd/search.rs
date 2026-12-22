@@ -17,7 +17,6 @@
 
 use clap::{Args as ClapArgs, Subcommand};
 use forgejo_client::{Api, query};
-use forgejo_core::error::render::command_with;
 use forgejo_core::error::{Error, Result};
 use forgejo_model::{Issue, Repository, TopicResponse, User};
 
@@ -140,20 +139,20 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         && !a.web
         && globals.wants_machine_output()
     {
-        return Err(no_code_api(&a.query, globals.host.as_deref()));
+        return Err(no_code_api(&support::Reach::of(globals), &a.query));
     }
     let Prepared::Ready(emit) = Emit::prepare(globals, fields_for(&args.command))? else {
         return Ok(());
     };
     support::in_runtime(globals, emit, async |rt, emit| {
-        let api = Api::new(rt.client().clone());
+        let api = support::api(rt);
         match &args.command {
             Cmd::Repos(a) => repos(emit, globals, &api, a).await,
             Cmd::Issues(a) => issues(emit, globals, &api, a, false).await,
             Cmd::Prs(a) => issues(emit, globals, &api, a, true).await,
             Cmd::Users(a) => users(emit, globals, &api, a).await,
             Cmd::Topics(a) => topics(emit, globals, &api, a).await,
-            Cmd::Code(a) => code(rt, a),
+            Cmd::Code(a) => code(rt, globals, a),
         }
     })
 }
@@ -313,21 +312,21 @@ async fn topics(emit: &mut Emit, globals: &GlobalOpts, api: &Api, args: &QueryAr
 }
 
 /// Code search: explain the gap, and open the web UI if asked.
-fn code(rt: &Runtime, args: &CodeArgs) -> Result<()> {
+fn code(rt: &Runtime, globals: &GlobalOpts, args: &CodeArgs) -> Result<()> {
     if args.web {
         let query = terms(&args.query).unwrap_or_default();
         let url = support::WebUrl::root(rt).path("explore/code").query(&[("q", &query)]);
         return support::Interact::of(rt).open(&url);
     }
-    Err(no_code_api(&args.query, crate::session::instance().as_deref()))
+    Err(no_code_api(&support::Reach::of(globals), &args.query))
 }
 
-/// Why `search code` cannot search, with the two commands that can, for the same `words` on
-/// `host`: each word one quoted operand, behind `--` when one starts with `-`.
-fn no_code_api(words: &[String], host: Option<&str>) -> Error {
-    let operands: Vec<&str> = words.iter().map(String::as_str).collect();
-    let web = command_with("search code", &operands, host, None).flag("--web");
-    let repos = command_with("search repos", &operands, host, None);
+/// Why `search code` cannot search, with the two commands that can, for the same `words`: each
+/// word one quoted operand, behind `--` when one starts with `-`.
+fn no_code_api(reach: &support::Reach<'_>, words: &[String]) -> Error {
+    let on = |verb| words.iter().fold(reach.command(verb), |cmd, word| cmd.operand(word));
+    let web = on("search code").flag("--web");
+    let repos = on("search repos");
     usage(format!(
         "Forgejo code search is only available in the web interface. Open it with:\n  {web}\nor search repository names and descriptions:\n  {repos}"
     ))
@@ -514,13 +513,15 @@ mod tests {
     /// Code search has no endpoint, and the refusal has to name the two things that do work.
     #[test]
     fn code_search_explains_the_missing_api() {
-        let e = no_code_api(&["anvil".to_owned()], None);
+        let e = no_code_api(&support::Reach::of(&GlobalOpts::default()), &["anvil".to_owned()]);
         assert_eq!(e.exit_code(), 2);
         let msg = e.to_string();
         assert!(msg.contains("code search is only available in the web interface"), "{msg}");
         assert!(msg.contains("--web"), "{msg}");
         assert!(msg.contains("fjo search repos anvil"), "{msg}");
-        let typed = no_code_api(&["a && b".to_owned()], None).to_string();
+        let typed =
+            no_code_api(&support::Reach::of(&GlobalOpts::default()), &["a && b".to_owned()])
+                .to_string();
         assert!(typed.contains("fjo search code 'a && b' --web"), "{typed}");
     }
 
@@ -530,7 +531,8 @@ mod tests {
     #[test]
     fn code_search_suggestions_parse_back_to_the_same_query() {
         let words = vec!["-x".to_owned(), "a b".to_owned(), "it's".to_owned()];
-        let msg = no_code_api(&words, Some("h.example")).to_string();
+        crate::session::ran_against(&"h.example".parse().unwrap());
+        let msg = no_code_api(&support::Reach::of(&GlobalOpts::default()), &words).to_string();
         let suggested: Vec<&str> =
             msg.lines().map(str::trim).filter(|l| l.starts_with("fjo ")).collect();
         assert_eq!(suggested.len(), 2, "{msg}");

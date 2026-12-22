@@ -249,8 +249,9 @@ pub(crate) async fn resolve_run(
         return Ok(run);
     }
     support::warn(&format!(
-        "note: {slug} has no run with id {id} and no run numbered #{id}. `fjo run list` \
-             prints both: pass an ID as it is, or an INDEX as #N."
+        "note: {slug} has no run with id {id} and no run numbered #{id}. `{}` prints both: \
+         pass an ID as it is, or an INDEX as #N.",
+        here.command_with("run list", &[])
     ));
     Err(miss)
 }

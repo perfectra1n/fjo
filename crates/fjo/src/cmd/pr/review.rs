@@ -22,7 +22,7 @@
 //! silently never existed.
 
 use clap::Args as ClapArgs;
-use forgejo_core::{Error, ErrorKind, Result};
+use forgejo_core::Result;
 use forgejo_model::{CreatePullReviewComment, CreatePullReviewOptions, ReviewStateType};
 use futures::StreamExt;
 
@@ -114,7 +114,7 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
     let api = support::api(rt);
     let event = event_of(args)?;
     let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
-    let comments = inline_comments(&api, &found, args).await?;
+    let comments = inline_comments(globals, &api, &found, args).await?;
     let needs_body = needs_body(&event, !comments.is_empty());
 
     // The whole buffer: a review has no title for an editor's first line to become.
@@ -133,7 +133,7 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
         }
     };
     if needs_body && body.trim().is_empty() {
-        return Err(Error::new(ErrorKind::Cancelled));
+        return Err(support::interact::cancelled());
     }
 
     let options = CreatePullReviewOptions {
@@ -146,6 +146,7 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
         .repo()
         .create_pull_review(&found.slug.owner, &found.slug.name, found.index(), &options)
         .await?;
+    support::interact::delivered();
 
     if emit.machine() {
         return emit.json(&review);
@@ -161,6 +162,7 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
 ///
 /// Costs a file listing only when there are inline comments to check.
 async fn inline_comments(
+    globals: &GlobalOpts,
     api: &forgejo_client::Api,
     found: &common::Found,
     args: &Args,
@@ -190,8 +192,12 @@ async fn inline_comments(
             if !changed.contains(&c.path) {
                 return Err(support::usage(format!(
                     "{} is not among the files #{} changes, and Forgejo would file a comment on \
-                     it where nobody can see it; `fjo pr files` lists the ones it does",
-                    c.path, found.pr.number
+                     it where nobody can see it; `{}` lists the ones it does",
+                    c.path,
+                    found.pr.number,
+                    support::Reach::of(globals)
+                        .in_repo("pr files", &found.slug)
+                        .operand(&found.pr.number.to_string()),
                 )));
             }
             // The other side is left out rather than sent as 0, which is what the API reads an
@@ -343,7 +349,8 @@ mod tests {
     #[tokio::test]
     async fn inline_comments_carry_the_side_in_the_position_the_api_reads() {
         let a = args(&["fjo", "--line", "src/new.rs:3=new", "--old-line", "src/old.rs:9=old"]);
-        let comments = inline_comments(&files_api(), &found(), &a).await.unwrap();
+        let comments =
+            inline_comments(&GlobalOpts::default(), &files_api(), &found(), &a).await.unwrap();
         let body = serde_json::to_value(&comments).unwrap();
         assert_eq!(
             body,
@@ -359,7 +366,8 @@ mod tests {
     #[tokio::test]
     async fn a_path_the_pull_request_does_not_change_is_refused_before_sending() {
         let a = args(&["fjo", "--line", "src/nwe.rs:3=typo"]);
-        let e = inline_comments(&files_api(), &found(), &a).await.unwrap_err();
+        let e =
+            inline_comments(&GlobalOpts::default(), &files_api(), &found(), &a).await.unwrap_err();
         assert_eq!(e.exit_code(), 2);
         assert!(e.to_string().contains("src/nwe.rs"), "{e}");
     }
@@ -368,7 +376,12 @@ mod tests {
     async fn a_review_without_inline_comments_lists_no_files() {
         let fake = std::sync::Arc::new(testing::transport());
         let api = testing::api(fake.clone());
-        assert!(inline_comments(&api, &found(), &args(&["fjo", "-a"])).await.unwrap().is_empty());
+        assert!(
+            inline_comments(&GlobalOpts::default(), &api, &found(), &args(&["fjo", "-a"]))
+                .await
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(fake.call_count(), 0);
     }
 }

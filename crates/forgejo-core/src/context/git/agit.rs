@@ -29,15 +29,16 @@
 //!    [`AgitRemedy::ForcePush`](crate::error::AgitRemedy::ForcePush) names it when git's own
 //!    words match.
 //!
-//! A refused push therefore produces [`ErrorKind::AgitRefused`], carrying the refspec, the
-//! remedy [`AgitRemedy::from_stderr`](crate::error::AgitRemedy::from_stderr) classified, and
-//! git's own words. This module deliberately owns **no** advice text of its own: a second
-//! renderer building `"{advice}\n\ngit said:\n{said}"` next to the three-part shape
-//! `error::render` owns is how the two silently stop agreeing.
+//! A refused push therefore produces
+//! [`ErrorKind::AgitRefused`](crate::error::ErrorKind::AgitRefused), carrying the refspec, the
+//! remedy [`AgitRemedy::from_stderr`](crate::error::AgitRemedy::from_stderr) classified, and git's
+//! own words. This module deliberately owns **no** advice text of its own: a second renderer
+//! building `"{advice}\n\ngit said:\n{said}"` next to the three-part shape `error::render` owns is
+//! how the two silently stop agreeing.
 //!
 //! Reference: <https://forgejo.org/docs/latest/user/agit-support/>.
 
-use crate::error::{Error, ErrorKind, Result};
+use crate::error::{Result, usage};
 
 use super::spec::PushSpec;
 
@@ -62,16 +63,13 @@ impl AgitRef {
         let base = base.into().trim().to_owned();
         let topic = topic.into().trim().to_owned();
         if base.is_empty() {
-            return Err(Error::new(ErrorKind::Usage(
-                "an AGit pull request needs a base branch to open against".to_owned(),
-            )));
+            return Err(usage("an AGit pull request needs a base branch to open against"));
         }
         if topic.is_empty() {
-            return Err(Error::new(ErrorKind::Usage(
+            return Err(usage(
                 "an AGit topic cannot be empty: Forgejo refuses refs/for/<base> with no topic. \
-                 Use the same topic again to update the same pull request"
-                    .to_owned(),
-            )));
+                 Use the same topic again to update the same pull request",
+            ));
         }
         Ok(Self { base, topic })
     }

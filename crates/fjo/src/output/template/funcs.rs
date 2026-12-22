@@ -270,8 +270,7 @@ fn format_verb(verb: char, arg: &Value, line: usize) -> Result<String, Error> {
         // which agree with Go's `%q` for everything a Forgejo response can contain. Applied to
         // the value's *text* form rather than to the raw value, because Go's `%q` on an integer
         // prints the character with that code point — a trap nobody wants in a template.
-        'q' => Ok(serde_json::to_string(&Value::String(to_text(arg)))
-            .expect("a string is always serializable")),
+        'q' => Ok(Value::String(to_text(arg)).to_string()),
         other => Err(template_err(line, format!("printf does not support `%{other}`"))),
     }
 }

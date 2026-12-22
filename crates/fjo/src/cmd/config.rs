@@ -8,8 +8,8 @@
 //! value, which is what makes `editor` global while `pager` differs for one slow instance.
 
 use clap::{Args as ClapArgs, Subcommand};
-use forgejo_core::config::{Config, HostKey, KEYS};
-use forgejo_core::error::Result;
+use forgejo_core::config::{Config, HostKey, Hosts, KEYS};
+use forgejo_core::error::{ErrorKind, Result, WarningFix};
 use serde_json::{Value, json};
 
 use super::auth::common::{self, Setup};
@@ -102,11 +102,12 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 
 /// `config.toml`, and the name of the per-host section `--host` selects, or `None`.
 ///
-/// Named by [`Hosts::config_key`] rather than as typed: a saved host's section is under its name
-/// as saved, and any other host's under the parser's spelling, so `--host https://Git.Example.ORG/`
-/// addresses the same override table as `--host git.example.org`, and a host saved under an
-/// earlier spelling keeps one section. An override written under one spelling and read under
-/// another is a setting that silently does nothing.
+/// Named by [`Hosts::config_key`](forgejo_core::config::Hosts::config_key) rather than as typed:
+/// a saved host's section is under its name as saved, and any other host's under its shortest
+/// spelling, which keeps a scheme fjo would not assume, so `--host https://Git.Example.ORG/`
+/// addresses the same override table as `--host git.example.org`, and a host saved under an earlier
+/// spelling keeps one section. An override written under one spelling and read under another is a
+/// setting that silently does nothing.
 ///
 /// `hosts.toml` is read only for `--host`: without it, `config.toml` is all a command here reads
 /// or writes, and a `hosts.toml` that does not load does not stand in its way.
@@ -187,12 +188,15 @@ fn list(globals: &GlobalOpts, _args: &ListArgs) -> Result<()> {
     // one's settings vanished.
     let unknown = config.unknown_keys();
     if !unknown.is_empty() {
-        common::warn(&forgejo_core::Error::new(forgejo_core::ErrorKind::Usage(format!(
-            "{} has {} key(s) this build does not recognise ({}); they are preserved, not applied",
-            config.path().display(),
-            unknown.len(),
-            unknown.join(", ")
-        ))));
+        common::warn(&forgejo_core::Error::new(unknown_keys(config.path(), &unknown)));
+    }
+
+    // Without `--host` the saved hosts are read for this alone, so one that does not load is not
+    // this command's failure.
+    if let Ok(hosts) = Hosts::load_at(&config.hosts_path()) {
+        for ignored in config.ignored_sections(&hosts) {
+            common::warn(&forgejo_core::Error::new(ignored));
+        }
     }
 
     let mut rows = rows(&config, host.as_ref().map(HostKey::as_str));
@@ -234,6 +238,20 @@ fn rows(config: &Config, host: Option<&str>) -> Vec<(String, String, &'static st
             (key.to_owned(), value, source)
         })
         .collect()
+}
+
+/// The warning for `keys` in the `config.toml` at `path` that this build does not know: kept,
+/// not applied, until a newer fjo applies them or they are deleted.
+pub(crate) fn unknown_keys(path: &std::path::Path, keys: &[String]) -> ErrorKind {
+    ErrorKind::Warning {
+        problem: format!(
+            "{} has {} key(s) this build does not recognise ({}); they are preserved, not applied",
+            path.display(),
+            keys.len(),
+            keys.join(", ")
+        ),
+        fix: WarningFix::UpgradeOrDelete { path: path.to_owned() },
+    }
 }
 
 #[cfg(test)]

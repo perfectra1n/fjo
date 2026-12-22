@@ -154,11 +154,9 @@ fn check_fields_before_a_dry_run(globals: &GlobalOpts, leaf: &str) -> Result<()>
     let table = crate::cmd::schema::SCHEMA.iter().find(|(l, _)| *l == leaf).map(|(_, f)| f.specs());
     match table {
         Some(specs) => crate::output::project::resolve(raw, &specs).map(drop),
-        None if raw.split(',').any(|name| name.trim().is_empty()) => {
-            Err(forgejo_core::Error::new(forgejo_core::ErrorKind::Usage(format!(
-                "the field list {raw:?} has an empty name in it; separate names with a single comma"
-            ))))
-        }
+        None if raw.split(',').any(|name| name.trim().is_empty()) => Err(usage(format!(
+            "the field list {raw:?} has an empty name in it; separate names with a single comma"
+        ))),
         None => Ok(()),
     }
 }
@@ -266,10 +264,6 @@ pub(crate) fn is_unknown(e: &clap::Error, flag: &str) -> bool {
 mod tests {
     use super::*;
 
-    fn root() -> clap::Command {
-        command()
-    }
-
     /// The hazard this test exists for. A `--remote` added the obvious way — as one more entry in
     /// `global::args`, which marks everything `.global(true)` — is propagated into every
     /// subcommand, and clap answers a duplicate long name with a **panic**. Five commands already
@@ -278,7 +272,7 @@ mod tests {
     /// same check that would otherwise fire in a user's terminal.
     #[test]
     fn the_hidden_remote_nudge_does_not_collide_with_the_real_per_command_remote() {
-        root().debug_assert();
+        command().debug_assert();
 
         // Each of these has a genuine `--remote`; it must still parse, untouched.
         for argv in [
@@ -287,7 +281,7 @@ mod tests {
             &["fjo", "repo", "create", "widget", "-r", "origin"][..],
             &["fjo", "repo", "fork", "--remote"][..],
         ] {
-            let m = root().try_get_matches_from(argv);
+            let m = command().try_get_matches_from(argv);
             assert!(m.is_ok(), "{argv:?} must parse: {:?}", m.err().map(|e| e.to_string()));
         }
     }
@@ -311,13 +305,13 @@ mod tests {
             }
         }
         let mut found = Vec::new();
-        leaves(&root(), &[], &mut found);
+        leaves(&command(), &[], &mut found);
         assert!(found.iter().any(|p| p == &["api"]), "{found:?}");
         for path in found {
             let mut argv = vec!["fjo".to_owned()];
             argv.extend(path.iter().cloned());
             argv.extend(["--host", "h.example", "-R", "o/r", "--", "-x"].map(str::to_owned));
-            match root().try_get_matches_from(&argv) {
+            match command().try_get_matches_from(&argv) {
                 Ok(m) => {
                     let mut leaf = &m;
                     while let Some((_, sub)) = leaf.subcommand() {
@@ -352,7 +346,7 @@ mod tests {
         )
         .to_string();
         assert_eq!(printed, "fjo package view --type cargo --host forge.test -- -rc1 1.0");
-        let m = root().try_get_matches_from(printed.split_whitespace()).expect("it parses");
+        let m = command().try_get_matches_from(printed.split_whitespace()).expect("it parses");
         let Some(("package", m)) = m.subcommand() else { panic!("package") };
         let Some(("view", m)) = m.subcommand() else { panic!("view") };
         assert_eq!(m.get_one::<String>("name").map(String::as_str), Some("-rc1"));
@@ -376,7 +370,7 @@ mod tests {
             ci_command("logs", Some("-wip"), None, Some("forge.test"), Some(&slug)).flag("--all");
         assert_eq!(logs.to_string(), "fjo ci logs --host forge.test -R o/r --all -- -wip");
         let m =
-            root().try_get_matches_from(logs.to_string().split_whitespace()).expect("it parses");
+            command().try_get_matches_from(logs.to_string().split_whitespace()).expect("it parses");
         let Some(("ci", m)) = m.subcommand() else { panic!("ci") };
         let Some(("logs", m)) = m.subcommand() else { panic!("logs") };
         assert!(m.get_flag("all"));
@@ -384,8 +378,9 @@ mod tests {
 
         let watch =
             ci_command("watch", Some("-wip"), None, None, None).flag("--appear-timeout 300");
-        let m =
-            root().try_get_matches_from(watch.to_string().split_whitespace()).expect("it parses");
+        let m = command()
+            .try_get_matches_from(watch.to_string().split_whitespace())
+            .expect("it parses");
         let Some(("ci", m)) = m.subcommand() else { panic!("ci") };
         let Some(("watch", m)) = m.subcommand() else { panic!("watch") };
         assert_eq!(m.get_one::<u64>("appear_timeout"), Some(&300));
@@ -398,7 +393,7 @@ mod tests {
         assert_eq!(printed, "fjo ci logs 'v1 -- beta' --host forge.test");
         let words = printed.replace("'v1 -- beta'", "\u{0}");
         let argv = words.split_whitespace().map(|w| if w == "\u{0}" { "v1 -- beta" } else { w });
-        let m = root().try_get_matches_from(argv).expect("it parses");
+        let m = command().try_get_matches_from(argv).expect("it parses");
         let Some(("ci", m)) = m.subcommand() else { panic!("ci") };
         let Some(("logs", m)) = m.subcommand() else { panic!("logs") };
         assert_eq!(raw(m), ["v1 -- beta"]);
@@ -408,7 +403,7 @@ mod tests {
     /// command runs.
     #[test]
     fn a_leading_remote_is_answered_with_the_repo_flag_instead_of_silence() {
-        let m = root()
+        let m = command()
             .try_get_matches_from(["fjo", "--remote", "origin", "pr", "list"])
             .expect("the hidden argument accepts it");
         let given = m.try_get_one::<String>(REMOTE_NUDGE).ok().flatten().cloned();
@@ -430,16 +425,16 @@ mod tests {
             &["fjo", "issue", "list", "--remote=origin"][..],
             &["fjo", "repo", "view", "--remote", "upstream"][..],
         ] {
-            let e = root().try_get_matches_from(argv).expect_err("clap must refuse it");
+            let e = command().try_get_matches_from(argv).expect_err("clap must refuse it");
             assert!(is_unknown(&e, "--remote"), "{argv:?} was not recognised as a --remote: {e}");
         }
 
         // ...and nothing else is mistaken for it.
-        let e = root()
+        let e = command()
             .try_get_matches_from(["fjo", "pr", "list", "--remotely"])
             .expect_err("clap must refuse it");
         assert!(!is_unknown(&e, "--remote"), "{e}");
-        let e = root()
+        let e = command()
             .try_get_matches_from(["fjo", "pr", "list", "--nosuchflag"])
             .expect_err("clap must refuse it");
         assert!(!is_unknown(&e, "--remote"), "{e}");
@@ -449,7 +444,7 @@ mod tests {
     /// produce an error for clap to reinterpret.
     #[test]
     fn the_nudge_never_fires_where_remote_is_real() {
-        let ok = root().try_get_matches_from(["fjo", "pr", "create", "--remote", "upstream"]);
+        let ok = command().try_get_matches_from(["fjo", "pr", "create", "--remote", "upstream"]);
         assert!(ok.is_ok(), "{:?}", ok.err().map(|e| e.to_string()));
     }
 
@@ -457,7 +452,7 @@ mod tests {
     /// `fjo --help` would grow five entries `gh` does not have.
     #[test]
     fn the_tea_aliases_are_not_subcommands_of_the_root() {
-        let root = root();
+        let root = command();
         for (name, _) in crate::cmd::alias::BUILTIN {
             assert!(
                 !root.get_subcommands().any(|c| c.get_name() == *name),
@@ -470,7 +465,7 @@ mod tests {
     /// argv, and the rewritten argv is what the root then sees.
     #[test]
     fn every_tea_alias_expands_to_something_the_root_accepts() {
-        let root = root();
+        let root = command();
         for (name, expansion) in crate::cmd::alias::BUILTIN {
             let mut argv = vec!["fjo".to_owned()];
             argv.extend(expansion.split_whitespace().map(str::to_owned));

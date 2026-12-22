@@ -14,6 +14,26 @@ use forgejo_core::context::JobCheckout;
 /// The real environment. What every part of fjo reads.
 pub static PROCESS: SystemEnv = SystemEnv;
 
+/// Where a command looks for the user's own programs: `GIT_EDITOR`, `PAGER`, `BROWSER` and the
+/// others.
+#[cfg(not(test))]
+pub fn programs() -> &'static dyn Env {
+    &PROCESS
+}
+
+/// None of them in a unit test, which would start the editor, the pager or the browser of whoever
+/// runs the tests. One that means to run a program configures it.
+#[cfg(test)]
+pub fn programs() -> &'static dyn Env {
+    struct Nothing;
+    impl Env for Nothing {
+        fn presence(&self, _: &str) -> forgejo_core::config::Presence {
+            forgejo_core::config::Presence::Unset
+        }
+    }
+    &Nothing
+}
+
 /// Whether this process is part of a Forgejo Actions job, by the variable the runner sets.
 pub fn in_actions(env: &dyn Env) -> bool {
     env.get("FORGEJO_ACTIONS").as_deref() == Some("true")

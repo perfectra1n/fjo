@@ -1,0 +1,12 @@
+---
+source: crates/forgejo-core/src/error/render.rs
+expression: out
+---
+error: no Actions run appeared for commit f36d1a7
+
+  commit: f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed
+  target: feature/x
+
+what to do:
+  1. fjo ci watch feature/x --appear-timeout 300  (wait longer for a run to appear)
+  note: no CI result returns exit code 8, as pending CI does.

@@ -12,4 +12,4 @@ what to do:
   the server denied this action. Check the message and your account permissions.
   1. fjo api user --jq .login  (confirm who you are)
   2. ask for the access you need, or, as an instance admin, act as
-     someone who has it with --sudo <user>
+     someone who has it with --sudo

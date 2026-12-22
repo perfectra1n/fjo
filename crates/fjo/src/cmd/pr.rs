@@ -180,20 +180,20 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             threads::run_threads(rt, globals, a, out).await
         }),
         Cmd::Reply(a) => {
-            let target = threads::reply_target(a)?;
+            let target = threads::reply_target(globals, a)?;
             in_runtime(globals, emit, async |rt, out| {
                 threads::run_reply(rt, globals, a, target, out).await
             })
         }
         Cmd::Resolve(a) => {
-            let targets = threads::targets(a.pr.as_deref(), &a.comments, "--comment")?;
+            let targets = threads::targets(globals, a.pr.as_deref(), &a.comments, "--comment")?;
             in_runtime(globals, emit, async |rt, _| {
                 threads::run_resolve(rt, globals, targets, true).await
             })
         }
         Cmd::Unresolve(a) => {
             let a = &a.inner;
-            let targets = threads::targets(a.pr.as_deref(), &a.comments, "--comment")?;
+            let targets = threads::targets(globals, a.pr.as_deref(), &a.comments, "--comment")?;
             in_runtime(globals, emit, async |rt, _| {
                 threads::run_resolve(rt, globals, targets, false).await
             })

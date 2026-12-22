@@ -307,6 +307,36 @@ pub(crate) fn query_without(query: &str, keys: &[&str]) -> String {
         .join("&")
 }
 
+/// Fills every `{name}` placeholder in a path template.
+///
+/// `fill` gets each placeholder's name, in order, and returns its replacement **already
+/// encoded**: encoding is per parameter (see the module comment), so it is the caller's to
+/// choose, usually [`seg`] or [`path_like`]. Text outside the braces is copied verbatim, which
+/// is what keeps the `.` in `{index}.{diffType}` a literal rather than part of a value. A `{`
+/// with no `}` after it is answered with `unclosed()`, at the point the walk reaches it.
+///
+/// # Errors
+///
+/// The first error `fill` returns, or `unclosed()` for an unterminated placeholder.
+pub fn fill_placeholders<E>(
+    template: &str,
+    unclosed: impl FnOnce() -> E,
+    mut fill: impl FnMut(&str) -> Result<String, E>,
+) -> Result<String, E> {
+    let mut out = String::with_capacity(template.len() + 16);
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let Some((name, after)) = rest[open + 1..].split_once('}') else {
+            return Err(unclosed());
+        };
+        out.push_str(&fill(name)?);
+        rest = after;
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -320,6 +350,51 @@ mod tests {
             "page=2&sudo=bob&X-Amz-Signature=a%2Fb&su%64o=eve&flag&sudo"
         );
         assert_eq!(query_without("", &["sudo"]), "");
+    }
+
+    fn fill_ok(template: &str) -> Result<String, String> {
+        fill_placeholders(
+            template,
+            || "unclosed".to_owned(),
+            |name| Ok(seg(&format!("<{name}/>")).map_err(|e| e.to_string())?.into_owned()),
+        )
+    }
+
+    #[test]
+    fn fill_placeholders_copies_literal_text_and_encodes_nothing_itself() {
+        assert_eq!(fill_ok("/repos/x/y").as_deref(), Ok("/repos/x/y"));
+        assert_eq!(fill_ok("").as_deref(), Ok(""));
+        // The dotted route: the `.` between two placeholders stays literal.
+        assert_eq!(
+            fill_ok("/pulls/{index}.{diffType}").as_deref(),
+            Ok("/pulls/%3Cindex%2F%3E.%3CdiffType%2F%3E")
+        );
+        assert_eq!(fill_ok("{a}{b}").as_deref(), Ok("%3Ca%2F%3E%3Cb%2F%3E"));
+        assert_eq!(fill_ok("/x/{}").as_deref(), Ok("/x/%3C%2F%3E"));
+    }
+
+    #[test]
+    fn fill_placeholders_reports_an_unclosed_brace_and_the_first_fill_error() {
+        assert_eq!(fill_ok("/repos/{owner"), Err("unclosed".to_owned()));
+        // A fill error earlier in the walk wins over a later unclosed brace.
+        let r = fill_placeholders(
+            "/{bad}/{tail",
+            || "unclosed",
+            |name| Err::<String, _>(if name == "bad" { "bad" } else { "other" }),
+        );
+        assert_eq!(r, Err("bad"));
+        // Placeholders before the unclosed brace are filled; a name runs to the first `}`.
+        let mut seen = Vec::new();
+        let r = fill_placeholders(
+            "/{a}/{b{c}/{d",
+            || "unclosed",
+            |name| {
+                seen.push(name.to_owned());
+                Ok::<_, &str>(String::new())
+            },
+        );
+        assert_eq!(r, Err("unclosed"));
+        assert_eq!(seen, ["a", "b{c"]);
     }
 
     /// The `get-contents` 404: encoding `/` in a path-like parameter asks for a file named

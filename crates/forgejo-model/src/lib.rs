@@ -42,7 +42,11 @@
 //
 // Neither is worth failing a published crate's docs build over, and both are prose-level, so
 // nothing about the API surface is being hidden here.
-#![allow(rustdoc::bare_urls, rustdoc::broken_intra_doc_links)]
+#![allow(
+    rustdoc::bare_urls,
+    rustdoc::broken_intra_doc_links,
+    reason = "generated docs carry spec prose written for Swagger UI, not rustdoc"
+)]
 
 pub mod de;
 pub mod generated;

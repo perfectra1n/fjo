@@ -189,13 +189,11 @@ fn seed_branch(repo: &TestRepo<'_>, branch: &str, file: &str) {
 /// with a brand-new issue the instant it is created. A fixed sleep here is either flaky or slow;
 /// polling is neither, and it fails with the caller's own message rather than with a timeout.
 fn eventually(what: &str, mut check: impl FnMut() -> bool) {
-    for _ in 0..60 {
-        if check() {
-            return;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(500));
-    }
-    panic!("{what} never became true within 30s, so the assertions after it would prove nothing");
+    let held = fjo_itest::eventually(std::time::Duration::from_secs(30), || check().then_some(()));
+    assert!(
+        held.is_some(),
+        "{what} never became true within 30s, so the assertions after it would prove nothing"
+    );
 }
 
 // -------------------------------------------------------------------------------------- auth

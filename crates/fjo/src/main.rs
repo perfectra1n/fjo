@@ -17,14 +17,6 @@
 //! rather than by [`fjo_raw::build`] for exactly that reason: the globals belong to the binary,
 //! and hanging the `raw` subtree off our own root is how they reach it.
 
-// This crate is `publish = false`, so its rustdoc exists for contributors, who read it with
-// `--document-private-items`. Module docs here deliberately link to the private helpers they
-// describe — that is the useful thing to link to when explaining how a module works — and those
-// links resolve under that flag. Suppressing the lint keeps the links navigable rather than
-// demoting sixteen of them to inert code spans. The published crates (forgejo-core, -model,
-// -client) do NOT carry this allow: docs.rs renders no private items, so there a link to one is
-// genuinely broken for the only audience that sees it.
-#![allow(rustdoc::private_intra_doc_links)]
 // See `fjo::output::stdout`.
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 

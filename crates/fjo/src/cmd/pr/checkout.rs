@@ -21,6 +21,7 @@ use std::path::Path;
 use clap::Args as ClapArgs;
 use forgejo_core::Result;
 use forgejo_core::context::git::{Checkout, FetchSpec, GitCtx};
+use forgejo_core::error::render::Command;
 use forgejo_core::types::RepoSlug;
 use forgejo_model::PullRequest;
 
@@ -75,16 +76,17 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args) -> Result<()> 
     let remote = crate::cmd::repo::remote_for(rt, &found.slug).ok().flatten().ok_or_else(|| {
         usage(format!(
             "no git remote in this checkout points at {}, and that is where \
-                 refs/pull/{}/head lives; add one with `git remote add upstream <url>`",
+                 refs/pull/{}/head lives; add one with `git remote add upstream URL`",
             found.slug,
             found.index()
         ))
     })?;
-    checkout(rt, args, &remote, &found.slug, &found.pr)
+    checkout(rt, globals, args, &remote, &found.slug, &found.pr)
 }
 
 fn checkout(
     rt: &Runtime,
+    globals: &GlobalOpts,
     args: &Args,
     remote: &str,
     slug: &RepoSlug,
@@ -93,12 +95,14 @@ fn checkout(
     let git = rt.git();
     let index = pr.number.get();
     let pull_ref = format!("refs/pull/{index}/head");
+    let retry =
+        support::Reach::of(globals).in_repo("pr checkout", slug).operand(&index.to_string());
 
     if args.detach {
         // No local ref at all: fetch the pull request's head and detach onto its commit, named by
         // id rather than through `FETCH_HEAD`, which a dry run's fetch does not write. `--detach`
         // is for reading and testing, and leaving a branch behind after it would be litter.
-        let head = fetch_head_commit(git, remote, &pull_ref, pr)?;
+        let head = fetch_head_commit(git, remote, &pull_ref, pr, &retry)?;
         git.checkout(&Checkout::Detach(head))?;
         support::note(rt.term(), &format!("checked out #{index} at a detached HEAD"));
         return post(rt, git, args);
@@ -108,7 +112,7 @@ fn checkout(
     let refspec = format!("{pull_ref}:{branch}");
     let exists = git.rev_exists(&format!("refs/heads/{branch}"))?;
     if exists && !args.force {
-        let head = fetch_head_commit(git, remote, &pull_ref, pr)?;
+        let head = fetch_head_commit(git, remote, &pull_ref, pr, &retry)?;
         guard_existing_branch(git, &branch, &head, index)?;
     }
     git.fetch(&FetchSpec::new(remote).with_refspec(refspec).forced(args.force || exists))?;
@@ -157,11 +161,14 @@ fn checkout(
 /// still cannot be had the command says so — never a divergence claim about a commit it does not
 /// have. A server that advertises no such ref (AGit, an odd proxy) falls back to the API's id,
 /// but only once the fetch has made that commit present.
+///
+/// `retry` is this checkout, to run again.
 fn fetch_head_commit(
     git: &dyn GitCtx,
     remote: &str,
     pull_ref: &str,
     pr: &PullRequest,
+    retry: &Command,
 ) -> Result<String> {
     let fetch = || git.fetch(&FetchSpec::new(remote).with_refspec(pull_ref));
     let present = |id: &str| {
@@ -182,8 +189,7 @@ fn fetch_head_commit(
         }
         return Err(usage(format!(
             "could not resolve the pull request's head commit (it may have just been \
-             force-pushed); retry `fjo pr checkout {}`",
-            pr.number.get()
+             force-pushed); retry `{retry}`"
         )));
     }
     let from_api = pr.head.as_ref().map(|h| h.sha.as_str()).filter(|sha| !sha.is_empty());
@@ -209,7 +215,7 @@ fn guard_existing_branch(git: &dyn GitCtx, branch: &str, head: &str, index: i64)
     }
     Err(usage(format!(
         "local branch {branch} already exists and has commits #{index} does not; pass -f to reset \
-         it to the pull request's tip, or -b <name> to check out under another name"
+         it to the pull request's tip, or `-b NAME` to check out under another name"
     )))
 }
 
@@ -327,6 +333,10 @@ mod tests {
         assert!(origin_of(&pr("tabs", None, 0)).contains("no longer exists"));
     }
 
+    fn retry() -> Command {
+        Command::new("pr checkout").operand("5").with_repo(&RepoSlug::new("o", "r"))
+    }
+
     fn with_sha(sha: &str) -> PullRequest {
         let mut p = pr("feature", None, 0);
         if let Some(h) = p.head.as_mut() {
@@ -347,7 +357,7 @@ mod tests {
             .with_advertised(pull, "fresh")
             .with_rev("fresh^{commit}")
             .with_ancestor("feature", "fresh^{commit}");
-        let head = fetch_head_commit(&git, "origin", pull, &with_sha("stale")).unwrap();
+        let head = fetch_head_commit(&git, "origin", pull, &with_sha("stale"), &retry()).unwrap();
         assert_eq!(head, "fresh^{commit}", "the advertised commit, not the API's");
         guard_existing_branch(&git, "feature", &head, 5).expect("behind the real head: fine");
         let lines = git.command_lines().join("\n");
@@ -356,7 +366,8 @@ mod tests {
 
         let diverged = FakeGit::repo().with_advertised(pull, "fresh");
         let e = guard_existing_branch(&diverged, "feature", "fresh^{commit}", 5).unwrap_err();
-        assert!(e.to_string().contains("-b <name>"), "{e}");
+        assert!(e.to_string().contains("`-b NAME`"), "{e}");
+        crate::cmd::support::testing::assert_pasteable(&e.to_string());
     }
 
     /// Bug this prevents: a force-push between `ls-remote` and the fetch leaving fjo holding an
@@ -370,15 +381,16 @@ mod tests {
             .with_advertised(pull, "gone")
             .with_advertised(pull, "new")
             .with_rev("new^{commit}");
-        let head = fetch_head_commit(&raced, "origin", pull, &with_sha("api")).unwrap();
+        let head = fetch_head_commit(&raced, "origin", pull, &with_sha("api"), &retry()).unwrap();
         assert_eq!(head, "new^{commit}");
         let lines = raced.command_lines();
         assert_eq!(lines.iter().filter(|l| l.starts_with("ls-remote")).count(), 2, "{lines:?}");
 
         let lost = FakeGit::repo().with_advertised(pull, "gone").with_advertised(pull, "also-gone");
-        let e = fetch_head_commit(&lost, "origin", pull, &with_sha("api")).unwrap_err();
+        let e = fetch_head_commit(&lost, "origin", pull, &with_sha("api"), &retry()).unwrap_err();
         assert_eq!(e.exit_code(), 2);
         assert!(e.to_string().contains("may have just been force-pushed"), "{e}");
+        assert!(e.to_string().contains("retry `fjo pr checkout 5 -R o/r`"), "{e}");
         assert!(
             !e.to_string().contains("diverged") && !e.to_string().contains("has commits"),
             "{e}"
@@ -392,11 +404,12 @@ mod tests {
         use forgejo_core::context::git::FakeGit;
         let pull = "refs/pull/5/head";
         let present = FakeGit::repo().with_rev("apisha^{commit}");
-        let head = fetch_head_commit(&present, "origin", pull, &with_sha("apisha")).unwrap();
+        let head =
+            fetch_head_commit(&present, "origin", pull, &with_sha("apisha"), &retry()).unwrap();
         assert_eq!(head, "apisha^{commit}");
 
         for p in [with_sha("apisha"), with_sha("")] {
-            let e = fetch_head_commit(&FakeGit::repo(), "origin", pull, &p).unwrap_err();
+            let e = fetch_head_commit(&FakeGit::repo(), "origin", pull, &p, &retry()).unwrap_err();
             assert_eq!(e.exit_code(), 2);
             assert!(
                 e.to_string().contains("could not resolve the pull request's head commit"),

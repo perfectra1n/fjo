@@ -9,7 +9,7 @@
 //!
 //! One thing `run watch` never faces: right after a push, the commit may have **no runs yet**,
 //! because Forgejo has not processed the push. "No runs" is then not an answer, so the loop keeps
-//! polling for up to `--appear-timeout` before it reports the commit as having none.
+//! polling for up to `--appear-timeout` before it fails with `CiNoRuns` (exit 8).
 //!
 //! And one Forgejo-specific edge: a run's status turns `failure` the moment one of its jobs
 //! fails, while its other jobs may still be running (measured on 16.0.5). The loop stops on the
@@ -20,13 +20,14 @@ use std::future::Future;
 use std::time::Duration;
 
 use forgejo_client::Api;
-use forgejo_core::error::Result;
+use forgejo_core::error::{Error, ErrorKind, Result};
 use forgejo_model::ActionRun;
 
 use super::target::{self, Resolved};
 use super::view::names;
-use super::{WatchArgs, report, select};
+use super::{FollowUp, Shown, WatchArgs, repo_flag, report, select};
 use crate::args::ActionsOutcome;
+use crate::cmd::support::poll::{Observation, changes};
 use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
@@ -42,14 +43,27 @@ pub(super) async fn run(
     let resolved = target::resolve_target(rt, globals, api, args.target.as_ref()).await?;
     let poll = Poll {
         workflow: args.workflow.as_deref(),
-        interval: Duration::from_secs(args.interval),
+        interval: args.interval.get(),
         appear_timeout: Duration::from_secs(args.appear_timeout),
     };
     let runs =
         follow(api, &resolved, &poll, tokio::time::sleep, |line| support::note(rt.term(), line))
             .await?;
     let selected = select(&runs, false, poll.workflow);
-    report(rt, emit, globals, api, &resolved, &runs, &selected, poll.workflow).await
+    let shown =
+        Shown { resolved: &resolved, runs: &runs, selected: &selected, workflow: poll.workflow };
+    report(rt, emit, globals, api, &shown).await?;
+    // An empty list is success for `status`. Here it is CI that never looked at the commit, which
+    // `fjo ci watch && fjo pr merge` must not take for one that passed.
+    if selected.is_empty() {
+        return Err(Error::new(ErrorKind::CiNoRuns {
+            repo: repo_flag(&resolved, globals, FollowUp::Ci),
+            target: resolved.selector.clone(),
+            sha: resolved.sha.clone(),
+            workflow: args.workflow.clone(),
+        }));
+    }
+    Ok(())
 }
 
 /// How [`follow`] polls.
@@ -77,7 +91,7 @@ where
     S: FnMut(Duration) -> F,
     F: Future<Output = ()>,
 {
-    let mut seen: Option<Vec<(String, String)>> = None;
+    let mut seen: Option<Vec<State>> = None;
     let mut waited = Duration::ZERO;
     let mut announced = false;
     loop {
@@ -118,19 +132,20 @@ where
     }
 }
 
-/// Each selected run's name and outcome word.
-fn states(selected: &[&ActionRun]) -> Vec<(String, String)> {
-    names(selected).into_iter().zip(selected).map(|(name, r)| (name, r.status.clone())).collect()
-}
+/// One selected run as of one poll, keyed by `(workflow, event)`: the key
+/// [`super::target::latest_per_workflow`] selects on. Stable across polls, unlike the display
+/// name ([`names`]'s), which gains a qualifier the moment a same-named sibling appears.
+pub(crate) type State = Observation<(String, String)>;
 
-/// One line per run whose state moved since the last poll: `ci.yml: running → failure`, or
-/// `ci.yml: waiting` for a run that was not there before.
-fn changes(before: &[(String, String)], now: &[(String, String)]) -> Vec<String> {
-    now.iter()
-        .filter_map(|(name, state)| match before.iter().find(|(n, _)| n == name) {
-            Some((_, was)) if was == state => None,
-            Some((_, was)) => Some(format!("{name}: {was} → {state}")),
-            None => Some(format!("{name}: {state}")),
+/// Each selected run's identity, name and outcome word.
+pub(crate) fn states(selected: &[&ActionRun]) -> Vec<State> {
+    names(selected)
+        .into_iter()
+        .zip(selected)
+        .map(|(name, r)| State {
+            key: (r.workflow_id.clone(), r.event.clone()),
+            name,
+            outcome: r.status.clone(),
         })
         .collect()
 }

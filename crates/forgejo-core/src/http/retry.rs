@@ -114,8 +114,8 @@ pub struct WaitNotice {
 ///
 /// `GET` and `HEAD` are obvious. `PUT` and `DELETE` are idempotent *by definition* in HTTP —
 /// `PUT` sets state to a value, `DELETE` removes a thing that is then already gone (a second
-/// `DELETE` returning 404 is a correct, harmless outcome we surface as-is). `POST` and `PATCH`
-/// are absent, and that absence is the point of this module.
+/// `DELETE` returning 404 is taken as done; see [`super::ClientBuilder::on_gone`]). `POST` and
+/// `PATCH` are absent, and that absence is the point of this module.
 pub fn is_idempotent(method: &Method) -> bool {
     matches!(*method, Method::GET | Method::HEAD | Method::PUT | Method::DELETE | Method::OPTIONS)
 }
@@ -261,7 +261,7 @@ fn transport_retryable(kind: &ErrorKind) -> bool {
         | TwoFactorRequired { .. }
         | KeyringUnavailable { .. }
         | CredFilePermissions { .. }
-        | SavedHostName { .. }
+        | Warning { .. }
         | OauthNotSupported { .. }
         | OauthAuthorizationDenied { .. }
         | OauthStateMismatch { .. }
@@ -281,6 +281,7 @@ fn transport_retryable(kind: &ErrorKind) -> bool {
         | RunFailed { .. }
         | CiFailed { .. }
         | CiPending { .. }
+        | CiNoRuns { .. }
         | Usage(_)
         | UnknownJsonField { .. }
         | JqCompile { .. }
@@ -290,7 +291,9 @@ fn transport_retryable(kind: &ErrorKind) -> bool {
         | UpdateAvailable { .. }
         | Upgrade(_)
         | Io(_)
-        | Cancelled
+        | TargetsFailed { .. }
+        | PartlyDone { .. }
+        | Cancelled { .. }
         | DryRunWithheld { .. } => false,
     }
 }

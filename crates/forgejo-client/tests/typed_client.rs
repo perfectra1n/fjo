@@ -419,7 +419,7 @@ async fn a_403_names_the_scope_codegen_recorded_not_the_one_inferred_from_the_pa
     // The discriminating half: the same route, classified without the request's scope, produces
     // a *different* answer. Without this the test would pass on an inferred scope too.
     assert_eq!(
-        infer_scope("POST", "/api/v1/repos/perf3ct/fjo/pulls").map(|s| s.to_string()),
+        infer_scope("POST", "/repos/perf3ct/fjo/pulls").map(|s| s.to_string()),
         Some("write:issue".to_owned()),
         "inference must still disagree here, or this test proves nothing",
     );

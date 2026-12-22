@@ -34,7 +34,7 @@
 
 use clap::{Args as ClapArgs, Subcommand};
 use forgejo_client::Api;
-use forgejo_core::error::{Error, ErrorKind, Resource, Result};
+use forgejo_core::error::{Error, ErrorKind, NotFound, Resource, Result};
 use forgejo_model::Package;
 
 use crate::args::{PackageType, UserArg, YesArg, open_enum};
@@ -272,6 +272,7 @@ async fn view(
     let owner = owner_for(rt, api, globals, args.owner.as_ref()).await?;
     let found = resolve(
         api,
+        &support::Reach::of(globals),
         &owner,
         &args.name,
         args.version.as_deref(),
@@ -279,7 +280,7 @@ async fn view(
     )
     .await?;
 
-    emit.one_text(&found, |term| render_view(term, &found))
+    emit.one_text(&found, |term| render_view(term, &support::Reach::of(globals), &found))
 }
 
 /// The `view` detail.
@@ -287,7 +288,7 @@ async fn view(
 /// The immutability note is printed every time rather than only on an attempted change, because
 /// "how do I edit this" is the next question and the answer — you cannot — is not the one people
 /// expect from a registry.
-pub(crate) fn render_view(term: &Term, p: &Package) -> String {
+pub(crate) fn render_view(term: &Term, reach: &support::Reach<'_>, p: &Package) -> String {
     // `let _ =` throughout: `fmt::Write` on a `String` cannot fail.
     use std::fmt::Write as _;
     let mut o = String::new();
@@ -318,7 +319,7 @@ pub(crate) fn render_view(term: &Term, p: &Package) -> String {
         o,
         "This version cannot be edited. Publish a new version to make changes.\n\
          List its files with `{}`.",
-        package_command("files", owner, p)
+        package_command(reach, "files", owner, p)
     );
     o
 }
@@ -326,13 +327,13 @@ pub(crate) fn render_view(term: &Term, p: &Package) -> String {
 /// `fjo package <verb> NAME VERSION [--owner O] --type T` for `p`, through the shared builder:
 /// on the instance this command ran against, with each value quoted, and with `--` before a name
 /// that starts with `-`.
-fn package_command(verb: &str, owner: Option<&str>, p: &Package) -> String {
-    let cmd = forgejo_core::error::render::command_with(
-        &format!("package {verb}"),
-        &[&p.name, &p.version],
-        crate::session::instance().as_deref(),
-        None,
-    );
+fn package_command(
+    reach: &support::Reach<'_>,
+    verb: &str,
+    owner: Option<&str>,
+    p: &Package,
+) -> String {
+    let cmd = reach.command(&format!("package {verb}")).operand(&p.name).operand(&p.version);
     let cmd = match owner.filter(|o| !o.is_empty()) {
         Some(owner) => cmd.flag_value("--owner", owner),
         None => cmd,
@@ -350,6 +351,7 @@ async fn files(
     let owner = owner_for(rt, api, globals, args.owner.as_ref()).await?;
     let found = resolve(
         api,
+        &support::Reach::of(globals),
         &owner,
         &args.name,
         args.version.as_deref(),
@@ -375,8 +377,9 @@ async fn files(
     }
     let total: i64 = files.iter().map(|f| f.size).sum();
     emit.done(&format!(
-        "{} of quota usage. Check `fjo quota status`.",
-        crate::args::bytes::human(total)
+        "{} of quota usage. Check `{}`.",
+        crate::args::bytes::human(total),
+        support::Reach::of(globals).command("quota status")
     ));
     Ok(())
 }
@@ -401,6 +404,7 @@ async fn delete(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &DeleteArgs
     let owner = owner_for(rt, api, globals, args.owner.as_ref()).await?;
     let found = resolve(
         api,
+        &support::Reach::of(globals),
         &owner,
         &args.name,
         args.version.as_deref(),
@@ -484,6 +488,7 @@ async fn fetch(
 /// ambiguous.
 async fn resolve(
     api: &Api,
+    reach: &support::Reach<'_>,
     owner: &str,
     name: &str,
     version: Option<&str>,
@@ -496,7 +501,7 @@ async fn resolve(
             .package()
             .get_package(owner, t, name, v)
             .await
-            .map_err(|e| explain_missing(e, owner, name, Some(v), Some(t)));
+            .map_err(|e| explain_missing(e, reach, owner, name, Some(v), Some(t)));
     }
 
     // Every version there is, whatever `--limit` says: one left out could make an ambiguous name
@@ -511,8 +516,9 @@ async fn resolve(
         .filter(|p| version.is_none_or(|v| p.version == v))
         .collect();
 
-    match candidates.len() {
-        0 => Err(explain_missing(
+    match <[Package; 1]>::try_from(candidates) {
+        Ok([only]) => Ok(only),
+        Err(candidates) if candidates.is_empty() => Err(explain_missing(
             Error::new(ErrorKind::ResourceNotFound {
                 kind: Resource::Package,
                 id: forgejo_core::http::redact::name(name).into_owned(),
@@ -521,13 +527,13 @@ async fn resolve(
                 // Discovered locally: there was no server reply to quote.
                 server_message: None,
             }),
+            reach,
             owner,
             name,
             version,
             r#type,
         )),
-        1 => Ok(candidates.into_iter().next().expect("length checked")),
-        _ => Err(ambiguous(owner, name, &candidates)),
+        Err(candidates) => Err(ambiguous(reach, owner, name, &candidates)),
     }
 }
 
@@ -535,10 +541,10 @@ async fn resolve(
 ///
 /// Lists them, because the user's next command is one of these lines and retyping the whole
 /// invocation from `--help` is friction they do not need.
-fn ambiguous(owner: &str, name: &str, candidates: &[Package]) -> Error {
+fn ambiguous(reach: &support::Reach<'_>, owner: &str, name: &str, candidates: &[Package]) -> Error {
     let mut lines = String::new();
     for p in candidates.iter().take(20) {
-        lines.push_str(&format!("\n  {}", package_command("view", Some(owner), p)));
+        lines.push_str(&format!("\n  {}", package_command(reach, "view", Some(owner), p)));
     }
     if candidates.len() > 20 {
         lines.push_str(&format!("\n  … and {} more", candidates.len() - 20));
@@ -550,27 +556,27 @@ fn ambiguous(owner: &str, name: &str, candidates: &[Package]) -> Error {
     ))
 }
 
+/// A request for one package, explained. `reach` is [`support::Reach`], for the command the hint
+/// names.
 fn explain_missing(
     e: Error,
+    reach: &support::Reach<'_>,
     owner: &str,
     name: &str,
     version: Option<&str>,
     r#type: Option<&str>,
 ) -> Error {
-    if !e.is_not_found() {
-        return e;
+    match e.not_found() {
+        // An answer without a word in it reads as a missing route, and is a missing package.
+        Some(NotFound::Route | NotFound::Object) => {}
+        Some(NotFound::Unprobed | NotFound::Repository) | None => return e,
     }
     let what = match (version, r#type) {
         (Some(v), Some(t)) => format!("{name} {v} ({t})"),
         (Some(v), None) => format!("{name} {v}"),
         _ => name.to_owned(),
     };
-    let list = forgejo_core::error::render::command_with(
-        "package list",
-        &[owner],
-        crate::session::instance().as_deref(),
-        None,
-    );
+    let list = reach.command("package list").operand(owner);
     e.with_hint(format!(
         "{owner} has no package {what}. Check the user or organization name, then run `{list}`."
     ))
@@ -694,7 +700,16 @@ mod tests {
             testing::one_page(body),
         ));
         let api = testing::api(fake);
-        let found = resolve(&api, "acme", "mycrate", None, None).await.unwrap();
+        let found = resolve(
+            &api,
+            &support::Reach::of(&GlobalOpts::default()),
+            "acme",
+            "mycrate",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(found.name, "mycrate");
         assert_eq!(found.version, "1.2.3");
     }
@@ -716,7 +731,16 @@ mod tests {
             testing::one_page(&format!("[{}]", items.join(","))),
         ));
         let api = testing::api(fake);
-        let e = resolve(&api, "acme", "mycrate", None, None).await.unwrap_err();
+        let e = resolve(
+            &api,
+            &support::Reach::of(&GlobalOpts::default()),
+            "acme",
+            "mycrate",
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
         assert_eq!(e.exit_code(), 2, "{e}");
         assert!(e.to_string().contains("matches 2 package versions"), "{e}");
     }
@@ -731,7 +755,16 @@ mod tests {
             Canned::json(200, r#"{"id":1,"name":"mycrate","version":"1.2.3","type":"cargo"}"#),
         ));
         let api = testing::api(fake.clone());
-        let found = resolve(&api, "acme", "mycrate", Some("1.2.3"), Some("cargo")).await.unwrap();
+        let found = resolve(
+            &api,
+            &support::Reach::of(&GlobalOpts::default()),
+            "acme",
+            "mycrate",
+            Some("1.2.3"),
+            Some("cargo"),
+        )
+        .await
+        .unwrap();
         assert_eq!(found.version, "1.2.3");
         assert_eq!(fake.call_count(), 1, "no listing request should have been made");
     }
@@ -757,7 +790,11 @@ mod tests {
     /// The detail view, which says out loud that the version cannot be edited.
     #[test]
     fn the_view_states_immutability_every_time() {
-        let out = render_view(&testing::term(), &packages()[0]);
+        let out = render_view(
+            &testing::term(),
+            &support::Reach::of(&GlobalOpts::default()),
+            &packages()[0],
+        );
         assert!(out.contains("cannot be edited"), "{out}");
         insta::assert_snapshot!("package_view_human", out);
     }
@@ -776,6 +813,7 @@ mod tests {
     #[test]
     fn an_ambiguous_name_refuses_and_lists_the_candidates() {
         let e = ambiguous(
+            &support::Reach::of(&GlobalOpts::default()),
             "acme",
             "mycrate",
             &[pkg("mycrate", "1.2.3", "cargo"), pkg("mycrate", "1.3.0", "cargo")],
@@ -812,6 +850,7 @@ mod tests {
                 org: None,
                 server_message: None,
             }),
+            &support::Reach::of(&GlobalOpts::default()),
             "acme",
             "mycrate",
             Some("1.0.0"),
@@ -823,6 +862,20 @@ mod tests {
         let msg = rendered(&e);
         assert!(msg.contains("fjo package list acme"), "{msg}");
         assert!(msg.contains("organization name"), "{msg}");
+    }
+
+    /// Bug this prevents: a 404 with no words in it, which reads as an endpoint this instance does
+    /// not have, blamed on the owner of a package that is the thing missing.
+    #[test]
+    fn a_package_the_server_has_no_words_for_is_named() {
+        use crate::cmd::support::testing;
+        let path = "/api/v1/packages/acme/cargo/mycrate/1.0.0";
+        let fake = testing::on(testing::transport(), "GET", path, Canned::html(404, "<p>no</p>"));
+        let argv = ["package", "view", "mycrate", "1.0.0", "--type", "cargo", "--owner", "acme"];
+        let e = testing::run_argv(&argv, Arc::new(fake), testing::checkout).expect_err("missing");
+        let msg = rendered(&e);
+        assert!(msg.contains("acme has no package mycrate 1.0.0 (cargo)"), "{msg}");
+        assert!(!msg.contains("never to a repository"), "{msg}");
     }
 
     /// The same bug, for the owner-wide listing, through the request that answers it.
@@ -840,7 +893,14 @@ mod tests {
 
     #[test]
     fn a_version_with_shell_metacharacters_is_quoted_in_the_hint() {
-        let hint = |version: &str| package_command("view", None, &pkg("mycrate", version, "cargo"));
+        let hint = |version: &str| {
+            package_command(
+                &support::Reach::of(&GlobalOpts::default()),
+                "view",
+                None,
+                &pkg("mycrate", version, "cargo"),
+            )
+        };
         assert_eq!(
             hint("v1.0.0-rc.1+build"),
             "fjo package view mycrate v1.0.0-rc.1+build --type cargo"

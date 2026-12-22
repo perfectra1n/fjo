@@ -27,6 +27,7 @@ use std::io::Write;
 use clap::{ArgMatches, Args as ClapArgs};
 use forgejo_core::ErrorKind;
 use forgejo_core::dry_run::{Withheld, WithheldRequest};
+use forgejo_core::error::render::Command;
 use forgejo_core::error::{Error, Result, Route, WebAnswer, usage};
 use forgejo_core::http::{Method, redact};
 use forgejo_core::types::RepoSlug;
@@ -124,7 +125,7 @@ impl WebArgs {
                 let m = first.to_ascii_uppercase();
                 if !METHODS.contains(&m.as_str()) {
                     return Err(usage(format!(
-                        "{first} is not an HTTP method. Write `fjo web <METHOD> <PATH>`, or give \
+                        "{first} is not an HTTP method. Write `fjo web METHOD PATH`, or give \
                          the path alone."
                     )));
                 }
@@ -190,7 +191,7 @@ async fn execute(
         let classified = classify(rt, &m, &path, &resp);
         let answered = || serde_json::from_slice(&resp.body).ok();
         return match classified {
-            Ok(()) => crate::cmd::support::emit::printed(globals, written, answered),
+            Ok(()) => crate::cmd::support::emit::printed(written, answered),
             Err(e) => written.and(Err(e)),
         };
     }
@@ -226,7 +227,7 @@ pub(crate) async fn request(
         .load_web_credential()?
         .ok_or_else(|| Error::new(ErrorKind::WebSessionMissing { host: rt.host().to_string() }))?;
 
-    warn_if_expiring(&cred);
+    warn_if_expiring(&cred, &rt.host().to_string());
 
     // No session yet is normal: a credential is stored the moment it is created, and its session
     // may since have been dropped. Minting now rather than sending a cookie-less request, which
@@ -242,6 +243,15 @@ pub(crate) async fn request(
     // Exactly one retry. See the module comment.
     let cred = renew(rt, &client, cred).await?;
     send(&client, method, path, body, &cred).await
+}
+
+/// Refuse a command whose last step takes a web session before its first, when there is none. A
+/// dry run sends nothing that needs one.
+pub(crate) fn require_session(rt: &mut Runtime) -> Result<()> {
+    if crate::session::dry_run().is_some() || rt.load_web_credential()?.is_some() {
+        return Ok(());
+    }
+    Err(Error::new(ErrorKind::WebSessionMissing { host: rt.host().to_string() }))
 }
 
 /// [`request`] for a write whose answer holds nothing to read. Only a 2xx is success: these
@@ -426,13 +436,13 @@ async fn send(
 }
 
 /// One line, once, when the only unrecoverable failure is approaching.
-fn warn_if_expiring(cred: &WebCredential) {
+fn warn_if_expiring(cred: &WebCredential, host: &str) {
     if cred.is_expiring(EXPIRY_WARNING, jiff::Timestamp::now()) {
         crate::cmd::support::warn(&format!(
-            "warning: the web session for {} lapses on {}; renew it with `fjo auth login \
-             --with-password`",
+            "warning: the web session for {} lapses on {}; renew it with `{}`",
             cred.user,
-            cred.remember_expires_at.strftime("%Y-%m-%d")
+            cred.remember_expires_at.strftime("%Y-%m-%d"),
+            Command::new("auth login --with-password").with_host(host).with_login(&cred.user)
         ));
     }
 }

@@ -23,7 +23,7 @@
 //! * **Fractions are allowed** (`1.5h`), like Go.
 //! * **A negative duration is refused.** Go accepts `-1h`; the API would take it and reduce the
 //!   issue's total, which is a way to falsify a timesheet by typo rather than a feature.
-//! * **Whitespace between components is allowed**, so [`format`]'s output (`1h 25m`) parses
+//! * **Whitespace between components is allowed**, so [`format()`]'s output (`1h 25m`) parses
 //!   back. A formatter whose output its own parser rejects is a trap for anyone scripting
 //!   `fjo times list --json time` into `fjo times add`.
 

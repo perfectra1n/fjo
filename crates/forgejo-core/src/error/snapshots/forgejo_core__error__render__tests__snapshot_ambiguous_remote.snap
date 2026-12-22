@@ -10,4 +10,4 @@ error: multiple Git remotes match; select a repository
 what to do:
   choose which remote repository to use.
   1. fjo repo set-default  (save the choice in Git config)
-  2. fjo <command> -R owner/name  (choose for one command)
+  2. run it again with -R OWNER/NAME  (choose for one command)

@@ -7,4 +7,4 @@ error: "widget" is not an owner/name pair; `fjo admin adopt list` prints them in
 
 what to do:
   1. fjo --help
-  2. fjo raw search <words>  (find the operation you want)
+  2. fjo raw search issue  (find an API operation by its words)

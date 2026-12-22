@@ -9,12 +9,14 @@
 //! Everything else this command does is orchestration: one API call, then up to four `git`
 //! invocations for `--source`, `--push` and `--clone`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap::Args as ClapArgs;
 use forgejo_client::Api;
 use forgejo_core::Result;
+use forgejo_core::context::RemoteOn;
 use forgejo_core::context::git::{CloneSpec, PushSpec};
+use forgejo_core::http::redact;
 use forgejo_core::types::{RepoRef, RepoSlug};
 use forgejo_model::{
     CreateRepoOption, CreateRepoOptionTrustModel, GenerateRepoOption, MigrateRepoOptions,
@@ -23,6 +25,7 @@ use forgejo_model::{
 
 use crate::args::{DefaultOwner, RepoArg, known_enum};
 use crate::cmd::support::resolve::same_name_ci;
+use crate::cmd::support::steps::{self, Local, Steps};
 use crate::cmd::support::usage;
 use crate::cmd::support::{self, Emit};
 use crate::runtime::Runtime;
@@ -111,14 +114,56 @@ pub struct Args {
 
 pub async fn run(rt: &Runtime, args: &Args, emit: &mut Emit) -> Result<()> {
     let api = support::api(rt);
+    if let Some(source) = &args.source {
+        // Before the repository exists, so a mistyped directory leaves none behind. Refusing
+        // rather than running `git init` ourselves: `git init` in the wrong directory is a mess
+        // to undo, and a directory the user believed was a repository not being one is worth
+        // knowing about.
+        if rt.git_in(source).git_dir()?.is_none() {
+            return Err(usage(format!(
+                "{} is not a git repository; run `git init` and make a commit there first",
+                source.display()
+            )));
+        }
+    }
     let repo = create(rt, &api, args).await?;
     after(rt, args, &repo)?;
     report(emit, &repo)
 }
 
+/// Refuse a `--remote` that `source` has already for another repository, which `--push` would push
+/// to and which without it would leave the new one with no remote.
+fn remote_is_free(rt: &Runtime, source: &Path, remote: &str, new: &RepoSlug) -> Result<()> {
+    let git = rt.git_in(source);
+    let names_new = |url: &str| matches!(rt.host().url_on(url), RemoteOn::This(Some(there)) if there.same_repo(new));
+    let there = git.remotes()?.into_iter().find(|r| r.name == remote);
+    let free = match &there {
+        Some(there) => there.urls().all(names_new),
+        None => !git.remote_exists(remote)?,
+    };
+    if free {
+        return Ok(());
+    }
+    let is = there.as_ref().and_then(|r| r.urls().find(|url| !names_new(url)));
+    let is =
+        is.map_or_else(|| "another repository".to_owned(), |url| redact::url(url).into_owned());
+    Err(usage(format!(
+        "{} has a remote called {remote} already, for {is}, and the new repository is {new}; pass \
+         --remote with another name",
+        source.display()
+    )))
+}
+
 /// The one API call, and the interaction that has to happen before it.
 async fn create(rt: &Runtime, api: &Api, args: &Args) -> Result<Repository> {
     let (slug, named_owner) = name_for(rt, api, args).await?;
+    if let Some(source) = &args.source {
+        remote_is_free(rt, source, &args.remote, &slug)?;
+    }
+    if args.clone {
+        let instead = "move it away, run this in another directory, or leave --clone out";
+        super::clone::can_land_in(&slug.name, instead)?;
+    }
     let private = visibility(rt, args)?;
 
     if let Some(url) = &args.mirror_from {
@@ -261,48 +306,58 @@ async fn named(rt: &Runtime, api: &Api, arg: &RepoArg) -> Result<(RepoSlug, Opti
 }
 
 /// `--source`, `--push` and `--clone`, in the only order that works.
+///
+/// The repository exists by now, so what fails says that, and how to do the rest.
 fn after(rt: &Runtime, args: &Args, repo: &Repository) -> Result<()> {
     rt.learn_instance_root(repo);
-    if let Some(source) = &args.source {
-        let git = rt.git_in(source);
-        // Refusing here rather than running `git init` ourselves: `git init` in the wrong
-        // directory is a mess to undo, and a directory the user believed was a repository not
-        // being one is worth knowing about.
-        if git.git_dir()?.is_none() {
-            return Err(usage(format!(
-                "{} is not a git repository; run `git init` and make a commit there first",
-                source.display()
-            )));
-        }
-        if git.remote_exists(&args.remote)? {
-            support::note(
-                rt.term(),
-                &format!("remote {} already exists; leaving it alone", args.remote),
-            );
-        } else {
-            git.remote_add(&args.remote, &repo.clone_url)?;
-            support::note(
-                rt.term(),
-                &format!("added remote {} -> {}", args.remote, repo.clone_url),
-            );
-        }
+    let remote = args.remote.as_str();
+    let mut plan: Vec<Local<'_>> = Vec::new();
+    if let Some(source) = args.source.as_deref() {
+        plan.push(Local {
+            doing: format!("add remote {remote}"),
+            done: format!("remote {remote} is there"),
+            by: steps::git(Some(source), &["remote", "add", remote, &repo.clone_url]),
+            act: Box::new(move || {
+                let git = rt.git_in(source);
+                let said = if git.remote_exists(remote)? {
+                    format!("remote {remote} already exists; leaving it alone")
+                } else {
+                    git.remote_add(remote, &repo.clone_url)?;
+                    format!("added remote {remote} -> {}", repo.clone_url)
+                };
+                support::note(rt.term(), &said);
+                Ok(())
+            }),
+        });
         if args.push {
-            // `HEAD` rather than a branch name, so this works on a repository whose initial
-            // branch is `master`, `main`, or anything else — and `-u` so the next bare
-            // `git push` in that clone knows where to go.
-            git.push_or_fail(
-                &PushSpec::new(&args.remote)
-                    .with_refspec("HEAD")
-                    .setting_upstream(true)
-                    .with_progress(),
-            )?;
+            plan.push(Local {
+                doing: format!("push to {remote}"),
+                done: format!("HEAD was pushed to {remote}"),
+                by: steps::git(Some(source), &["push", "-u", remote, "HEAD"]),
+                // `HEAD` rather than a branch name, so this works on a repository whose initial
+                // branch is `master`, `main`, or anything else — and `-u` so the next bare
+                // `git push` in that clone knows where to go.
+                act: Box::new(move || {
+                    let push = PushSpec::new(remote).with_refspec("HEAD").setting_upstream(true);
+                    rt.git_in(source).push_or_fail(&push.with_progress()).map(|_| ())
+                }),
+            });
         }
     }
-
     if args.clone {
-        rt.git().clone_repo(&CloneSpec::new(&repo.clone_url).into_dir(&repo.name))?;
+        plan.push(Local {
+            doing: "clone it".to_owned(),
+            done: "it was cloned".to_owned(),
+            by: support::command("repo clone").operand(&repo.full_name).into(),
+            act: Box::new(move || {
+                rt.git().clone_repo(&CloneSpec::new(&repo.clone_url).into_dir(&repo.name))?;
+                Ok(())
+            }),
+        });
     }
-    Ok(())
+    let mut steps = Steps::default();
+    steps.done(format!("{} was created ({})", repo.full_name, repo.html_url));
+    steps.take(plan)
 }
 
 fn report(emit: &mut Emit, repo: &Repository) -> Result<()> {

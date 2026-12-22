@@ -317,7 +317,13 @@ fn a_web_write_is_done_only_when_the_route_says_so() {
             let result = run_on(case, &[], Arc::new(fake)).result;
             let (got, said) = match &result {
                 Ok(()) => (0, String::new()),
-                Err(e) => (e.exit_code(), e.to_string()),
+                // A reply that was sent before it is said to be done, and this failed after it.
+                Err(e) => match e.kind() {
+                    forgejo_core::ErrorKind::PartlyDone { failed, .. } => {
+                        (e.exit_code(), failed[0].1.reason.clone())
+                    }
+                    _ => (e.exit_code(), e.to_string()),
+                },
             };
             if got != code || (code != 0 && !said.contains(says)) {
                 wrong.push(format!("{what}: exit {got}, {said:?}"));

@@ -7,7 +7,7 @@ repository	o/r
 transfer	pending
 offered by	o
 offered to	acme
-next step	the recipient runs `fjo transfer accept -R o/r` (or `reject`) with their own token
+next step	the recipient runs `fjo transfer accept --host forge.test -R o/r` (or `reject`) with their own token
 -> ok
 
 $ fjo transfer status --json full_name
@@ -97,7 +97,7 @@ repository	o/r
 transfer	pending
 offered by	o
 offered to	acme
-next step	the recipient runs `fjo transfer accept -R o/r` (or `reject`) with their own token
+next step	the recipient runs `fjo transfer accept --host forge.test -R o/r` (or `reject`) with their own token
 -> ok
 
 $ fjo transfer start acme --yes --json full_name

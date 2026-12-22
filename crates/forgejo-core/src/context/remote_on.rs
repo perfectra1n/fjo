@@ -72,7 +72,8 @@ impl Instance {
         each.min_by_key(RemoteOn::rank).unwrap_or(RemoteOn::Unsaid(None))
     }
 
-    fn url_on(&self, url: &str) -> RemoteOn {
+    /// [`Instance::remote_on`] for one URL of a remote, whose others may be elsewhere.
+    pub fn url_on(&self, url: &str) -> RemoteOn {
         let Some(parsed) = remote_url::parse(url) else { return RemoteOn::Unsaid(None) };
         if parsed.is_http() { self.http_url_on(url) } else { self.ssh_url_on(url, &parsed) }
     }

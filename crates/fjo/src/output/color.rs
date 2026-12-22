@@ -148,43 +148,70 @@ pub fn hyperlink(term: &Term, url: &str, text: &str) -> String {
     format!("\x1b]8;;{url}\x1b\\{text}\x1b]8;;\x1b\\")
 }
 
-/// Byte length of the ANSI escape sequence starting at `start`, if there is one.
+/// Byte length of the ANSI escape sequence `s` starts with, if it starts with one.
 ///
 /// Handles the two forms that actually appear in our output: CSI (`ESC [ … final`) for SGR
 /// styling, and OSC (`ESC ] … BEL`-or-`ST`) for hyperlinks. An OSC hyperlink embeds a URL
 /// containing `;` and `/`, so it cannot be scanned with the CSI rule — getting this wrong
 /// makes every hyperlinked cell count its URL as visible width.
-fn escape_len(s: &str, start: usize) -> Option<usize> {
+///
+/// The length always ends on a character boundary: every terminator is ASCII, and an
+/// unterminated sequence runs to the end of `s`.
+fn escape_len(s: &str) -> Option<usize> {
     let b = s.as_bytes();
-    if b.get(start) != Some(&0x1b) {
+    if b.first() != Some(&0x1b) {
         return None;
     }
-    match b.get(start + 1) {
+    match b.get(1) {
         Some(b'[') => {
-            let mut i = start + 2;
+            let mut i = 2;
             while i < b.len() && !(0x40..=0x7e).contains(&b[i]) {
                 i += 1;
             }
-            Some((i + 1).min(b.len()) - start)
+            Some((i + 1).min(b.len()))
         }
         Some(b']') => {
-            let mut i = start + 2;
+            let mut i = 2;
             while i < b.len() {
                 if b[i] == 0x07 {
-                    return Some(i + 1 - start);
+                    return Some(i + 1);
                 }
                 if b[i] == 0x1b && b.get(i + 1) == Some(&b'\\') {
-                    return Some(i + 2 - start);
+                    return Some(i + 2);
                 }
                 i += 1;
             }
-            Some(b.len() - start)
+            Some(b.len())
         }
-        // A lone ESC, or ESC followed by one intermediate byte (e.g. `ESC \`, the string
-        // terminator). Consume it so it is not mistaken for printable text.
-        Some(_) => Some(2),
+        // A lone ESC, or ESC followed by one intermediate character (e.g. `ESC \`, the string
+        // terminator). Consume it so it is not mistaken for printable text: the whole
+        // character, so the scan never resumes inside a multi-byte one.
+        Some(_) => Some(1 + s[1..].chars().next().map_or(0, char::len_utf8)),
         None => Some(1),
     }
+}
+
+/// One step of a scan over styled text: an escape sequence, copied whole, or a printable
+/// character.
+enum Piece<'a> {
+    Escape(&'a str),
+    Char(char),
+}
+
+/// `s` as escapes and characters, in order. [`escape_len`] always ends on a character
+/// boundary, so every piece is whole.
+fn pieces(s: &str) -> impl Iterator<Item = Piece<'_>> {
+    let mut rest = s;
+    std::iter::from_fn(move || {
+        if let Some(len) = escape_len(rest) {
+            let (escape, after) = rest.split_at(len);
+            rest = after;
+            return Some(Piece::Escape(escape));
+        }
+        let c = rest.chars().next()?;
+        rest = &rest[c.len_utf8()..];
+        Some(Piece::Char(c))
+    })
 }
 
 /// Visible width of `s` in terminal columns, ignoring ANSI escapes.
@@ -196,36 +223,23 @@ fn escape_len(s: &str, start: usize) -> Option<usize> {
 /// the failure mode is a column one or two spaces wider than necessary — never a column that
 /// overflows and shifts everything after it.
 pub fn display_width(s: &str) -> usize {
-    let mut w = 0;
-    let mut i = 0;
-    let b = s.len();
-    while i < b {
-        if let Some(len) = escape_len(s, i) {
-            i += len;
-            continue;
-        }
-        let c = s[i..].chars().next().expect("index is on a char boundary");
-        w += c.width().unwrap_or(0);
-        i += c.len_utf8();
-    }
-    w
+    pieces(s)
+        .map(|p| match p {
+            Piece::Escape(_) => 0,
+            Piece::Char(c) => c.width().unwrap_or(0),
+        })
+        .sum()
 }
 
 /// `s` with all ANSI escapes removed. Used for TSV cells, where an escape would corrupt a
 /// field, and for error messages that quote user data.
 pub fn strip_ansi(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut i = 0;
-    while i < s.len() {
-        if let Some(len) = escape_len(s, i) {
-            i += len;
-            continue;
-        }
-        let c = s[i..].chars().next().expect("index is on a char boundary");
-        out.push(c);
-        i += c.len_utf8();
-    }
-    out
+    pieces(s)
+        .filter_map(|p| match p {
+            Piece::Escape(_) => None,
+            Piece::Char(c) => Some(c),
+        })
+        .collect()
 }
 
 /// The ellipsis used for truncation. One column wide, unlike `...`, which costs three of the
@@ -247,23 +261,22 @@ pub fn truncate_visible(s: &str, max: usize) -> String {
     let budget = max - 1; // room for the ellipsis
     let mut out = String::with_capacity(s.len());
     let mut w = 0;
-    let mut i = 0;
     let mut styled = false;
-    while i < s.len() {
-        if let Some(len) = escape_len(s, i) {
-            styled = true;
-            out.push_str(&s[i..i + len]);
-            i += len;
-            continue;
+    for piece in pieces(s) {
+        match piece {
+            Piece::Escape(escape) => {
+                styled = true;
+                out.push_str(escape);
+            }
+            Piece::Char(c) => {
+                let cw = c.width().unwrap_or(0);
+                if w + cw > budget {
+                    break;
+                }
+                out.push(c);
+                w += cw;
+            }
         }
-        let c = s[i..].chars().next().expect("index is on a char boundary");
-        let cw = c.width().unwrap_or(0);
-        if w + cw > budget {
-            break;
-        }
-        out.push(c);
-        w += cw;
-        i += c.len_utf8();
     }
     out.push(ELLIPSIS);
     if styled {
@@ -276,6 +289,19 @@ pub fn truncate_visible(s: &str, max: usize) -> String {
 mod tests {
     use super::*;
     use crate::output::tty::MapEnv;
+
+    /// Bug this prevents: an ESC followed by a multi-byte character (a stray escape in a
+    /// server-supplied title) put the scan mid-character, and slicing there panicked.
+    #[test]
+    fn a_lone_escape_before_a_multibyte_char_is_consumed_whole() {
+        for s in ["a\x1b\u{e9}b", "\x1b\u{20ac}", "x\x1b\u{1f600}"] {
+            let plain = strip_ansi(s);
+            assert!(!plain.contains('\x1b'), "{s:?} -> {plain:?}");
+            assert_eq!(display_width(s), display_width(&plain), "{s:?}");
+            assert!(display_width(&truncate_visible(s, 1)) <= 1, "{s:?}");
+        }
+        assert_eq!(strip_ansi("a\x1b\u{e9}b"), "ab");
+    }
 
     fn colored() -> Term {
         Term::detect_with(&MapEnv::new().with("CLICOLOR_FORCE", "1"), true, Some(80))

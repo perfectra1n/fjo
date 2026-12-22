@@ -32,6 +32,7 @@
 
 use clap::{Args as ClapArgs, Subcommand};
 use forgejo_client::{Api, query};
+use forgejo_core::error::render::Command;
 use forgejo_core::error::{Error, ErrorKind, Result};
 use forgejo_core::http::{Auth, Credentials, RetryPolicy};
 use forgejo_core::types::RepoSlug;
@@ -43,7 +44,7 @@ use forgejo_model::{
 use crate::args::{DefaultOwner, RepoArg, UserArg, YesArg};
 use crate::cmd::support;
 use crate::cmd::support::render::{Blank, YesNo};
-use crate::cmd::support::{Emit, FieldTable, Prepared, Shown};
+use crate::cmd::support::{Emit, FieldTable, Prepared, Reach, Shown};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -139,7 +140,7 @@ pub struct KeyListArgs {
 pub struct KeyAddArgs {
     /// A file containing one public key; `-` reads stdin
     #[arg(value_name = "FILE")]
-    pub file: String,
+    pub file: support::FileArg,
     /// A label for the key; defaults to the key's own comment
     #[arg(long, value_name = "TEXT")]
     pub title: Option<String>,
@@ -149,10 +150,10 @@ pub struct KeyAddArgs {
 pub struct GpgAddArgs {
     /// A file containing an armoured public key; `-` reads stdin
     #[arg(value_name = "FILE")]
-    pub file: String,
+    pub file: support::FileArg,
     /// An armoured signature, when the instance asks you to prove the key is yours
     #[arg(long, value_name = "FILE")]
-    pub signature: Option<String>,
+    pub signature: Option<support::FileArg>,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -222,7 +223,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         return Ok(());
     };
     support::in_runtime(globals, emit, async |rt, emit| {
-        let api = Api::new(rt.client().clone());
+        let api = support::api(rt);
         match &args.command {
             Cmd::View(a) => view(emit, &api, a).await,
             Cmd::List(a) => list(emit, globals, &api, a).await,
@@ -382,7 +383,7 @@ async fn ssh_add(
     api: &Api,
     args: &KeyAddArgs,
 ) -> Result<()> {
-    let material = read_key(&args.file)?;
+    let material = support::value_file::read_value("<FILE>", &args.file, support::Shape::Verbatim)?;
     let key = ssh_key_body(&material, args.title.as_deref())?;
     let created = match api.user().current_post_key(&key).await {
         Err(e) if token_refused(&e) => {
@@ -390,14 +391,20 @@ async fn ssh_add(
             // token that can still name its owner is a good one, so only then is a password asked
             // for; otherwise the refusal stands.
             let Ok(username) = UserArg::Me.resolve(api).await else { return Err(e) };
-            if args.file == "-" && !support::can_prompt(rt) {
+            if args.file == support::FileArg::Stdin && !support::can_prompt(rt) {
                 return Err(support::usage(format!(
                     "this server needs {username}'s password to add an SSH key (a token is refused \
                      there by design), and stdin already carried the key; pass the key as a file \
                      and pipe the password in"
                 )));
             }
-            basic_api(rt, globals, &username, Then::Write)?.user().current_post_key(&key).await?
+            let mut again =
+                Reach::of(globals).command("user ssh-key add").operand(&args.file.to_string());
+            if let Some(title) = &args.title {
+                again = again.flag_value("--title", title);
+            }
+            let basic = basic_api(rt, globals, &username, Then::Write, &again)?;
+            basic.user().current_post_key(&key).await?
         }
         other => other?,
     };
@@ -506,16 +513,22 @@ async fn gpg_list(
 }
 
 async fn gpg_add(rt: &Runtime, emit: &mut Emit, api: &Api, args: &GpgAddArgs) -> Result<()> {
-    let armored = read_key(&args.file)?;
+    support::value_file::one_stdin(&[
+        ("<FILE>", Some(&args.file)),
+        ("--signature", args.signature.as_ref()),
+    ])?;
+    let armored = support::value_file::read_value("<FILE>", &args.file, support::Shape::Verbatim)?;
     if !armored.contains("BEGIN PGP PUBLIC KEY BLOCK") {
         return Err(support::usage(
             "that does not look like an armoured PGP public key; export one with \
-             `gpg --armor --export <key-id>`"
+             `gpg --armor --export KEY-ID`"
                 .to_owned(),
         ));
     }
     let signature = match &args.signature {
-        Some(path) => read_key(path)?,
+        Some(file) => {
+            support::value_file::read_value("--signature", file, support::Shape::Verbatim)?
+        }
         None => String::new(),
     };
     let created = api
@@ -570,7 +583,9 @@ async fn token_list(
                 "this instance requires a password for the token routes (a token is not accepted \
                  there, by design)",
             );
-            let basic = basic_api(rt, globals, &username, Then::Read)?;
+            let again =
+                Reach::of(globals).command("user token list").flag_value("--username", &username);
+            let basic = basic_api(rt, globals, &username, Then::Read, &again)?;
             window.drain(basic.user().get_tokens(&username, &q)).await?
         }
         Err(e) => return Err(e),
@@ -609,7 +624,7 @@ async fn token_create(
             if needs_basic_auth(&e) || matches!(e.kind(), ErrorKind::NotAuthenticated { .. }) {
                 support::usage(
                     "creating a token needs the account's name, and there is no working token to \
-                     ask the server who @me is; pass --username <user>"
+                     ask the server who @me is; pass --username USER"
                         .to_owned(),
                 )
             } else {
@@ -618,7 +633,10 @@ async fn token_create(
         })?,
     };
 
-    let basic = basic_api(rt, globals, &username, Then::Write)?;
+    let again = Reach::of(globals).command("user token create").operand(&args.name);
+    let again = args.scopes.iter().fold(again, |again, scope| again.flag_value("--scope", scope));
+    let again = again.flag_value("--username", &username);
+    let basic = basic_api(rt, globals, &username, Then::Write, &again)?;
     let body = CreateAccessTokenOption {
         name: args.name.clone(),
         scopes: Some(args.scopes.clone()),
@@ -666,7 +684,13 @@ async fn token_delete(
     match api.user().delete_access_token(&username, &args.token).await {
         Ok(()) => {}
         Err(e) if needs_basic_auth(&e) => {
-            basic_api(rt, globals, &username, Then::Write)?
+            // `--yes`: stdin holds the password, so nothing can be asked there.
+            let again = Reach::of(globals)
+                .command("user token delete")
+                .operand(&args.token)
+                .flag_value("--username", &username)
+                .flag("--yes");
+            basic_api(rt, globals, &username, Then::Write, &again)?
                 .user()
                 .delete_access_token(&username, &args.token)
                 .await?;
@@ -713,14 +737,22 @@ enum Then {
 /// Same base URL, same user agent, same retry policy — only the credential differs. The password
 /// is read here and dropped with the client: it is never stored, never logged, and never passed as
 /// an argument (so it cannot appear in `ps` or in shell history).
-fn basic_api(rt: &Runtime, globals: &GlobalOpts, username: &str, then: Then) -> Result<Api> {
+///
+/// `again` is the command being run, to be typed again with the password piped in.
+fn basic_api(
+    rt: &Runtime,
+    globals: &GlobalOpts,
+    username: &str,
+    then: Then,
+    again: &Command,
+) -> Result<Api> {
     // A dry run withholds a write this password would authenticate, so it does not ask for one:
     // the preview must not cost the user a secret it was never going to send. A read is really
     // sent, so it is authenticated for real — an empty password would be a real request with a
     // wrong credential.
     let password = match (crate::session::dry_run(), then) {
         (Some(_), Then::Write) => String::new(),
-        (Some(_) | None, Then::Read) | (None, Then::Write) => read_password(rt, username)?,
+        (Some(_) | None, Then::Read) | (None, Then::Write) => read_password(rt, username, again)?,
     };
     let mut creds = Credentials::new(Auth::basic(username, password));
     if let Some(code) = &globals.otp {
@@ -733,16 +765,25 @@ fn basic_api(rt: &Runtime, globals: &GlobalOpts, username: &str, then: Then) -> 
 }
 
 /// The password: a hidden prompt, or stdin when there is no terminal.
-fn read_password(rt: &Runtime, username: &str) -> Result<String> {
-    support::interact::secret_or_stdin(
-        support::can_prompt(rt),
-        support::interact::Needed::Value("the password"),
-        &format!("Password for {username}"),
-        &format!(
-            "this endpoint needs {username}'s password (a token is refused there by design), and \
-             fjo cannot ask for it here; pipe it in: printf '%s' \"$PASS\" | fjo user …"
-        ),
-        support::interact::Piped::Line,
+///
+/// Read even in a dry run ([`InDryRun::Read`](support::interact::InDryRun::Read)): the caller asks
+/// for it only when a request it authenticates is really sent.
+fn read_password(rt: &Runtime, username: &str, again: &Command) -> Result<String> {
+    use support::interact::{Ask, InDryRun, Needed, SecretAsk};
+    support::interact::read_secret(
+        None,
+        &SecretAsk {
+            may_prompt: support::can_prompt(rt),
+            needed: Needed::Value("the password"),
+            prompt: &format!("Password for {username}"),
+            missing: &format!(
+                "this endpoint needs {username}'s password (a token is refused there by design), \
+                 and fjo cannot ask for it here; pipe it in: `printf '%s' \"$PASS\" | {again}`"
+            ),
+            piped: support::Shape::FirstLine,
+            ask: Ask::Once,
+            in_dry_run: InDryRun::Read,
+        },
     )
 }
 
@@ -851,16 +892,6 @@ fn key_type(key: &str) -> String {
     key.split_whitespace().next().unwrap_or_default().to_owned()
 }
 
-fn read_key(path: &str) -> Result<String> {
-    if path == "-" {
-        let mut buf = String::new();
-        std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf)
-            .map_err(|e| support::usage(format!("could not read the key from stdin: {e}")))?;
-        return Ok(buf);
-    }
-    std::fs::read_to_string(path).map_err(|e| support::usage(format!("{path}: {e}")))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -882,9 +913,10 @@ mod tests {
         crate::session::begin(&globals);
         let rt = Runtime::new(&globals).expect("a seam runtime");
 
-        assert!(basic_api(&rt, &globals, "tester", Then::Write).is_ok());
-        let e =
-            basic_api(&rt, &globals, "tester", Then::Read).expect_err("a read needs the password");
+        let again = Command::new("user token list");
+        assert!(basic_api(&rt, &globals, "tester", Then::Write, &again).is_ok());
+        let e = basic_api(&rt, &globals, "tester", Then::Read, &again)
+            .expect_err("a read needs the password");
         assert_eq!(e.exit_code(), 2, "{e}");
         assert_eq!(fake.call_count(), 0);
 

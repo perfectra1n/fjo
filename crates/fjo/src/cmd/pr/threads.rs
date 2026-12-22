@@ -49,11 +49,12 @@ use clap::Args as ClapArgs;
 use forgejo_client::Api;
 use forgejo_core::config::Instance;
 use forgejo_core::error::Resource;
+use forgejo_core::error::render::Carried;
 use forgejo_core::http::{Method, redact};
 use forgejo_core::types::ids::{CommentId, IssueIndex};
 use forgejo_core::types::{OnInstance, RepoSlug, written_as_url};
 use forgejo_core::web::WebBody;
-use forgejo_core::{Error, ErrorKind, Result};
+use forgejo_core::{Error, Result};
 use forgejo_model::{CreatePullReviewComment, PullReviewComment, ReviewStateType, User};
 use futures::StreamExt;
 
@@ -61,6 +62,7 @@ use super::common;
 use super::diff::Look;
 use crate::args::{PrRef, PrSelector};
 use crate::cmd::support::render::Blank;
+use crate::cmd::support::steps::Steps;
 use crate::cmd::support::{self, BodyOpts, Emit};
 use crate::global::GlobalOpts;
 use crate::output::Term;
@@ -162,8 +164,8 @@ pub struct ReplyArgs {
 
 /// The one comment `pr reply` answers, and the pull request named with it, read from the flags
 /// before the runtime exists.
-pub(crate) fn reply_target(args: &ReplyArgs) -> Result<Named> {
-    let named = targets(args.pr.as_deref(), args.to.as_slice(), "--to")?;
+pub(crate) fn reply_target(globals: &GlobalOpts, args: &ReplyArgs) -> Result<Named> {
+    let named = targets(globals, args.pr.as_deref(), args.to.as_slice(), "--to")?;
     if named.refs.len() != 1 {
         return Err(support::usage("a reply answers one comment; pass --to once"));
     }
@@ -190,6 +192,10 @@ pub(crate) async fn run_reply(
     let threads = load(&api, &found.slug, found.index()).await?;
     let thread = thread_of(&threads, target.id).ok_or_else(|| not_a_thread(target.id, &found))?;
 
+    if args.resolve && thread.resolver().is_none() {
+        crate::web::require_session(rt)?;
+    }
+
     // The whole buffer: a reply has no title for an editor's first line to become.
     let body = match args.body.read(rt, "", support::Ext::Markdown)? {
         Some(b) if !b.trim().is_empty() => b,
@@ -199,7 +205,7 @@ pub(crate) async fn run_reply(
         _ => return Err(support::missing("-b/--body or -F/--body-file", "a reply body")),
     };
     if body.trim().is_empty() {
-        return Err(Error::new(ErrorKind::Cancelled));
+        return Err(support::interact::cancelled());
     }
 
     let root = thread.root();
@@ -213,9 +219,15 @@ pub(crate) async fn run_reply(
             &reply_to(root, body),
         )
         .await?;
+    support::interact::delivered();
 
     if args.resolve {
-        set_resolved(rt, &found.slug, thread, true).await?;
+        set_resolved(rt, &found.slug, thread, true).await.map_err(|e| {
+            let mut steps = Steps::default();
+            steps.done(format!("the reply was added ({})", reply.html_url));
+            let retry = resolving(globals, &found, true, &[thread]);
+            steps.failed(format!("resolve the thread of comment {}", root.id), e, [retry])
+        })?;
     }
 
     if emit.machine() {
@@ -285,13 +297,35 @@ pub(crate) async fn run_resolve(
     }
     // The threads are independent, so a dry run previews every one of them.
     let mut withheld = None;
-    for thread in chosen {
+    let mut steps = Steps::default();
+    let (verb, done) = if resolve { ("resolve", "resolved") } else { ("reopen", "reopened") };
+    for (i, thread) in chosen.iter().enumerate() {
+        let id = thread.root().id;
         match set_resolved(rt, &found.slug, thread, resolve).await {
+            Ok(()) => steps.done(format!("the thread of comment {id} is {done}")),
             Err(e) if forgejo_core::dry_run::withheld(&e) => withheld = withheld.or(Some(e)),
-            other => other?,
+            Err(e) => {
+                let retry = resolving(globals, &found, resolve, &chosen[i..]);
+                return Err(steps.failed(format!("{verb} the thread of comment {id}"), e, [retry]));
+            }
         }
     }
     withheld.map_or(Ok(()), Err)
+}
+
+/// The command that resolves (or reopens) `threads` of the pull request `found`.
+fn resolving(
+    globals: &GlobalOpts,
+    found: &common::Found,
+    resolve: bool,
+    threads: &[&Thread],
+) -> Carried {
+    let words = if resolve { "pr resolve" } else { "pr unresolve" };
+    let cmd = support::Reach::of(globals)
+        .in_repo(words, &found.slug)
+        .operand(&found.pr.number.to_string());
+    let ids = threads.iter().map(|t| t.root().id.to_string());
+    ids.fold(cmd, |cmd, id| cmd.flag_value("--comment", &id)).into()
 }
 
 /// A reply: a comment in the thread's review, on the thread's line and side.
@@ -493,7 +527,12 @@ pub(crate) struct Named {
 /// `?token=…` in the query takes the `#issuecomment-` anchor after it along with the value. Read
 /// before the command connects anywhere, so a malformed comment is a usage error whatever the
 /// configuration.
-pub(crate) fn targets(positional: Option<&str>, flagged: &[String], flag: &str) -> Result<Named> {
+pub(crate) fn targets(
+    globals: &GlobalOpts,
+    positional: Option<&str>,
+    flagged: &[String],
+    flag: &str,
+) -> Result<Named> {
     let mut refs = flagged.iter().map(|c| CommentRef::parse(c)).collect::<Result<Vec<_>>>()?;
     let mut selector = positional.map(str::parse::<PrSelector>).transpose()?;
     if let Some(raw) = positional.filter(|p| written_as_url(p) && p.contains("#issuecomment-")) {
@@ -502,8 +541,13 @@ pub(crate) fn targets(positional: Option<&str>, flagged: &[String], flag: &str) 
         refs.insert(0, named);
     }
     if refs.is_empty() {
+        let list = support::Reach::of(globals).typed("pr threads");
+        let list = match &selector {
+            Some(pr) => list.operand(pr.as_str()),
+            None => list,
+        };
         return Err(support::usage(format!(
-            "name the comment with {flag}, or pass a comment URL; `fjo pr threads` lists the ids"
+            "name the comment with {flag}, or pass a comment URL; `{list}` lists the ids"
         )));
     }
     Ok(Named { selector, refs })
@@ -825,8 +869,8 @@ mod tests {
         flagged: &[String],
         flag: &str,
     ) -> Result<(Option<PrSelector>, Vec<CommentRef>)> {
-        let checked =
-            targets(positional, flagged, flag)?.on(&Instance::alone("h").expect("a host"))?;
+        let checked = targets(&GlobalOpts::default(), positional, flagged, flag)?
+            .on(&Instance::alone("h").expect("a host"))?;
         Ok((checked.selector, checked.refs))
     }
 
@@ -850,8 +894,9 @@ mod tests {
     /// command of a different tool.
     #[test]
     fn the_missing_comment_hint_names_the_running_tool() {
-        let hint = targets(Some("42"), &[], "--to").unwrap_err().to_string();
-        assert!(hint.contains("`fjo pr threads`"), "{hint}");
+        let hint =
+            targets(&GlobalOpts::default(), Some("42"), &[], "--to").unwrap_err().to_string();
+        assert!(hint.contains("`fjo pr threads 42`"), "{hint}");
         assert!(!hint.contains("gea pr threads"), "{hint}");
     }
 

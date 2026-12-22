@@ -51,6 +51,7 @@ use forgejo_core::error::Result;
 use forgejo_core::types::RepoSlug;
 
 use crate::args::YesArg;
+use crate::cmd::support::steps::Steps;
 use crate::cmd::support::{self, Emit, FieldTable, Prepared, Window};
 use crate::global::GlobalOpts;
 
@@ -73,22 +74,22 @@ pub enum Cmd {
     /// List the repository's topics
     List,
     /// Add topics, leaving the existing ones alone
-    Add(Names),
+    Add(NamesArgs),
     /// Remove topics, leaving the rest alone
-    Remove(Names),
+    Remove(NamesArgs),
     /// Replace the whole topic list with exactly these names
-    Set(Set),
+    Set(SetArgs),
 }
 
 #[derive(Debug, ClapArgs)]
-pub struct Names {
+pub struct NamesArgs {
     /// One or more topic names. Names are lowercased for you, as Forgejo does.
     #[arg(value_name = "TOPIC", value_parser = crate::args::topic_name, required = true)]
     pub topics: Vec<String>,
 }
 
 #[derive(Debug, ClapArgs)]
-pub struct Set {
+pub struct SetArgs {
     /// The complete new topic list. Pass none, with --yes, to clear every topic.
     #[arg(value_name = "TOPIC", value_parser = crate::args::topic_name)]
     pub topics: Vec<String>,
@@ -130,18 +131,20 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 show(emit, window, &fetch(&api, &slug, window).await?)
             }
             Cmd::Add(_) => {
-                for name in &names {
-                    api.repo().add_topic(&slug.owner, &slug.name, name).await?;
-                }
+                let steps = each(&slug, &names, ("add", "added"), async |name| {
+                    api.repo().add_topic(&slug.owner, &slug.name, name).await
+                })
+                .await?;
                 emit.done(&plural("added", &names));
-                show(emit, Window::ALL, &fetch(&api, &slug, Window::ALL).await?)
+                show_now(emit, &api, &slug, &steps).await
             }
             Cmd::Remove(_) => {
-                for name in &names {
-                    api.repo().delete_topic(&slug.owner, &slug.name, name).await?;
-                }
+                let steps = each(&slug, &names, ("remove", "removed"), async |name| {
+                    api.repo().delete_topic(&slug.owner, &slug.name, name).await
+                })
+                .await?;
                 emit.done(&plural("removed", &names));
-                show(emit, Window::ALL, &fetch(&api, &slug, Window::ALL).await?)
+                show_now(emit, &api, &slug, &steps).await
             }
             Cmd::Set(a) => {
                 if names.is_empty() {
@@ -152,11 +155,43 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 }
                 let body = RepoTopicOptions { topics: Some(names.clone()) };
                 api.repo().update_topics(&slug.owner, &slug.name, &body).await?;
+                let mut steps = Steps::default();
+                steps.done(format!("{slug} now has {}", plural_count(names.len())));
                 emit.done(&format!("{slug} now has {}", plural_count(names.len())));
-                show(emit, Window::ALL, &fetch(&api, &slug, Window::ALL).await?)
+                show_now(emit, &api, &slug, &steps).await
             }
         }
     })
+}
+
+/// `act` on each of `names`, one request each: the first that fails ends the command, with the
+/// names before it said to be done and a command for the rest. `verb` is the subcommand, and
+/// what it does to a topic.
+async fn each(
+    slug: &RepoSlug,
+    names: &[String],
+    (verb, done): (&str, &str),
+    act: impl AsyncFn(&str) -> Result<()>,
+) -> Result<Steps> {
+    let mut steps = Steps::default();
+    for (i, name) in names.iter().enumerate() {
+        act(name).await.map_err(|e| {
+            let retry = support::command(&format!("topic {verb}")).with_repo(slug);
+            let retry = names[i..].iter().fold(retry, |cmd, name| cmd.operand(name));
+            steps.failed(format!("{verb} topic {name}"), e, [retry.into()])
+        })?;
+        steps.done(format!("topic {name} was {done}"));
+    }
+    Ok(steps)
+}
+
+/// The list as it is once `steps` are done: read again, since the write routes answer nothing.
+async fn show_now(emit: &mut Emit, api: &Api, slug: &RepoSlug, steps: &Steps) -> Result<()> {
+    let topics = fetch(api, slug, Window::ALL).await.map_err(|e| {
+        let retry = support::command("topic list").with_repo(slug);
+        steps.failed("read the topics back", e, [retry.into()])
+    })?;
+    show(emit, Window::ALL, &topics)
 }
 
 /// The repository's topics, as the API returns them.

@@ -1,9 +1,9 @@
 //! `fjo repo set-default` — write down which remote is *the* repository.
 //!
 //! Repository resolution scores remote names (`upstream` 3, `forgejo`/`codeberg` 2, `origin` 1) and
-//! a tie at the top is [`ErrorKind::AmbiguousRemote`], which names the candidates and stops. This
-//! command is the answer to that error, and to its opposite: a checkout where the *highest*-scoring
-//! remote is not the one you mean.
+//! a tie at the top is [`ErrorKind::AmbiguousRemote`](forgejo_core::ErrorKind::AmbiguousRemote),
+//! which names the candidates and stops. This command is the answer to that error, and to its
+//! opposite: a checkout where the *highest*-scoring remote is not the one you mean.
 //!
 //! What it writes is git config `remote.<name>.fjo-resolved`, namespaced per remote exactly as
 //! `gh` namespaces `gh-resolved`, so both tools live in one clone without fighting. Three values:
@@ -20,14 +20,17 @@
 //! that value *verbatim* rather than looking at the URL again.
 
 use clap::Args as ClapArgs;
+use forgejo_core::context::git::GitCtx;
 use forgejo_core::context::{
     RESOLVED_BASE, RESOLVED_NONE, RESOLVED_SUFFIX, RemoteOn, remote_score, resolved_key,
 };
+use forgejo_core::error::render::Carried;
 use forgejo_core::http::redact;
 use forgejo_core::types::RepoSlug;
 use forgejo_core::{Error, Result};
 
 use crate::args::{DefaultOwner, RepoArg};
+use crate::cmd::support::steps::{self, Local, Steps};
 use crate::cmd::support::usage;
 use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
@@ -109,7 +112,7 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
             let slug = arg.complete(rt.host(), &api, DefaultOwner::Me).await?;
             record(rt, &candidates, &slug)
         }
-        None => pick(rt, &candidates),
+        None => pick(rt, globals, &candidates),
     }
 }
 
@@ -125,16 +128,97 @@ fn view(rt: &Runtime, globals: &GlobalOpts, emit: &mut Emit) -> Result<()> {
     Ok(())
 }
 
+/// Every choice saved in this checkout: the key and its value.
+fn saved(git: &dyn GitCtx) -> Result<Vec<(String, String)>> {
+    git.config_get_regexp(&saved_pattern())
+}
+
+fn saved_pattern() -> String {
+    format!(r"^remote\..*\.{RESOLVED_SUFFIX}$")
+}
+
+/// The steps that make `value`, saved on `remote`, the one default of this checkout: it is
+/// written, and what was saved on any other remote is removed. The resolver takes the first it
+/// comes to in the order of the remotes' names, so an older one could still be what counts.
+///
+/// `renamed` is a remote that an earlier step gives another name, and its choice with it.
+pub(super) fn default_is<'a>(
+    git: &'a dyn GitCtx,
+    remote: &str,
+    value: &'a str,
+    renamed: Option<&str>,
+) -> Result<Vec<Local<'a>>> {
+    let key = resolved_key(remote);
+    let mut before = saved(git)?;
+    let check = !before.is_empty();
+    // Git does not replace two values with one.
+    let twice = before.iter().filter(|(saved, _)| *saved == key).count() > 1;
+    let kept = [Some(key.clone()), renamed.map(resolved_key)];
+    before.retain(|(other, _)| !kept.contains(&Some(other.clone())));
+    before.dedup_by(|a, b| a.0 == b.0);
+    let removal = |other: String| Local::<'a> {
+        doing: format!("remove the older {other}, which may still be the one that counts"),
+        done: format!("the older {other} was removed from .git/config"),
+        by: steps::git(None, &["config", "--local", "--unset-all", &other]),
+        act: Box::new(move || git.config_unset_local(&other)),
+    };
+    let mut plan: Vec<Local<'a>> = twice.then(|| removal(key.clone())).into_iter().collect();
+    let wrote = key.clone();
+    plan.push(Local {
+        doing: format!("save the default repository on remote {remote}"),
+        done: format!("the default repository was saved on remote {remote}"),
+        by: steps::git(None, &["config", "--local", &key, value]),
+        act: Box::new(move || git.config_set_local(&wrote, value)),
+    });
+    plan.extend(before.into_iter().map(|(other, _)| removal(other)));
+    if check {
+        plan.push(Local {
+            doing: "leave no other default".to_owned(),
+            done: "it is the only one".to_owned(),
+            by: where_it_is(),
+            act: Box::new(move || none_left(git, Some((&key, value)))),
+        });
+    }
+    Ok(plan)
+}
+
+/// The command that says which file each choice is in.
+fn where_it_is() -> Carried {
+    let pattern = saved_pattern();
+    steps::git(None, &["config", "--show-origin", "--get-regexp", &pattern])
+}
+
+/// Refuse to call it done while git still reads a choice other than `only` from a file this
+/// command does not write: `config.worktree`, or the configuration of the user.
+fn none_left(git: &dyn GitCtx, only: Option<(&str, &str)>) -> Result<()> {
+    let left = saved(git)?.into_iter().find(|(key, value)| Some((&**key, &**value)) != only);
+    match left {
+        None => Ok(()),
+        Some((key, value)) => Err(usage(format!(
+            "{key} is still {value}, in a file other than this checkout's .git/config; remove it \
+             there"
+        ))),
+    }
+}
+
+/// Save `value` on `remote` as this checkout's only default.
+fn save(rt: &Runtime, remote: &str, value: &str) -> Result<()> {
+    Steps::default().take(default_is(rt.git(), remote, value, None)?)
+}
+
 fn unset(rt: &Runtime) -> Result<()> {
-    let existing = rt.git().config_get_regexp(&format!(r"^remote\..*\.{RESOLVED_SUFFIX}$"))?;
+    let existing = saved(rt.git())?;
     if existing.is_empty() {
         support::note(rt.term(), "no default repository saved for this checkout");
         return Ok(());
     }
+    let mut steps = Steps::default();
     for (key, _) in &existing {
         rt.git().config_unset_local(key)?;
-        support::note(rt.term(), &format!("unset {key}"));
     }
+    steps.done("no default is left in this checkout's .git/config");
+    none_left(rt.git(), None).map_err(|e| steps.failed("leave no default", e, [where_it_is()]))?;
+    support::note(rt.term(), "unset the default repository of this checkout");
     Ok(())
 }
 
@@ -167,9 +251,8 @@ fn candidates(rt: &Runtime) -> Result<Vec<Candidate>> {
 /// looked up on the instance a command here is about without `--host`, so when that is another
 /// one it is `host/owner/name`. A checkout with remotes on other instances only is refused.
 pub(crate) fn record(rt: &Runtime, candidates: &[Candidate], slug: &RepoSlug) -> Result<()> {
-    let git = rt.git();
     if let Some(c) = candidates.iter().find(|c| c.base.as_ref() == Some(slug)) {
-        git.config_set_local(&resolved_key(&c.remote), RESOLVED_BASE)?;
+        save(rt, &c.remote, RESOLVED_BASE)?;
         support::note(
             rt.term(),
             &format!("{slug} recorded: remote {} is the base repository", c.remote),
@@ -189,7 +272,7 @@ pub(crate) fn record(rt: &Runtime, candidates: &[Candidate], slug: &RepoSlug) ->
     };
     let value =
         if rt.is_the_checkouts_host() { slug.to_string() } else { format!("{}/{slug}", rt.host()) };
-    git.config_set_local(&resolved_key(&fallback.remote), &value)?;
+    save(rt, &fallback.remote, &value)?;
     support::note(
         rt.term(),
         &format!(
@@ -213,11 +296,12 @@ pub(crate) fn record(rt: &Runtime, candidates: &[Candidate], slug: &RepoSlug) ->
 /// on every command. `NONE` is a real answer, the resolver honours it by stopping rather than
 /// falling through to scoring, and its error then says "you opted out for this remote" instead of
 /// re-listing the same candidates.
-fn pick(rt: &Runtime, candidates: &[Candidate]) -> Result<()> {
+fn pick(rt: &Runtime, globals: &GlobalOpts, candidates: &[Candidate]) -> Result<()> {
+    let name_it = support::Reach::of(globals).command("repo set-default").operand("OWNER/NAME");
     if !support::can_prompt(rt) {
         return Err(usage(format!(
             "fjo cannot show a picker ({}); name the repository \
-             (`fjo repo set-default owner/name`), or use --view / --unset",
+             (`{name_it}`), or use --view / --unset",
             support::interact::why_not_asked_rt(rt)
         )));
     }
@@ -236,7 +320,7 @@ fn pick(rt: &Runtime, candidates: &[Candidate]) -> Result<()> {
     if chosen == candidates.len() {
         // On the best-scoring remote, because that is the first one the resolver looks at, and an
         // opt-out the resolver reaches only after scoring would not stop anything.
-        rt.git().config_set_local(&resolved_key(&candidates[0].remote), RESOLVED_NONE)?;
+        save(rt, &candidates[0].remote, RESOLVED_NONE)?;
         support::note(
             rt.term(),
             &format!(
@@ -248,7 +332,7 @@ fn pick(rt: &Runtime, candidates: &[Candidate]) -> Result<()> {
     }
     match candidates[chosen].slug() {
         Some(slug) => record(rt, candidates, slug),
-        None => Err(no_repository(&candidates[chosen], rt.host())),
+        None => Err(no_repository(&candidates[chosen], rt.host(), &name_it)),
     }
 }
 
@@ -264,7 +348,7 @@ fn no_remote_there(
             RemoteOn::This(_) | RemoteOn::Unsaid(_) => None,
         })
         .collect();
-    let each = forgejo_core::error::render::command("<command>", Some(host.as_str()), Some(slug));
+    let each = forgejo_core::error::render::command("COMMAND", Some(host.as_str()), Some(slug));
     usage(format!(
         "no remote of this checkout is on {host} ({}), so {slug} there cannot be its default; add \
          a remote for it, or name it with each command, as in `{each}`",
@@ -272,10 +356,13 @@ fn no_remote_there(
     ))
 }
 
-fn no_repository(chosen: &Candidate, host: &forgejo_core::config::HostKey) -> Error {
+fn no_repository(
+    chosen: &Candidate,
+    host: &forgejo_core::config::HostKey,
+    name_it: &forgejo_core::error::render::Command,
+) -> Error {
     usage(format!(
-        "remote {} ({}) does not identify a repository on {host}. Run `fjo repo set-default \
-         owner/name`.",
+        "remote {} ({}) does not identify a repository on {host}. Run `{name_it}`.",
         chosen.remote,
         redact::typed(&chosen.url)
     ))
@@ -301,8 +388,56 @@ mod tests {
         let url = "https://me:12\"s3cret@git.example.org/weird".to_owned();
         let chosen = Candidate { url, ..candidate("origin", None) };
         let host = forgejo_core::config::HostKey::parse("git.example.org").unwrap();
-        for said in [chosen.label(), no_repository(&chosen, &host).to_string()] {
+        let name_it = forgejo_core::error::render::Command::new("repo set-default");
+        for said in [chosen.label(), no_repository(&chosen, &host, &name_it).to_string()] {
             assert!(said.contains("@git.example.org/weird") && !said.contains("s3cret"), "{said}");
+        }
+    }
+
+    /// Bug this prevents: a new default that an older one, on a remote with a better name, still
+    /// wins over.
+    #[test]
+    fn a_new_default_is_the_only_one() {
+        use std::{cell::RefCell, rc::Rc, sync::Arc};
+
+        use crate::cmd::support::testing;
+        use crate::runtime::testing::watch_git;
+
+        for (argv, saved, removed) in [
+            (&["repo", "set-default", "me/fork"][..], "mine", ["origin", "upstream"]),
+            (&["repo", "fork", "o/r", "--remote", "--upstream-name", "zz"], "zz", ["upstream", ""]),
+        ] {
+            let ran: Rc<RefCell<Vec<String>>> = Rc::default();
+            let seen = Rc::clone(&ran);
+            watch_git(Some(Rc::new(move |_, words| {
+                if words[0] == "config" && words.len() == 4 {
+                    seen.borrow_mut().push(words[2..].join(" "));
+                }
+                None
+            })));
+            let fork = r#"{"id":10,"name":"r","full_name":"me/r","html_url":"https://forge.test/me/r","clone_url":"https://forge.test/me/r.git"}"#;
+            let server = testing::on(
+                testing::transport(),
+                "POST",
+                "/api/v1/repos/o/r/forks",
+                forgejo_core::http::transport::Canned::json(202, fork),
+            );
+            let done = testing::run_argv(argv, Arc::new(server), || {
+                testing::checkout()
+                    .with_remote("upstream", "https://forge.test/them/proj.git")
+                    .with_remote("mine", "https://forge.test/me/fork.git")
+                    .with_config(&resolved_key("origin"), "x/y")
+                    .with_config(&resolved_key("upstream"), RESOLVED_BASE)
+            });
+            watch_git(None);
+            done.unwrap_or_else(|e| panic!("{argv:?}: {e:?}"));
+            let removed = removed.iter().filter(|r| !r.is_empty());
+            let removed = removed.map(|r| format!("--unset-all {}", resolved_key(r)));
+            let wanted: Vec<String> =
+                std::iter::once(format!("{} {RESOLVED_BASE}", resolved_key(saved)))
+                    .chain(removed)
+                    .collect();
+            assert_eq!(*ran.borrow(), wanted, "{argv:?}");
         }
     }
 

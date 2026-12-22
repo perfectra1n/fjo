@@ -4,7 +4,8 @@ expression: help
 ---
 Poll a target's runs until every one has finished, printing each status change to
 stderr, then print `fjo ci status` and exit as it does (--exit-status is implied: 0
-passed, 1 failed). When no run exists yet, keep polling up to --appear-timeout.
+passed, 1 failed). When no run exists yet, keep polling up to --appear-timeout, then
+exit 8: a commit without CI has not passed it.
 
 A run that has failed is finished even while its other jobs still run: nothing they do
 can make it pass, so the verdict is reported at once.

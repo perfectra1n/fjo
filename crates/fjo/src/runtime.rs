@@ -38,7 +38,7 @@ use std::cell::{Cell, OnceCell};
 use std::path::Path;
 use std::time::Duration;
 
-use forgejo_core::config::secrets::{Slot, Token, env_holds_token, env_holds_web_session};
+use forgejo_core::config::secrets::{Grant, Slot, Token, env_holds_token, env_holds_web_session};
 use forgejo_core::config::{
     ColorPref, Config, Env, EnvSecrets, HostEntry, HostKey, Hosts, Instance, NamedHost,
 };
@@ -47,7 +47,7 @@ use forgejo_core::context::{
     GitCli, GitCtx, RepoContext, RepoSource, ResolveOptions, resolve_repo,
 };
 use forgejo_core::dry_run::DryRunGit;
-use forgejo_core::error::{Error, ErrorKind, Result, TokenSource, render};
+use forgejo_core::error::{Error, ErrorKind, Result, TokenSource, render, usage};
 use forgejo_core::http::{
     Auth, Client, ClientBuilder, Credentials as HttpCredentials, RetryPolicy, TlsPolicy, WaitNotice,
 };
@@ -55,13 +55,15 @@ use forgejo_core::oauth::StoredOauth;
 use forgejo_core::types::{InstanceUrl, RepoRef, RepoSlug};
 use forgejo_core::web::{WebClient, WebCredential};
 
+use crate::cmd::support;
 use crate::exit;
 use crate::global::GlobalOpts;
 use crate::oauth_refresh;
 use crate::output::Term;
 
-/// The process environment, as a `'static` so [`Credentials`] and [`resolve_repo`] can both
-/// borrow it for the life of the program.
+/// The process environment, as a `'static` so
+/// [`Credentials`](forgejo_core::config::Credentials) and [`resolve_repo`] can both borrow it for
+/// the life of the program.
 ///
 /// [`forgejo_core::config::Env`] is a trait rather than direct `std::env::var` calls because
 /// `std::env::set_var` is `unsafe` in Rust 2024, which makes environment-dependent tests in
@@ -110,7 +112,7 @@ impl Runtime {
     pub fn new(globals: &GlobalOpts) -> Result<Self> {
         #[cfg(test)]
         if let Some(seam) = testing::installed() {
-            return testing::runtime(globals, seam);
+            return testing::runtime(seam);
         }
         let env: &'static dyn Env = SYS_ENV;
         let color = exit::color();
@@ -118,7 +120,7 @@ impl Runtime {
 
         let tls = tls_policy(globals);
 
-        let config = Config::load(env)?;
+        let mut config = Config::load(env)?;
         let mut hosts = Hosts::load_at(&config.hosts_path())?;
         warnings.extend(hosts.take_warnings().into_iter().map(Error::new));
 
@@ -127,7 +129,8 @@ impl Runtime {
         // once the TLS policy's trusted roots are known.
         let resolver = checkout_git(crate::session::checkout_path(None).as_ref());
         let (Chosen { host, env_secrets_for }, resolved) =
-            locate(globals, &mut hosts, &resolver, env)?;
+            locate(globals, &mut hosts, &plain(resolver.clone()), env)?;
+        config.for_hosts(&hosts);
 
         // An explicitly named login that does not exist is a usage error. An *absent* default
         // is not: `fjo api version` needs no credential, and a 401 from the server carries a
@@ -212,7 +215,8 @@ impl Runtime {
             .retry(retry_policy(globals))
             // A wait nobody announced reads as a hang, and the user reaches for Ctrl-C in the
             // middle of a retry that was about to succeed.
-            .on_wait(|n: &WaitNotice| crate::cmd::support::warn(&wait_line(n)));
+            .on_wait(|n: &WaitNotice| support::warn(&wait_line(n)))
+            .on_gone(|path: &str| support::warn(&gone_line(path)));
         if let Some(source) = token_source.clone() {
             // So a 401 can say *which* token was rejected — the keyring entry, `hosts.toml`,
             // or `$FORGEJO_TOKEN` — which is the whole difference between an actionable auth
@@ -238,8 +242,7 @@ impl Runtime {
             None,
         );
         let term = term_for(globals, &config, &host);
-        spell_hosts(&hosts);
-        crate::session::ran_against(&host);
+        settle_on(&hosts, &host);
         crate::session::adopt_host_prompt(config.prompt(Some(host.as_str())));
         let rt = Self {
             config,
@@ -406,10 +409,10 @@ impl Runtime {
         if let Some((by, named)) = named_repo(globals, SYS_ENV)? {
             let slug = self.host.slug_of(&format!("{by} {named}"), &named)?;
             if !slug.same_repo(&page.slug) {
-                return Err(Error::new(ErrorKind::Usage(format!(
+                return Err(usage(format!(
                     "{url} is in {}, but {by} names {slug}; drop one of them",
                     page.slug
-                ))));
+                )));
             }
         }
         self.named_by_url.set(true);
@@ -435,7 +438,7 @@ impl Runtime {
     /// masked too.
     pub fn trace(&self, message: &str) {
         if self.debug {
-            crate::cmd::support::warn(&format!("debug: {message}"));
+            support::warn(&format!("debug: {message}"));
         }
     }
 
@@ -533,7 +536,7 @@ impl Runtime {
         // `store_in` persists on its own; a second `save_if_dirty` here would be a needless
         // write, not a wrong one, but the convention (see `Credentials::secret` above) is that
         // the method that changes `hosts.toml`'s bookkeeping is the one that flushes it.
-        creds.store_in(&mut self.hosts, &self.host, &login, Slot::Web, &doc, Vec::new(), None)?;
+        creds.store_in(&mut self.hosts, &self.host, &login, Slot::Web, &doc, Grant::default())?;
         for kind in creds.take_warnings() {
             exit::warn(&Error::new(kind), exit::color());
         }
@@ -562,7 +565,7 @@ impl Located {
         let env: &dyn Env = SYS_ENV;
         let flagged = globals.repo.as_ref().map(|r| r.slug.clone());
         let mut hosts = Hosts::load_at(&Config::load(env)?.hosts_path())?;
-        let git = checkout_git(crate::session::checkout_path(None).as_ref());
+        let git = plain(checkout_git(crate::session::checkout_path(None).as_ref()));
         // The same resolution `Runtime::new` runs, so this names the instance the real command
         // would contact.
         let (Chosen { host, .. }, resolved) = match locate(globals, &mut hosts, &git, env) {
@@ -598,6 +601,19 @@ fn checkout_git(dir: Option<&crate::session::ResolvedPath>) -> GitCli {
     }
 }
 
+/// `cli`, to run: every git this crate runs for a command comes through here. In this crate's
+/// unit tests it is the installed seam's fake whatever `cli` is, and one that panics where none
+/// is installed, since the real git would act on the checkout the tests are run from.
+#[cfg(not(test))]
+fn plain(cli: GitCli) -> GitCli {
+    cli
+}
+
+#[cfg(test)]
+fn plain(cli: GitCli) -> testing::TestGit {
+    testing::TestGit::new(&cli)
+}
+
 /// A git context as commands get it: behind [`DryRunGit`] during a dry run, so every write it
 /// would make is withheld — `repo clone` would otherwise clone, and `pr checkout` would check
 /// out, with `--dry-run` on the line. `shown_dir` is what the report names as `git -C`.
@@ -606,9 +622,9 @@ fn guarded(cli: GitCli, shown_dir: Option<crate::session::ResolvedPath>) -> Box<
         Some(dry_run) => {
             let shown = shown_dir.or_else(|| crate::session::checkout_path(None));
             let shown = shown.map(crate::session::ResolvedPath::into_path_buf);
-            Box::new(DryRunGit::new(cli, dry_run.log(), shown))
+            Box::new(DryRunGit::new(plain(cli), dry_run.log(), shown))
         }
-        None => Box::new(cli),
+        None => Box::new(plain(cli)),
     }
 }
 
@@ -705,13 +721,11 @@ fn repo_for(
 fn unless_unsaid<T>(found: Result<T>, globals: &GlobalOpts, env: &dyn Env) -> Result<Option<T>> {
     match found {
         Ok(repo) => Ok(Some(repo)),
-        Err(e)
-            if matches!(e.kind(), ErrorKind::Usage(_))
-                || !matches!(named_repo(globals, env), Ok(None)) =>
-        {
-            Err(e)
-        }
-        Err(_) => Ok(None),
+        Err(e) => match e.kind() {
+            ErrorKind::Usage(_) => Err(e),
+            _ if matches!(named_repo(globals, env), Ok(None)) => Ok(None),
+            _ => Err(e),
+        },
     }
 }
 
@@ -755,13 +769,13 @@ fn stay_on_the_job(
             } else {
                 format!("To send the token in the environment to {remote},")
             };
-            Err(Error::new(ErrorKind::Usage(format!(
+            Err(usage(format!(
                 "this checkout's remote is on {remote}, but this Forgejo Actions job runs on \
                  {job} and its token is for that instance only. {to_remote} pass --host {}; \
                  to work on this instance, pass --host {} -R owner/name",
                 forgejo_core::dry_run::shell_word(&remote.to_string()),
                 forgejo_core::dry_run::shell_word(&job.to_string()),
-            ))))
+            )))
         }
         _ => Ok(ctx),
     }
@@ -998,9 +1012,8 @@ fn named_repo(globals: &GlobalOpts, env: &dyn Env) -> Result<Option<(&'static st
     for (var, label) in [("FJO_REPO", "$FJO_REPO"), ("FORGEJO_REPO", "$FORGEJO_REPO")] {
         // The first that is set decides, whatever it says.
         if let Some(value) = env.get(var) {
-            let repo = value.parse().map_err(|e| {
-                Error::new(ErrorKind::Usage(format!("{label} is not a repository: {e}")))
-            })?;
+            let repo =
+                value.parse().map_err(|e| usage(format!("{label} is not a repository: {e}")))?;
             return Ok(Some((label, repo)));
         }
     }
@@ -1074,6 +1087,13 @@ fn wait_line(n: &WaitNotice) -> String {
     )
 }
 
+fn gone_line(path: &str) -> String {
+    format!(
+        "DELETE {path} was sent twice, because the answer to the first was lost, and the second \
+         found nothing: the first probably worked"
+    )
+}
+
 fn describe_source(source: Option<&TokenSource>) -> String {
     match source {
         None => "none".to_owned(),
@@ -1084,15 +1104,26 @@ fn describe_source(source: Option<&TokenSource>) -> String {
     }
 }
 
+/// Record that this run is against `host`, one of `hosts`: what every hint and error it prints
+/// from now on names, so none falls back to the host as it was typed.
+pub fn settle_on(hosts: &Hosts, host: &HostKey) {
+    spell_hosts(hosts);
+    crate::session::ran_against(host);
+}
+
 /// Have every hint this run prints name a host whose saved name would read back with another
 /// scheme (a plain-http instance from `FJO_HOST`, or saved as `http://`) by its address, so a
-/// pasted `--host` reconnects as this run did. See
-/// [`render::spell_host_as`](forgejo_core::error::render::spell_host_as).
-fn spell_hosts(hosts: &Hosts) {
-    for entry in hosts.hosts() {
-        if let Some(address) = entry.host_flag() {
-            forgejo_core::error::render::spell_host_as(entry.name.as_str(), &address);
-        }
+/// pasted `--host` reconnects as this run did, and start each web address at the instance's root.
+/// See [`render::spell_host_as`] and [`render::root_is`].
+pub fn spell_hosts(hosts: &Hosts) {
+    hosts.hosts().iter().for_each(spell_host);
+}
+
+/// [`spell_hosts`] for one host, for a command that may run against one that is not saved.
+pub fn spell_host(entry: &HostEntry) {
+    forgejo_core::error::render::root_is(entry.name.as_str(), &entry.url);
+    if let Some(address) = entry.host_flag() {
+        forgejo_core::error::render::spell_host_as(entry.name.as_str(), &address);
     }
 }
 
@@ -1186,7 +1217,8 @@ pub fn client_builder(
     creds: impl Into<HttpCredentials>,
     tls: TlsPolicy,
 ) -> ClientBuilder {
-    let builder = upkeep_client_builder(hosts, url, creds, tls);
+    let builder =
+        upkeep_client_builder(hosts, url, creds, tls).on_write(crate::session::note_write);
     match crate::session::dry_run() {
         Some(dry_run) => builder.dry_run(dry_run.log()),
         None => builder,
@@ -1218,8 +1250,9 @@ pub fn web_client(hosts: &Hosts, url: &str, tls: TlsPolicy) -> Result<WebClient>
     Ok(withholding(WebClient::with_tls(url, &user_agent(), tls)?.neighbours(hosts.urls())))
 }
 
-/// `client`, withholding its writes if this is a dry run.
+/// `client`, withholding its writes if this is a dry run, and saying when it sends one.
 fn withholding(client: WebClient) -> WebClient {
+    let client = client.on_write(crate::session::note_write);
     match crate::session::dry_run() {
         Some(dry_run) => client.dry_run(dry_run.log()),
         None => client,
@@ -1238,10 +1271,14 @@ fn withholding(client: WebClient) -> WebClient {
 pub mod testing {
     use std::cell::{Cell, RefCell};
     use std::path::Path;
+    use std::rc::Rc;
     use std::sync::Arc;
 
     use forgejo_core::config::{Config, Hosts};
-    use forgejo_core::context::git::FakeGit;
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+
+    use forgejo_core::context::git::{FakeGit, GitIo, GitOutput, Remote};
     use forgejo_core::http::{Auth, Credentials, RetryPolicy, Transport};
 
     use super::*;
@@ -1261,6 +1298,17 @@ pub mod testing {
         static PROBE_404: Cell<bool> = const { Cell::new(false) };
         static TERM: RefCell<Option<Term>> = const { RefCell::new(None) };
         static SETTINGS: RefCell<Vec<(&'static str, String)>> = const { RefCell::new(Vec::new()) };
+        static WATCH: RefCell<Option<Watch>> = const { RefCell::new(None) };
+    }
+
+    /// Told of each git command as it is about to run, with the directory it runs in. What it
+    /// answers is the outcome instead: a command that fails.
+    pub type Watch = Rc<dyn Fn(Option<&Path>, &[String]) -> Option<GitOutput>>;
+
+    /// Have `watch` see every git command on this thread until it is replaced. [`clear`] leaves
+    /// it, so it can follow several command lines.
+    pub fn watch_git(watch: Option<Watch>) {
+        WATCH.with(|w| *w.borrow_mut() = watch);
     }
 
     /// Ask for the repository after a 404 under it, as a real client does, until [`clear`]. Off
@@ -1327,7 +1375,68 @@ pub mod testing {
         installed().is_some()
     }
 
-    pub(super) fn runtime(_globals: &GlobalOpts, seam: Seam) -> Result<Runtime> {
+    /// The only git a unit test can run: the installed seam's, or none. See [`plain`].
+    pub struct TestGit {
+        fake: Option<FakeGit>,
+        dir: Option<PathBuf>,
+    }
+
+    impl TestGit {
+        pub(super) fn new(cli: &GitCli) -> Self {
+            Self {
+                fake: installed().map(|seam| (seam.git)()),
+                dir: cli.dir().map(Path::to_path_buf),
+            }
+        }
+
+        #[track_caller]
+        fn fake(&self) -> &FakeGit {
+            self.fake.as_ref().expect("a unit test ran git with no fake installed")
+        }
+    }
+
+    /// `git <argv>` in `dir`, on the checkout `git`: a command as pasted after a run.
+    pub fn run_git(dir: Option<&Path>, git: fn() -> FakeGit, argv: &[&str]) -> Result<()> {
+        let git = TestGit { fake: Some(git()), dir: dir.map(Path::to_path_buf) };
+        git.run(argv).map(|_| ())
+    }
+
+    impl GitCtx for TestGit {
+        fn exec(&self, argv: &[OsString], io: GitIo) -> Result<GitOutput> {
+            let words: Vec<String> = argv.iter().map(|w| w.to_string_lossy().into()).collect();
+            let watch = WATCH.with(|w| w.borrow().clone());
+            match watch.and_then(|watch| watch(self.dir.as_deref(), &words)) {
+                Some(answer) => Ok(answer),
+                None => self.fake().exec(argv, io),
+            }
+        }
+        fn git_dir(&self) -> Result<Option<PathBuf>> {
+            self.fake().git_dir()
+        }
+        fn remotes(&self) -> Result<Vec<Remote>> {
+            self.fake().remotes()
+        }
+        fn config_get(&self, key: &str) -> Result<Option<String>> {
+            self.fake().config_get(key)
+        }
+        fn config_get_regexp(&self, pattern: &str) -> Result<Vec<(String, String)>> {
+            self.fake().config_get_regexp(pattern)
+        }
+        fn config_set_local(&self, key: &str, value: &str) -> Result<()> {
+            self.run(&["config", "--local", key, value]).map(|_| ())
+        }
+        fn config_unset_local(&self, key: &str) -> Result<()> {
+            self.run(&["config", "--local", "--unset-all", key]).map(|_| ())
+        }
+        fn current_branch(&self) -> Result<Option<String>> {
+            self.fake().current_branch()
+        }
+        fn remote_head(&self, remote: &str) -> Result<Option<String>> {
+            self.fake().remote_head(remote)
+        }
+    }
+
+    pub(super) fn runtime(seam: Seam) -> Result<Runtime> {
         let (config, hosts) = config()?;
         let host =
             hosts.active()?.cloned().ok_or_else(|| Error::new(ErrorKind::NoHostConfigured))?;
@@ -1337,10 +1446,6 @@ pub mod testing {
                 .retry(RetryPolicy::none())
                 .probe_404(PROBE_404.get())
                 .build()?;
-        let git: Box<dyn GitCtx> = match crate::session::dry_run() {
-            Some(dry_run) => Box::new(DryRunGit::new((seam.git)(), dry_run.log(), None)),
-            None => Box::new((seam.git)()),
-        };
         crate::session::ran_against(&host);
         crate::session::adopt_host_prompt(config.prompt(Some(host.as_str())));
         Ok(Runtime {
@@ -1350,7 +1455,7 @@ pub mod testing {
             login: Some("tester".to_owned()),
             client,
             term: TERM.with(|t| *t.borrow()).unwrap_or_else(Term::piped),
-            git,
+            git: guarded(checkout_git(crate::session::checkout_path(None).as_ref()), None),
             debug: false,
             tls: TlsPolicy::Verify,
             trusted: TrustedRoots::default(),
@@ -1367,6 +1472,41 @@ pub mod testing {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: a test of `repo create --source . --push` pushing the checkout it is
+    /// run from to its real remote, because only [`Runtime::git`] was the seam's.
+    #[test]
+    fn a_seams_git_is_the_only_git_a_command_can_reach() {
+        use forgejo_core::context::git::FakeGit;
+        testing::install(testing::Seam {
+            transport: std::sync::Arc::new(forgejo_core::http::FakeTransport::new()),
+            git: || FakeGit::repo().with_branch("only-in-the-fake"),
+        });
+        let rt = Runtime::new(&GlobalOpts::default()).unwrap();
+        for git in [rt.git_in("."), rt.git_here()] {
+            assert_eq!(git.current_branch().unwrap().as_deref(), Some("only-in-the-fake"));
+        }
+        testing::clear();
+    }
+
+    /// With no fake installed, any git fails the test rather than running: a write, a read, and
+    /// what a dry run passes on.
+    #[test]
+    fn git_with_no_fake_fails_the_test() {
+        let runs = |act: fn(&dyn GitCtx)| {
+            std::panic::catch_unwind(|| act(guarded(GitCli::in_dir("/nonexistent"), None).as_ref()))
+        };
+        for act in [
+            (|git| drop(git.run(&["push"]))) as fn(&dyn GitCtx),
+            |git| drop(git.remotes()),
+            |git| drop(git.git_dir()),
+        ] {
+            assert!(runs(act).is_err());
+        }
+        crate::session::begin(&GlobalOpts { dry_run: true, ..GlobalOpts::default() });
+        assert!(runs(|git| drop(git.remotes())).is_err());
+        crate::session::begin(&GlobalOpts::default());
+    }
 
     /// Bug this prevents: a hint naming a plain-http instance adopted from the environment as
     /// `--host h:3000`, which a later run reads as https. Such a host is named by its address;

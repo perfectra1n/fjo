@@ -1,0 +1,21 @@
+---
+source: crates/fjo/src/cmd/support/targets.rs
+expression: report
+---
+stdout:
+Deleted issue #1 (issue 1)
+Deleted issue #3 (issue 3)
+
+stderr:
+
+
+error: 1 of 3 targets failed
+
+  failed: 2: request conflicts with the current state (HTTP 409)
+            server says: this issue is locked
+            request: DELETE /api/v1/repos/o/r/issues/2
+
+what to do:
+  the other targets are done. Fix what each failure names, then run the command
+  again naming only these targets:
+    2

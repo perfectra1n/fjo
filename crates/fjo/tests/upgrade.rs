@@ -486,7 +486,7 @@ fn a_failed_listing_is_an_error_that_offers_an_explicit_version() {
             assert_exit(&out, code);
             let stderr = text(&out.stderr);
             assert!(stderr.contains(cause), "the cause is named: {stderr}");
-            assert!(stderr.contains("fjo upgrade v<version>"), "{stderr}");
+            assert!(stderr.contains("pass its tag, vX.Y.Z, to fjo upgrade"), "{stderr}");
             assert!(text(&out.stdout).is_empty(), "nothing may read as a result: {:?}", out.stdout);
         }
     }

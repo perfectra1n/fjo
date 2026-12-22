@@ -45,12 +45,15 @@
 
 use std::io::Write;
 
+use forgejo_core::config::HostFlag;
+use forgejo_core::error::render::{Command, Identity};
 use forgejo_core::error::{Error, ErrorKind, Resource};
 use forgejo_core::http::redact;
 use forgejo_core::types::RepoSlug;
 
 use crate::output::Term;
 
+pub mod branch;
 pub mod drafts;
 pub mod editor;
 pub mod emit;
@@ -59,11 +62,15 @@ pub mod fs;
 pub mod interact;
 pub mod machine;
 pub mod page;
+pub mod poll;
 pub mod render;
 pub mod resolve;
 pub mod set_edit;
+pub mod steps;
+pub mod targets;
 #[cfg(test)]
 pub mod testing;
+pub mod value_file;
 pub mod web;
 
 pub use editor::{
@@ -76,7 +83,9 @@ pub use page::{
     DEFAULT_LIMIT, Fetched, Walked, Window, banner, envelope, fetch, limit, plural_s,
     truncation_banner,
 };
+pub use poll::Interval;
 pub use set_edit::{Compare, SetEdit};
+pub use value_file::{FileArg, Shape};
 pub use web::{ListPage, WebUrl, left_behind};
 
 /// A usage error: exit 2, and the message is the whole content.
@@ -224,6 +233,119 @@ pub fn warn(message: &str) {
     let _ = writeln!(crate::output::stderr(), "{message}");
 }
 
+/// [`render::arrival`](forgejo_core::error::render::arrival) of `e`, on the instance this command
+/// runs against.
+pub fn arrival(e: &Error) -> Option<String> {
+    let instance = crate::session::instance().map(String::from);
+    forgejo_core::error::render::arrival(e, instance.as_deref())
+}
+
+/// `fjo <words>` on the instance this command runs against, acting as it does: a command for a
+/// message made where the global flags are not at hand. Where they are, [`Reach`] also knows the
+/// host and the repository typed before the instance was settled.
+pub fn command(words: &str) -> Command {
+    let cmd = Command::new(words);
+    match crate::session::instance() {
+        Some(h) => cmd.with_host(h.as_str()),
+        None => cmd,
+    }
+}
+
+/// How a `fjo` command printed in a hint or a retry reaches the instance and the identity this
+/// one ran as: a [`Command`] from the shared builder with `--host`, then `--login` and `--sudo`
+/// as typed.
+///
+/// The caller adds the rest in parts: data the user or the server named as
+/// [`Command::operand`] or [`Command::flag_value`], constant flags with [`Command::flag`]. So a
+/// value is never pasted into the command's words, and an operand starting with `-` is put
+/// behind `--`, where it is not read as a flag.
+///
+/// `--host` is the instance as `hosts.toml` saves it once the command has picked one
+/// ([`crate::session::instance`]); before that, the host typed with `--host`, or named only by
+/// `-R HOST/OWNER/NAME` (the retry need not repeat `-R`).
+///
+/// It holds the host as a [`HostFlag`], so a password typed into `--host` cannot reach a hint.
+#[derive(Debug, Clone)]
+pub struct Reach<'a> {
+    host: Option<HostFlag>,
+    /// The repository typed with `-R`.
+    repo: Option<&'a RepoSlug>,
+    identity: Identity,
+}
+
+impl<'a> Reach<'a> {
+    /// The reach of a command run with `globals`.
+    pub fn of(globals: &'a crate::global::GlobalOpts) -> Self {
+        let named = || {
+            let repo = globals.repo.as_ref()?.host.as_ref()?;
+            Some(HostFlag::typed(&repo.as_flag()))
+        };
+        let host = crate::session::instance()
+            .or_else(|| globals.host.as_deref().map(HostFlag::typed))
+            .or_else(named);
+        Self {
+            host,
+            repo: globals.repo.as_ref().map(|repo| &repo.slug),
+            identity: globals.identity(),
+        }
+    }
+
+    /// `fjo <words>` reaching the same instance as the same user. `words` are the verb, pasted
+    /// as given; data goes in through the returned [`Command`].
+    pub fn command(&self, words: &str) -> Command {
+        self.build(words)
+    }
+
+    /// [`Reach::command`] in the repository typed with `-R` too: what a refusal made before the
+    /// runtime exists names, when nothing but the flags typed says where the command acts.
+    /// Pasted where this command ran, it reaches the same instance and repository.
+    pub fn typed(&self, words: &str) -> Command {
+        let cmd = self.command(words);
+        match self.repo {
+            Some(repo) => cmd.with_repo(repo),
+            None => cmd,
+        }
+    }
+
+    /// [`Reach::command`] in `repo`, the repository this command acted on: `-R` always, so the
+    /// command means the same wherever it is pasted.
+    pub fn in_repo(&self, words: &str, repo: &RepoSlug) -> Command {
+        self.command(words).with_repo(repo)
+    }
+
+    /// `fjo <words>` for someone else to run: the same instance, but none of this command's
+    /// identity flags, since `--login` names one of the caller's saved accounts and `--sudo`
+    /// would act as whoever the caller named, not as the one asked to run it.
+    pub fn for_another(&self, words: &str) -> Command {
+        self.build(words).for_another()
+    }
+
+    /// `fjo <words>` as the caller, for a command that refuses `--sudo` (a package registry
+    /// write acts as the token's own user): `--host` and `--login`, no `--sudo`.
+    pub fn without_sudo(&self, words: &str) -> Command {
+        self.build(words).without_sudo()
+    }
+
+    /// `fjo config set KEY VALUE` for this instance: `value` stands for the reader's own.
+    ///
+    /// For the host, since a setting of its own is read before the one for every host.
+    pub fn set_config(key: &str, value: &str) -> Command {
+        let cmd = Command::new("config set").operand(key).operand(value);
+        match crate::session::instance() {
+            Some(host) => cmd.with_host(host.as_str()),
+            None => cmd,
+        }
+    }
+
+    fn build(&self, words: &str) -> Command {
+        let cmd = Command::new(words).acting_as(self.identity.clone());
+        match &self.host {
+            Some(h) => cmd.with_host(h.as_str()),
+            None => cmd,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -287,6 +409,196 @@ mod tests {
         assert_eq!(failed.len(), cases.len(), "only these failed: {failed:#?}");
         let e = not_found(Resource::Branch, url, &"o/r".parse().unwrap());
         assert!(!e.to_string().contains("hunter2"), "{e}");
+    }
+
+    /// A retry carries the instance and identity flags as typed, quoted, and nothing else.
+    #[test]
+    fn a_reached_command_carries_host_login_and_sudo() {
+        let mut g = crate::global::GlobalOpts::default();
+        assert_eq!(Reach::of(&g).command("org list").to_string(), "fjo org list");
+        g.host = Some("staging.example".to_owned());
+        g.login = Some("ops".to_owned());
+        g.sudo = Some("bob smith".to_owned());
+        assert_eq!(
+            Reach::of(&g).command("org view").operand("acme").to_string(),
+            "fjo org view acme --host staging.example --login ops --sudo 'bob smith'"
+        );
+        // A command for someone else to run keeps the instance and none of the identity.
+        assert_eq!(
+            Reach::of(&g).for_another("org list").to_string(),
+            "fjo org list --host staging.example"
+        );
+        // A command that refuses --sudo keeps the account and drops whoever --sudo named.
+        assert_eq!(
+            Reach::of(&g).without_sudo("package upload").to_string(),
+            "fjo package upload --host staging.example --login ops"
+        );
+
+        // A host named only by -R is carried as --host.
+        let g = crate::global::GlobalOpts {
+            repo: Some(forgejo_core::types::RepoRef {
+                host: Some(forgejo_core::config::NamedHost::parse("git.b.example").unwrap()),
+                slug: "acme/thing".parse().unwrap(),
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            Reach::of(&g).command("org list").to_string(),
+            "fjo org list --host git.b.example"
+        );
+    }
+
+    /// Bug this prevents: an identity value or an operand starting with `-` read as a flag when
+    /// the printed command is pasted.
+    #[test]
+    fn a_reached_command_keeps_dashed_values_values() {
+        let g = crate::global::GlobalOpts { login: Some("-ops".to_owned()), ..Default::default() };
+        assert_eq!(
+            Reach::of(&g).command("org view").operand("-acme").to_string(),
+            "fjo org view --login=-ops -- -acme"
+        );
+    }
+
+    /// Commands that mean the same whatever `--host`, `-R`, `--login` or `--sudo` this one was
+    /// given: they send nothing, or are only a shape to fill in.
+    const SAME_EVERYWHERE: &[&str] = &[
+        "--help",
+        "--version",
+        "alias ",
+        // Lists every saved host.
+        "auth status",
+        "completion ",
+        "help",
+        "man",
+        "raw search",
+        // Chooses among this checkout's remotes, whichever host each is on.
+        "repo set-default",
+        "schema",
+        "upgrade",
+        // The command itself, or its help: `fjo {}`, `fjo {name} --help`.
+        "{",
+    ];
+
+    /// Commands named rather than suggested, each with why nothing more could be said there.
+    const NAMED: &[(&str, &str)] = &[
+        // Answered while the command line is being read, before its flags are known.
+        ("args/duration.rs", "times delete"),
+        ("args/duration.rs", "times reset"),
+        ("cmd/admin/adopt.rs", "admin adopt list"),
+        ("cli.rs", "-R myorg/myrepo pr list"),
+        ("raw.rs", "raw {group} {leaf}"),
+        // The shape of the command that was typed, to be typed again.
+        ("web.rs", "web {one} owner/repo/projects/3"),
+        ("web.rs", "web METHOD PATH"),
+        ("api/mod.rs", "api"),
+        ("api/mod.rs", "raw GROUP OP {flag}"),
+        ("cmd/schema.rs", "raw issue list-issues --json"),
+        // What a command reads or offers, not one to run.
+        ("cmd/ci/mod.rs", "ci status --json"),
+        ("cmd/project/parse.rs", "project"),
+        ("cmd/repo/set_default.rs", "pr view"),
+        ("cmd/repo/set_default.rs", "ci"),
+        ("types/ids.rs", "issue view '#42'"),
+        ("error/render.rs", "auth setup-git"),
+        // An example host, when none is known.
+        ("error/render.rs", "auth login --host git.example.org"),
+        // The subject of a sentence, not something to run.
+        ("raw.rs", "raw {} {}"),
+        ("web.rs", "web takes"),
+        ("cmd/run.rs", "ci finds"),
+        ("cmd/nodeinfo.rs", "quota and AGit"),
+        ("cmd/auth/status.rs", "web and"),
+        ("cmd/auth/status.rs", "project"),
+        ("error/render.rs", "pr checks does"),
+        // To be given the address the message names.
+        ("error/render.rs", "auth login"),
+    ];
+
+    /// The commands a line of source names, each without its `fjo`: what follows it in backticks,
+    /// and elsewhere (a string of its own, after a `|`, in a sentence) what starts with one of
+    /// the subcommands `names`, since a sentence says what fjo does as well.
+    fn commands_in<'a>(text: &'a str, names: &[&str]) -> Vec<&'a str> {
+        let mut found = Vec::new();
+        for (at, _) in text.match_indices("fjo ") {
+            let said = &text[at + "fjo ".len()..];
+            let before = text[..at].chars().next_back();
+            if before.is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '/' | '.')) {
+                continue;
+            }
+            let quoted = before == Some('`');
+            let first = said.split(|c: char| !c.is_alphanumeric() && c != '-').next();
+            if quoted || first.is_some_and(|word| names.contains(&word)) {
+                let end = said.find(if quoted { '`' } else { '"' }).unwrap_or(said.len());
+                found.push(said[..end].trim_end_matches('\\').trim());
+            }
+        }
+        found
+    }
+
+    /// Bug this prevents: a command named after a `|` or in plain words passing the scan below,
+    /// which looked for one in backticks only.
+    #[test]
+    fn the_scan_for_written_out_commands_sees_every_spelling() {
+        let names = ["user", "repo"];
+        for (line, want) in [
+            ("run `fjo repo view o/r` now", &["repo view o/r"][..]),
+            ("`fjo {verb}`", &["{verb}"]),
+            ("pipe it in: printf '%s' \"$PASS\" | fjo user token \\", &["user token"]),
+            (
+                "\"use fjo repo sync, or fjo user list\"",
+                &["repo sync, or fjo user list", "user list"],
+            ),
+            ("cmd: \"fjo repo view\".into(), // x", &["repo view"]),
+            ("\"fjo keeps it\", \"fjo users are\", \"/usr/bin/fjo repo\", \"my-fjo user\"", &[]),
+        ] {
+            assert_eq!(commands_in(line, &names), want, "{line}");
+        }
+    }
+
+    /// Bug this prevents: a message that says `run \`fjo secret list\`` after
+    /// `fjo --host staging secret …`, which pasted acts on the default instance, or as the
+    /// default account. A command a message tells the reader to run is a
+    /// [`Command`](forgejo_core::error::render::Command), which adds what this one was given,
+    /// whichever crate says it; written out in a string it cannot be, whether that string is a
+    /// sentence with the command in backticks or the command alone.
+    #[test]
+    fn a_suggested_command_is_built_not_written_out() {
+        let mut named: Vec<bool> = NAMED.iter().map(|_| false).collect();
+        let mut offenders = Vec::new();
+        let core = testing::shipping_source_of("forgejo-core");
+        let root = crate::cli::command();
+        let names: Vec<&str> = root
+            .get_subcommands()
+            .flat_map(|c| std::iter::once(c.get_name()).chain(c.get_all_aliases()))
+            .collect();
+        for line in testing::shipping_source().iter().chain(&core).filter(|line| !line.fixed) {
+            for said in commands_in(&line.text, &names) {
+                let known = NAMED.iter().position(|(file, words)| {
+                    *file == line.file
+                        && said.strip_prefix(words).is_some_and(|r| {
+                            !r.starts_with(|c: char| c.is_alphanumeric() || c == '-')
+                        })
+                });
+                let verbs = ["and ", "could ", "cannot ", "will ", "reads "];
+                if verbs.iter().any(|verb| said.starts_with(verb)) {
+                    continue;
+                }
+                if let Some(at) = known {
+                    named[at] = true;
+                } else if !SAME_EVERYWHERE.iter().any(|words| said.starts_with(words))
+                    && !said.ends_with("--help")
+                {
+                    offenders.push(format!("{}:{}: `fjo {said}`", line.file, line.number));
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "build these with support::Reach, so they reach the same instance as the same user:\n{}",
+            offenders.join("\n")
+        );
+        let stale: Vec<_> = NAMED.iter().zip(named).filter(|(_, seen)| !seen).collect();
+        assert!(stale.is_empty(), "no longer said; remove from NAMED: {stale:?}");
     }
 
     #[test]

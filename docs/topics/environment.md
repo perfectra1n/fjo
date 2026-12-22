@@ -9,7 +9,8 @@ Every global flag works with every command, before or after the command name:
     --login USER           the account on that instance
     -R, --repo OWNER/NAME  the repository: owner/name, host/owner/name, or a URL
     --cwd DIR              run git in DIR: find the checkout there, and resolve a clone,
-                           worktree or --source directory against it
+                           worktree or --source directory against it; other files
+                           stay relative to the shell's directory
     --json [FIELDS]        machine output; bare --json lists the fields
     --csv [FIELDS]         the same fields as CSV; bare --csv lists them
     -q, --jq EXPR          filter the JSON with a jq expression
@@ -187,3 +188,7 @@ server, pending and cancelled, one per exit code. `status` and `request` are pre
 when the failure was an answer from Forgejo. `detail` is the full text report, including
 what to do. Any other value is ignored: fjo warns about it once, on stderr, and reports
 the failure as text with its usual exit code.
+
+When a command had several targets, or a step failed after its main write, `failed`
+lists each failure (`target`, `code`, `reason`, and `request` and `server_message` when
+there are any) and `not_tried` the targets the command ended before.

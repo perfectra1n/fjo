@@ -1264,11 +1264,7 @@ fn the_release_porcelain_drives_a_whole_lifecycle_including_the_web_download() {
 
 // ----------------------------------------------------------------------------------- wiki
 
-/// `fjo wiki` end to end, with `--title` supplied on the edit.
-///
-/// The title is given even though the page is not being renamed, because omitting it does not
-/// mean "leave it alone" on the server — see the test below. Passing it is what a caller must
-/// do today for the page to keep its name, so this is the lifecycle that actually works.
+/// `fjo wiki` end to end.
 ///
 /// Wikis are a second git repository that Forgejo creates lazily on the first write, so nothing
 /// here can be seeded over the API first: the create *is* the fixture. That also makes the
@@ -1322,8 +1318,6 @@ fn the_wiki_porcelain_creates_reads_edits_and_deletes_a_page() {
         "Getting-Started",
         "-b",
         "second body",
-        "--title",
-        "Getting Started",
         "--message",
         "revise the page",
         "-R",
@@ -1363,23 +1357,13 @@ fn the_wiki_porcelain_creates_reads_edits_and_deletes_a_page() {
     assert_eq!(code, 404, "the page survived its own deletion");
 }
 
-/// A defect, recorded rather than asserted away: `fjo wiki edit -b <text>` with no `--title`
-/// renames the page to `unnamed`.
-///
-/// `cmd/wiki/mod.rs` builds the PATCH body with `title: args.title.clone()` and a comment
-/// saying "Omitted means keep unchanged". Forgejo does not agree. `EditWikiPage` runs the
-/// submitted title through its web-path normaliser unconditionally, and an absent title
-/// normalises to `unnamed` — so the most ordinary invocation of the command, changing a page's
-/// text, silently destroys its name, prints `Updated unnamed`, and exits 0.
-///
-/// This is precisely the class of bug the live plane exists for: a `FakeTransport` returns the
-/// page the fixture author wrote, so it confirms the comment rather than the server. The fix is
-/// for `edit` to send the current title when the user did not ask for a rename — the command
-/// already fetches the page first, so the value is in hand. Until then this test is the record
-/// of what the server does, and it will fail the moment the fix lands, which is the point: the
-/// person fixing it should be the one to delete it.
+/// Bug this prevents: `fjo wiki edit -b <text>` with no `--title` renaming the page to `unnamed`,
+/// printing `Updated unnamed` and exiting 0. The specification calls an absent title "unchanged",
+/// but `EditWikiPage` runs whatever arrives through its web-path normaliser, which turns nothing
+/// into `unnamed`, so `edit` sends the title the page already has. A `FakeTransport` cannot see
+/// this: it answers with the page the fixture author wrote.
 #[test]
-fn editing_a_wiki_page_without_a_title_renames_it_to_unnamed() {
+fn editing_a_wiki_page_without_a_title_keeps_its_name() {
     let inst = instance_or_skip!();
     cover!(porcelain: ["wiki edit"], hits: ["repoEditWikiPage"]);
     let repo = TestRepo::create_initialized(inst, "wiki-rename");
@@ -1399,12 +1383,7 @@ fn editing_a_wiki_page_without_a_title_renames_it_to_unnamed() {
         .iter()
         .map(|p| p["title"].as_str().unwrap_or_default().to_owned())
         .collect();
-    assert_eq!(
-        pages,
-        vec!["unnamed".to_owned()],
-        "the page kept its name, which means `fjo wiki edit` now sends the current title. \
-         That is the correct behaviour — delete this test and the defect note above it."
-    );
+    assert_eq!(pages, ["Keep My Name"], "a content edit renamed the page");
 }
 
 // ------------------------------------------------------------------------------- webhooks
@@ -1806,8 +1785,10 @@ fn git_hook_commands_reach_the_server_and_are_refused_while_git_hooks_are_disabl
     let refused = inst.fjo(["git-hook", "delete", "pre-receive", "-R", &repo.slug()]);
     refused.assert_code(2, "fjo git-hook delete");
     refused.assert_says("disable");
+    // The message names the repository, whose generated name can hold any digits.
+    let said = refused.stderr.replace(&repo.slug(), "OWNER/REPO");
     assert!(
-        !refused.stderr.contains("403"),
+        !said.contains("403"),
         "`git-hook delete` reached the server; it is supposed to refuse before sending \
          anything: {}",
         refused.stderr

@@ -105,6 +105,19 @@ pub fn numbered(call: &RecordedCall, first: &str, empty: &str) -> Canned {
     }
 }
 
+/// Every command `said` quotes (between backticks) pastes into a shell as it is: no
+/// `<placeholder>`, which a shell reads as a redirect. A known value is filled in; an unknown one
+/// is a bare word such as `BRANCH` or `URL`.
+#[track_caller]
+pub fn assert_pasteable(said: &str) {
+    for quoted in said.split('`').skip(1).step_by(2) {
+        assert!(
+            !quoted.contains('<') && !quoted.contains('>'),
+            "a shell reads <…> as a redirect: `{quoted}` in {said}"
+        );
+    }
+}
+
 /// A canned JSON page that the paginator can *terminate* on.
 ///
 /// A bare `Canned::json` repeats for ever, and `http::paginate` deliberately refuses to treat a
@@ -469,4 +482,85 @@ pub fn leaf_values(matches: &clap::ArgMatches, path: &[&str], id: &str) -> Vec<S
         .and_then(|leaf| leaf.get_raw(id))
         .map(|raw| raw.map(|v| v.to_string_lossy().into_owned()).collect())
         .unwrap_or_default()
+}
+
+/// One line of this crate's shipping source.
+pub struct SourceLine {
+    /// The file, from `src/`, with `/` between its parts.
+    pub file: String,
+    pub number: usize,
+    /// The line without its indentation.
+    pub text: String,
+    /// Whether it is documentation: a comment, an attribute (clap's help is one), or a constant,
+    /// which is where help text lives and what cannot know the command line.
+    pub fixed: bool,
+}
+
+/// Every line of the crate's source that ships: no test module (it comes last in its file) and no
+/// file that is one.
+pub fn shipping_source() -> Vec<SourceLine> {
+    shipping_source_of("fjo")
+}
+
+/// [`shipping_source`] of the crate `name` in this workspace.
+pub fn shipping_source_of(name: &str) -> Vec<SourceLine> {
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(name).join("src");
+    let mut out = Vec::new();
+    let mut stack = vec![src.clone()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            let file = path.strip_prefix(&src).unwrap().to_string_lossy().replace('\\', "/");
+            let is_test = file.ends_with("/tests.rs")
+                || file.ends_with("/testing.rs")
+                || file.contains("_tests/");
+            if file.ends_with(".rs") && !is_test {
+                shipping_lines(&file, &std::fs::read_to_string(&path).unwrap(), &mut out);
+            }
+        }
+    }
+    assert!(out.len() > 10_000, "the walk found only {} lines", out.len());
+    out
+}
+
+/// The lines of one file, for [`shipping_source`].
+fn shipping_lines(file: &str, text: &str, out: &mut Vec<SourceLine>) {
+    let lines: Vec<&str> = text.lines().map(str::trim).collect();
+    // What ends the attribute or constant being read.
+    let mut until: Option<char> = None;
+    for (n, line) in lines.iter().enumerate() {
+        let next = lines.get(n + 1).copied().unwrap_or_default();
+        if *line == "#[cfg(test)]" && next.starts_with("mod ") && next.ends_with('{') {
+            return;
+        }
+        let comment = line.starts_with("//");
+        if until.is_none() && !comment {
+            let item = line.strip_prefix("pub").map_or(*line, |rest| {
+                rest.split_once(") ").filter(|_| rest.starts_with('(')).map_or(rest, |(_, i)| i)
+            });
+            let item = item.trim_start();
+            until = if line.starts_with("#[") || line.starts_with("#![") {
+                Some(']')
+            } else if (item.starts_with("const ") && !item.starts_with("const fn"))
+                || item.starts_with("static ")
+            {
+                Some(';')
+            } else {
+                None
+            };
+        }
+        out.push(SourceLine {
+            file: file.to_owned(),
+            number: n + 1,
+            text: (*line).to_owned(),
+            fixed: comment || until.is_some(),
+        });
+        if !comment && until.is_some_and(|end| line.ends_with(end)) {
+            until = None;
+        }
+    }
 }

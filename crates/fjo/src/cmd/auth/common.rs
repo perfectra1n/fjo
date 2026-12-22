@@ -48,8 +48,9 @@ impl Setup {
             let (config, hosts) = crate::runtime::testing::config()?;
             return Ok(Self { config, hosts });
         }
-        let config = Self::load_config()?;
+        let mut config = Self::load_config()?;
         let mut hosts = Hosts::load_at(&config.hosts_path())?;
+        config.for_hosts(&hosts);
         for kind in hosts.take_warnings() {
             warn(&forgejo_core::Error::new(kind));
         }
@@ -74,6 +75,7 @@ impl Setup {
     pub fn choose(&mut self, globals: &GlobalOpts) -> Result<Chosen> {
         let chosen = resolve_host(globals.host.as_deref(), &mut self.hosts, env())?;
         same_host(globals, &self.hosts, &chosen.host)?;
+        crate::runtime::settle_on(&self.hosts, &chosen.host);
         Ok(chosen)
     }
 

@@ -109,12 +109,12 @@ fn read_file(key: &str, path: &str, stdin: &mut dyn Read) -> Result<String> {
 
 /// Fold parsed fields into one JSON object, honouring the bracket syntax.
 pub fn to_body(fields: &[Field]) -> Result<Value> {
-    let mut root = Value::Object(Map::new());
+    let mut root = Map::new();
     for f in fields {
         let (name, segments) = split_key(&f.key)?;
         insert(&mut root, &name, &segments, f.value.clone(), &f.key)?;
     }
-    Ok(root)
+    Ok(Value::Object(root))
 }
 
 /// Fields as query-string pairs.
@@ -180,8 +180,13 @@ fn split_key(key: &str) -> Result<(String, Vec<Seg>)> {
     Ok((name, segs))
 }
 
-fn insert(root: &mut Value, name: &str, segments: &[Seg], value: Value, key: &str) -> Result<()> {
-    let obj = root.as_object_mut().expect("root is constructed as an object");
+fn insert(
+    obj: &mut Map<String, Value>,
+    name: &str,
+    segments: &[Seg],
+    value: Value,
+    key: &str,
+) -> Result<()> {
     match segments.split_first() {
         // A plain `key=value`. A repeat overwrites, matching `gh`: the last one wins, and
         // collecting repeats into an array silently would make `-f title=a -f title=b` send a
@@ -208,17 +213,17 @@ fn insert(root: &mut Value, name: &str, segments: &[Seg], value: Value, key: &st
         }
         Some((Seg::Key(k), rest)) => {
             let slot = obj.entry(name.to_owned()).or_insert_with(|| Value::Object(Map::new()));
-            if !slot.is_object() {
+            let Value::Object(inner) = slot else {
                 return Err(conflict(key, name));
-            }
-            insert(slot, k, rest, value, key)
+            };
+            insert(inner, k, rest, value, key)
         }
         // `labels[][x]=1` — an array of objects. Reachable, but the only sane reading needs an
         // index, and inventing one would silently attach the value to whichever element came
         // last.
         Some((Seg::Push, _)) => Err(usage(format!(
             "{key:?} indexes into an array element, which --field cannot express; \
-             use --input <file> with the body you want"
+             use --input FILE with the body you want"
         ))),
     }
 }

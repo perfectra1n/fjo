@@ -185,7 +185,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         return Ok(());
     };
     support::in_runtime(globals, emit, async |rt, emit| {
-        let api = Api::new(rt.client().clone());
+        let api = support::api(rt);
         match &args.command {
             Cmd::List(a) => list(emit, globals, &api, a).await,
             Cmd::View(a) => view(emit, &api, a).await,
@@ -290,18 +290,18 @@ async fn create(rt: &Runtime, emit: &mut Emit, api: &Api, args: &CreateArgs) -> 
 /// `docs/porcelain-conventions.md` insists edits never replace a whole set.
 async fn edit(emit: &mut Emit, api: &Api, args: &EditArgs) -> Result<()> {
     let current = api.org().get(&args.org).await?;
-    let org = api.org().edit(&args.org, &merge_edit(args, &current)).await?;
+    let org = api.org().edit(&args.org, &merge_edit(args, current)).await?;
     detail(emit, &org)
 }
 
 /// The named changes on top of what the organization already is.
-fn merge_edit(args: &EditArgs, current: &Organization) -> EditOrgOption {
+fn merge_edit(args: &EditArgs, current: Organization) -> EditOrgOption {
     EditOrgOption {
-        full_name: Some(args.full_name.clone().unwrap_or_else(|| current.full_name.clone())),
-        description: Some(args.description.clone().unwrap_or_else(|| current.description.clone())),
-        website: Some(args.website.clone().unwrap_or_else(|| current.website.clone())),
-        location: Some(args.location.clone().unwrap_or_else(|| current.location.clone())),
-        email: Some(args.email.clone().unwrap_or_else(|| current.email.clone())),
+        full_name: Some(args.full_name.clone().unwrap_or(current.full_name)),
+        description: Some(args.description.clone().unwrap_or(current.description)),
+        website: Some(args.website.clone().unwrap_or(current.website)),
+        location: Some(args.location.clone().unwrap_or(current.location)),
+        email: Some(args.email.clone().unwrap_or(current.email)),
         visibility: Some(
             args.visibility
                 .clone()
@@ -494,7 +494,7 @@ mod tests {
             location: None,
             email: None,
         };
-        let body = merge_edit(&args, &current);
+        let body = merge_edit(&args, current);
         assert_eq!(body.description.as_deref(), Some("new"));
         assert_eq!(body.website.as_deref(), Some("https://acme.example"));
         assert_eq!(body.full_name.as_deref(), Some("Acme Corp"));

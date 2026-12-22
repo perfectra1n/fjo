@@ -14,6 +14,6 @@ what to do:
   note: fjo auth setup-git makes git use the same credential fjo does.
   note: certificate checks are off, so git follows no redirects: if the
         repository moved, use its current address.
-  note: git remote set-url <remote> <url> changes a remote's address.
+  note: git remote set-url changes a remote's address.
   note: a host other than the instance's is still verified; add its CA
         certificate to the system trust store.

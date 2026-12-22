@@ -8,7 +8,7 @@ error: OS keyring is unavailable
 
 what to do:
   unlock or enable the keyring, or use one of these alternatives:
-  1. fjo auth login --host git.example.org --insecure-storage  (a 0600 file)
-  2. FJO_TOKEN=<token> fjo auth status  (environment only)
+  1. fjo auth login --insecure-storage  (a 0600 file)
+  2. set FJO_TOKEN to the token in the environment, and save nothing
   note: set FJO_CREDENTIAL_STORE to env, file, or keyring to select a
         storage backend.

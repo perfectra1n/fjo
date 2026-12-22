@@ -4,6 +4,7 @@
 //! `git push`, and the obvious "fix" is to paste the token into the remote URL — where it ends up
 //! in `.git/config`, in `git remote -v` output, and in every screenshot of the repository.
 
+#[cfg(not(test))]
 use std::process::Command;
 
 use clap::Args as ClapArgs;
@@ -141,6 +142,7 @@ fn helper_for(exe: &str) -> String {
 /// the read paths plus a repository-*local* setter. Shelling out here is deliberate and narrow: it
 /// is a write to the user's own git configuration, not remote-URL parsing, which
 /// `docs/porcelain-conventions.md` reserves to `forgejo_core::context`.
+#[cfg(not(test))]
 fn run_git(args: &[String]) -> Result<()> {
     let out = Command::new("git").args(args).output().map_err(|e| {
         support::usage(format!("could not run git ({e}); it has to be installed for this to work"))
@@ -153,6 +155,12 @@ fn run_git(args: &[String]) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+/// A unit test would write the git configuration of whoever runs the tests.
+#[cfg(test)]
+fn run_git(args: &[String]) -> Result<()> {
+    panic!("a unit test ran `git {}` for real", args.join(" "))
 }
 
 #[cfg(test)]

@@ -186,3 +186,25 @@ fn the_scan_tells_a_broken_continuation_from_a_meant_one() {
     .join("\n");
     assert_eq!(broken(&fixture), [4, 14, 17]);
 }
+
+/// Bug this prevents: a table row that says "see 11 below" in a document whose sections stop at
+/// 10. A numbered reference names a section the document has.
+#[test]
+fn a_numbered_reference_in_the_docs_has_its_section() {
+    let docs = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs");
+    let mut found = 0;
+    for entry in std::fs::read_dir(&docs).unwrap().flatten() {
+        let path = entry.path();
+        if path.extension().is_none_or(|ext| ext != "md") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        for said in text.split(" below").filter_map(|before| before.rsplit_once("ee ")) {
+            let Ok(number) = said.1.parse::<u32>() else { continue };
+            found += 1;
+            let section = format!("\n## {number}. ");
+            assert!(text.contains(&section), "{}: see {number} below", path.display());
+        }
+    }
+    assert!(found > 0, "no numbered reference found: this test reads nothing");
+}

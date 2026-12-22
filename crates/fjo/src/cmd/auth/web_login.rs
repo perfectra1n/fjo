@@ -23,7 +23,7 @@ use std::io::Write;
 use std::time::Duration;
 
 use forgejo_core::ErrorKind;
-use forgejo_core::config::{EnvSecrets, HostEntry, HostKey, Hosts};
+use forgejo_core::config::{EnvSecrets, Grant, HostEntry, HostKey, Hosts};
 use forgejo_core::error::{Error, Result, TokenSource};
 use forgejo_core::http::{Auth, Client, Credentials as HttpCredentials, TlsPolicy};
 use forgejo_core::oauth::{self, AuthorizeParams, Endpoints, Pkce, StoredOauth};
@@ -134,15 +134,12 @@ pub fn run(mut setup: Setup, ctx: Ctx<'_>) -> Result<()> {
         let mut creds = setup
             .credentials(&ctx.key, EnvSecrets::default())
             .insecure_storage(ctx.insecure_storage);
-        // No scopes recorded: Forgejo does not enforce scopes on an OAuth token, so a list here
-        // would make `InsufficientScope` print a restriction that was never applied.
         let source = creds.store(
             &mut setup.hosts,
             &ctx.key,
             &me.login,
             &stored.to_json()?,
-            Vec::new(),
-            Some("oauth2"),
+            Grant::OAUTH2,
         )?;
 
         setup.hosts.set_active(&ctx.key)?;
@@ -186,7 +183,7 @@ fn open_and_wait(setup: &Setup, ctx: &Ctx<'_>, callback: &Callback, url: &str) -
     let _ = writeln!(err, "Open this URL to authorize fjo:\n\n  {url}\n");
     drop(err);
 
-    let browser = setup.config.resolved_browser(Some(ctx.key.as_str()), &crate::env::PROCESS);
+    let browser = setup.config.resolved_browser(Some(ctx.key.as_str()), crate::env::programs());
     if let Err(e) = support::open_url(&ctx.term, browser.as_deref(), url) {
         // Not fatal: the URL is already on screen, so a browser that will not start costs the
         // user a copy and paste rather than the login.

@@ -21,6 +21,8 @@ If you are coming from `tea` rather than `gh`, jump to [`-R` means something els
 | dry run | per command (`--dry-run` on a few) | global `--dry-run` | Withheld at the transport, so every write command has it |
 | `--page`, `--csv`, `--no-input`, `--cwd` | not in `gh` | global flags | See 9 below |
 | editor | `GH_EDITOR` → config → `GIT_EDITOR` → `VISUAL` → `EDITOR` → `nano` | `FJO_EDITOR` → config → `GIT_EDITOR` → `core.editor` → `VISUAL` → `EDITOR` → `vi` | git's own order after fjo's settings; see 10 below |
+| `--paginate` | `gh api` only | every list too | One way to say "all of it"; see 11 below |
+| `--web` in a pipe | opens a browser | prints the URL | A script has no browser; see 11 below |
 
 Details below. Divergences 1–3 are also covered in [output.md](output.md), which owns the full output contract; this document adds the flag-level ones.
 
@@ -146,7 +148,7 @@ Output is space-padded columns with no borders, which is `gh`'s look. There is e
 | 5 | not found |
 | 6 | network or transport failure |
 | 7 | server error (5xx) |
-| 8 | rate limited |
+| 8 | no result yet: rate limited, checks or CI still pending |
 | 130 | interrupted |
 
 An empty list is success, exactly as in `gh`: `fjo pr list --json number` on a repository with no open pull requests prints `[]` and exits 0, so `if fjo pr list ...` tests reachability rather than emptiness.
@@ -157,7 +159,7 @@ An empty list is success, exactly as in `gh`: `fjo pr list --json number` on a r
 
 - **`fjo raw`** — a complete, generated command for every one of the 512 API operations. `gh` has `gh api` and nothing between it and the porcelain. See [layers.md](layers.md).
 - **`fjo admin`** — instance administration. `gh` has no admin surface at all, because GitHub Enterprise administration is not in the API `gh` targets.
-- **`fjo ci`** — CI for a pull request, branch or commit (or the branch you are on), keyed by the commit rather than by run id: `fjo ci`, `fjo ci logs`, `fjo ci watch`, `fjo ci rerun`. `gh` splits this between `gh pr checks` and `gh run`, which works on GitHub because a pull request's runs carry its branch. Forgejo files a `pull_request` run under the pull request instead (its ref reads `#12`), so finding it by branch silently misses it; `fjo ci` resolves every target to a SHA and lists runs by `head_sha`. It exits 1 when a run failed and 8 while one is running, like `gh pr checks`. `fjo ci rerun` reruns the failed jobs of every failed run, and `fjo run rerun` reruns one run, its failed jobs (`--failed`) or one job (`--job`), as `gh run rerun` does. Both need Forgejo 17, the first release with rerun routes. It has no route for "the failed jobs", so `--failed` and `ci rerun` rerun each failed job in turn.
+- **`fjo ci`** — CI for a pull request, branch or commit (or the branch you are on), keyed by the commit rather than by run id: `fjo ci`, `fjo ci logs`, `fjo ci watch`, `fjo ci rerun`. `gh` splits this between `gh pr checks` and `gh run`, which works on GitHub because a pull request's runs carry its branch. Forgejo files a `pull_request` run under the pull request instead (its ref reads `#12`), so finding it by branch silently misses it; `fjo ci` resolves every target to a SHA and lists runs by `head_sha`. It exits 1 when a run failed and 8 while one is running, like `gh pr checks`; `fjo ci watch` also exits 8 when no run appears within `--appear-timeout`. `fjo ci rerun` reruns the failed jobs of every failed run, and `fjo run rerun` reruns one run, its failed jobs (`--failed`) or one job (`--job`), as `gh run rerun` does. Both need Forgejo 17, the first release with rerun routes. It has no route for "the failed jobs", so `--failed` and `ci rerun` rerun each failed job in turn.
 
 - **`fjo pr threads`, `reply`, `resolve`, `unresolve`**, and `pr review --line PATH:LINE=TEXT` — the inline half of a review. `gh` has none of these: replying to a review comment is a raw `gh api …/comments/{id}/replies`, and resolving a thread is a GraphQL `resolveReviewThread` mutation. Forgejo's API has neither route, as of 17.0.1. `fjo` replies by adding a comment to the thread's review on the thread's line, which the UI renders in the same conversation. It resolves through the web UI's own `resolve_conversation` route, so `resolve`, `unresolve` and `reply --resolve` need a web session (`fjo auth login --with-password`, or `FJO_WEB_SESSION` in CI). Resolving a *reply* leaves the conversation open, because only the thread's first comment carries its state, so `fjo` maps any comment id or comment URL to its thread first. They keep `gh`'s shape: the positional is the pull request (`[<number> | <url> | <branch>]`, inferred when left out), and the comment is a flag, `--to` on `reply` and a repeatable `--comment` on `resolve` and `unresolve`. A comment URL pasted from the web UI names both, so `fjo pr resolve https://…/pulls/42#issuecomment-7` works on its own.
 
@@ -181,3 +183,9 @@ And several groups have no GitHub counterpart to copy from, so their shape is `f
 ## 10. The editor follows git's order, `core.editor` included
 
 `fjo` opens the first of `FJO_EDITOR` → `editor` in `config.toml` → `GIT_EDITOR` → `git config core.editor` → `VISUAL` → `EDITOR` → `vi` (`notepad` on Windows). `gh` reads `GH_EDITOR`, its config, then `GIT_EDITOR`, `VISUAL` and `EDITOR`, and falls back to `nano`; it never reads `core.editor`. `fjo` works on git checkouts and opens the editor for text that often ends up in a commit or a pull request, so after its own two settings it follows git's documented order exactly (`git help var`), and an editor configured once for git is the one `fjo` opens. The last resort is git's too: `vi`.
+
+## 11. `--paginate` on every list, `--web` in a pipe
+
+In `gh`, `--paginate` belongs to `gh api`, and a list is read in full by giving `-L` a number large enough. In `fjo` it is a global flag: `fjo issue list --paginate` reads to the last page, as `fjo api --paginate` does.
+
+`--web` opens a browser when stdout is a terminal. When it is not, there is nobody to look at one, so `fjo pr view 42 --web | cat` prints the address instead, and `--output FILE` writes it to the file. `gh` opens the browser either way.

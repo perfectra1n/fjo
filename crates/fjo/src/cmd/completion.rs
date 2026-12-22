@@ -11,7 +11,7 @@
 //!
 //! So the generated script covers layer 1 (`fjo api`), all of layer 3, and the `raw` **group**
 //! names, stopping there. `--help` says so, out loud: a completion that silently omits half the
-//! tool teaches users the omitted half does not exist. `fjo raw search <words>` is the discovery
+//! tool teaches users the omitted half does not exist. `fjo raw search WORDS` is the discovery
 //! tool for the rest, and it is named in the help text for that reason.
 
 use clap::builder::PossibleValue;
@@ -34,8 +34,8 @@ const LONG_HELP: &str = "\
 Generate a shell completion script.
 
 Completions include common commands, flags, and `fjo raw` group names.
-Individual raw operations are not included. Find them with `fjo raw search <words>`
-or `fjo raw <group> --help`.
+Individual raw operations are not included. Find them with `fjo raw search WORDS`
+or `fjo raw GROUP --help`.
 
   fjo completion bash > /etc/bash_completion.d/fjo
   fjo completion zsh  > \"${fpath[1]}/_fjo\"

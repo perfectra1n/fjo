@@ -23,6 +23,8 @@ use predicates::str::contains;
 /// that finds a broken value — neither of which is what these tests are about.
 fn cmd(dir: &std::path::Path) -> Command {
     let mut c = Command::cargo_bin("fjo").expect("the fjo binary is built for its own tests");
+    // Never the checkout the tests are run from: a command could act on it and its remotes.
+    c.current_dir(dir);
     c.env("FJO_CONFIG_DIR", dir)
         .env("FJO_CREDENTIAL_STORE", "env")
         .env_remove("FJO_HOST")
@@ -1161,7 +1163,7 @@ fn the_retry_of_an_issue_names_its_instance_and_repository() {
     let said = String::from_utf8_lossy(&out.assert().failure().get_output().stderr).into_owned();
     let retry = said.split("retry with `").nth(1).and_then(|s| s.split('`').next());
     let retry = retry.unwrap_or_else(|| panic!("{said}"));
-    assert!(retry.starts_with("fjo issue create --recover "), "{retry}");
+    assert!(retry.starts_with("fjo issue create ") && retry.contains(" --recover "), "{retry}");
     assert!(retry.contains("--host 127.0.0.1:1") && retry.contains("-R o/r"), "{retry}");
 }
 

@@ -18,11 +18,13 @@
 //! for as a pipe is, whatever terminal the command runs on: `fjo pr diff 5 --output fix.patch`
 //! is read by `git apply`, not by a person, so it gets no colour, padding or banner.
 
+use std::cell::RefCell;
 use std::io::Write;
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use forgejo_client::meta_types::FieldSpec as GenSpec;
-use forgejo_core::error::{Error, Result};
+use forgejo_core::error::{Error, ErrorKind, Result, StepFailure};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -195,8 +197,8 @@ pub(crate) enum Dest {
 }
 
 impl Dest {
-    fn sink(sink: Sink) -> Self {
-        Self::Lazy { sink, open: None }
+    fn shared(sink: Sink) -> Rc<RefCell<Self>> {
+        Rc::new(RefCell::new(Self::Lazy { sink, open: None }))
     }
 
     /// The terminal output written here is drawn for, on a command running on `console`: the
@@ -219,13 +221,14 @@ pub struct Emit {
     term: Term,
     /// The terminal the command runs on, which the stderr notes are for.
     console: Term,
-    /// Boxed: a compiled filter and template are large, and an `Emit` is moved around by value.
-    triad: Box<Triad>,
+    /// Shared, not copied: a compiled filter and template are large, an `Emit` is moved around by
+    /// value, and a document [`held`] for a plan's one array is printed through this triad.
+    triad: Rc<Triad>,
     /// The flag that asked for machine output, as typed, for a refusal to name.
     machine_flag: &'static str,
-    /// Whether what is printed answers a write: a failure to print it then says what was done.
-    after_write: bool,
-    dest: Dest,
+    /// Shared with the documents [`held`] for a plan's one array, which are printed here after
+    /// the last target.
+    dest: Rc<RefCell<Dest>>,
 }
 
 impl Emit {
@@ -247,10 +250,9 @@ impl Emit {
             // Until `bind`: the plainest form, so nothing styled reaches an unknown destination.
             term: Term::piped(),
             console: Term::piped(),
-            triad: Box::new(triad),
+            triad: Rc::new(triad),
             machine_flag: globals.machine_flag(),
-            after_write: changes_things(globals),
-            dest: Dest::sink(Sink::Output(globals.output.clone())),
+            dest: Dest::shared(Sink::Output(globals.output.clone())),
         }))
     }
 
@@ -261,10 +263,9 @@ impl Emit {
         Emit {
             term: Term::piped(),
             console: Term::piped(),
-            triad: Box::default(),
+            triad: Rc::default(),
             machine_flag: globals.machine_flag(),
-            after_write: changes_things(globals),
-            dest: Dest::sink(Sink::Output(globals.output.clone())),
+            dest: Dest::shared(Sink::Output(globals.output.clone())),
         }
     }
 
@@ -273,15 +274,15 @@ impl Emit {
     #[must_use]
     pub fn bind(mut self, term: &Term) -> Self {
         self.console = *term;
-        self.term = self.dest.drawn_for(term);
+        self.term = self.dest.borrow().drawn_for(term);
         self
     }
 
-    /// Write somewhere other than `--output`/stdout: a test's [`Sink::Buffer`].
+    /// Write somewhere other than `--output`/stdout: a test's `Sink::Buffer`.
     #[must_use]
     pub fn to(mut self, sink: Sink) -> Self {
-        self.dest = Dest::sink(sink);
-        self.term = self.dest.drawn_for(&self.console);
+        self.dest = Dest::shared(sink);
+        self.term = self.dest.borrow().drawn_for(&self.console);
         self
     }
 }
@@ -325,7 +326,7 @@ impl Emit {
         }
         let mut table = self.table();
         human(&mut table);
-        self.write_table(&table).map_err(|e| self.unprinted(e, || made_of(value)))
+        self.write_table(&table).map_err(|e| after_a_write(e, || made_of(value)))
     }
 
     /// [`Emit::one`] for a human view that is already formatted text (a detail view, a status
@@ -339,7 +340,7 @@ impl Emit {
             return self.json(value);
         }
         let text = human(&self.term);
-        self.write_bytes(text.as_bytes()).map_err(|e| self.unprinted(e, || made_of(value)))
+        self.write_bytes(text.as_bytes()).map_err(|e| after_a_write(e, || made_of(value)))
     }
 
     /// [`Emit::one`] for a view the command assembled itself as a [`Value`].
@@ -349,7 +350,7 @@ impl Emit {
         }
         let mut table = self.table();
         human(&mut table);
-        self.write_table(&table).map_err(|e| self.unprinted(e, || made(&value)))
+        self.write_table(&table).map_err(|e| after_a_write(e, || made(&value)))
     }
 
     /// Emit a collection: the array under machine output, otherwise the table `human` fills
@@ -438,7 +439,7 @@ impl Emit {
             return Err(nothing_to_filter(MESSAGE, self.machine_flag));
         }
         let written = self.write_bytes(format!("{text}\n").as_bytes());
-        written.map_err(|e| self.unprinted(e, || Some(text.to_owned())))
+        written.map_err(|e| after_a_write(e, || Some(text.to_owned())))
     }
 
     /// Text that is not a JSON document (job logs, a page's markdown), written **verbatim**.
@@ -465,7 +466,7 @@ impl Emit {
             // The address in it, if it has one: the rest is a view, not a name.
             let text = String::from_utf8_lossy(&text);
             let address = text.split_whitespace().find(|word| word.starts_with("http"));
-            self.unprinted(e, || address.map(str::to_owned))
+            after_a_write(e, || address.map(str::to_owned))
         })
     }
 
@@ -474,10 +475,11 @@ impl Emit {
     /// [`output::Whole::finish`], which puts it in `--output`'s file. Not for a command that has a
     /// document: nothing here looks at `--json`.
     pub fn whole(&mut self) -> Result<output::Whole<'_>> {
-        if let Dest::Lazy { sink: Sink::Output(Some(path)), open: None } = &self.dest {
+        if let Dest::Lazy { sink: Sink::Output(Some(path)), open: None } = &*self.dest.borrow() {
             return Ok(output::Whole::open(&output::Dest::File(path.clone()))?);
         }
-        Ok(output::Whole::direct(Box::new(open(&mut self.dest)?)))
+        open(&mut self.dest.borrow_mut())?;
+        Ok(output::Whole::direct(Box::new(Pieces(Rc::clone(&self.dest)))))
     }
 
     /// An empty answer (no topics, a page past the end, an empty script): `message` on stderr,
@@ -503,15 +505,13 @@ impl Emit {
         note(&self.console, message);
     }
 
-    /// The pipeline half.
+    /// The pipeline half: the document through the compiled triad to the destination, or, while
+    /// a plan acts on several targets, [`held`] to be printed with the others as one array.
     fn render_machine(&mut self, value: Value) -> Result<()> {
-        let answered = if self.after_write { made(&value) } else { None };
-        print_document(&self.triad, value, &self.term, &mut self.dest)
-            .map_err(|e| self.unprinted(e, || answered))
-    }
-
-    fn unprinted(&self, e: Error, answer: impl FnOnce() -> Option<String>) -> Error {
-        if self.after_write { unprinted(e, answer()) } else { e }
+        let Some(value) = held::offer(value, self) else { return Ok(()) };
+        let answered = if crate::session::wrote() { made(&value) } else { None };
+        print_document(&self.triad, value, &self.term, &mut self.dest.borrow_mut())
+            .map_err(|e| after_a_write(e, || answered))
     }
 
     fn write_table(&mut self, table: &Table) -> Result<()> {
@@ -521,37 +521,41 @@ impl Emit {
     }
 
     fn write_bytes(&mut self, bytes: &[u8]) -> Result<()> {
-        write_all(&mut self.dest, bytes)
+        write_all(&mut self.dest.borrow_mut(), bytes)
     }
 }
 
 /// `result` of printing the answer to a request, which `answer` gives as JSON when it is, for a
 /// command that prints without an [`Emit`] (`fjo api`, `fjo raw`, `fjo web`).
-pub(crate) fn printed(
-    globals: &GlobalOpts,
-    result: Result<()>,
-    answer: impl FnOnce() -> Option<Value>,
-) -> Result<()> {
-    result.map_err(|e| {
-        if changes_things(globals) { unprinted(e, answer().as_ref().and_then(made)) } else { e }
-    })
+pub(crate) fn printed(result: Result<()>, answer: impl FnOnce() -> Option<Value>) -> Result<()> {
+    result.map_err(|e| after_a_write(e, || answer().as_ref().and_then(made)))
 }
 
-/// Whether the command is one that changes something, and is really doing it.
-fn changes_things(globals: &GlobalOpts) -> bool {
-    !globals.dry_run && globals.effect == crate::cmd::policy::Effect::MayWrite
+/// `e`, a failure to print a command's answer: as it is, or, when the command has sent a write by
+/// then, saying that the write happened and what it `made`. Without that the failure reads as the
+/// command's own, and running it again does it twice.
+fn after_a_write(e: Error, made: impl FnOnce() -> Option<String>) -> Error {
+    if !crate::session::wrote() || crate::exit::is_broken_pipe(&e) {
+        return e;
+    }
+    let hint = match made() {
+        Some(made) => format!("the command itself succeeded; only its output is lost: {made}"),
+        None => "the command itself succeeded; only its output is lost".to_owned(),
+    };
+    unprinted(e, "the change was sent".to_owned(), Vec::new()).with_hint(hint)
 }
 
-/// `e`, a failure to print what a write answered with, saying that the write happened and what it
-/// made: without that the failure reads as the command's own, and running it again does it twice.
-fn unprinted(e: Error, made: Option<String>) -> Error {
+/// `e`, met while printing the answer of a command that had done what it was asked by then
+/// (`what`, and each of `done`). Left as a usage error (`--jq '. + 1'` on an object, which only
+/// the document shows to be wrong) it would exit 2, which says nothing was done.
+///
+/// A reader that has gone away is still that: it stopped reading, and wants no report.
+pub(super) fn unprinted(e: Error, what: String, done: Vec<String>) -> Error {
     if crate::exit::is_broken_pipe(&e) {
         return e;
     }
-    e.with_hint(match made {
-        Some(made) => format!("the command itself succeeded; only its output is lost: {made}"),
-        None => "the command itself succeeded; only its output is lost".to_owned(),
-    })
+    let failed = vec![("print the result".to_owned(), StepFailure::from(&e))];
+    Error::new(ErrorKind::PartlyDone { what, done, failed, retry: Vec::new() })
 }
 
 fn made_of<T: Serialize + ?Sized>(answer: &T) -> Option<String> {
@@ -615,6 +619,129 @@ fn open(dest: &mut Dest) -> Result<&mut dyn Write> {
             };
             Ok(open.insert(writer).as_mut())
         }
+    }
+}
+
+/// What [`Emit::whole`] writes to stdout with: the destination, borrowed for one write at a time,
+/// so a caller may wait for its next piece in between.
+struct Pieces(Rc<RefCell<Dest>>);
+
+impl Pieces {
+    fn with<T>(&self, f: impl FnOnce(&mut dyn Write) -> std::io::Result<T>) -> std::io::Result<T> {
+        f(open(&mut self.0.borrow_mut()).map_err(std::io::Error::other)?)
+    }
+}
+
+impl Write for Pieces {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.with(|out| out.write(buf))
+    }
+
+    fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+        self.with(|out| out.write_all(buf))
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.with(|out| out.flush())
+    }
+}
+
+/// The documents a command acting on several targets prints as **one** array.
+///
+/// Each target's step prints through [`Emit`] exactly as it does for a single target, so no
+/// group words its output twice; while a [`Plan`](super::targets::Plan) runs over several
+/// targets, the machine path holds each document here instead, and the plan prints them, in
+/// order, as one array through the same `--json`/`--jq`/`--template`/`--csv` pipeline once the
+/// last target is done. A script reads one JSON document, as it does from a list, rather than
+/// one per target. With one target nothing is held: the document is printed as it always was.
+pub(super) mod held {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use forgejo_core::error::Result;
+    use serde_json::Value;
+
+    use super::{Dest, Emit, Triad, print_document};
+    use crate::output::Term;
+
+    /// The documents held for one destination, with the triad and terminal to print them by.
+    struct Batch {
+        term: Term,
+        triad: Rc<Triad>,
+        dest: Rc<RefCell<Dest>>,
+        docs: Vec<Value>,
+    }
+
+    thread_local! {
+        /// `Some` while a plan over several targets runs: what it has held so far.
+        static HELD: RefCell<Option<Vec<Batch>>> = const { RefCell::new(None) };
+    }
+
+    /// Holding, from [`hold`] until [`Holding::print`]; dropped unprinted, what was held is
+    /// discarded rather than left for a later command.
+    #[must_use = "the held documents are printed by `print`"]
+    pub(in crate::cmd::support) struct Holding {
+        /// False for a plan inside another's: the outer one prints.
+        owner: bool,
+    }
+
+    /// Start holding the documents [`Emit`] would print.
+    pub(in crate::cmd::support) fn hold() -> Holding {
+        let owner = HELD.with(|h| {
+            let mut h = h.borrow_mut();
+            let fresh = h.is_none();
+            if fresh {
+                *h = Some(Vec::new());
+            }
+            fresh
+        });
+        Holding { owner }
+    }
+
+    impl Holding {
+        /// How many documents are held so far.
+        pub(in crate::cmd::support) fn len(&self) -> usize {
+            HELD.with(|h| h.borrow().iter().flatten().map(|b| b.docs.len()).sum())
+        }
+
+        /// Print what was held, one array per destination, and stop holding. Nothing at all
+        /// when no target printed a document (every one failed, or the command prints none).
+        pub(in crate::cmd::support) fn print(self) -> Result<()> {
+            if !self.owner {
+                return Ok(());
+            }
+            let batches = HELD.with(|h| h.borrow_mut().take()).unwrap_or_default();
+            for Batch { term, triad, dest, docs } in batches {
+                print_document(&triad, Value::Array(docs), &term, &mut dest.borrow_mut())?;
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for Holding {
+        fn drop(&mut self) {
+            if self.owner {
+                HELD.with(|h| h.borrow_mut().take());
+            }
+        }
+    }
+
+    /// `value`, back to be printed now, or `None` once it is held.
+    pub(super) fn offer(value: Value, emit: &Emit) -> Option<Value> {
+        HELD.with(|h| {
+            let mut h = h.borrow_mut();
+            let Some(batches) = h.as_mut() else { return Some(value) };
+            match batches.iter_mut().find(|b| Rc::ptr_eq(&b.dest, &emit.dest)) {
+                Some(batch) => batch.docs.push(value),
+                None => batches.push(Batch {
+                    term: emit.term,
+                    triad: Rc::clone(&emit.triad),
+                    dest: Rc::clone(&emit.dest),
+                    docs: vec![value],
+                }),
+            }
+            None
+        })
     }
 }
 
@@ -704,7 +831,6 @@ impl<'a> Shown<'a> {
 
 #[cfg(test)]
 mod tests {
-    use forgejo_core::error::ErrorKind;
     use serde_json::json;
 
     use super::*;
@@ -881,17 +1007,17 @@ mod tests {
     /// not a failure.
     #[test]
     fn only_a_write_says_it_succeeded() {
-        let read = GlobalOpts {
-            effect: crate::cmd::policy::Effect::ReadOnly,
-            jq: Some(".id.nope".into()),
-            ..GlobalOpts::default()
-        };
-        let write = GlobalOpts { effect: crate::cmd::policy::Effect::MayWrite, ..read.clone() };
-        for (globals, expected) in [(&read, None), (&write, Some("id 3"))] {
-            let (mut emit, _) = ready(globals, FieldTable::Op("repoListHooks"), &Term::piped());
-            let hint = emit.json(&json!({"id": 3})).expect_err("no such field").ctx.hint;
-            assert_eq!(hint.is_some(), expected.is_some());
-            assert!(expected.is_none_or(|made| hint.expect("a hint").ends_with(made)));
+        let globals = GlobalOpts { jq: Some(".id.nope".into()), ..GlobalOpts::default() };
+        for expected in [None, Some("id 3")] {
+            if expected.is_some() {
+                crate::session::note_write();
+            }
+            let (mut emit, _) = ready(&globals, FieldTable::Op("repoListHooks"), &Term::piped());
+            let e = emit.json(&json!({"id": 3})).expect_err("no such field");
+            // Exit 2 would say that nothing was sent.
+            assert_eq!(e.exit_code(), if expected.is_some() { 1 } else { 2 }, "{e:?}");
+            assert_eq!(e.ctx.hint.is_some(), expected.is_some());
+            assert!(expected.is_none_or(|made| e.ctx.hint.expect("a hint").ends_with(made)));
         }
         let (emit, _) = ready(&GlobalOpts::default(), FieldTable::MESSAGE, &Term::piped());
         let gone = emit.to(Sink::ClosedPipe).line("done").expect_err("a closed pipe");

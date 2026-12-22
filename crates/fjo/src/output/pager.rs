@@ -11,7 +11,7 @@
 //! `BrokenPipe`-means-success handling below one level deeper than we can see.
 
 use std::io::{self, Write};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 
 use forgejo_core::config::Presence;
 
@@ -108,7 +108,37 @@ pub fn split_command(s: &str) -> Vec<String> {
 
 /// A running pager, or a passthrough to stdout.
 pub struct Pager {
-    child: Option<Child>,
+    child: Option<Running>,
+}
+
+/// A spawned pager and the pipe to it, held apart so writing never has to ask whether the
+/// pipe exists.
+struct Running {
+    child: Child,
+    stdin: ChildStdin,
+}
+
+impl Running {
+    fn spawn(cmd: &mut Command) -> Option<Self> {
+        let mut child = cmd.spawn().ok()?;
+        match child.stdin.take() {
+            Some(stdin) => Some(Self { child, stdin }),
+            // Not reachable with a piped stdin; reap it rather than leave it waiting on a
+            // terminal it shares with us.
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                None
+            }
+        }
+    }
+
+    /// Close the pipe, so the pager sees end of input, and wait for the user to quit it.
+    fn close(self) {
+        let Self { mut child, stdin } = self;
+        drop(stdin);
+        let _ = child.wait();
+    }
 }
 
 impl Pager {
@@ -116,7 +146,10 @@ impl Pager {
     ///
     /// A pager that fails to spawn is **not** an error: the user asked to see output, not to
     /// see `less`. We fall back to stdout, which is the outcome they wanted anyway.
-    pub fn start(env: &dyn Env, term: &Term, config: Option<&str>) -> Self {
+    ///
+    /// The environment is [`programs`](crate::env::programs)'s, never the caller's to choose.
+    pub fn start(term: &Term, config: Option<&str>) -> Self {
+        let env = crate::env::programs();
         // The JSON dry-run report owns stdout; what the command prints is going to stderr, and a
         // pager there would sit waiting for a key in front of a script.
         if crate::session::report_owns_stdout() {
@@ -134,7 +167,7 @@ impl Pager {
 
         cmd.envs(injected_env(env));
 
-        Self { child: cmd.spawn().ok() }
+        Self { child: Running::spawn(&mut cmd) }
     }
 
     /// A `Pager` that never pages. For tests and for `--output <file>`.
@@ -155,13 +188,13 @@ impl Pager {
     where
         F: FnOnce(&mut dyn Write) -> io::Result<()>,
     {
-        let result = match self.child.as_mut() {
-            Some(child) => {
-                let stdin = child.stdin.take().expect("stdin was piped");
+        let result = match self.child.take() {
+            Some(mut running) => {
                 // Told to pass colours through, a pager passes everything else through as well.
-                let mut stdin = super::escape::Guard::new(stdin);
+                let mut stdin = super::escape::Guard::new(&mut running.stdin);
                 let r = write(&mut stdin).and_then(|()| stdin.flush());
                 drop(stdin);
+                running.close();
                 r
             }
             None => {
@@ -169,9 +202,6 @@ impl Pager {
                 write(&mut out).and_then(|()| out.flush())
             }
         };
-        if let Some(mut child) = self.child.take() {
-            let _ = child.wait();
-        }
         match result {
             Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
             other => other,
@@ -183,9 +213,8 @@ impl Drop for Pager {
     /// If `finish` was never called (an error path unwound past it), still reap the child so
     /// the terminal is handed back rather than left in the pager's alternate screen.
     fn drop(&mut self) {
-        if let Some(child) = self.child.as_mut() {
-            drop(child.stdin.take());
-            let _ = child.wait();
+        if let Some(running) = self.child.take() {
+            running.close();
         }
     }
 }
@@ -269,6 +298,27 @@ mod tests {
         // An empty quoted argument is a real, distinct argument.
         assert_eq!(split_command("p ''"), vec!["p", ""]);
         assert_eq!(split_command(""), Vec::<String>::new());
+    }
+
+    /// Bug this prevents: a unit test of a paged command starting the pager of whoever runs the
+    /// tests, and waiting for a key. Run again in a process that has one to start.
+    #[test]
+    fn a_unit_test_never_starts_the_pager_of_whoever_runs_it() {
+        const AGAIN: &str = "FJO_TEST_PAGER_AGAIN";
+        if std::env::var_os(AGAIN).is_some() {
+            assert!(!Pager::start(&tty(), None).is_paging());
+            return;
+        }
+        let name = "output::pager::tests::a_unit_test_never_starts_the_pager_of_whoever_runs_it";
+        let again = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name])
+            .env(AGAIN, "1")
+            .env("PAGER", "sort")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&again.stdout);
+        assert!(again.status.success() && said.contains("1 passed"), "{said}");
     }
 
     /// Bug this prevents: `Pager::none().finish(..)` diverging from the paged path, so the

@@ -28,7 +28,6 @@ use forgejo_client::Api;
 use forgejo_client::forgejo_model::{
     CreateQuotaGroupOptions, CreateQuotaRuleOptions, QuotaGroup, QuotaRuleInfo,
 };
-use forgejo_core::dry_run::shell_word;
 use forgejo_core::error::Result;
 use forgejo_core::http::{Request, encode};
 use serde_json::{Map, Value};
@@ -229,9 +228,13 @@ async fn rule(api: &Api, globals: &GlobalOpts, emit: &mut Emit, cmd: &Rule) -> R
             let created = api.admin().create_quota_rule(&body).await?;
             emit.done(&format!(
                 "created quota rule {} ({}). It enforces nothing until a group using it has \
-                 members — see `fjo admin quota group add-rule`.",
+                 members — see `{}`.",
                 created.name,
-                limit_of(created.limit)
+                limit_of(created.limit),
+                support::Reach::of(globals)
+                    .command("admin quota group add-rule")
+                    .operand("GROUP")
+                    .operand(&created.name)
             ));
             emit.one(&created, |t| rule_detail(t, &created))
         }
@@ -311,7 +314,7 @@ async fn group(api: &Api, globals: &GlobalOpts, emit: &mut Emit, cmd: &Group) ->
             };
             let created = api.admin().create_quota_group(&body).await?;
             if created.rules.is_empty() {
-                emit.done(&no_rules_yet(&created.name));
+                emit.done(&no_rules_yet(&support::Reach::of(globals), &created.name));
             }
             emit.done(&format!("created quota group {}", created.name));
             emit.one(&created, |t| group_detail(t, &created))
@@ -395,11 +398,10 @@ fn group_detail(table: &mut Table, g: &QuotaGroup) {
     }
 }
 
-fn no_rules_yet(group: &str) -> String {
+fn no_rules_yet(reach: &support::Reach<'_>, group: &str) -> String {
     format!(
-        "note: {group} has no rules, so it limits nothing yet — attach one with \
-         `fjo admin quota group add-rule {} <RULE>`",
-        shell_word(group)
+        "note: {group} has no rules, so it limits nothing yet — attach one with `{}`",
+        reach.command("admin quota group add-rule").operand(group).operand("RULE")
     )
 }
 
@@ -416,7 +418,9 @@ mod tests {
 
     #[test]
     fn the_next_step_after_creating_is_one_word_for_the_name() {
-        assert!(no_rules_yet("free tier").contains("add-rule 'free tier' <RULE>`"));
+        let globals = GlobalOpts::default();
+        let said = no_rules_yet(&support::Reach::of(&globals), "free tier");
+        assert!(said.contains("add-rule 'free tier' RULE`"), "{said}");
     }
 
     fn emit_to(term: Term, buf: &Buffer, globals: &GlobalOpts) -> Emit {

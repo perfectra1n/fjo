@@ -14,7 +14,7 @@ use std::io::{self, Write};
 use std::process::ExitCode;
 
 use anstyle::{AnsiColor, Style};
-use forgejo_core::error::{compat, render};
+use forgejo_core::error::{StepFailure, compat, render};
 use forgejo_core::{Error, ErrorKind};
 
 use crate::output::{self, escape, tty};
@@ -250,7 +250,9 @@ impl ErrorClass {
     }
 }
 
-/// `{"error":{"code":…,"kind":…,"message":…,"status"?,"request"?,"detail":…}}`.
+/// `{"error":{"code":…,"kind":…,"message":…,"status"?,"request"?,"detail":…}}`, and for a command
+/// with several targets or steps `failed` and `not_tried` ([`step_json`]), with `done` when the
+/// failure knows what was.
 pub fn error_json(e: &Error) -> serde_json::Value {
     let code = e.exit_code();
     let mut body = serde_json::json!({
@@ -265,7 +267,51 @@ pub fn error_json(e: &Error) -> serde_json::Value {
     if let (Some(method), Some(path)) = (&e.ctx.method, &e.ctx.path) {
         body["request"] = format!("{method} {path}").into();
     }
+    let steps = match (e.kind(), &e.ctx.batch) {
+        (ErrorKind::TargetsFailed { failed, .. }, _) => Some((failed, None)),
+        (ErrorKind::PartlyDone { what, done, failed, .. }, _) => {
+            body["done"] = std::iter::once(what).chain(done).cloned().collect();
+            // One failure is what the command would have failed with alone, and says so where
+            // that would have.
+            if let [(_, why)] = failed.as_slice() {
+                if let Some(status) = why.status {
+                    body["status"] = status.into();
+                }
+                if let Some(request) = &why.request {
+                    body["request"] = request.as_str().into();
+                }
+            }
+            Some((failed, e.ctx.batch.as_ref().map(|b| &b.not_tried)))
+        }
+        (_, Some(batch)) => Some((&batch.failed, Some(&batch.not_tried))),
+        (_, None) => None,
+    };
+    if let Some((failed, not_tried)) = steps {
+        body["failed"] = failed.iter().map(step_json).collect();
+        body["not_tried"] = serde_json::json!(not_tried.map_or(&[][..], Vec::as_slice));
+    }
     serde_json::json!({ "error": body })
+}
+
+/// `{"target":…,"code":…,"reason":…,"status"?,"request"?,"server_message"?,"remedy"?}`: one
+/// target that failed, or one step of a command that was partly done, which says what to do
+/// about it.
+fn step_json((target, why): &(String, StepFailure)) -> serde_json::Value {
+    let mut step = serde_json::json!({ "target": target, "code": why.exit, "reason": why.reason });
+    if let Some(status) = why.status {
+        step["status"] = status.into();
+    }
+    if let Some(request) = &why.request {
+        step["request"] = request.as_str().into();
+    }
+    if let Some(said) = &why.server_message {
+        step["server_message"] = said.as_str().into();
+    }
+    let remedy = why.remedy.lines();
+    if !remedy.is_empty() {
+        step["remedy"] = remedy.into();
+    }
+    step
 }
 
 /// The same shape for clap's own refusals, which are always usage errors.
@@ -286,7 +332,8 @@ fn write_json_line(v: &serde_json::Value) {
     let _ = writeln!(output::stderr(), "{}", escape::visible_json(&line));
 }
 
-/// Report a non-fatal problem: a keyring we could not reach, an unreadable `hosts.toml` entry.
+/// Report a non-fatal problem: a keyring we could not reach, an unreadable `hosts.toml` entry,
+/// an alias an import skipped.
 ///
 /// Routed through the *same* [`render`] as a real error, so the advice a variant carries — the
 /// `what to do` block — is not lost just because the problem was survivable. Only the headline
@@ -296,7 +343,8 @@ pub fn warn(warning: &Error, color: render::Color) {
     let _ = write!(output::stderr(), "{}", warning_text(warning, color));
 }
 
-/// What [`warn`] prints, each line ended.
+/// `label headline`, then the advice [`render`] gives `warning`, if it has its own, each line
+/// newline-terminated.
 fn warning_text(warning: &Error, color: render::Color) -> String {
     let label = match color {
         render::Color::Never => "warning:".to_owned(),
@@ -305,44 +353,57 @@ fn warning_text(warning: &Error, color: render::Color) -> String {
             format!("{}warning:{}", s.render(), s.render_reset())
         }
     };
-    // The copy keeps the command's hint, which the remedy shows as its last note: for a kind
-    // reconstructed only as its headline it may be the one useful detail.
-    let mut copy = Error::new(clone_kindless(warning));
-    if let Some(hint) = &warning.ctx.hint {
-        copy = copy.with_hint(hint.clone());
-    }
-    let full = render::render(&copy, color);
+    // The command's hint is kept either way: on the headline's line when there is no advice to
+    // carry it, as the advice's last note when there is. It may be the one useful detail.
+    let Some(advised) = with_own_advice(warning.kind()) else {
+        return format!("{label} {}\n", render::error_line(warning));
+    };
+    let advised = match &warning.ctx.hint {
+        Some(hint) => advised.with_hint(hint.clone()),
+        None => advised,
+    };
+    let mut text = format!("{label} {}\n", render::error_headline(warning));
+    let full = render::render(&advised, color);
     let body = full.split_once('\n').map(|(_, rest)| rest).unwrap_or("");
-    let mut out = format!("{label} {}\n", render::error_headline(warning));
     if !body.trim().is_empty() {
-        out.push_str(body.trim_end());
-        out.push('\n');
+        text.push_str(body.trim_end());
+        text.push('\n');
     }
-    out
+    text
 }
 
+/// `kind` again, for the variants whose advice names their own fix; `None` for the rest, which
+/// a warning then states as its headline alone.
+///
 /// `ErrorKind` is deliberately not `Clone` (it holds an `io::Error`), and [`render::render`]
-/// wants an owned [`Error`]. Rather than widen the published API, re-render through the one
-/// variant that always survives: for everything else we hand the renderer a `Usage` carrying
-/// the headline, which yields the generic remedy, and for the variants that actually appear as
-/// warnings we would rather have the real advice — so those are reconstructed.
-fn clone_kindless(warning: &Error) -> ErrorKind {
-    match warning.kind() {
+/// wants an owned [`Error`]. Rather than widen the published API, the variants that appear as
+/// warnings are reconstructed. Everything else, a usage error among them, is told by its
+/// headline: a usage error's remedy is the generic `fjo --help`, which clears no warning, and a
+/// failure reported as a warning (a `hosts.toml` that could not be rewritten) has no advice
+/// that fits a command which carried on.
+fn with_own_advice(kind: &ErrorKind) -> Option<Error> {
+    let kind = match kind {
         ErrorKind::KeyringUnavailable { cause } => {
             ErrorKind::KeyringUnavailable { cause: cause.clone() }
         }
         ErrorKind::CredFilePermissions { path, mode } => {
             ErrorKind::CredFilePermissions { path: path.clone(), mode: *mode }
         }
-        ErrorKind::SavedHostName { problem, fix } => {
-            ErrorKind::SavedHostName { problem: problem.clone(), fix: fix.clone() }
+        ErrorKind::Warning { problem, fix } => {
+            ErrorKind::Warning { problem: problem.clone(), fix: fix.clone() }
         }
         ErrorKind::UnknownHost { given, known } => {
             ErrorKind::UnknownHost { given: given.clone(), known: known.clone() }
         }
+        ErrorKind::OauthRefreshFailed { host, login, reason } => ErrorKind::OauthRefreshFailed {
+            host: host.clone(),
+            login: login.clone(),
+            reason: reason.clone(),
+        },
         ErrorKind::TlsVerificationDisabled => ErrorKind::TlsVerificationDisabled,
-        _ => ErrorKind::Usage(render::error_headline(warning)),
-    }
+        _ => return None,
+    };
+    Some(Error::new(kind))
 }
 
 /// True when the failure is the reader at the other end of a pipe going away.
@@ -390,11 +451,12 @@ fn notes(color: render::Color) {
 
 #[cfg(test)]
 mod tests {
+    use forgejo_core::error::usage;
+
     use super::*;
 
-    /// Bug this prevents: a warning whose kind is re-rendered only as its headline losing the
-    /// command's hint — the remedy that would have shown it is the generic one — when the hint
-    /// held the one useful detail.
+    /// Bug this prevents: a warning whose kind is told by its headline alone losing the
+    /// command's hint, when the hint held the one useful detail.
     #[test]
     fn a_warning_keeps_the_commands_hint() {
         let e = Error::new(ErrorKind::ResourceNotFound {
@@ -406,8 +468,99 @@ mod tests {
         })
         .with_hint("the jobs are: build (id 11), lint (id 12)");
         let text = warning_text(&e, render::Color::Never);
-        assert!(text.starts_with("warning: there is no job deploy\n"), "{text}");
-        assert!(text.contains("the jobs are: build (id 11), lint (id 12)"), "{text}");
+        assert_eq!(
+            text,
+            "warning: there is no job deploy; the jobs are: build (id 11), lint (id 12)\n"
+        );
+    }
+
+    /// Bug this prevents: a warning whose remedy is the generic `fjo --help`, which clears none
+    /// of them. Every kind a warning is built from, in both colours: the ones that carry their
+    /// own advice keep it, and the rest, a usage error and a failure reported as a warning among
+    /// them, are told by their headline alone.
+    #[test]
+    fn no_warning_offers_the_generic_help() {
+        use forgejo_core::config::HostKey;
+        use forgejo_core::error::KeyringCause;
+        let host = HostKey::parse("git.example.org").unwrap();
+        let refused = usage("alias names cannot contain spaces");
+        let kinds = [
+            ErrorKind::Usage("hosts.toml has both 'a' and 'b' for the same instance".into()),
+            ErrorKind::Io(io::Error::from(io::ErrorKind::PermissionDenied)),
+            ErrorKind::KeyringUnavailable { cause: KeyringCause::NoBackend },
+            ErrorKind::CredFilePermissions { path: "/h/hosts.toml".into(), mode: 0o644 },
+            ErrorKind::UnknownHost { given: "x".into(), known: vec!["git.example.org".into()] },
+            ErrorKind::OauthRefreshFailed {
+                host: "git.example.org".into(),
+                login: "alice".into(),
+                reason: None,
+            },
+            ErrorKind::TlsVerificationDisabled,
+            crate::cmd::alias::already_set("co", "aliases.toml"),
+            crate::cmd::alias::refused("my co", &refused, "aliases.toml"),
+            crate::cmd::auth::login::login_ignored("alice", "bob", &host),
+            crate::cmd::auth::logout::token_still_exported(vec!["FJO_TOKEN".into()]),
+            crate::cmd::config::unknown_keys(std::path::Path::new("/h/config.toml"), &["x".into()]),
+        ];
+        let warnings = kinds.map(Error::new);
+        for warning in &warnings {
+            for color in [render::Color::Never, render::Color::Always] {
+                let text = warning_text(warning, color);
+                assert!(text.contains(&render::error_headline(warning)), "{text}");
+                assert!(!text.contains("fjo --help"), "{text}");
+            }
+        }
+        let advised = |w: &Error| warning_text(w, render::Color::Never).contains("what to do:");
+        assert!(!advised(&warnings[0]) && !advised(&warnings[1]));
+        assert!(warnings[2..].iter().all(advised));
+    }
+
+    /// The warnings that are a sentence each say what clears them, under the sentence.
+    #[test]
+    fn each_sentence_warning_names_its_own_fix() {
+        use forgejo_core::config::HostKey;
+        let host = HostKey::parse("git.example.org").unwrap();
+        let text = |k: ErrorKind| warning_text(&Error::new(k), render::Color::Never);
+        assert_eq!(
+            text(crate::cmd::alias::already_set("co", "my aliases.toml")),
+            "warning: skipped co: an alias by that name exists\n\nwhat to do:\n  \
+             replace it with fjo alias import --clobber 'my aliases.toml'\n"
+        );
+        assert_eq!(
+            text(crate::cmd::alias::refused(
+                "my co",
+                &usage("alias names cannot contain spaces"),
+                "-"
+            )),
+            "warning: skipped my co: alias names cannot contain spaces\n\nwhat to do:\n  \
+             correct my co, then pipe the aliases to fjo alias import -\n"
+        );
+        assert_eq!(
+            text(crate::cmd::auth::login::login_ignored("alice", "bob", &host)),
+            "warning: --login alice was ignored: this token belongs to bob, and a token is \
+             always filed under the account it actually authenticates as\n\nwhat to do:\n  \
+             to save a token as alice, log in with one alice created:\n  \
+             fjo auth login --host git.example.org\n"
+        );
+        assert_eq!(
+            text(crate::cmd::auth::logout::token_still_exported(vec![
+                "FJO_TOKEN".into(),
+                "FORGEJO_TOKEN".into()
+            ])),
+            "warning: a token is still exported in your environment (FJO_TOKEN and \
+             FORGEJO_TOKEN), and fjo keeps using it: no process can unset a variable in its \
+             parent shell\n\nwhat to do:\n  \
+             only the shell that set it can clear it: unset FJO_TOKEN FORGEJO_TOKEN\n"
+        );
+        assert_eq!(
+            text(crate::cmd::config::unknown_keys(
+                std::path::Path::new("/h/config.toml"),
+                &["future".into(), "other".into()]
+            )),
+            "warning: /h/config.toml has 2 key(s) this build does not recognise (future, \
+             other); they are preserved, not applied\n\nwhat to do:\n  \
+             a newer fjo applies them: fjo upgrade\n  or delete them from /h/config.toml\n"
+        );
     }
 
     /// Bug this prevents: a URL given where a branch, a tag, a path, a new name or nothing at all
@@ -527,9 +680,100 @@ mod tests {
         assert_eq!(v["error"]["message"], render::error_headline(&e));
         assert!(v["error"]["detail"].as_str().is_some_and(|d| d.contains("what to do")));
 
+        // A 400 is refused values, as a 422 is, and says which of the two it was.
+        let mut refused = Error::new(ErrorKind::Validation {
+            status: 400,
+            fields: Vec::new(),
+            server_message: Some("no".into()),
+        });
+        refused.ctx.status = Some(400);
+        let v = error_json(&refused);
+        assert_eq!(v["error"]["status"], 400);
+        assert_eq!(v["error"]["code"], 1);
+        for said in ["message", "detail"] {
+            let said = v["error"][said].as_str().unwrap_or_default();
+            assert!(said.contains("(HTTP 400)") && !said.contains("422"), "{said}");
+        }
+
         let usage = error_json(&forgejo_core::error::usage("nope"));
         assert_eq!(usage["error"]["kind"], "usage");
         assert!(usage["error"].get("status").is_none());
+    }
+
+    /// Bug this prevents: a program reading "2 of 3 targets failed" and having to scrape the text
+    /// for which, and why.
+    #[test]
+    fn a_json_error_lists_each_target_that_failed() {
+        use forgejo_core::error::TargetsPhase;
+        let gone = StepFailure {
+            reason: "not there".into(),
+            server_message: Some("no such issue".into()),
+            request: Some("DELETE /x".into()),
+            status: Some(404),
+            exit: 5,
+            ..StepFailure::from("")
+        };
+        let failed = vec![("4".to_owned(), gone), ("5".to_owned(), "it is locked".into())];
+        let phase = TargetsPhase::Act;
+        let e = Error::new(ErrorKind::TargetsFailed {
+            phase,
+            failed: failed.clone(),
+            total: 3,
+            retry: None,
+        });
+        let listed = serde_json::json!([
+            {
+                "target": "4",
+                "code": 5,
+                "reason": "not there",
+                "status": 404,
+                "request": "DELETE /x",
+                "server_message": "no such issue",
+            },
+            { "target": "5", "code": 1, "reason": "it is locked" },
+        ]);
+        let v = &error_json(&e)["error"];
+        assert_eq!(v["failed"], listed);
+        assert_eq!(v["not_tried"], serde_json::json!([]));
+
+        let done = vec!["clone it".to_owned()];
+        let what = "it was created".to_owned();
+        let partly = |failed| {
+            let (what, done) = (what.clone(), done.clone());
+            let e = Error::new(ErrorKind::PartlyDone { what, done, failed, retry: Vec::new() });
+            error_json(&e)["error"].take()
+        };
+        let v = partly(failed.clone());
+        assert_eq!(v["failed"], listed);
+        assert_eq!(v["done"], serde_json::json!(["it was created", "clone it"]));
+        assert!(v.get("status").is_none() && v.get("request").is_none(), "neither is the one: {v}");
+        assert_eq!(v["not_tried"], serde_json::json!([]));
+        let (what, not_tried) = ("1 is read".to_owned(), vec!["mark thread 3 read".to_owned()]);
+        let e = ErrorKind::PartlyDone { what, done: vec![], failed: failed.clone(), retry: vec![] };
+        let e = Error::new(e).ending(forgejo_core::error::Batch {
+            failed: Vec::new(),
+            not_tried: not_tried.clone(),
+        });
+        assert_eq!(error_json(&e)["error"]["not_tried"], serde_json::json!(not_tried));
+
+        // The only failure is where a command's own is, too, for a program that reads that.
+        let v = partly(failed[..1].to_vec());
+        assert_eq!((&v["status"], &v["request"]), (&404.into(), &"DELETE /x".into()));
+
+        // A step says what to do about it, as its error alone does in `detail`.
+        let host = "git.example.org".to_owned();
+        let e = Error::new(ErrorKind::WebSessionMissing { host });
+        let failed = vec![("resolve it".to_owned(), StepFailure::with_remedy(&e))];
+        let what = "the reply was added".to_owned();
+        let e = ErrorKind::PartlyDone { what, done: vec![], failed, retry: vec![] };
+        let remedy = error_json(&Error::new(e))["error"]["failed"][0]["remedy"].to_string();
+        assert!(
+            remedy.contains("fjo auth login --host git.example.org --with-password"),
+            "{remedy}"
+        );
+
+        let v = error_json(&forgejo_core::error::usage("nope"));
+        assert!(v["error"].get("failed").is_none() && v["error"].get("not_tried").is_none());
     }
 
     #[test]
@@ -544,8 +788,7 @@ mod tests {
     fn a_keyring_warning_keeps_its_advice() {
         let kind =
             ErrorKind::KeyringUnavailable { cause: forgejo_core::error::KeyringCause::NoBackend };
-        let rendered =
-            render::render(&Error::new(clone_kindless(&Error::new(kind))), render::Color::Never);
+        let rendered = warning_text(&Error::new(kind), render::Color::Never);
         assert!(rendered.contains("what to do"), "{rendered}");
         assert!(rendered.contains("FJO_CREDENTIAL_STORE"), "{rendered}");
     }

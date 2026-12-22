@@ -16,6 +16,8 @@ use predicates::str::contains;
 /// Actions runner's) setup into the test.
 fn cmd(dir: &std::path::Path) -> Command {
     let mut c = Command::cargo_bin("fjo").expect("the fjo binary is built for its own tests");
+    // Never the checkout the tests are run from: a command could act on it and its remotes.
+    c.current_dir(dir);
     c.env("FJO_CONFIG_DIR", dir).env("FJO_CREDENTIAL_STORE", "env");
     for var in [
         "FJO_HOST",
@@ -782,6 +784,9 @@ fn no_input_refuses_an_explicit_editor() {
 /// What an unknown path is answered with; the message is as untrusted as any other text.
 const NOT_FOUND: &str = r#"{"message":"not\u001b[2J\u009b found"}"#;
 
+/// The body of a route that takes the request and closes the connection without an answer.
+const LOST: &str = "(lost)";
+
 /// A loopback instance answering a path with fixed JSON, and 404 for anything else. A route is
 /// `/path`, or `METHOD /path` for one that answers a method differently.
 fn stub<B: AsRef<[u8]> + Copy + Send + 'static>(routes: &[(&'static str, B)]) -> String {
@@ -810,11 +815,14 @@ fn stub<B: AsRef<[u8]> + Copy + Send + 'static>(routes: &[(&'static str, B)]) ->
                 .find(|(p, _)| *p == exact)
                 .or_else(|| routes.iter().find(|(p, _)| *p == path))
                 .map_or((404, NOT_FOUND.as_bytes()), |(_, b)| (200, b.as_ref()));
+            if body == LOST.as_bytes() {
+                continue;
+            }
             let kind = if path.contains("/raw/") { "text/plain" } else { "application/json" };
             let _ = write!(
                 stream,
                 "HTTP/1.1 {status} X\r\nConnection: close\r\nContent-Type: {kind}\r\n\
-                 Content-Length: {}\r\n\r\n",
+                 Link: <http://{path}?page=1>; rel=\"first\"\r\nContent-Length: {}\r\n\r\n",
                 body.len()
             );
             let _ = stream.write_all(body);
@@ -2117,7 +2125,7 @@ fn web_names_the_flags_its_page_cannot_be_given() {
         (&["pr", "list", "--web"], &["-s", "closed"], "--state closed"),
         (&["repo", "list", "acme", "--web"], &["--topic", "cli"], "--topic"),
         (&form, &["-b", "text", "-l", "bug"], "--label, --body"),
-        (&form, &["-F", "Cargo.toml"], "--body-file"),
+        (&form, &["-F", concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")], "--body-file"),
         (&compare, &["--title", "t", "-b", "b", "--draft"], "--title, --body, --draft"),
         (&["pr", "list", "--web"], &["-s", "merged", "-B", "main"], "--state merged, --base"),
         (&["issue", "create", "--web"], &["-l", "bug", "-a", "@me"], "--label, --assignee"),
@@ -2191,4 +2199,324 @@ fn an_empty_workflow_list_says_why_it_is_empty() {
         assert!(all.contains(said), "{flags:?}: {all}");
         assert_eq!(all.contains(absent), said == absent, "{flags:?}: {all}");
     }
+}
+
+/// `fjo api` fills `{owner}` and `{repo}` from `-R`, and names the placeholder it cannot fill
+/// (or the brace it cannot close) as a usage error before any request.
+#[test]
+fn api_placeholders_are_filled_from_the_repository_or_refused_by_name() {
+    let dir = tmp();
+    let run = |endpoint: &str| {
+        cmd(dir.path())
+            .env("FJO_HOST", NOWHERE)
+            .env("FJO_TOKEN", "t")
+            .args(["api", "-X", "DELETE", endpoint, "-R", "o.w-n/r_e~p", "--dry-run"])
+            .assert()
+    };
+    run("repos/{owner}/{repo}/topics/{owner}.{repo}").success().stdout(contains(
+        "Dry run: would send DELETE https://127.0.0.1:9/api/v1/repos/o.w-n/r_e~p/topics/o.w-n.r_e~p",
+    ));
+    run("repos/{owner}/{nope}/x").code(2).stderr(contains(
+        "{nope} is not a placeholder fjo substitutes; it knows {owner}, {repo}, and {branch}",
+    ));
+    run("repos/{owner}/{repo")
+        .code(2)
+        .stderr(contains("\"repos/{owner}/{repo\" has an unclosed '{'"));
+}
+
+/// An issue, a pull request, a comment thread and a wiki page, read only: any write is a 404.
+#[cfg(unix)]
+const READABLE: &[(&str, &str)] = &[
+    ("GET /api/v1/repos/o/r", r#"{"id":1,"default_branch":"main","full_name":"o/r"}"#),
+    ("GET /api/v1/repos/o/r/labels", r#"[{"id":1,"name":"bug"}]"#),
+    ("GET /api/v1/repos/o/r/milestones", "[]"),
+    ("GET /api/v1/repos/o/r/issues/5", r#"{"number":5,"title":"old","body":"old","state":"open"}"#),
+    (
+        "GET /api/v1/repos/o/r/pulls/5",
+        r#"{"number":5,"title":"old","body":"old","state":"open","head":{"ref":"a","sha":"b"}}"#,
+    ),
+    ("GET /api/v1/repos/o/r/pulls/5/reviews", r#"[{"id":9,"state":"COMMENT","comments_count":1}]"#),
+    (
+        "GET /api/v1/repos/o/r/pulls/5/reviews/9/comments",
+        r#"[{"id":123,"pull_request_review_id":9,"path":"a.rs","position":1}]"#,
+    ),
+    ("GET /api/v1/repos/o/r/wiki/page/Home", r#"{"title":"Home","content_base64":"b2xk"}"#),
+    ("GET /api/v1/repos/o/r/hooks/git/update", r#"{"name":"update","content":"old"}"#),
+];
+
+/// `fjo <argv> -R o/r` on [`READABLE`], in an editor that writes `typed`: what it says on
+/// standard error, and whether the editor ran.
+#[cfg(unix)]
+fn write_in_an_editor(dir: &std::path::Path, argv: &[&str], typed: &str) -> (String, bool) {
+    write_in_an_editor_to(READABLE, dir, argv, typed)
+}
+
+/// [`write_in_an_editor`], against an instance that answers `routes`.
+#[cfg(unix)]
+fn write_in_an_editor_to(
+    routes: &[(&'static str, &'static str)],
+    dir: &std::path::Path,
+    argv: &[&str],
+    typed: &str,
+) -> (String, bool) {
+    let (text, ran) = (dir.join("typed"), dir.join("ran"));
+    std::fs::write(&text, typed).expect("the text");
+    let _ = std::fs::remove_file(&ran);
+    let editor = format!("touch {}; cp {}", ran.display(), text.display());
+    let out = cmd(dir)
+        .env("FJO_HOST", stub(routes))
+        .env("FJO_TOKEN", "t")
+        .env("TMPDIR", dir)
+        .env("FJO_EDITOR", editor)
+        .args(argv)
+        .args(["-R", "o/r"])
+        .output()
+        .expect("runs");
+    let said = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(!out.status.success(), "{argv:?}: {said}");
+    (said, ran.exists())
+}
+
+/// Bug this prevents: what was typed in the editor lost with the request that was to carry it, or
+/// with a mistake noticed only after the editor closed. Whatever fails from then on, the text is
+/// in a file and the message says how to send it.
+#[cfg(unix)]
+#[test]
+fn a_failure_after_the_editor_closed_keeps_what_was_typed() {
+    const TYPED: &str = "First line\n\nSecond paragraph\n";
+    const UNTITLED: &str = "\n\nSecond paragraph\n";
+    let cases: &[(&[&str], &str, &str)] = &[
+        (&["issue", "create", "-e"], TYPED, "--recover"),
+        (&["issue", "create", "-e"], UNTITLED, "--recover"),
+        (&["issue", "edit", "5", "-e"], TYPED, "--title 'First line' --body-file"),
+        (&["issue", "edit", "5", "-e"], UNTITLED, "--body-file"),
+        (&["issue", "comment", "5", "-e"], TYPED, "--body-file"),
+        (&["issue", "comment", "5", "-e", "--dry-run", "--jq", ".["], TYPED, ""),
+        (&["pr", "create", "-H", "a", "-B", "main", "-e"], TYPED, "--recover"),
+        (&["pr", "create", "-H", "a", "-B", "main", "-e"], UNTITLED, "--recover"),
+        (&["pr", "edit", "5", "-e"], TYPED, "--title 'First line' --body-file"),
+        (&["pr", "comment", "5", "-e"], TYPED, "--body-file"),
+        (&["pr", "review", "5", "--approve", "-e"], TYPED, "--body-file"),
+        (&["pr", "reply", "5", "--to", "123", "-e"], TYPED, "--body-file"),
+        (&["wiki", "create", "-e"], TYPED, "`'First line' --body-file"),
+        (&["wiki", "create", "New", "-e"], TYPED, "--body-file"),
+        (&["wiki", "edit", "Home", "-e"], TYPED, "--body-file"),
+        (&["git-hook", "edit", "update", "-e"], TYPED, "--body-file"),
+    ];
+    for (argv, typed, how) in cases {
+        let dir = tmp();
+        let (said, ran) = write_in_an_editor(dir.path(), argv, typed);
+        if how.is_empty() {
+            assert!(!ran, "{argv:?}: {said}");
+            continue;
+        }
+        assert!(ran && said.contains(how), "{argv:?}: {said}");
+        // The path it names holds the text.
+        let from = dir.path().to_str().expect("UTF-8");
+        let path = said
+            .split(['`', ' ', '(', ')', '\n'])
+            .find(|w| w.starts_with(from) && !w.ends_with("typed") && !w.ends_with("ran"));
+        let path = path.unwrap_or_else(|| panic!("{argv:?}: {said}"));
+        let kept = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{path}: {e}"));
+        assert!(kept.contains("Second paragraph"), "{argv:?}: {kept}");
+        let titled = said.contains("--title 'First line'") || said.contains("`'First line'");
+        assert!(typed == &UNTITLED || titled || kept.contains("First line"), "{argv:?}: {kept}");
+    }
+}
+
+/// Bug this prevents: `pr reply --resolve` posting the reply, and then stopping for want of the
+/// web session that resolving takes.
+#[cfg(unix)]
+#[test]
+fn a_reply_that_is_to_resolve_needs_its_session_first() {
+    let argv = ["pr", "reply", "5", "--to", "123", "--resolve", "-e"];
+    let dir = tmp();
+    let (said, ran) = write_in_an_editor(dir.path(), &argv, "words\n");
+    assert!(!ran && said.contains("no web session for"), "{said}");
+}
+
+/// Bug this prevents: `repo set-default` failing on a choice saved twice, or saying that an older
+/// one is gone while git still reads it from another file, where it is what counts.
+#[cfg(unix)]
+#[test]
+fn a_saved_default_is_removed_wherever_git_reads_it_or_said_to_be_left() {
+    let (origin, upstream) = ("remote.origin.fjo-resolved", "remote.upstream.fjo-resolved");
+    let twice: &[&[&str]] =
+        &[&["config", "--add", upstream, "x/y"], &["config", "--add", upstream, "base"]];
+    let own_twice: &[&[&str]] =
+        &[&["config", "--add", origin, "x/y"], &["config", "--add", origin, "z/z"]];
+    let elsewhere: &[&[&str]] = &[
+        &["config", "extensions.worktreeConfig", "true"],
+        &["config", "--worktree", upstream, "x/y"],
+    ];
+    let own_elsewhere: &[&[&str]] = &[
+        &["config", "extensions.worktreeConfig", "true"],
+        &["config", "--worktree", origin, "x/y"],
+    ];
+    let unset = &["repo", "set-default", "--unset"][..];
+    let set = &["repo", "set-default", "o/r"][..];
+    for (setup, argv, code, left) in [
+        (twice, unset, 0, ""),
+        (twice, set, 0, "remote.origin.fjo-resolved base"),
+        (own_twice, set, 0, "remote.origin.fjo-resolved base"),
+        (elsewhere, unset, 1, "remote.upstream.fjo-resolved x/y"),
+        (elsewhere, set, 1, "remote.origin.fjo-resolved base remote.upstream.fjo-resolved x/y"),
+        (own_elsewhere, set, 1, "remote.origin.fjo-resolved base remote.origin.fjo-resolved x/y"),
+    ] {
+        let (home, checkout) = (tmp(), tmp());
+        let git = |args: &[&str]| {
+            let mut git = std::process::Command::new("git");
+            git.env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1");
+            let out = git.current_dir(checkout.path()).args(args).output().expect("git runs");
+            String::from_utf8_lossy(&out.stdout).split_whitespace().collect::<Vec<_>>().join(" ")
+        };
+        git(&["init", "-q"]);
+        git(&["remote", "add", "origin", "https://h.test/o/r.git"]);
+        git(&["remote", "add", "upstream", "https://h.test/x/y.git"]);
+        for args in setup {
+            git(args);
+        }
+        let out = cmd(home.path())
+            .current_dir(checkout.path())
+            .envs([("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_CONFIG_NOSYSTEM", "1")])
+            .envs([("FJO_HOST", "https://h.test"), ("FJO_TOKEN", "t")])
+            .args(argv)
+            .output()
+            .expect("runs");
+        let said = String::from_utf8_lossy(&out.stderr).into_owned();
+        let now = git(&["config", "--get-regexp", "fjo-resolved"]);
+        assert_eq!((out.status.code(), now.as_str()), (Some(code), left), "{argv:?}: {said}");
+        let told = said.contains(".fjo-resolved is still x/y") && said.contains("--show-origin");
+        assert_eq!(told, code == 1, "{argv:?}: {said}");
+    }
+}
+
+/// Bug this prevents: a wiki page that comes back from a failed `wiki create -e` without the blank
+/// lines and the comment it began with, and a title the shell or fjo would read as a flag.
+#[cfg(unix)]
+#[test]
+fn a_wiki_page_is_kept_byte_for_byte_and_any_title_can_be_given_again() {
+    let page = "\n\n<!-- fjo: kept -->\n  text  \n\n";
+    for (argv, first, title) in [
+        (&["wiki", "create", "-e"][..], "First line", "'First line' --body-file "),
+        (&["wiki", "create", "-e"], "-x y", " and `-- '-x y'` at its end"),
+        (&["issue", "edit", "5", "-e"], "-x y", "`--title='-x y' --body-file "),
+    ] {
+        let dir = tmp();
+        let (said, _) = write_in_an_editor(dir.path(), argv, &format!("{first}\n{page}"));
+        assert!(said.contains(title), "{argv:?}: {said}");
+        let from = dir.path().join("fjo-body").display().to_string();
+        let path = said.split(['`', ' ']).find(|w| w.starts_with(&from)).expect("a path");
+        let kept = std::fs::read_to_string(path).expect("the text");
+        assert!(argv[0] != "wiki" || kept == page, "{argv:?}: {kept:?}");
+    }
+}
+
+/// Bug this prevents: "was not sent" and "retry with" said of a text the server may have taken
+/// before the connection was lost, so that sending it as told posts it twice.
+#[cfg(unix)]
+#[test]
+fn a_text_that_may_have_arrived_is_not_said_to_be_unsent() {
+    let cases: &[(&[&str], &'static str, &str)] = &[
+        (&["issue", "create", "-e"], "POST /api/v1/repos/o/r/issues", "repos/o/r/issues"),
+        (
+            &["issue", "comment", "5", "-e"],
+            "POST /api/v1/repos/o/r/issues/5/comments",
+            "repos/o/r/issues/5/comments",
+        ),
+        (
+            &["pr", "create", "-H", "a", "-B", "main", "-e"],
+            "POST /api/v1/repos/o/r/pulls",
+            "repos/o/r/pulls",
+        ),
+        (&["wiki", "create", "New", "-e"], "POST /api/v1/repos/o/r/wiki/new", "repos/o/r/wiki/"),
+        (
+            &["pr", "review", "5", "--comment", "-e"],
+            "POST /api/v1/repos/o/r/pulls/5/reviews",
+            "repos/o/r/pulls/5/reviews",
+        ),
+    ];
+    for (argv, route, check) in cases {
+        let dir = tmp();
+        let routes = [&[(*route, LOST)][..], READABLE].concat();
+        let (said, ran) = write_in_an_editor_to(&routes, dir.path(), argv, "First line\n\nText\n");
+        assert!(ran, "{argv:?}: {said}");
+        let arrival = format!("may have arrived: check with `fjo api {check}");
+        assert!(said.contains(&arrival), "{argv:?}: {said}");
+        assert!(said.contains("before sending it again"), "{argv:?}: {said}");
+        for wrong in ["was not sent", "was not created", "retry with"] {
+            assert!(!said.contains(wrong), "{argv:?}: {said}");
+        }
+        assert!(said.contains("--body-file") || said.contains("--recover"), "{argv:?}: {said}");
+    }
+}
+
+/// Bug this prevents: a label or a login that is not there noticed only once the text was
+/// written. What the flags name is looked up before the editor opens.
+#[cfg(unix)]
+#[test]
+fn a_mistake_in_a_flag_is_found_before_the_editor_opens() {
+    let create = &["pr", "create", "-H", "a", "-B", "main", "-e"][..];
+    let cases: &[(&[&str], &[&str])] = &[
+        (&["issue", "create", "-e"], &["-l", "nope"]),
+        (&["issue", "create", "-e"], &["-m", "nope"]),
+        (&["issue", "create", "-e"], &["-a", "@me"]),
+        (&["issue", "edit", "5", "-e"], &["--add-label", "nope"]),
+        (&["issue", "edit", "5", "-e"], &["-m", "nope"]),
+        (&["issue", "edit", "5", "-e"], &["--add-assignee", "@me"]),
+        (create, &["-l", "nope"]),
+        (create, &["-m", "nope"]),
+        (create, &["-a", "@me"]),
+        (create, &["-r", "@me"]),
+        (&["pr", "create", "-B", "main", "-e"], &[]),
+        (&["pr", "create", "-B", "main", "-e", "--agit", "--topic", "t"], &[]),
+        (&["pr", "edit", "5", "-e"], &["--add-label", "nope"]),
+        (&["pr", "edit", "5", "-e"], &["-m", "nope"]),
+        (&["pr", "edit", "5", "-e"], &["--add-assignee", "@me"]),
+    ];
+    for (argv, flags) in cases {
+        let dir = tmp();
+        let argv = [*argv, *flags].concat();
+        let (said, ran) = write_in_an_editor(dir.path(), &argv, "First line\n\nText\n");
+        assert!(!ran, "{argv:?}: {said}");
+    }
+}
+
+/// Bug this prevents: a token asked for on one instance refused for want of a password, with
+/// `| fjo user token …` to pipe it into: no command, and pasted it would act on the default host.
+#[test]
+fn a_password_nobody_can_type_is_piped_into_the_command_that_ran() {
+    let dir = tmp();
+    cmd(dir.path())
+        .env("FJO_TOKEN", "t")
+        .args(["user", "token", "create", "my ci", "--scope", "read:user", "--username", "bob"])
+        .args(["--host", NOWHERE])
+        .assert()
+        .code(2)
+        .stderr(contains(
+            "`printf '%s' \"$PASS\" | fjo user token create 'my ci' --host \
+             https://127.0.0.1:9 --scope read:user --username bob`",
+        ));
+}
+
+/// The rule docs/output.md and `fjo help environment` state: `--cwd` moves git, and no file.
+#[test]
+fn files_are_relative_to_the_shell_and_not_to_cwd() {
+    let dir = tmp();
+    let [shell, other] = ["shell", "other"].map(|name| dir.path().join(name));
+    for (at, text) in [(&shell, "from the shell"), (&other, "from --cwd")] {
+        std::fs::create_dir(at).unwrap();
+        std::fs::write(at.join("body.md"), text).unwrap();
+    }
+    cmd(dir.path())
+        .current_dir(&shell)
+        .env("FJO_HOST", NOWHERE)
+        .env("FJO_TOKEN", "t")
+        .args(["--cwd", "../other", "issue", "create", "-R", "o/r", "--title", "t"])
+        .args(["-F", "body.md", "--dry-run", "--output", "report.txt"])
+        .assert()
+        .success();
+    let report = std::fs::read_to_string(shell.join("report.txt")).unwrap();
+    assert!(report.contains("from the shell"), "{report}");
+    assert!(!other.join("report.txt").exists());
 }

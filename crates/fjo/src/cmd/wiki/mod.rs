@@ -10,8 +10,8 @@
 //! # The three things that make this more than `fjo raw`
 //!
 //! 1. **Content is base64.** `WikiPage.content_base64` says so; `sidebar` and `footer` are
-//!    encoded too and the specification does *not* say so. See [`b64`], whose decoder is lenient
-//!    for exactly that reason.
+//!    encoded too and the specification does *not* say so. They are read with
+//!    [`base64::decode_lossy`], which is lenient for exactly that reason.
 //! 2. **A partial edit must not blank the page.** `PATCH …/wiki/page/{name}` takes a whole
 //!    `CreateWikiPageOptions`, so renaming a page with `--title` and no body would send an empty
 //!    `content_base64` and commit an empty page. [`edit`] reads the page first and resends its
@@ -20,13 +20,13 @@
 //! 3. **Markdown is for reading.** On a terminal the page is rendered ([`markdown`]); piped, it
 //!    is the raw bytes that were committed, so `fjo wiki view Home > Home.md` produces the file.
 
-pub(crate) mod b64;
 pub(crate) mod markdown;
 
 use clap::{Args as ClapArgs, Subcommand};
 use forgejo_client::Api;
 use forgejo_core::context::RepoContext;
 use forgejo_core::error::{Error, Resource, Result};
+use forgejo_core::http::base64;
 use forgejo_core::types::RepoSlug;
 use forgejo_core::types::sha::abbreviate;
 use forgejo_model::{CreateWikiPageOptions, WikiPage, WikiPageMetaData};
@@ -227,7 +227,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         match &args.command {
             Cmd::List => list(&api, globals, &slug, emit).await,
             Cmd::View(a) => view(rt, &api, globals, &slug, a, emit).await,
-            Cmd::Create(a) => create(rt, &api, &slug, a, emit).await,
+            Cmd::Create(a) => create(rt, globals, &api, &slug, a, emit).await,
             Cmd::Edit(a) => edit(rt, &api, &slug, a, emit).await,
             Cmd::Delete(a) => delete(rt, &api, &slug, a).await,
             Cmd::Revisions(a) => revisions(&api, globals, &slug, a, emit).await,
@@ -247,8 +247,9 @@ async fn list(api: &Api, globals: &GlobalOpts, slug: &RepoSlug, emit: &mut Emit)
 
     let shown = Shown::counted("wiki pages")
         .when_empty(format!(
-            "{slug} has no wiki pages. `fjo wiki create <title> -b <text>` makes the first \
-             one; if the wiki is switched off entirely, enable it in Settings ▸ Units."
+            "{slug} has no wiki pages. `{}` makes the first one; if the wiki is switched off \
+             entirely, enable it in Settings ▸ Units.",
+            support::Reach::of(globals).in_repo("wiki create TITLE -b TEXT", slug)
         ))
         .window(window);
     emit.list(&pages, shown, |t| fill_list(t, &pages))
@@ -299,7 +300,7 @@ async fn view(
         (_, true) => ("footer", page.footer.as_str()),
         _ => ("page", page.content_base64.as_str()),
     };
-    let content = b64::decode(raw);
+    let content = base64::decode_lossy(raw);
     if content.trim().is_empty() {
         return emit.empty(&format!("{} has no {what} content", page.title));
     }
@@ -321,7 +322,6 @@ async fn view(
 
     // A wiki page is the one thing in this wave long enough to want a pager.
     let pager = crate::output::pager::Pager::start(
-        &crate::env::PROCESS,
         rt.term(),
         rt.config().pager(Some(rt.host().as_str())).as_deref(),
     );
@@ -374,7 +374,7 @@ pub(crate) fn render_meta(term: &Term, slug: &RepoSlug, page: &WikiPage) -> Stri
         let _ = writeln!(o, "url        {}", support::render::dash(&page.html_url));
         // The decoded length, not the base64 one: `content_base64.len()` is a third larger and
         // would not match what `fjo wiki view Home | wc -c` reports.
-        let _ = writeln!(o, "bytes      {}", b64::decode(&page.content_base64).len());
+        let _ = writeln!(o, "bytes      {}", base64::decode_lossy(&page.content_base64).len());
     } else {
         let _ = writeln!(o, "{}\t{}\t{}\t{}", page.title, page.commit_count, sha, page.html_url);
     }
@@ -385,6 +385,7 @@ pub(crate) fn render_meta(term: &Term, slug: &RepoSlug, page: &WikiPage) -> Stri
 
 async fn create(
     rt: &Runtime,
+    globals: &GlobalOpts,
     api: &Api,
     slug: &RepoSlug,
     args: &CreateArgs,
@@ -396,28 +397,29 @@ async fn create(
     // silently delete a heading.
     let (title, content) = match (&args.title, args.body.editor) {
         (None, true) => {
-            let buffer = support::Interact::of(rt).edit("", support::Ext::Page)?;
+            let holds = support::interact::Holds::NameAndPage;
+            let buffer = support::Interact::of(rt).edit("", support::Ext::Page, holds)?;
             split_title(&buffer)?
         }
         (Some(t), _) => {
             let content = args.body.read(rt, "", support::Ext::Page)?.ok_or_else(|| {
                 support::usage(
-                    "a new page needs content; pass -b <text>, -F <file> (or -F - for stdin), \
+                    "a new page needs content; pass -b TEXT, -F FILE (or -F - for stdin), \
                      or -e to write it in your editor",
                 )
             })?;
             (t.clone(), content)
         }
         (None, false) => {
-            return Err(support::usage(
-                "name the page: `fjo wiki create <TITLE>`, or use -e and make the first line of \
-                 the buffer the title",
-            ));
+            return Err(support::usage(format!(
+                "name the page: `{}`, or use -e and make the first line of the buffer the title",
+                support::Reach::of(globals).in_repo("wiki create", slug).operand("TITLE")
+            )));
         }
     };
 
     let body = CreateWikiPageOptions {
-        content_base64: Some(b64::encode(&content)),
+        content_base64: Some(base64::encode(&content)),
         message: Some(args.message.clone().unwrap_or_else(|| format!("Create {title}"))),
         title: Some(title.clone()),
     };
@@ -426,6 +428,7 @@ async fn create(
         .create_wiki_page(&slug.owner, &slug.name, &body)
         .await
         .map_err(|e| explain(e, slug, Some(&title)))?;
+    support::interact::delivered();
     report(emit, &page, &format!("Created {} in {slug}'s wiki", page.title))
 }
 
@@ -450,25 +453,26 @@ async fn edit(
     }
     let seed = if args.body.editor { editable(&current)? } else { String::new() };
     let content = match args.body.read(rt, &seed, support::Ext::Page)? {
-        Some(content) => b64::encode(content),
+        Some(content) => base64::encode(content),
         // As the server sent it: decoding it to text would change a page that is not UTF-8.
         None => current.content_base64.clone(),
     };
+    let title = args.title.as_deref().unwrap_or(&current.title);
 
     let body = CreateWikiPageOptions {
         content_base64: Some(content),
-        message: Some(args.message.clone().unwrap_or_else(|| {
-            format!("Update {}", args.title.as_deref().unwrap_or(&current.title))
-        })),
-        // Omitted means "keep unchanged": the field is only a rename, and sending an empty
-        // string for it says the same thing the long way round.
-        title: args.title.clone(),
+        message: Some(args.message.clone().unwrap_or_else(|| format!("Update {title}"))),
+        // Never omitted, though the spec marks it optional and calls an absent one "unchanged":
+        // Forgejo turns an absent title into the page name `unnamed`, so a content edit renamed
+        // the page. Not renaming means resending the title the page already has.
+        title: Some(title.to_owned()),
     };
     let page = api
         .repo()
         .edit_wiki_page(&slug.owner, &slug.name, &wire_name(&args.page), &body)
         .await
         .map_err(|e| explain(e, slug, Some(&args.page)))?;
+    support::interact::delivered();
 
     let what = match &args.title {
         Some(t) => format!("Renamed {} to {t}", current.title),
@@ -593,11 +597,9 @@ fn wire_name(title: &str) -> String {
     title.trim().replace(' ', "-")
 }
 
-/// The title and the page of an editor buffer whose first line is the title. Everything after that
-/// line is the page, byte for byte: it is a file in git.
+/// The title and the page of an editor buffer ([`support::editor::split_page`]).
 fn split_title(buffer: &str) -> Result<(String, String)> {
-    let (first, page) = buffer.split_once('\n').unwrap_or((buffer, ""));
-    let title = first.trim_start_matches('\u{feff}').trim();
+    let (title, page) = support::editor::split_page(buffer);
     if title.is_empty() {
         return Err(support::usage(
             "the editor buffer's first line is the page title, and it was empty; nothing was sent",
@@ -609,7 +611,7 @@ fn split_title(buffer: &str) -> Result<(String, String)> {
 /// The text of a page as an editor session starts from it. One that is not UTF-8 cannot be edited
 /// as text without replacing the bytes that are not, so it is refused.
 fn editable(page: &WikiPage) -> Result<String> {
-    match b64::decode_bytes(&page.content_base64) {
+    match base64::decode(&page.content_base64) {
         Some(bytes) => String::from_utf8(bytes).map_err(|_| {
             support::usage(format!(
                 "the wiki page {:?} is not UTF-8 text, so the editor would change it; \
@@ -667,22 +669,24 @@ fn explain(e: Error, slug: &RepoSlug, page: Option<&str>) -> Error {
     if !e.is_not_found() {
         return e;
     }
+    let command = |words| support::command(words).with_repo(slug);
     let (kind, id, hint) = match page {
         Some(p) => (
             Resource::WikiPage,
             p.to_owned(),
             format!(
-                "{slug} has no wiki page {p:?} — check `fjo wiki list`. If the list is also \
-             empty, the repository's wiki may be switched off (Settings ▸ Units ▸ Wiki), \
-             or this may be a mirror whose wiki was never cloned."
+                "{slug} has no wiki page {p:?} — check `{}`. If the list is also empty, the \
+                 repository's wiki may be switched off (Settings ▸ Units ▸ Wiki), or this may be \
+                 a mirror whose wiki was never cloned.",
+                command("wiki list")
             ),
         ),
         None => (
             Resource::Other("wiki"),
             slug.to_string(),
             format!(
-                "{slug} has no wiki. Enable it in Settings ▸ Units ▸ Wiki, or check \
-             `fjo repo view --json has_wiki`."
+                "{slug} has no wiki. Enable it in Settings ▸ Units ▸ Wiki, or check `{}`.",
+                command("repo view --json has_wiki")
             ),
         ),
     };
@@ -713,7 +717,7 @@ mod tests {
     fn page_json(title: &str, markdown: &str) -> String {
         serde_json::json!({
             "title": title,
-            "content_base64": b64::encode(markdown),
+            "content_base64": base64::encode(markdown),
             "commit_count": 3,
             "html_url": format!("https://git.example.org/them/proj/wiki/{title}"),
             "sub_url": title,
@@ -757,10 +761,10 @@ mod tests {
         let slug = RepoSlug::new("them", "proj");
 
         let current = fetch(&api, &slug, "Home").await.unwrap();
-        let existing = b64::decode(&current.content_base64);
+        let existing = base64::decode_lossy(&current.content_base64);
         assert_eq!(existing, markdown, "the fixture must round-trip through base64");
         let body = CreateWikiPageOptions {
-            content_base64: Some(b64::encode(&existing)),
+            content_base64: Some(base64::encode(&existing)),
             message: Some("Update Home".to_owned()),
             title: Some("Start Here".to_owned()),
         };
@@ -772,7 +776,7 @@ mod tests {
             serde_json::from_slice(call.body.as_ref().expect("a JSON body")).unwrap();
         assert_eq!(sent["title"], "Start Here");
         assert_ne!(sent["content_base64"], "", "an empty body would commit a blank page");
-        assert_eq!(b64::decode(sent["content_base64"].as_str().unwrap()), markdown);
+        assert_eq!(base64::decode_lossy(sent["content_base64"].as_str().unwrap()), markdown);
     }
 
     /// Bug this prevents: addressing a page by its display title, so `Release Process` 404s.
@@ -841,6 +845,12 @@ mod tests {
             page.contains("`fjo wiki revisions 'Release Process' --host git.example.org -R o/r`"),
             "{page}"
         );
+        // A title of one plain word is left as it is, and a quote in one is escaped.
+        for (title, word) in [("Home", "Home"), ("it's", r"'it'\''s'")] {
+            let page = render_page(&testing::term(), title, "x", 2, false, &here);
+            let command = format!("`fjo wiki revisions {word} --host git.example.org -R o/r`");
+            assert!(page.contains(&command), "{page}");
+        }
     }
 
     #[test]
@@ -908,7 +918,7 @@ mod tests {
         let buffer = dir.path().join("saved");
         std::fs::write(&buffer, saved).unwrap();
         let mut page: serde_json::Value = serde_json::from_str(&page_json("Home", "")).unwrap();
-        page["content_base64"] = b64::encode(held).into();
+        page["content_base64"] = base64::encode(held).into();
         let answer = Canned::json(200, page.to_string());
         let wiki = "/api/v1/repos/o/r/wiki";
         let fake = t::on(t::transport(), "GET", &format!("{wiki}/page/Home"), answer.clone());
@@ -921,7 +931,7 @@ mod tests {
         let [write] = writes.as_slice() else { panic!("one write: {writes:?}") };
         let sent: serde_json::Value = serde_json::from_str(&write.body_str()).expect("JSON");
         let content = sent["content_base64"].as_str().expect("the content").to_owned();
-        Ok(b64::decode_bytes(&content).expect("base64"))
+        Ok(base64::decode(&content).expect("base64"))
     }
 
     /// Bug this prevents: a wiki page, which is a file in git, losing its final newline and its
@@ -1029,7 +1039,7 @@ mod output_contract {
     fn page() -> String {
         serde_json::json!({
             "title": "Home",
-            "content_base64": super::b64::encode("# Wiki\n\n- one\n"),
+            "content_base64": forgejo_core::http::base64::encode("# Wiki\n\n- one\n"),
             "commit_count": 3,
             "html_url": "https://git.example.org/them/proj/wiki/Home",
             "sub_url": "Home",
@@ -1057,6 +1067,28 @@ mod output_contract {
         );
         let argv = ["wiki", "view", "Home", "--sidebar", "-R", "them/proj"];
         assert_eq!(t::saved_over_stale(&argv, &Arc::new(fake), t::checkout), "");
+    }
+
+    /// A page whose committed bytes are not UTF-8 is still printed, with a replacement character
+    /// standing in for the bad byte, rather than failing the command or showing the base64.
+    #[test]
+    fn a_page_that_is_not_utf8_is_shown_lossily() {
+        let mut body: serde_json::Value = serde_json::from_str(&page()).unwrap();
+        body["content_base64"] =
+            forgejo_core::http::base64::encode(b"# Wiki\n\ncaf\xe9 au lait\n").into();
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/repos/them/proj/wiki/page/Home",
+            Canned::json(200, body.to_string()),
+        );
+        let (result, out) = t::run_captured(
+            &["wiki", "view", "Home", "-R", "them/proj"],
+            Arc::new(fake),
+            forgejo_core::context::git::FakeGit::not_a_repo,
+        );
+        result.unwrap();
+        assert_eq!(out, "# Wiki\n\ncaf\u{fffd} au lait\n");
     }
 
     /// Human (piped), `--json <fields>`, `--jq`, bare `--json`, and the empty lists, per leaf.
