@@ -148,6 +148,10 @@ async fn execute(
     let fields_to_query = args.input.is_some() || method == "GET" || method == "HEAD";
 
     let (path, endpoint_query) = endpoint_path(&args.endpoint, rt, globals)?;
+    // A repository written out is on the checkout's host as well as one filled in.
+    if meta_types::names_repository(meta::OPS, method, &path) {
+        rt.repository_host()?;
+    }
     let mut req = Request::get(path).accept(Accept::Json);
     set_method(&mut req, method)?;
     // An endpoint fjo does not know may be a file, which an instance may keep somewhere else.
@@ -460,12 +464,7 @@ fn endpoint_path(
         Some((path, qs)) => (path, split_query(qs)?),
         None => (trimmed, Vec::new()),
     };
-    let path = strip_api_prefix(path);
-    // A repository written out is on the checkout's host as well as one filled in.
-    if path.trim_start_matches('/').starts_with("repos/") {
-        rt.repository_host()?;
-    }
-    Ok((path, query))
+    Ok((strip_api_prefix(path), query))
 }
 
 /// A usage error for an endpoint written as a URL (`https://host/api/v1/user`, `//host/…`).

@@ -182,22 +182,73 @@ pub struct OpMeta {
 /// Whether an operation of `ops` that `method` and `path` (below the API's root, without a query)
 /// ask for answers with a credential.
 pub fn answers_secret(ops: &[OpMeta], method: &str, path: &str) -> bool {
-    // What the server routes by: decoded, and without the slashes that are more than one.
+    let asked = routed(path);
+    ops.iter().any(|op| op.answers_secret && op.method == method && op.is_at(&asked))
+}
+
+/// Whether `method` and `path` (as for [`answers_secret`]) name a repository by its owner and name.
+///
+/// By the most exact of `ops` that is there, as the server routes it: `/repos/issues/search` is a
+/// search, and not the repository `issues/search`, for as long as it is asked with `GET`. A path no
+/// operation has is one below a repository's when it begins as one: `/repos/o/r/new-in-18`.
+pub fn names_repository(ops: &[OpMeta], method: &str, path: &str) -> bool {
+    let asked = routed(path);
+    let method = if method == "HEAD" { "GET" } else { method };
+    // Forgejo routes a word before a parameter, segment by segment.
+    let words = |op: &OpMeta| -> Vec<bool> { segments(op.path).map(|s| !is_param(s)).collect() };
+    let there =
+        ops.iter().filter(|op| op.method == method && op.is_at(&asked)).max_by_key(|op| words(op));
+    match there {
+        Some(op) => op.names_repository(),
+        None => ops
+            .iter()
+            .filter_map(OpMeta::repository_at)
+            .any(|route| asked.len() >= route.len() && fits(&route, &asked[..route.len()])),
+    }
+}
+
+/// The segments the server routes `path` by: decoded, and without the slashes that are more than
+/// one.
+fn routed(path: &str) -> Vec<std::borrow::Cow<'_, str>> {
     let decoded =
         |s| forgejo_core::http::encode::decode_query(s).unwrap_or(std::borrow::Cow::Borrowed(s));
-    let asked: Vec<_> = path.split('/').filter(|s| !s.is_empty()).map(decoded).collect();
-    let is_it = |op: &OpMeta| {
-        let route: Vec<&str> = op.path.split('/').filter(|s| !s.is_empty()).collect();
-        route.len() == asked.len()
-            && route
-                .iter()
-                .zip(&asked)
-                .all(|(r, a)| r.starts_with('{') || r.eq_ignore_ascii_case(a))
-    };
-    ops.iter().any(|op| op.answers_secret && op.method == method && is_it(op))
+    segments(path).map(decoded).collect()
+}
+
+fn segments(path: &str) -> impl Iterator<Item = &str> {
+    path.split('/').filter(|s| !s.is_empty())
+}
+
+fn is_param(segment: &str) -> bool {
+    segment.starts_with('{')
+}
+
+fn fits(route: &[&str], asked: &[std::borrow::Cow<'_, str>]) -> bool {
+    route.len() == asked.len()
+        && route.iter().zip(asked).all(|(r, a)| is_param(r) || r.eq_ignore_ascii_case(a))
 }
 
 impl OpMeta {
+    fn is_at(&self, asked: &[std::borrow::Cow<'_, str>]) -> bool {
+        fits(&segments(self.path).collect::<Vec<_>>(), asked)
+    }
+
+    /// Whether the operation is about a repository named by its owner and name.
+    pub fn names_repository(&self) -> bool {
+        self.repository_at().is_some()
+    }
+
+    /// The start of the path, up to the name of the repository it names. Its owner need not be right
+    /// before it: a package is linked to a repository of the package's owner.
+    fn repository_at(&self) -> Option<Vec<&'static str>> {
+        let path: Vec<&'static str> = self.path.split('/').filter(|s| !s.is_empty()).collect();
+        let find = |names: &[&str]| path.iter().position(|s| names.contains(s));
+        let owner = find(&["{owner}", "{org}", "{template_owner}"])?;
+        let name =
+            find(&["{repo}", "{template_repo}", "{repo_name}"]).filter(|name| *name > owner)?;
+        Some(path[..=name].to_vec())
+    }
+
     pub fn path_params(&self) -> impl Iterator<Item = &'static ParamMeta> {
         self.params.iter().filter(|p| p.location == In::Path)
     }
@@ -361,5 +412,46 @@ mod tests {
         let o = op("repo", "get");
         assert_eq!(o.path_params().count(), 1);
         assert_eq!(o.query_params().count(), 0);
+    }
+
+    /// Bug this prevents: a route that names a repository asked of whichever host is active,
+    /// because it does not begin with `/repos/`; or a search, which names none, refused because it
+    /// does.
+    #[test]
+    fn a_path_names_a_repository_where_the_operation_there_does() {
+        use crate::meta::OPS;
+
+        for (method, path, names) in [
+            ("GET", "/repos/o/r", true),
+            ("HEAD", "repos/o/r/issues", true),
+            ("DELETE", "/user/starred/o/r", true),
+            ("DELETE", "/admin/unadopted/o/r", true),
+            ("PUT", "/teams/3/repos/o/r", true),
+            ("POST", "/packages/o/npm/p/-/link/r", true),
+            ("POST", "/repos/o/r/generate", true),
+            ("GET", "//REPOS//o/r%2Fx", true),
+            // Nothing the table has: below a repository, or on no route for that method.
+            ("GET", "/repos/o/r/new-in-18/x", true),
+            ("DELETE", "/repos/issues/search", true),
+            ("GET", "/repos/issues/search", false),
+            ("HEAD", "/repos/issues/search", false),
+            ("GET", "/repos/search", false),
+            ("POST", "/repos/migrate", false),
+            ("GET", "/user/starred", false),
+            ("GET", "/packages/o/npm/p", false),
+            ("GET", "/orgs/o/repos", false),
+            ("GET", "/new-in-18/o/r", false),
+            ("GET", "", false),
+        ] {
+            assert_eq!(names_repository(OPS, method, path), names, "{method} {path}");
+        }
+        // Each operation's own path is read as that operation.
+        for op in OPS {
+            let path = op.path.replace(['{', '}'], "");
+            assert_eq!(names_repository(OPS, op.method, &path), op.names_repository(), "{path}");
+            let named = |words: [&str; 2]| words.iter().all(|w| op.path.contains(w));
+            let both = named(["owner}", "repo}"]) || named(["{org}", "repo}"]);
+            assert!(op.names_repository() || !both, "{}: has an owner and a repository", op.path);
+        }
     }
 }

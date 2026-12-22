@@ -118,7 +118,7 @@ pub fn run(globals: &GlobalOpts, op: &'static OpMeta, m: &ArgMatches) -> Result<
     // would go is worked out from the configuration and the checkout alone.
     if let Some(dry_run) = crate::session::dry_run() {
         let place = crate::runtime::Located::find(globals, fjo_raw::wants_context(op, m))?;
-        if names_a_repository(op) {
+        if op.names_repository() {
             place.settled()?;
         }
         let plan = fjo_raw::bind(op, m, place.repo.as_ref(), &mut std::io::stdin())?;
@@ -128,7 +128,7 @@ pub fn run(globals: &GlobalOpts, op: &'static OpMeta, m: &ArgMatches) -> Result<
 
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
-        if names_a_repository(op) {
+        if op.names_repository() {
             rt.repository_host()?;
         }
 
@@ -142,12 +142,6 @@ pub fn run(globals: &GlobalOpts, op: &'static OpMeta, m: &ArgMatches) -> Result<
         let plan = fjo_raw::bind(op, m, repo.map(|r| &r.slug), &mut std::io::stdin())?;
         execute(&rt, globals, &plan, selected.as_deref()).await
     })
-}
-
-/// Whether the operation is about a repository named by its owner and name, which the host has to be
-/// certain for.
-fn names_a_repository(op: &OpMeta) -> bool {
-    op.path.starts_with("/repos/{")
 }
 
 async fn execute(
