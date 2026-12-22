@@ -13,10 +13,12 @@ const GPG_SIGNATURE: &str =
     concat!(env!("CARGO_MANIFEST_DIR"), "/src/cmd/dry_run_tests/fixtures/token.sig");
 
 const ME: &str = r#"{"id":1,"login":"tester","username":"tester"}"#;
+const USER: &str = r#"{"id":5,"login":"u"}"#;
 const TEAM: &str = r#"[{"id":7,"name":"devs","permission":"write"}]"#;
 const ISSUE: &str =
     r#"{"number":4,"title":"t","state":"open","html_url":"https://forge.test/o/r/issues/4"}"#;
 
+const KEYS: &str = r#"[{"id":3,"title":"laptop","key":"ssh-ed25519 AAAA u@laptop"}]"#;
 const CRON: &str = r#"[{"name":"update_mirrors","schedule":"@every 10m","exec_times":1}]"#;
 const RUNNING: &str = r#"[{"issue_index":4,"issue_title":"t","repo_name":"r","repo_owner_name":"o","seconds":60,"duration":"1m0s","created":"2026-01-01T00:00:00Z"}]"#;
 
@@ -43,7 +45,23 @@ pub const CASES: &[Case] = &[
         reads: &[],
         git: no_checkout,
     },
+    Case {
+        argv: &["admin", "user", "create", "--email", "u@forge.test", "--password-file", "-", "u"],
+        reads: &[],
+        git: no_checkout,
+    },
     Case { argv: &["admin", "user", "delete", "u", "--yes"], reads: &[], git: no_checkout },
+    Case { argv: &["admin", "user", "key", "add", "u", SSH_KEY], reads: &[], git: no_checkout },
+    Case {
+        argv: &["admin", "user", "key", "delete", "u", "3", "--yes"],
+        reads: &[("/api/v1/users/u/keys", KEYS)],
+        git: no_checkout,
+    },
+    Case {
+        argv: &["admin", "user", "rename", "u", "v", "--yes"],
+        reads: &[("/api/v1/users/u", USER), ("/api/v1/users/u/repos", "[]")],
+        git: no_checkout,
+    },
     Case {
         argv: &["admin", "user", "edit", "u", "--full-name", "U"],
         reads: &[],

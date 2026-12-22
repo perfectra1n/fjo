@@ -206,8 +206,15 @@ fn a_write_without_a_document_refuses_the_output_flags_and_keeps_its_dry_run_rep
 fn a_write_with_fields_prints_its_document() {
     // What a canned server cannot give them: a password, and a timer that has started running.
     const NOT_HERE: &[&str] = &["user token create", "stopwatch start"];
+    // Their file is not there, which only a dry run never finds out; each of their commands has a
+    // case without one.
+    const SECRET_FILES: &[&str] =
+        &["--secret-file", "--authorization-header-file", "--password-file"];
     let mut silent = Vec::new();
     for case in all_cases() {
+        if case.argv.iter().any(|word| SECRET_FILES.contains(word)) {
+            continue;
+        }
         let leaf = parse(case.argv).leaf_path();
         let listed = crate::cmd::schema::SCHEMA.iter().any(|(row, _)| *row == leaf);
         if !listed || NOT_HERE.contains(&leaf.as_str()) {

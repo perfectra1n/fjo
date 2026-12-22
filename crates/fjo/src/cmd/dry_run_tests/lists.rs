@@ -27,6 +27,7 @@ const ADVERTISED_PAGE: usize = 3;
 
 /// Read-only leaves that show one thing, or a fixed summary, and so have no pages.
 const NOT_LISTS: &[(&str, &str)] = &[
+    ("admin user view", "one account"),
     ("auth export", "one block of settings"),
     ("auth status", "every configured host, always"),
     ("auth token", "one token"),
@@ -167,6 +168,7 @@ const LISTS: &[List] = &[
         .serves(Serves::Whole),
     list(&["admin", "repo", "list"], "/api/v1/repos/search", REPO).serves(Serves::Envelope("data")),
     list(&["admin", "runner", "list"], "/api/v1/admin/actions/runners", NAMED),
+    list(&["admin", "user", "key", "list", "u"], "/api/v1/users/u/keys", ID),
     list(&["admin", "user", "list"], "/api/v1/admin/users", LOGIN),
     list(&["block", "list"], "/api/v1/user/list_blocked", r#"{"block_id":#}"#).key(".block_id"),
     list(

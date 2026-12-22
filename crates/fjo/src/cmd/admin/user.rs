@@ -32,19 +32,36 @@
 //! set of zero values. The hand-built body stays because it is also how this command expresses
 //! "the operator did not mention this key", and because the two guards above are what would
 //! catch a regression — but it is no longer working around a missing feature.
+//!
+//! # Passwords never need to be typed on the command line
+//!
+//! `create` and `edit` take `--password-file FILE` (`-` reads the first line of stdin) beside
+//! `--password`, which still works but lands in shell history and says so. `create` with neither
+//! asks twice on a terminal, and otherwise refuses naming `--password-file` (stdin is read only
+//! when `--password-file -` asks for it); `edit` never asks, because an
+//! edit that did not name a password must not change it.
+//!
+//! # Keys
+//!
+//! `admin user key` manages the SSH keys of *another* account; `fjo user ssh-key` manages your
+//! own.
+
+mod key;
 
 use clap::{Args as ClapArgs, Subcommand};
 use forgejo_client::Api;
-use forgejo_client::forgejo_model::{CreateUserOption, User, VisibilityMode};
+use forgejo_client::forgejo_model::{CreateUserOption, RenameUserOption, User, VisibilityMode};
 use forgejo_core::error::Result;
-use forgejo_core::http::{Request, encode};
+use forgejo_core::http::{Paging, Request, encode};
 use serde_json::{Map, Value};
 
-use crate::args::{UserArg, UserSort, YesArg, open_enum};
+use crate::args::{Switch, UserArg, UserSort, YesArg, open_enum};
+use crate::cmd::support::interact::{Ask, InDryRun, Needed, SecretAsk, SecretSource};
 use crate::cmd::support::steps::Steps;
-use crate::cmd::support::{self, Emit, FieldTable};
+use crate::cmd::support::{self, Emit, FieldTable, FileArg, Interact, Shape, WebUrl};
 use crate::global::GlobalOpts;
-use crate::output::Table;
+use crate::output::{Table, Term};
+use crate::runtime::Runtime;
 
 pub const OP_USER: &str = "adminSearchUsers";
 
@@ -59,6 +76,9 @@ pub const OP_USER: &str = "adminSearchUsers";
 const EDIT_KEYS: &[&str] = &[
     "active",
     "admin",
+    "allow_create_organization",
+    "allow_git_hook",
+    "allow_import_local",
     "description",
     "email",
     "full_name",
@@ -79,10 +99,13 @@ pub enum Cmd {
     /// List the accounts on this instance
     List(ListArgs),
 
+    /// Show one account as an administrator sees it: email, role, sign-in state, last sign-in
+    View(ViewArgs),
+
     /// Create an account, and optionally make it a site administrator
     ///
-    /// The account can sign in immediately. Its password must be changed at first web
-    /// sign-in unless --no-must-change-password is set.
+    /// The account can sign in immediately, unless --prohibit-login. Its password
+    /// must be changed at first web sign-in unless --no-must-change-password is set.
     Create(CreateArgs),
 
     /// Change an account, touching only the settings you name
@@ -90,11 +113,23 @@ pub enum Cmd {
     /// Unspecified settings are unchanged.
     Edit(EditArgs),
 
+    /// Rename an account; its repositories move with it
+    ///
+    /// Links and clone URLs that name the old login point at the new one only until someone
+    /// else takes the old name, so this asks first.
+    Rename(RenameArgs),
+
     /// Remove an account from this instance
     ///
     /// Forgejo refuses by default if the account still owns repositories or packages. --purge
     /// deletes those too, and there is no undo.
     Delete(DeleteArgs),
+
+    /// SSH keys of another account
+    ///
+    /// `fjo user ssh-key` manages your own.
+    #[command(subcommand)]
+    Key(key::Cmd),
 }
 
 #[derive(Debug, ClapArgs)]
@@ -117,6 +152,31 @@ pub struct ListArgs {
 }
 
 #[derive(Debug, ClapArgs)]
+pub struct ViewArgs {
+    /// The account's login, or `@me`
+    #[arg(value_name = "USERNAME")]
+    pub username: UserArg,
+
+    /// Open the account's page in the site administration, in the browser, instead
+    #[arg(short = 'w', long)]
+    pub web: bool,
+}
+
+#[derive(Debug, ClapArgs)]
+pub struct RenameArgs {
+    /// The account's current login, or `@me`
+    #[arg(value_name = "USERNAME")]
+    pub username: UserArg,
+
+    /// The login it should have
+    #[arg(value_name = "NEW-USERNAME", value_parser = crate::args::account_name)]
+    pub new_username: String,
+
+    #[command(flatten)]
+    pub yes: YesArg,
+}
+
+#[derive(Debug, ClapArgs)]
 pub struct CreateArgs {
     /// The account name people will type
     #[arg(value_name = "USERNAME", value_parser = crate::args::account_name)]
@@ -126,9 +186,14 @@ pub struct CreateArgs {
     #[arg(long, value_name = "EMAIL")]
     pub email: String,
 
-    /// The initial password. Prompted for if omitted and you are on a terminal.
+    /// The initial password, inline (it lands in shell history; prefer --password-file).
+    /// Without either, asked for twice on a terminal; off one, --password-file is required.
     #[arg(long, value_name = "PASSWORD")]
     pub password: Option<String>,
+
+    /// Read the initial password from the first line of a file; `-` reads stdin
+    #[arg(long = "password-file", value_name = "FILE", conflicts_with = "password")]
+    pub password_file: Option<FileArg>,
 
     /// Display name
     #[arg(long, value_name = "NAME")]
@@ -137,6 +202,10 @@ pub struct CreateArgs {
     /// Make the account a site administrator
     #[arg(long)]
     pub admin: bool,
+
+    /// Close the account's sign-in, by a request sent right after the one that creates it
+    #[arg(long)]
+    pub prohibit_login: bool,
 
     /// Restrict the account: it can only see repositories it is explicitly given access to
     #[arg(long)]
@@ -173,31 +242,31 @@ pub struct EditArgs {
     pub username: UserArg,
 
     /// Grant site administrator
-    #[arg(long, conflicts_with = "no_admin")]
+    #[arg(long, overrides_with = "no_admin")]
     pub admin: bool,
     /// Revoke site administrator
-    #[arg(long)]
+    #[arg(long, overrides_with = "admin")]
     pub no_admin: bool,
 
     /// Allow the account to sign in
-    #[arg(long, conflicts_with = "deactivate")]
+    #[arg(long, overrides_with = "deactivate")]
     pub activate: bool,
     /// Stop the account signing in, without deleting anything
-    #[arg(long)]
+    #[arg(long, overrides_with = "activate")]
     pub deactivate: bool,
 
     /// Refuse this account's sign-ins outright
-    #[arg(long, conflicts_with = "allow_login")]
+    #[arg(long, overrides_with = "allow_login")]
     pub prohibit_login: bool,
     /// Undo --prohibit-login
-    #[arg(long)]
+    #[arg(long, overrides_with = "prohibit_login")]
     pub allow_login: bool,
 
     /// Restrict the account to repositories it is explicitly given access to
-    #[arg(long, conflicts_with = "unrestrict")]
+    #[arg(long, overrides_with = "unrestrict")]
     pub restrict: bool,
     /// Undo --restrict
-    #[arg(long)]
+    #[arg(long, overrides_with = "restrict")]
     pub unrestrict: bool,
 
     /// New email address
@@ -208,9 +277,14 @@ pub struct EditArgs {
     #[arg(long, value_name = "NAME")]
     pub full_name: Option<String>,
 
-    /// New password. The account is not asked to change it again unless you say so.
+    /// New password, inline (it lands in shell history; prefer --password-file). The account is
+    /// not asked to change it again unless you say so.
     #[arg(long, value_name = "PASSWORD")]
     pub password: Option<String>,
+
+    /// Read the new password from the first line of a file; `-` reads stdin
+    #[arg(long = "password-file", value_name = "FILE", conflicts_with = "password")]
+    pub password_file: Option<FileArg>,
 
     /// Require a password change at the next web sign-in
     #[arg(long)]
@@ -235,6 +309,27 @@ pub struct EditArgs {
     /// Profile website
     #[arg(long, value_name = "URL")]
     pub website: Option<String>,
+
+    /// Let the account create Git hooks, which run on the server
+    #[arg(long, overrides_with = "no_allow_git_hook")]
+    pub allow_git_hook: bool,
+    /// Undo --allow-git-hook
+    #[arg(long, overrides_with = "allow_git_hook")]
+    pub no_allow_git_hook: bool,
+
+    /// Let the account import repositories from the server's own disk
+    #[arg(long, overrides_with = "no_allow_import_local")]
+    pub allow_import_local: bool,
+    /// Undo --allow-import-local
+    #[arg(long, overrides_with = "allow_import_local")]
+    pub no_allow_import_local: bool,
+
+    /// Let the account create organizations
+    #[arg(long, overrides_with = "no_allow_create_organization")]
+    pub allow_create_organization: bool,
+    /// Stop the account creating organizations
+    #[arg(long, overrides_with = "allow_create_organization")]
+    pub no_allow_create_organization: bool,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -252,21 +347,57 @@ pub struct DeleteArgs {
 
 pub fn fields(cmd: &Cmd) -> FieldTable {
     match cmd {
-        Cmd::List(_) | Cmd::Create(_) | Cmd::Edit(_) => FieldTable::Op(OP_USER),
-        Cmd::Delete(_) => FieldTable::REPORTS,
+        Cmd::List(_) | Cmd::View(_) | Cmd::Create(_) | Cmd::Edit(_) => FieldTable::Op(OP_USER),
+        Cmd::Rename(_) | Cmd::Delete(_) => FieldTable::REPORTS,
+        Cmd::Key(c) => key::fields(c),
     }
 }
 
 pub fn writes(cmd: &Cmd) -> bool {
-    !matches!(cmd, Cmd::List(_))
+    match cmd {
+        Cmd::List(_) | Cmd::View(_) => false,
+        Cmd::Create(_) | Cmd::Edit(_) | Cmd::Rename(_) | Cmd::Delete(_) => true,
+        Cmd::Key(c) => key::writes(c),
+    }
 }
 
-pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit, cmd: &Cmd) -> Result<()> {
+/// Checks that need nothing but the command line, so a contradiction is a usage error before
+/// any credential is looked up.
+pub fn check(cmd: &Cmd) -> Result<()> {
+    match cmd {
+        Cmd::Rename(a) if a.username.login() == Some(a.new_username.as_str()) => {
+            Err(support::usage(format!(
+                "{} is already called that; give the login it should have instead",
+                a.username
+            )))
+        }
+        Cmd::List(_)
+        | Cmd::View(_)
+        | Cmd::Create(_)
+        | Cmd::Edit(_)
+        | Cmd::Rename(_)
+        | Cmd::Delete(_)
+        | Cmd::Key(_) => Ok(()),
+    }
+}
+
+pub async fn run(
+    rt: &Runtime,
+    api: &Api,
+    globals: &GlobalOpts,
+    emit: &mut Emit,
+    cmd: &Cmd,
+) -> Result<()> {
     match cmd {
         Cmd::List(a) => list(api, globals, emit, a).await,
-        Cmd::Create(a) => create(api, emit, a).await,
+        Cmd::View(a) => view(rt, api, emit, a).await,
+        Cmd::Create(a) => {
+            create(api, emit, a, support::can_prompt(rt), support::Reach::of(globals)).await
+        }
         Cmd::Edit(a) => edit(api, emit, a).await,
+        Cmd::Rename(a) => rename(api, emit, a).await,
         Cmd::Delete(a) => delete(api, emit, a).await,
+        Cmd::Key(c) => key::run(api, globals, emit, c).await,
     }
 }
 
@@ -306,17 +437,81 @@ async fn list(api: &Api, globals: &GlobalOpts, emit: &mut Emit, args: &ListArgs)
     })
 }
 
-/// Create, then — only if asked — promote.
+async fn view(rt: &Runtime, api: &Api, emit: &mut Emit, args: &ViewArgs) -> Result<()> {
+    let user = api.user().get(&args.username.resolve(api).await?).await?;
+    if args.web {
+        let page = WebUrl::root(rt).segment("admin")?.segment("users")?;
+        return Interact::of(rt).open(&page.segment(&user.id.to_string())?);
+    }
+    emit.one(&user, |t| {
+        detail(t, &user);
+        t.row(["created".to_owned(), support::render::rfc3339(user.created.as_ref())]);
+        t.row(["last_login".to_owned(), support::render::rfc3339(user.last_login.as_ref())]);
+    })
+}
+
+/// Rename after saying what moves with the account.
 ///
-/// `CreateUserOption` has no `admin` field, so `--admin` is genuinely a second request. Doing it
-/// here rather than making the operator run two commands is the whole point of the porcelain
-/// layer, and the ordering is the safe one: an account that exists but was not promoted is easy to
-/// fix, while the reverse is not expressible.
-async fn create(api: &Api, emit: &mut Emit, args: &CreateArgs) -> Result<()> {
-    let password = match &args.password {
-        Some(p) => p.clone(),
-        None => prompt_password(emit)?,
-    };
+/// Forgejo moves every repository with its owner, and redirects the old name only until another
+/// account takes it, so the confirmation names how many repositories that is.
+async fn rename(api: &Api, emit: &mut Emit, args: &RenameArgs) -> Result<()> {
+    // The account as the server spells it: a former name leads to the account, not to a rename.
+    let username = api.user().get(&args.username.resolve(api).await?).await?.login;
+    if username == args.new_username {
+        return Err(support::usage(format!(
+            "{username} is already called that; give the login it should have instead"
+        )));
+    }
+    if !args.yes.given() {
+        let repos = repository_count(api, &username).await?;
+        support::confirm(
+            args.yes,
+            support::Action::Fragment(&format!(
+                "rename the account {username} to {}; {repos} move to {}/…",
+                args.new_username, args.new_username
+            )),
+        )?;
+    }
+    let body = RenameUserOption { new_username: args.new_username.clone() };
+    api.admin().rename_user(&username, &body).await?;
+    emit.done(&format!("renamed {username} to {}", args.new_username));
+    Ok(())
+}
+
+/// "its 3 repositories", from one page of one item and the server's `x-total-count`.
+async fn repository_count(api: &Api, username: &str) -> Result<String> {
+    let q = forgejo_client::query::UserListReposQuery::default();
+    let paging = Paging { limit: Some(1), per_page: Some(1) };
+    let (first, info) = api.user().list_repos_page(username, &q, paging).await?;
+    Ok(match info.total_count {
+        Some(1) => "its 1 repository".to_owned(),
+        Some(n) => format!("its {n} repositories"),
+        None if first.is_empty() => "its 0 repositories".to_owned(),
+        None => "its repositories".to_owned(),
+    })
+}
+
+/// Create, then — only if asked — follow up.
+///
+/// `CreateUserOption` has neither `admin` nor `prohibit_login`, so `--admin` and
+/// `--prohibit-login` are genuinely a second request, sent together as one PATCH. Doing it here
+/// rather than making the operator run two commands is the whole point of the porcelain layer, and
+/// the ordering is the safe one: an account that exists but was not promoted is easy to fix, while
+/// the reverse is not expressible.
+/// `reach` is how the retry a half-done create prints reaches this instance.
+async fn create(
+    api: &Api,
+    emit: &mut Emit,
+    args: &CreateArgs,
+    may_prompt: bool,
+    reach: support::Reach<'_>,
+) -> Result<()> {
+    let password = password(
+        emit.term(),
+        args.password.as_deref(),
+        args.password_file.as_ref(),
+        Some(may_prompt),
+    )?;
 
     let body = CreateUserOption {
         created_at: None,
@@ -337,23 +532,88 @@ async fn create(api: &Api, emit: &mut Emit, args: &CreateArgs) -> Result<()> {
     let mut user = api.admin().create_user(&body).await?;
     emit.done(&format!("created account {}", user.login));
 
-    if args.admin {
-        let mut patch = Map::new();
-        patch.insert("admin".to_owned(), Value::Bool(true));
-        user = send_patch(api, &args.username, patch).await.map_err(|e| {
-            let mut steps = Steps::default();
-            steps.done(format!("account {} was created", user.login));
-            let retry = support::command("admin user edit").operand(&user.login).flag("--admin");
-            steps.failed("make it a site administrator", e, [retry.into()])
-        })?;
-        emit.done(&format!("made {} a site administrator", user.login));
+    let after = AfterCreate { admin: args.admin, prohibit_login: args.prohibit_login };
+    if let Some(patch) = after.patch() {
+        user = send_patch(api, &args.username, patch)
+            .await
+            .map_err(|e| after.unfinished(e, &user.login, reach))?;
+        for done in after.done(&user.login) {
+            emit.done(&done);
+        }
     }
 
     emit.one(&user, |t| detail(t, &user))
 }
 
+/// The follow-up PATCH a create needs, for what `CreateUserOption` cannot carry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AfterCreate {
+    admin: bool,
+    prohibit_login: bool,
+}
+
+impl AfterCreate {
+    /// The keys to send, or `None` when there is nothing to follow up.
+    fn patch(self) -> Option<Map<String, Value>> {
+        let mut p = Map::new();
+        if self.admin {
+            p.insert("admin".to_owned(), Value::Bool(true));
+        }
+        if self.prohibit_login {
+            p.insert("prohibit_login".to_owned(), Value::Bool(true));
+        }
+        (!p.is_empty()).then_some(p)
+    }
+
+    /// A follow-up that failed, as what it is: the account exists, without the settings that
+    /// were asked for. With `--prohibit-login` that means the account **can sign in**, which
+    /// the error says in so many words, with the command that finishes the job.
+    fn unfinished(
+        self,
+        e: forgejo_core::Error,
+        login: &str,
+        reach: support::Reach<'_>,
+    ) -> forgejo_core::Error {
+        let (step, flags): (String, &[&str]) = match (self.prohibit_login, self.admin) {
+            (true, true) => (
+                format!(
+                    "prohibit sign-in ({login} CAN sign in now) and make {login} a site \
+                         administrator"
+                ),
+                &["--prohibit-login", "--admin"],
+            ),
+            (true, false) => {
+                (format!("prohibit sign-in ({login} CAN sign in now)"), &["--prohibit-login"])
+            }
+            (false, _) => ("make it a site administrator".to_owned(), &["--admin"]),
+        };
+        let mut steps = Steps::default();
+        steps.done(format!("account {login} was created"));
+        let retry = reach.command("admin user edit").operand(login).flags(flags.iter().copied());
+        steps.failed(step, e, [retry.into()])
+    }
+
+    /// What the follow-up did, one note each.
+    fn done(self, login: &str) -> Vec<String> {
+        let mut notes = Vec::new();
+        if self.admin {
+            notes.push(format!("made {login} a site administrator"));
+        }
+        if self.prohibit_login {
+            notes.push(format!("prohibited {login} from signing in"));
+        }
+        notes
+    }
+}
+
 async fn edit(api: &Api, emit: &mut Emit, args: &EditArgs) -> Result<()> {
-    let patch = patch_from(args);
+    let mut patch = patch_from(args);
+    // Only a password the command line named, from the flag or its file; an edit never asks.
+    if args.password.is_some() || args.password_file.is_some() {
+        let password =
+            password(emit.term(), args.password.as_deref(), args.password_file.as_ref(), None)?;
+        patch.insert("password".to_owned(), Value::String(password));
+    }
     if patch.is_empty() {
         return Err(support::usage(format!(
             "nothing to change on {}; name at least one setting, e.g. --full-name or --admin",
@@ -384,27 +644,33 @@ async fn delete(api: &Api, emit: &mut Emit, args: &DeleteArgs) -> Result<()> {
 
 // ------------------------------------------------------------------------------- the PATCH
 
-/// Only the keys the operator named. See the module comment for why this is not the typed option.
+/// Only the keys the operator named, apart from the password, which [`edit`] reads and adds. See
+/// the module comment for why this is not the typed option.
 fn patch_from(args: &EditArgs) -> Map<String, Value> {
     let mut p = Map::new();
-    let mut set_bool = |key: &str, on: bool, off: bool| {
-        if on {
-            p.insert(key.to_owned(), Value::Bool(true));
-        } else if off {
-            p.insert(key.to_owned(), Value::Bool(false));
+    for (key, on, off) in [
+        ("admin", args.admin, args.no_admin),
+        ("active", args.activate, args.deactivate),
+        ("prohibit_login", args.prohibit_login, args.allow_login),
+        ("restricted", args.restrict, args.unrestrict),
+        ("allow_git_hook", args.allow_git_hook, args.no_allow_git_hook),
+        ("allow_import_local", args.allow_import_local, args.no_allow_import_local),
+        (
+            "allow_create_organization",
+            args.allow_create_organization,
+            args.no_allow_create_organization,
+        ),
+    ] {
+        if let Some(value) = Switch::from_flags(on, off).get() {
+            p.insert(key.to_owned(), Value::Bool(value));
         }
-    };
-    set_bool("admin", args.admin, args.no_admin);
-    set_bool("active", args.activate, args.deactivate);
-    set_bool("prohibit_login", args.prohibit_login, args.allow_login);
-    set_bool("restricted", args.restrict, args.unrestrict);
+    }
     if args.must_change_password {
         p.insert("must_change_password".to_owned(), Value::Bool(true));
     }
     for (key, value) in [
         ("email", args.email.as_deref()),
         ("full_name", args.full_name.as_deref()),
-        ("password", args.password.as_deref()),
         ("visibility", args.visibility.as_ref().map(VisibilityMode::as_str)),
         ("description", args.description.as_deref()),
         ("location", args.location.as_deref()),
@@ -433,21 +699,53 @@ async fn send_patch(api: &Api, username: &str, patch: Map<String, Value>) -> Res
 
 // -------------------------------------------------------------------------------- presentation
 
-fn prompt_password(emit: &Emit) -> Result<String> {
-    // The account a dry run would create is withheld, so the password it would carry is never
-    // sent; asking for one would make the preview cost a secret, as with `user token create`.
-    if crate::session::previews_writes() {
-        return Ok(forgejo_core::http::redact::MASK.to_owned());
+/// The password a create or edit sends: `--password` (with a note that it lands in shell
+/// history), then `--password-file` (its first line), then — on a create only, `ask` being
+/// `Some(may_prompt)` — asked for twice on a terminal. Stdin is read only when
+/// `--password-file -` says so: with no terminal and no flag, the answer is a usage error naming
+/// `--password-file`, never a read of whatever happens to be on stdin.
+///
+/// Under a dry run nothing is read or asked: the request it would travel in is withheld.
+fn password(
+    term: &Term,
+    inline: Option<&str>,
+    file: Option<&FileArg>,
+    ask: Option<bool>,
+) -> Result<String> {
+    if inline.is_some() {
+        support::note(
+            term,
+            "note: --password puts the password in your shell history; prefer --password-file",
+        );
     }
-    if !emit.console().tty || !support::may_prompt() {
-        return Err(support::usage(format!(
-            "creating an account needs a password, and fjo cannot ask for one ({}); pass \
-             --password",
-            support::interact::why_not_asked(None)
-        )));
+    let given = inline.map(SecretSource::Value).or_else(|| {
+        file.map(|file| SecretSource::File {
+            flag: "--password-file",
+            file,
+            shape: Shape::FirstLine,
+        })
+    });
+    let may_ask = ask.unwrap_or(false) && support::interact::prompting(None).allowed();
+    if given.is_none() && !may_ask && !crate::session::previews_writes() {
+        return Err(support::usage(MISSING_PASSWORD));
     }
-    support::interact::secret(support::interact::Needed::Flag("--password"), "Initial password:")
+    support::interact::read_secret(
+        given,
+        &SecretAsk {
+            may_prompt: may_ask,
+            needed: Needed::Flag("--password-file"),
+            prompt: "Initial password:",
+            missing: MISSING_PASSWORD,
+            piped: Shape::FirstLine,
+            ask: Ask::Confirmed,
+            in_dry_run: InDryRun::Mask,
+        },
+    )
 }
+
+/// The refusal for a create with no password and nobody to ask.
+const MISSING_PASSWORD: &str = "creating an account needs a password, and fjo cannot ask for one \
+                                here; pass --password-file FILE (`-` reads one line of stdin)";
 
 /// The words an operator scans for: whether the account can sign in at all.
 fn state_of(u: &User) -> String {
@@ -481,6 +779,7 @@ fn detail(table: &mut Table, u: &User) {
 mod tests {
     use super::*;
     use crate::cmd::support::testing;
+    use crate::output::Term;
     use forgejo_client::forgejo_model::EditUserOption;
     use forgejo_core::http::FakeTransport;
     use forgejo_core::http::transport::Canned;
@@ -500,12 +799,19 @@ mod tests {
             email: None,
             full_name: None,
             password: None,
+            password_file: None,
             must_change_password: false,
             max_repo_creation: None,
             visibility: None,
             description: None,
             location: None,
             website: None,
+            allow_git_hook: false,
+            no_allow_git_hook: false,
+            allow_import_local: false,
+            no_allow_import_local: false,
+            allow_create_organization: false,
+            no_allow_create_organization: false,
         }
     }
 
@@ -550,6 +856,31 @@ mod tests {
         assert_eq!(patch_from(&n)["max_repo_creation"], serde_json::json!(-1));
     }
 
+    /// Every `--x`/`--no-x` pair is read as a [`Switch`]: the last one typed wins, as `gh` reads
+    /// them, rather than the pair being a conflict.
+    #[test]
+    fn the_last_of_a_flag_pair_wins() {
+        #[derive(clap::Parser)]
+        struct Harness {
+            #[command(flatten)]
+            args: EditArgs,
+        }
+        let parse = |words: &[&str]| {
+            let argv =
+                std::iter::once("t").chain(std::iter::once("ada")).chain(words.iter().copied());
+            patch_from(&<Harness as clap::Parser>::try_parse_from(argv).unwrap().args)
+        };
+        for (words, key, want) in [
+            (&["--admin", "--no-admin"][..], "admin", false),
+            (&["--deactivate", "--activate"][..], "active", true),
+            (&["--allow-login", "--prohibit-login"][..], "prohibit_login", true),
+            (&["--allow-git-hook", "--no-allow-git-hook"][..], "allow_git_hook", false),
+            (&["--no-allow-import-local", "--allow-import-local"][..], "allow_import_local", true),
+        ] {
+            assert_eq!(parse(words)[key], serde_json::json!(want), "{words:?}");
+        }
+    }
+
     /// Bug this prevents: a spec rename leaving `EDIT_KEYS` pointing at a key Forgejo ignores, so
     /// `--admin` reports success and changes nothing.
     #[test]
@@ -562,7 +893,9 @@ mod tests {
         everything.must_change_password = true;
         everything.email = Some("a@b".into());
         everything.full_name = Some("A".into());
-        everything.password = Some("p".into());
+        everything.allow_git_hook = true;
+        everything.no_allow_import_local = true;
+        everything.allow_create_organization = true;
         everything.visibility = Some(VisibilityMode::Private);
         everything.description = Some("d".into());
         everything.location = Some("l".into());
@@ -582,6 +915,9 @@ mod tests {
         let every_key = serde_json::json!({
             "active": true,
             "admin": true,
+            "allow_create_organization": true,
+            "allow_git_hook": true,
+            "allow_import_local": true,
             "description": "d",
             "email": "a@b",
             "full_name": "A",
@@ -672,8 +1008,10 @@ mod tests {
             username: "ada".into(),
             email: "ada@example.invalid".into(),
             password: Some("hunter2hunter2".into()),
+            password_file: None,
             full_name: None,
             admin: true,
+            prohibit_login: false,
             restricted: false,
             no_must_change_password: false,
             must_change_password: false,
@@ -691,7 +1029,7 @@ mod tests {
                 &crate::output::Term::piped(),
                 &buf,
             );
-            create(&api, &mut emit, &args).await.unwrap();
+            create(&api, &mut emit, &args, false, support::Reach::of(&globals)).await.unwrap();
         }
 
         let calls = fake.calls();
@@ -707,36 +1045,255 @@ mod tests {
         );
     }
 
-    /// Bug this prevents: prompting for a password in CI and hanging the job.
+    /// Bug this prevents: prompting for a password in CI and hanging the job, or reading
+    /// whatever a CI step left on stdin as the password. Off a terminal, with no flag, the
+    /// refusal names `--password-file` and nothing is read.
     #[test]
     fn a_missing_password_off_a_terminal_names_the_flag() {
-        let buf = crate::output::capture::Buffer::default();
-        let globals = GlobalOpts::default();
-        let emit = testing::emit_into(
-            &globals,
-            crate::cmd::support::FieldTable::REPORTS,
-            &crate::output::Term::piped(),
-            &buf,
-        );
-        let e = prompt_password(&emit).unwrap_err();
-        assert!(e.to_string().contains("--password"), "{e}");
+        let e = password(&Term::piped(), None, None, Some(false)).unwrap_err();
+        assert_eq!(e.exit_code(), 2);
+        assert!(e.to_string().contains("--password-file"), "{e}");
+        crate::session::begin(&GlobalOpts { no_input: true, ..GlobalOpts::default() });
+        let e = password(&Term::piped(), None, None, Some(true)).unwrap_err();
+        crate::session::begin(&GlobalOpts::default());
+        assert!(e.to_string().contains("--password-file"), "{e}");
     }
 
     /// Bug this prevents: `admin user create --dry-run` without `--password` telling the user to
-    /// find a terminal, for a password the dry run would never send.
+    /// find a terminal, or reading a file, for a password the dry run would never send.
     #[test]
     fn a_dry_run_needs_no_password() {
         crate::session::begin(&GlobalOpts { dry_run: true, ..GlobalOpts::default() });
-        let buf = crate::output::capture::Buffer::default();
-        let globals = GlobalOpts::default();
-        let emit = testing::emit_into(
-            &globals,
-            crate::cmd::support::FieldTable::REPORTS,
-            &crate::output::Term::piped(),
-            &buf,
-        );
-        assert!(prompt_password(&emit).is_ok());
+        let gone = FileArg::Path("/no/such/password".into());
+        let masked = password(&Term::piped(), None, Some(&gone), Some(false));
+        let asked = password(&Term::piped(), None, None, Some(false));
         crate::session::begin(&GlobalOpts::default());
+        assert_eq!(masked.unwrap(), forgejo_core::http::redact::MASK);
+        assert_eq!(asked.unwrap(), forgejo_core::http::redact::MASK);
+    }
+
+    /// The file's first line is the password, so a file written by `echo` works; the value
+    /// reaches the request body and nothing that is printed.
+    #[test]
+    fn password_file_is_read_and_never_echoed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pw");
+        std::fs::write(&path, "s3cret-pass\nsecond line\n").unwrap();
+        let file = path.display().to_string();
+        let fake = testing::on(
+            FakeTransport::new(),
+            "POST",
+            "/api/v1/admin/users",
+            Canned::json(201, r#"{"login":"ada"}"#),
+        );
+        let fake = Arc::new(testing::on(
+            fake,
+            "PATCH",
+            "/api/v1/admin/users/ada",
+            Canned::json(200, r#"{"login":"ada"}"#),
+        ));
+        let argv = ["admin", "user", "create", "ada", "--email", "a@x", "--password-file", &file];
+        let (result, out) = testing::run_captured(&argv, Arc::clone(&fake), testing::checkout);
+        result.unwrap();
+        assert_eq!(testing::body(&fake, "POST", "/api/v1/admin/users")["password"], "s3cret-pass");
+        assert!(!out.contains("s3cret"), "{out}");
+
+        let argv = ["admin", "user", "edit", "ada", "--password-file", &file];
+        let (result, out) = testing::run_captured(&argv, Arc::clone(&fake), testing::checkout);
+        result.unwrap();
+        assert_eq!(
+            testing::body(&fake, "PATCH", "/api/v1/admin/users/ada"),
+            serde_json::json!({"password": "s3cret-pass"})
+        );
+        assert!(!out.contains("s3cret"), "{out}");
+        // The masking that keeps it out of `--debug` and a dry-run report keys on the name.
+        assert!(forgejo_core::http::redact::is_sensitive_body_key("password", Some("x")));
+    }
+
+    /// `CreateUserOption` carries neither setting, so both ride one follow-up PATCH.
+    #[test]
+    fn create_with_prohibit_login_and_admin_sends_one_follow_up_patch() {
+        let both = AfterCreate { admin: true, prohibit_login: true };
+        assert_eq!(
+            both.patch().map(Value::Object),
+            Some(serde_json::json!({"admin": true, "prohibit_login": true}))
+        );
+        assert_eq!(AfterCreate { admin: false, prohibit_login: false }.patch(), None);
+        let fake = testing::on(
+            FakeTransport::new(),
+            "POST",
+            "/api/v1/admin/users",
+            Canned::json(201, r#"{"login":"ada"}"#),
+        );
+        let fake = Arc::new(testing::on(
+            fake,
+            "PATCH",
+            "/api/v1/admin/users/ada",
+            Canned::json(200, r#"{"login":"ada","prohibit_login":true}"#),
+        ));
+        let argv = [
+            "admin",
+            "user",
+            "create",
+            "ada",
+            "--email",
+            "a@x",
+            "--password",
+            "pw",
+            "--admin",
+            "--prohibit-login",
+        ];
+        let (result, _) = testing::run_captured(&argv, Arc::clone(&fake), testing::checkout);
+        result.unwrap();
+        assert_eq!(testing::calls(&fake, "PATCH", "/api/v1/admin/users/ada").len(), 1);
+    }
+
+    /// **Security.** `--prohibit-login` is a second request; when it fails, the account exists
+    /// and can sign in. The error must say so, exit 1, and give the command that closes it.
+    #[test]
+    fn a_failed_prohibit_login_says_the_account_can_sign_in() {
+        let fake = testing::on(
+            FakeTransport::new(),
+            "POST",
+            "/api/v1/admin/users",
+            Canned::json(201, r#"{"login":"ada"}"#),
+        );
+        let fake = Arc::new(testing::on(
+            fake,
+            "PATCH",
+            "/api/v1/admin/users/ada",
+            Canned::json(500, r#"{"message":"database is locked"}"#),
+        ));
+        let argv = [
+            "admin",
+            "user",
+            "create",
+            "ada",
+            "--email",
+            "a@x",
+            "--password",
+            "pw",
+            "--prohibit-login",
+        ];
+        let (result, _) = testing::run_captured(&argv, fake, testing::checkout);
+        let e = result.unwrap_err();
+        // The exit class of what stopped it: a server error's.
+        assert_eq!(e.exit_code(), 7, "{e}");
+        let shown =
+            forgejo_core::error::render::render(&e, forgejo_core::error::render::Color::Never);
+        assert!(shown.contains("ada CAN sign in now"), "{shown}");
+        assert!(
+            shown.contains("fjo admin user edit ada --host forge.test --prohibit-login"),
+            "{shown}"
+        );
+        assert!(shown.contains("database is locked"), "{shown}");
+        // The failed request is kept, as the error alone would have shown it.
+        assert!(shown.contains("request: PATCH /api/v1/admin/users/ada"), "{shown}");
+    }
+
+    #[test]
+    fn allow_toggles_map_to_their_fields() {
+        let mut args = blank_edit("ada");
+        args.allow_git_hook = true;
+        args.no_allow_import_local = true;
+        args.no_allow_create_organization = true;
+        assert_eq!(
+            Value::Object(patch_from(&args)),
+            serde_json::json!({
+                "allow_git_hook": true,
+                "allow_import_local": false,
+                "allow_create_organization": false,
+            })
+        );
+    }
+
+    #[test]
+    fn view_reads_the_account_by_name() {
+        let user = r#"{"id":5,"login":"ada","email":"ada@x","is_admin":true,"active":true,"last_login":"2026-01-02T03:04:05Z"}"#;
+        let fake = Arc::new(testing::on(
+            FakeTransport::new(),
+            "GET",
+            "/api/v1/users/ada",
+            Canned::json(200, user),
+        ));
+        let (result, out) = testing::run_captured(
+            &["admin", "user", "view", "ada"],
+            Arc::clone(&fake),
+            testing::checkout,
+        );
+        result.unwrap();
+        assert!(out.contains("ada@x") && out.contains("2026-01-02"), "{out}");
+        let (result, out) = testing::run_captured(
+            &["admin", "user", "view", "ada", "--json", "login,is_admin"],
+            fake,
+            testing::checkout,
+        );
+        result.unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&out).unwrap(),
+            serde_json::json!({"login": "ada", "is_admin": true})
+        );
+    }
+
+    /// Bug this prevents: a rename to the same name being sent, which Forgejo answers as
+    /// a success, and being reported as a rename.
+    #[test]
+    fn rename_refuses_the_same_name_without_a_request() {
+        let fake = Arc::new(FakeTransport::new());
+        let (result, _) = testing::run_captured(
+            &["admin", "user", "rename", "ada", "ada", "--yes"],
+            Arc::clone(&fake),
+            testing::checkout,
+        );
+        assert_eq!(result.unwrap_err().exit_code(), 2);
+        assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+    }
+
+    /// Bug this prevents: an account's former name, which still leads to it, "renamed" to the name
+    /// the account has.
+    #[test]
+    fn rename_of_a_former_name_to_the_present_one_is_refused() {
+        let ada = Canned::json(200, r#"{"id":5,"login":"ada"}"#);
+        let fake = Arc::new(testing::on(FakeTransport::new(), "GET", "/api/v1/users/augusta", ada));
+        let (result, _) = testing::run_captured(
+            &["admin", "user", "rename", "augusta", "ada", "--yes"],
+            Arc::clone(&fake),
+            testing::checkout,
+        );
+        let e = result.unwrap_err();
+        assert_eq!(e.exit_code(), 2, "{e}");
+        assert!(e.to_string().contains("already called that"), "{e}");
+        assert!(fake.calls().iter().all(|c| c.method == "GET"), "{:?}", fake.calls());
+    }
+
+    /// The confirmation says how many repositories move, from the listing's total.
+    #[tokio::test]
+    async fn rename_confirms_naming_the_repository_count() {
+        let fake = testing::on_fn(FakeTransport::new(), "GET", "/api/v1/users/ada/repos", |_| {
+            Canned::json(200, r#"[{"id":1}]"#).with_header("x-total-count", "3")
+        });
+        let api = testing::api(Arc::new(fake));
+        assert_eq!(repository_count(&api, "ada").await.unwrap(), "its 3 repositories");
+    }
+
+    /// The rename is one request naming the new login, and the repositories are counted only for
+    /// the question `--yes` answers.
+    #[test]
+    fn rename_sends_the_new_login() {
+        let ada = Canned::json(200, r#"{"id":5,"login":"ada"}"#);
+        let fake = testing::on(FakeTransport::new(), "GET", "/api/v1/users/ada", ada);
+        let fake =
+            Arc::new(testing::on(fake, "POST", "/api/v1/admin/users/ada/rename", testing::empty()));
+        let (result, _) = testing::run_captured(
+            &["admin", "user", "rename", "ada", "lovelace", "--yes"],
+            Arc::clone(&fake),
+            testing::checkout,
+        );
+        result.unwrap();
+        assert_eq!(
+            testing::body(&fake, "POST", "/api/v1/admin/users/ada/rename"),
+            serde_json::json!({"new_username": "lovelace"})
+        );
     }
 
     #[test]
