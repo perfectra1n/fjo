@@ -603,7 +603,8 @@ impl Client {
         let (req, url) = self.web_request(Method::GET, url)?;
         let resp = self.web_send(&req, &url).await?;
         let mime = Mime::new(resp.content_type().unwrap_or("application/octet-stream"));
-        Ok((mime, resp.body))
+        // Its path has no `/api/v1` in front, in a failure partway through either.
+        Ok((mime, resp.body.map_err(move |e| on_web(&req, e)).boxed()))
     }
 
     /// GET a URL that is not the instance's, with none of its credentials: a release asset that
@@ -2000,6 +2001,11 @@ mod tests {
         let read = c.value(Request::get("/repos/o/r/issues")).await.unwrap_err();
         assert!(!read.may_have_arrived(), "{read:?}");
         assert_eq!(read.ctx.path.as_deref(), Some(path));
+
+        let c = client(FakeTransport::new().on(Method::GET, "/attachments/x", half()));
+        let (_, body) = c.web_bytes("https://git.example.org/attachments/x").await.unwrap();
+        let file = collect(body).await.unwrap_err();
+        assert_eq!(file.ctx.path.as_deref(), Some("/attachments/x"));
     }
 
     /// `-i` exists to show what the server said. Classifying here would throw away the body the
