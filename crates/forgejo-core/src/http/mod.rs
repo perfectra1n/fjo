@@ -826,6 +826,17 @@ impl Client {
         Ok((items, info))
     }
 
+    /// One document whose collection is paged inside it (a commit's combined status), plus what
+    /// the page's headers said about the collection (`x-total-count`, `Link`). `returned` is
+    /// left 0: what the page held is the caller's to count inside the document.
+    pub async fn json_paged<T: DeserializeOwned>(&self, req: Request) -> Result<(T, PageInfo)> {
+        let resp = self.send(&req, None).await?;
+        let (_, headers, body) = resp.into_parts();
+        let bytes = collect(body).await?;
+        let doc: T = self.decode(&req, &bytes)?;
+        Ok((doc, PageInfo::from_headers(&headers, 0)))
+    }
+
     /// What this instance can do, cached for [`capabilities::TTL`].
     ///
     /// Returns an `Arc` rather than a `&Capabilities` (as originally sketched): a TTL means the

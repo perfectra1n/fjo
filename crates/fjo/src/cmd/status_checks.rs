@@ -49,6 +49,7 @@
 //! A view that only summarises (`pr status`) calls [`combined`] and [`summary`].
 
 use std::io::Write;
+use std::ops::ControlFlow;
 
 use forgejo_client::Api;
 use forgejo_core::config::Instance;
@@ -63,6 +64,9 @@ use crate::cmd::support::{self, Emit};
 use crate::output::Term;
 use crate::output::table::Table;
 use crate::runtime::Runtime;
+
+/// Statuses asked for per page.
+const STATUSES_PAGE_SIZE: i32 = 50;
 
 /// What the checks add up to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -120,21 +124,99 @@ fn verdict(status: &CombinedStatus) -> Verdict {
     if pending { Verdict::Pending } else { Verdict::Passed }
 }
 
-/// Fetch the combined status, treating "this repository has no CI" as an empty result.
+/// The combined status of `sha`, treating "this repository has no CI" as an empty result.
 ///
 /// A 404 on the status endpoint means the *commit* is not known to the instance — which happens for
 /// an AGit pull request whose commits have been garbage-collected, and for a fork whose objects were
 /// never mirrored. Neither is a check failure, so both come back as an empty status rather than as an
 /// error the user cannot act on. A caller that needs the commit to exist checks that first.
+///
+/// Every page of `statuses` is read: the route pages them, and a verdict over the first page alone
+/// passes a commit whose failed check is on the second. The walk ends once the route's
+/// `x-total-count` statuses were read, else on a page with nothing new. The body's `total_count`
+/// is the size of the page it came with, so it cannot end the walk; when more than one page held
+/// statuses, its `state` and `total_count` are recomputed over all of them ([`combined_state`]).
 pub async fn combined(api: &Api, slug: &RepoSlug, sha: &CommitSha) -> Result<CombinedStatus> {
-    let query = forgejo_client::query::RepoGetCombinedStatusByRefQuery::default();
-    match api.repo().get_combined_status_by_ref(&slug.owner, &slug.name, sha.as_str(), &query).await
-    {
-        Ok(status) => Ok(status),
-        Err(e) if e.is_not_found() => {
-            Ok(CombinedStatus { sha: sha.to_string(), ..CombinedStatus::default() })
-        }
+    let mut first: Option<CombinedStatus> = None;
+    let mut statuses: Vec<CommitStatus> = Vec::new();
+    let mut pages = 0_u32;
+    let walked = support::envelope(
+        None,
+        async |page| {
+            let query = forgejo_client::query::RepoGetCombinedStatusByRefQuery::default()
+                .with_limit(STATUSES_PAGE_SIZE)
+                .with_page(page);
+            let (mut got, info) =
+                api.combined_status_page(&slug.owner, &slug.name, sha.as_str(), &query).await?;
+            let items = std::mem::take(&mut got.statuses);
+            first.get_or_insert(got);
+            let total = info.total_count.and_then(|n| i64::try_from(n).ok()).unwrap_or(i64::MAX);
+            Ok((items, total))
+        },
+        |items| {
+            let before = statuses.len();
+            for item in items {
+                if !statuses.iter().any(|s| s.id == item.id) {
+                    statuses.push(item);
+                }
+            }
+            if statuses.len() == before {
+                return ControlFlow::Break(());
+            }
+            pages += 1;
+            ControlFlow::Continue(())
+        },
+    )
+    .await;
+    let none = || CombinedStatus { sha: sha.to_string(), ..CombinedStatus::default() };
+    match walked {
+        Ok(_) => Ok(match first {
+            Some(mut status) => {
+                if status.sha.is_empty() {
+                    // A commit with no CI is answered with a zero-valued document.
+                    status.sha = sha.to_string();
+                }
+                status.statuses = statuses;
+                if pages > 1 {
+                    if let Some(state) = combined_state(&status) {
+                        status.state = state;
+                    }
+                    status.total_count = i64::try_from(status.statuses.len()).unwrap_or(i64::MAX);
+                }
+                status
+            }
+            None => none(),
+        }),
+        // Only an unknown commit: a 404 on a later page must not throw away what was read.
+        Err(e) if first.is_none() && (e.is_not_found() || e.answered_not_found()) => Ok(none()),
         Err(e) => Err(e),
+    }
+}
+
+/// The combined state of statuses read over several pages, by the precedence Forgejo combines one
+/// page's with, so the answer does not depend on how many pages the statuses took: `failure`,
+/// which an `error` is reported as, then `warning`, `pending` (Forgejo's empty "queued" state too,
+/// as [`tally`] reads it), `success`, `skipped`. `None` with no statuses.
+fn combined_state(status: &CombinedStatus) -> Option<CommitStatusState> {
+    let strongest = status.statuses.iter().map(|c| &c.status).min_by_key(|s| precedence(s))?;
+    Some(match strongest {
+        CommitStatusState::Error => CommitStatusState::Failure,
+        CommitStatusState::Unknown(s) if s.is_empty() => CommitStatusState::Pending,
+        other => other.clone(),
+    })
+}
+
+/// How strongly one state colours the combined one, strongest first. A state this build does
+/// not know ranks last.
+fn precedence(state: &CommitStatusState) -> u8 {
+    match state {
+        CommitStatusState::Error | CommitStatusState::Failure => 0,
+        CommitStatusState::Warning => 1,
+        CommitStatusState::Pending => 2,
+        CommitStatusState::Unknown(s) if s.is_empty() => 2,
+        CommitStatusState::Success => 3,
+        CommitStatusState::Unknown(s) if s == "skipped" => 4,
+        _ => 5,
     }
 }
 
@@ -400,6 +482,137 @@ mod tests {
             statuses: checks,
             ..CombinedStatus::default()
         }
+    }
+
+    /// Bug this prevents: a commit with more statuses than one page exiting 0 because the
+    /// failed check was on page 2. Every page is read before the verdict.
+    #[tokio::test]
+    async fn every_page_of_statuses_is_read() {
+        use crate::cmd::support::testing as t;
+        let sha = sha();
+        let path = format!("/api/v1/repos/them/proj/commits/{sha}/status");
+        let id = sha.to_string();
+        let fake = std::sync::Arc::new(t::on_fn(t::transport(), "GET", &path, move |c| {
+            let page = c.query_param("page").and_then(|p| p.parse::<u32>().ok()).unwrap_or(1);
+            // Forgejo's body counts the page it came with, not the collection; a page past the end
+            // is empty.
+            let body = match page {
+                1 => r#"[{"id":1,"context":"build","status":"success"}]"#,
+                2 => r#"[{"id":2,"context":"lint","status":"failure"}]"#,
+                _ => "[]",
+            };
+            let count = u32::from(page <= 2);
+            forgejo_core::http::transport::Canned::json(
+                200,
+                format!(
+                    r#"{{"sha":"{id}","state":"success","total_count":{count},"statuses":{body}}}"#
+                ),
+            )
+        }));
+        let api = t::api_at(t::EXAMPLE, fake.clone());
+        let got = combined(&api, &RepoSlug::new("them", "proj"), &sha).await.expect("a status");
+        assert_eq!(got.statuses.len(), 2, "{got:?}");
+        assert_eq!(verdict(&got), Verdict::Failed);
+        assert_eq!((got.state, got.total_count), (CommitStatusState::Failure, 2), "--json agrees");
+        assert_eq!(t::calls(&fake, "GET", &path).len(), 3, "until an empty page");
+    }
+
+    /// Bug this prevents: every commit costing two requests, the second only to find an empty
+    /// page. The route's `x-total-count` says when every status was read.
+    #[tokio::test]
+    async fn the_total_ends_the_walk_without_an_empty_page() {
+        use crate::cmd::support::testing as t;
+        use forgejo_core::http::transport::Canned;
+        let sha = sha();
+        let path = format!("/api/v1/repos/them/proj/commits/{sha}/status");
+        let body = format!(
+            r#"{{"sha":"{sha}","state":"success","statuses":[{{"id":1,"status":"success"}},{{"id":2,"status":"success"}}]}}"#
+        );
+        let fake = std::sync::Arc::new(t::on(
+            t::transport(),
+            "GET",
+            &path,
+            Canned::json(200, body).with_header("x-total-count", "2"),
+        ));
+        let api = t::api_at(t::EXAMPLE, fake.clone());
+        let got = combined(&api, &RepoSlug::new("them", "proj"), &sha).await.expect("a status");
+        assert_eq!(got.statuses.len(), 2);
+        assert_eq!(t::calls(&fake, "GET", &path).len(), 1);
+    }
+
+    /// Bug this prevents: a 404 on page 2 read as "this commit has no checks", throwing away the
+    /// failure page 1 held and exiting 0.
+    #[tokio::test]
+    async fn a_404_after_the_first_page_is_an_error_not_no_checks() {
+        use crate::cmd::support::testing as t;
+        use forgejo_core::http::transport::Canned;
+        let sha = sha();
+        let path = format!("/api/v1/repos/them/proj/commits/{sha}/status");
+        let id = sha.to_string();
+        let fake = std::sync::Arc::new(t::on_fn(t::transport(), "GET", &path, move |c| {
+            match c.query_param("page") {
+                Some("1") | None => Canned::json(
+                    200,
+                    format!(
+                        r#"{{"sha":"{id}","statuses":[{{"id":1,"context":"ci","status":"failure"}}]}}"#
+                    ),
+                ),
+                Some(_) => Canned::json(404, r#"{"message":"not found"}"#),
+            }
+        }));
+        let api = t::api_at(t::EXAMPLE, fake);
+        assert!(combined(&api, &RepoSlug::new("them", "proj"), &sha).await.is_err());
+    }
+
+    /// Several pages combine by Forgejo's precedence, with the empty "queued" state as pending, so
+    /// `--json state` agrees with the exit code and with what one page would have said.
+    #[test]
+    fn several_pages_combine_by_forgejo_precedence() {
+        let state = |checks: Vec<CommitStatus>| combined_state(&status(checks));
+        assert_eq!(
+            state(vec![check("a", "success"), check("b", "")]),
+            Some(CommitStatusState::Pending)
+        );
+        assert_eq!(
+            state(vec![check("a", "warning"), check("b", "success")]),
+            Some(CommitStatusState::Warning)
+        );
+        assert_eq!(
+            state(vec![check("a", "skipped"), check("b", "skipped")]),
+            Some(CommitStatusState::from("skipped"))
+        );
+        assert_eq!(
+            state(vec![check("a", "failure"), check("b", "error")]),
+            Some(CommitStatusState::Failure)
+        );
+        assert_eq!(state(Vec::new()), None);
+    }
+
+    /// A commit with no CI, which Forgejo answers with a zero-valued document, still names its
+    /// commit, and costs one request: an empty page ends the walk.
+    #[tokio::test]
+    async fn an_empty_answer_keeps_the_sha_and_ends_the_walk() {
+        use crate::cmd::support::testing as t;
+        use forgejo_core::http::transport::Canned;
+        let sha = sha();
+        let path = format!("/api/v1/repos/them/proj/commits/{sha}/status");
+        let settings = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/settings/api",
+            Canned::json(200, r#"{"max_response_items":50}"#),
+        );
+        let fake = std::sync::Arc::new(t::on(
+            settings,
+            "GET",
+            &path,
+            Canned::json(200, r#"{"sha":"","state":"","total_count":0,"statuses":[]}"#),
+        ));
+        let api = t::api_at(t::EXAMPLE, fake.clone());
+        let got = combined(&api, &RepoSlug::new("them", "proj"), &sha).await.expect("a status");
+        assert_eq!(got.sha, sha.to_string());
+        assert_eq!(verdict(&got), Verdict::None);
+        assert_eq!(t::calls(&fake, "GET", &path).len(), 1);
     }
 
     /// **The exit-code test.** `gh pr checks` exits 8 while checks are running, and every wrapper
