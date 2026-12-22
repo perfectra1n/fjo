@@ -204,8 +204,9 @@ pub async fn run(
             }
         }
     }
-    rest.finish()?;
-    emit.one_text(&pr, |_| format!("{}\n", pr.html_url))
+    // It is there whatever failed after it, so it is printed before the error.
+    emit.one_text(&pr, |_| format!("{}\n", pr.html_url))?;
+    rest.finish()
 }
 
 /// Everything `pr create` does but its board, which is `board`, for a report that names it.
@@ -1181,6 +1182,39 @@ mod tests {
                 forgejo_core::error::render::render(&e, forgejo_core::error::render::Color::Never);
             let command = format!("repos/o/r/pulls/{number}/requested_reviewers");
             assert!(said.contains(&command) && said.contains("reviewers[]=bob"), "{said}");
+        }
+    }
+
+    /// Bug this prevents: nothing on stdout for a pull request that is open, because its reviewer or
+    /// a dependency was refused after it was made.
+    #[test]
+    fn a_pull_request_is_printed_when_a_later_step_fails() {
+        use crate::cmd::support::testing as t;
+        use forgejo_core::http::transport::Canned;
+        let pr = r#"{"id":60,"number":6,"title":"T","html_url":"https://forge.test/o/r/pulls/6"}"#;
+        for (flags, step) in [
+            (["-r", "bob"], "request the reviews"),
+            (["--blocked-by", "7"], "record that #6 is blocked by #7"),
+        ] {
+            let no = || Canned::json(403, r#"{"message":"no"}"#);
+            let at = "/api/v1/repos/o/r";
+            let fake =
+                t::on(t::transport(), "GET", at, Canned::json(200, r#"{"full_name":"o/r"}"#));
+            let fake = t::on(fake, "GET", &format!("{at}/issues/7"), {
+                Canned::json(200, r#"{"id":70,"number":7}"#)
+            });
+            let fake = t::on(fake, "GET", &format!("{at}/pulls"), t::one_page("[]"));
+            let fake = t::on(fake, "POST", &format!("{at}/pulls"), Canned::json(201, pr));
+            let fake = t::on(fake, "POST", &format!("{at}/pulls/6/requested_reviewers"), no());
+            let fake = t::on(fake, "POST", &format!("{at}/issues/6/dependencies"), no());
+            let argv =
+                ["pr", "create", "-B", "main", "-H", "x", "--title", "T", "-b", "", "-R", "o/r"];
+            let argv: Vec<&str> = argv.into_iter().chain(flags).collect();
+            let said = t::run_both(&argv, &std::sync::Arc::new(fake), t::checkout);
+            let e = said.result.expect_err("a step failed");
+            let ErrorKind::PartlyDone { failed, .. } = e.kind() else { panic!("{e:?}") };
+            assert_eq!(failed[0].0, step);
+            assert_eq!(said.out, "https://forge.test/o/r/pulls/6\n", "{argv:?}");
         }
     }
 

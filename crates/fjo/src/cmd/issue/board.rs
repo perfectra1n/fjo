@@ -226,6 +226,21 @@ mod tests {
         }
     }
 
+    /// Bug this prevents: nothing on stdout for a pull request that is open and got no board.
+    #[test]
+    fn a_pull_request_is_printed_when_its_board_is_refused() {
+        let refused = Canned::html(400, "<p>no</p>");
+        let fake = beside(t::on(t::transport(), "POST", "/o/r/issues/projects", refused));
+        let fake = t::on(fake, "GET", "/api/v1/repos/o/r/pulls", t::one_page("[]"));
+        let pr = r#"{"id":60,"number":6,"html_url":"https://forge.test/o/r/pulls/6"}"#;
+        let fake = t::on(fake, "POST", "/api/v1/repos/o/r/pulls", Canned::json(201, pr));
+        let argv = "pr create -B main -H x --title T --body= -p Ours -R o/r";
+        let argv: Vec<&str> = argv.split(' ').collect();
+        let said = t::run_both(&argv, &Arc::new(fake), t::checkout);
+        said.result.expect_err("the board was refused");
+        assert_eq!(said.out, "https://forge.test/o/r/pulls/6\n");
+    }
+
     /// A repository without boards of its own leaves the owner's, and one that cannot be read is
     /// not one without the board.
     #[test]
