@@ -2,13 +2,15 @@
 //! `org rename`, which Forgejo does with one function.
 //!
 //! The old name is kept as a redirect, for as long as nobody takes it (and no longer than the
-//! instance's `MAX_USER_REDIRECTS` allows). The web, the API and git over HTTP follow it; git over
-//! SSH does not (`routers/private/serv.go` looks the owner up by its name alone), and neither does
-//! git told to follow no redirect. A name that differs only in case needs none.
+//! instance's `MAX_USER_REDIRECTS` allows). The web and the API follow it for whoever may see the
+//! owner (`services/redirect/user.go`). Git often cannot: over SSH Forgejo looks the owner up by
+//! its name alone (`routers/private/serv.go`), and over HTTP git asks as nobody first, so the name
+//! of an owner that is not public is not found and git never sends its credentials. So every
+//! remote is to be changed. A name that differs only in case needs none of this.
 
 use forgejo_client::{Api, query};
 use forgejo_core::config::Instance;
-use forgejo_core::context::{Remote, RemoteOn, Way};
+use forgejo_core::context::{GitCtx, Remote, RemoteOn, Way, remote_url};
 use forgejo_core::error::{Error, ErrorKind, Result};
 use forgejo_core::http::{Paging, redact};
 use forgejo_core::types::{RepoRef, RepoSlug};
@@ -21,7 +23,19 @@ use crate::runtime::Runtime;
 pub async fn repository_count(api: &Api, name: &str) -> Result<String> {
     let q = query::UserListReposQuery::default();
     let paging = Paging { limit: Some(1), per_page: Some(1) };
-    let (first, info) = api.user().list_repos_page(name, &q, paging).await?;
+    let (first, info) = match api.user().list_repos_page(name, &q, paging).await {
+        Ok(page) => page,
+        // A token may be allowed to rename and not to read repositories.
+        Err(e)
+            if matches!(
+                e.kind(),
+                ErrorKind::Forbidden { .. } | ErrorKind::InsufficientScope { .. }
+            ) =>
+        {
+            return Ok("its repositories".to_owned());
+        }
+        Err(e) => return Err(e),
+    };
     Ok(match info.total_count {
         Some(1) => "its 1 repository".to_owned(),
         Some(n) => format!("its {n} repositories"),
@@ -36,20 +50,21 @@ pub fn done(old: &str, new: &str) -> String {
         return format!("renamed {old} to {new}");
     }
     format!(
-        "renamed {old} to {new}; {old} leads to it until somebody else takes that name, except \
-         for git over SSH"
+        "renamed {old} to {new}. The web and the API lead from {old} to it until somebody else \
+         takes that name, but git may not: change every remote that names {old}"
     )
 }
 
-/// `e`, with what Forgejo's bare `500` to a rename may mean: every refusal it has a word for is a
-/// `422`.
+/// `e` from renaming an organization, with what Forgejo's `500` without a reason may mean: every
+/// refusal it has a word for is a `422`. An administrator is told the reason, and may take a name
+/// that is kept, so `admin user rename` has no use for this.
 pub fn refused(e: Error, new: &str) -> Error {
-    if !matches!(e.kind(), ErrorKind::ServerError { status: 500, .. }) {
+    if !support::gave_no_reason(&e) {
         return e;
     }
     e.with_hint(format!(
-        "nothing was renamed. Forgejo answers like this, too, when {new} was somebody else's name \
-         until recently and the instance keeps it for them a while (USERNAME_COOLDOWN_PERIOD)"
+        "Forgejo does not say why; it answers like this when {new} was somebody else's name until \
+         recently and the instance keeps it for them a while (USERNAME_COOLDOWN_PERIOD)"
     ))
 }
 
@@ -70,9 +85,7 @@ pub fn warn_of_old_name(rt: &Runtime, old: &str, new: &str, reach: Reach<'_>) {
 }
 
 fn left_behind(rt: &Runtime, old: &str, new: &str, reach: Reach<'_>) -> Result<Vec<String>> {
-    let remotes = rt.git().remotes()?;
-    let mut lines: Vec<String> =
-        remotes.iter().flat_map(|remote| addresses(rt.host(), remote, old, new)).collect();
+    let mut lines = remotes_left(rt.host(), rt.git(), old, new)?;
     for (_, value) in set_default::saved(rt.git())? {
         if let Some(name) = default_of(rt, &value, old) {
             let now = RepoSlug::new(new, &name);
@@ -101,47 +114,149 @@ fn default_of(rt: &Runtime, value: &str, old: &str) -> Option<String> {
     (here && same(&saved.slug.owner, old)).then(|| saved.slug.name.clone())
 }
 
-/// What to do about each address of `remote` that names a repository of `old`.
-fn addresses(host: &Instance, remote: &Remote, old: &str, new: &str) -> Vec<String> {
-    let fetch = remote.fetch.as_deref();
-    let ways =
-        [(Way::Fetch, &["remote", "set-url"][..]), (Way::Push, &["remote", "set-url", "--push"])];
+/// What to do about each address of a remote that names a repository of `old`.
+///
+/// The addresses are the configured ones, which `git remote set-url` changes. `git remote -v` has
+/// them after `insteadOf`, which is how it is known where they are, and lists what git pushes to
+/// without saying whether that is a `pushurl` or a `url`.
+fn remotes_left(host: &Instance, git: &dyn GitCtx, old: &str, new: &str) -> Result<Vec<String>> {
+    let urls = git.config_get_regexp(r"^remote\..*\.url$")?;
+    let push_urls = git.config_get_regexp(r"^remote\..*\.pushurl$")?;
     let mut lines = Vec::new();
-    for (way, words) in ways {
-        let urls = host.remote_on_for(remote, way);
-        let several = urls.len() > 1;
-        for (url, on) in urls {
-            let (certain, slug) = match on {
-                RemoteOn::This(Some(slug)) => (true, slug),
-                RemoteOn::Unsaid(Some(slug)) => (false, slug),
-                RemoteOn::This(None) | RemoteOn::Unsaid(None) | RemoteOn::Another(_) => continue,
-            };
-            // `set-url` without `--push` changes where git pushes as well, when that is the same.
-            if !same(&slug.owner, old) || (way == Way::Push && fetch == Some(url)) {
-                continue;
-            }
-            let name = &remote.name;
-            let whose = match certain {
-                true => format!("remote {name} still names {old}"),
-                false => format!("remote {name} names {old} too, if it is on {}", host.key()),
-            };
-            let change = match moved(url, old, new)
-                .filter(|_| !several && redact::url_or_urls_in(url) == url)
-            {
-                Some(to) => {
-                    let to = [words, &[name, &to]].concat();
-                    format!("`{}` changes it", steps::git(None, &to))
+    for remote in git.remotes()? {
+        let of = |all: &[(String, String)], key: &str| -> Vec<String> {
+            let key = format!("remote.{}.{key}", remote.name);
+            all.iter().filter(|(k, _)| *k == key).map(|(_, url)| url.clone()).collect()
+        };
+        let (urls, push_urls) = (of(&urls, "url"), of(&push_urls, "pushurl"));
+        // Where each is: git fetches from the first `url`, and pushes to every one without a
+        // `pushurl`.
+        let on = |url: &str, i: usize, push: bool| {
+            let pushes = push || push_urls.is_empty();
+            let fetched = remote.fetch.as_deref().filter(|_| i == 0 && !push);
+            let pushed = remote.push.get(i).map(String::as_str).filter(|_| pushes);
+            let seen: Vec<&str> = fetched.into_iter().chain(pushed).collect();
+            let seen = if seen.is_empty() { vec![url] } else { seen };
+            seen.into_iter().find_map(|url| named(host, &remote, url, old))
+        };
+        for (values, push) in [(&urls, false), (&push_urls, true)] {
+            for (i, url) in values.iter().enumerate() {
+                if let Some(at) = on(url, i, push) {
+                    let change = change(&remote.name, url, values.len() > 1, push, old, new);
+                    let line = said(&remote.name, &at, &change, host, old);
+                    if !lines.contains(&line) {
+                        lines.push(line);
+                    }
                 }
-                // An address with a password in it, or one of several, is the user's to retype.
-                None => format!(
-                    "change {old} to {new} in its address with `{}`",
-                    steps::git(None, &[words, &[name, "URL"]].concat())
-                ),
-            };
-            lines.push(format!("{whose}; {change}"));
+            }
         }
     }
-    lines
+    Ok(lines)
+}
+
+/// Where an address that names a repository of `old` is.
+#[derive(Debug, PartialEq, Eq)]
+enum At {
+    Here,
+    /// An SSH host whose name may be this instance's: an alias, or one of its domain.
+    Perhaps,
+    /// An SSH host with a name that has nothing of this instance's.
+    Elsewhere(String),
+}
+
+fn named(host: &Instance, remote: &Remote, url: &str, old: &str) -> Option<At> {
+    let known = [Way::Fetch, Way::Push].into_iter().flat_map(|w| host.remote_on_for(remote, w));
+    let on = known
+        .into_iter()
+        .find(|(seen, _)| *seen == url)
+        .map_or_else(|| host.url_on(url), |(_, on)| on);
+    let (at, slug) = match on {
+        RemoteOn::This(slug) => (At::Here, slug?),
+        RemoteOn::Unsaid(slug) => {
+            let there = remote_url::parse(url)?.host;
+            let at =
+                if may_be(&there, host.key().host()) { At::Perhaps } else { At::Elsewhere(there) };
+            (at, slug?)
+        }
+        RemoteOn::Another(_) => return None,
+    };
+    same(&slug.owner, old).then_some(at)
+}
+
+/// Whether an SSH host may be the instance at `host`: a name without a dot is an alias from
+/// `~/.ssh/config`, and an instance that serves SSH under another name has it in its own domain,
+/// as `ssh.example.org` for `git.example.org`.
+fn may_be(ssh: &str, host: &str) -> bool {
+    let within =
+        |name: &str, of: &str| name.strip_suffix(of).is_some_and(|rest| rest.ends_with('.'));
+    let domain = |name: &str| {
+        let (_, domain) = name.split_once('.')?;
+        domain.contains('.').then(|| domain.to_owned())
+    };
+    let numbers = |name: &str| name.parse::<std::net::Ipv4Addr>().is_ok();
+    if numbers(ssh) || numbers(host) {
+        return ssh == host;
+    }
+    !ssh.contains('.')
+        || within(ssh, host)
+        || within(host, ssh)
+        || domain(ssh).is_some_and(|its| domain(host) == Some(its))
+}
+
+/// What changes `url` to the new name.
+#[derive(Debug, PartialEq, Eq)]
+enum Change {
+    Command(String),
+    /// With a password in it, or a form that hides the owner: for the user to retype.
+    ByHand(String),
+}
+
+fn change(remote: &str, url: &str, several: bool, push: bool, old: &str, new: &str) -> Change {
+    let set = |words: &[&str]| {
+        let mut all = vec!["remote", "set-url"];
+        all.extend(push.then_some("--push"));
+        all.push(remote);
+        all.extend(words);
+        steps::git(None, &all).to_string()
+    };
+    let shown = redact::url_or_urls_in(url) == url;
+    // Of several, git changes the one its last argument matches, a regular expression.
+    match moved(url, old, new).filter(|_| shown) {
+        Some(to) if several => Change::Command(set(&[&to, &format!("^{}$", literally(url))])),
+        Some(to) => Change::Command(set(&[&to])),
+        None if several => Change::ByHand(set(&["NEW-URL", "OLD-URL"])),
+        None => Change::ByHand(set(&["NEW-URL"])),
+    }
+}
+
+fn said(remote: &str, at: &At, change: &Change, host: &Instance, old: &str) -> String {
+    let here = host.key();
+    let change = match (at, change) {
+        (At::Elsewhere(there), _) => {
+            return format!(
+                "remote {remote} names {old} too, at {there}; if that is {here} by another name, \
+                 change it there as well"
+            );
+        }
+        (_, Change::Command(command)) => format!("`{command}` changes it"),
+        (_, Change::ByHand(command)) => format!("change the owner in its address with `{command}`"),
+    };
+    match at {
+        At::Here => format!("remote {remote} still names {old}; {change}"),
+        _ => format!("remote {remote} names {old} too, if it is on {here}; {change}"),
+    }
+}
+
+/// `text` as an extended regular expression that matches it alone.
+fn literally(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if r".[](){}*+?^$|\".contains(c) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// `url` with `new` for `old` as the owner: the last but one part of its path.

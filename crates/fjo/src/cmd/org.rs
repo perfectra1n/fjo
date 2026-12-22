@@ -170,8 +170,9 @@ pub struct EditArgs {
 #[command(long_about = "\
 Rename an organization; its repositories move with it.
 
-The old name leads to the new one, on the web, in the API and for git over HTTPS, until somebody
-else takes it. Git over SSH does not follow it, so a remote with an SSH address stops working.
+On the web and in the API the old name leads to the new one, for whoever may see the organization,
+until somebody else takes it. Git may not follow it: never over SSH, and not over HTTPS where a
+visitor who is not signed in may not see the organization. So change every remote that has it.
 In a checkout, the remotes and the saved default repository that still name the organization as
 it was are listed, with the command that changes each.")]
 pub struct RenameArgs {

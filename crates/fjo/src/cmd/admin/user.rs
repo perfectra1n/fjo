@@ -119,8 +119,9 @@ pub enum Cmd {
 
     /// Rename an account; its repositories move with it
     ///
-    /// Links and clone URLs that name the old login point at the new one only until someone
-    /// else takes the old name, so this asks first.
+    /// The old login leads to the new one on the web and in the API, for whoever may see the
+    /// account, until somebody else takes it. Git may not follow it, so change every remote that
+    /// has it; those of a checkout this runs in are listed.
     Rename(RenameArgs),
 
     /// Remove an account from this instance
@@ -504,7 +505,7 @@ async fn rename(
     }
     let body = RenameUserOption { new_username: args.new_username.clone() };
     let new = &args.new_username;
-    api.admin().rename_user(&username, &body).await.map_err(|e| renamed::refused(e, new))?;
+    api.admin().rename_user(&username, &body).await?;
     emit.done(&renamed::done(&username, new));
     renamed::warn_of_old_name(rt, &username, new, reach);
     Ok(())
