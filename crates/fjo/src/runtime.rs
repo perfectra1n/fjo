@@ -753,15 +753,7 @@ impl Runtime {
         // whether a credential was found.
         remember_store(&mut self.hosts);
         let Some(token) = token else { return Ok(None) };
-        let Some(cred) = WebCredential::parse(token.expose()) else {
-            let again =
-                render::Command::new("auth login --with-password").with_host(self.host.as_str());
-            return Err(forgejo_core::error::usage(match token.is_from_env() {
-                true => "$FJO_WEB_SESSION is not a session that `fjo auth export --web` printed"
-                    .to_owned(),
-                false => format!("the saved web session cannot be read; make a new one: `{again}`"),
-            }));
-        };
+        let cred = web_credential(&token, &self.host)?;
         if token.is_from_env() {
             self.env_session = Some(cred.clone());
         }
@@ -1505,6 +1497,19 @@ pub fn repo_with_host(globals: &GlobalOpts, env: &dyn Env) -> Option<(&'static s
 
 fn repo_names_host(globals: &GlobalOpts, env: &dyn Env) -> bool {
     repo_with_host(globals, env).is_some()
+}
+
+/// The web session of `host` that `token` holds, or an error that says it is there and unreadable.
+pub fn web_credential(token: &Token, host: &HostKey) -> Result<WebCredential> {
+    WebCredential::parse(token.expose()).ok_or_else(|| {
+        let again = render::Command::new("auth login --with-password").with_host(host.as_str());
+        forgejo_core::error::usage(match token.is_from_env() {
+            true => {
+                "$FJO_WEB_SESSION is not a session that `fjo auth export --web` printed".to_owned()
+            }
+            false => format!("the saved web session cannot be read; make a new one: `{again}`"),
+        })
+    })
 }
 
 /// The token for `login` on `host`, or, with no login recorded there, the environment's. Either
