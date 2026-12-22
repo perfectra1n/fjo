@@ -215,7 +215,8 @@ impl Runtime {
             .retry(retry_policy(globals))
             // A wait nobody announced reads as a hang, and the user reaches for Ctrl-C in the
             // middle of a retry that was about to succeed.
-            .on_wait(|n: &WaitNotice| support::warn(&wait_line(n)));
+            .on_wait(|n: &WaitNotice| support::warn(&wait_line(n)))
+            .on_gone(|path: &str| support::warn(&gone_line(path)));
         if let Some(source) = token_source.clone() {
             // So a 401 can say *which* token was rejected — the keyring entry, `hosts.toml`,
             // or `$FORGEJO_TOKEN` — which is the whole difference between an actionable auth
@@ -1073,6 +1074,13 @@ fn wait_line(n: &WaitNotice) -> String {
         n.after.as_secs_f64(),
         n.attempt + 1,
         n.of
+    )
+}
+
+fn gone_line(path: &str) -> String {
+    format!(
+        "DELETE {path} was sent twice, because the answer to the first was lost, and the second \
+         found nothing: the first probably worked"
     )
 }
 

@@ -225,8 +225,9 @@ async fn single(
     let failure = rt.client().classify_raw(&req, &resp).await;
 
     // On a plain failure the diagnostic already carries the server's message, and printing the
-    // body as well would double it. `-i` is the explicit request to see it regardless.
-    if args.include || failure.is_none() {
+    // body as well would double it. `-i` is the explicit request to see it regardless. Nor is the
+    // body of a 404 that means the deletion was done an answer to print.
+    if args.include || (failure.is_none() && !resp.gone) {
         let written = write_response(rt, globals, args, pipeline, &resp);
         let answered = || serde_json::from_slice(&resp.body).ok();
         match failure {

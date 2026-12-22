@@ -353,6 +353,9 @@ pub struct RawResponse {
     pub status: u16,
     pub headers: Vec<(String, String)>,
     pub body: Bytes,
+    /// A 404 to a `DELETE` sent again because the answer to the first was lost: the first
+    /// probably deleted it. See [`ClientBuilder::on_gone`].
+    pub gone: bool,
 }
 
 impl RawResponse {
@@ -361,7 +364,7 @@ impl RawResponse {
     }
 
     pub fn is_success(&self) -> bool {
-        (200..300).contains(&self.status)
+        (200..300).contains(&self.status) || self.gone
     }
 }
 
@@ -388,6 +391,14 @@ impl Paging {
 type WaitSink = Arc<dyn Fn(&WaitNotice) + Send + Sync>;
 /// Told that something happened, for the binary to remember or say.
 pub(crate) type Signal = Arc<dyn Fn() + Send + Sync>;
+type GoneSink = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// What came back for a request, after any retries.
+struct Answer {
+    resp: Response,
+    /// As [`RawResponse::gone`].
+    gone: bool,
+}
 
 struct Inner {
     /// `https://host[/subpath]/api/v1`, no trailing slash.
@@ -411,6 +422,7 @@ struct Inner {
     /// See [`Client::capabilities`] for the deadlock that conflating the two would cause.
     caps_gate: tokio::sync::Mutex<()>,
     on_wait: Option<WaitSink>,
+    on_gone: Option<GoneSink>,
     /// The user agent for a client of another host, when `transport` must not be used for one:
     /// it does not verify certificates, which was asked for this instance alone.
     verify_elsewhere: Option<String>,
@@ -444,6 +456,7 @@ pub struct ClientBuilder {
     login: Option<String>,
     probe_404: bool,
     on_wait: Option<WaitSink>,
+    on_gone: Option<GoneSink>,
     on_write: Option<Signal>,
     tls: TlsPolicy,
     dry_run: Option<Arc<crate::dry_run::DryRunLog>>,
@@ -471,6 +484,7 @@ impl Client {
             login: None,
             probe_404: true,
             on_wait: None,
+            on_gone: None,
             on_write: None,
             tls: TlsPolicy::Verify,
             dry_run: None,
@@ -529,14 +543,14 @@ impl Client {
     /// asked for. Callers decide, using [`RawResponse::is_success`] and
     /// [`Client::classify_raw`].
     pub async fn raw(&self, req: Request) -> Result<RawResponse> {
-        let resp = self.dispatch(&req, None).await?;
+        let Answer { resp, gone } = self.dispatch(&req, None).await?;
         let (status, headers, body) = resp.into_parts();
         let headers = headers
             .iter()
             .map(|(n, v)| (n.as_str().to_owned(), v.to_str().unwrap_or("<non-utf8>").to_owned()))
             .collect();
         let body = collect(body).await?;
-        Ok(RawResponse { status: status.as_u16(), headers, body })
+        Ok(RawResponse { status: status.as_u16(), headers, body, gone })
     }
 
     /// Turn a non-2xx [`RawResponse`] into the error it represents, so `-i` can print the
@@ -668,7 +682,7 @@ impl Client {
         fields: Vec<(String, String)>,
     ) -> Result<RawResponse> {
         let (req, url) = self.web_form_request(url, fields)?;
-        let resp = self.dispatch(&req, Some(url.as_str())).await.map_err(|e| on_web(&req, e))?;
+        let resp = self.dispatch(&req, Some(url.as_str())).await.map_err(|e| on_web(&req, e))?.resp;
         let (status, headers, body) = resp.into_parts();
         let headers = headers
             .iter()
@@ -678,6 +692,7 @@ impl Client {
             status: status.as_u16(),
             headers,
             body: collect(body).await.map_err(|e| on_web(&req, e))?,
+            gone: false,
         })
     }
 
@@ -722,6 +737,7 @@ impl Client {
                 caps: Mutex::new(None),
                 caps_gate: tokio::sync::Mutex::new(()),
                 on_wait: self.inner.on_wait.clone(),
+                on_gone: self.inner.on_gone.clone(),
                 verify_elsewhere: self.inner.verify_elsewhere.clone(),
             }),
         }
@@ -850,7 +866,7 @@ impl Client {
             return RepoProbe::NotAttempted;
         };
         let path = format!("/repos/{owner}/{repo}");
-        match self.dispatch(&Request::get(path), None).await {
+        match self.dispatch(&Request::get(path), None).await.map(|answer| answer.resp) {
             Ok(r) if r.status.is_success() => RepoProbe::Exists,
             Ok(r) if r.status.as_u16() == 404 => RepoProbe::Missing,
             // A 403 (private repository, insufficient scope) or a transport failure tells us
@@ -863,7 +879,12 @@ impl Client {
 
     /// Dispatch, then turn a non-2xx status into a classified error.
     async fn send(&self, req: &Request, url: Option<&str>) -> Result<Response> {
-        let resp = self.dispatch(req, url).await?;
+        let Answer { mut resp, gone } = self.dispatch(req, url).await?;
+        if gone {
+            // As the lost answer was: done, and nothing to read.
+            resp.status = http::StatusCode::NO_CONTENT;
+            resp.body = transport::empty_stream();
+        }
         if resp.status.is_success() {
             return Ok(resp);
         }
@@ -873,8 +894,11 @@ impl Client {
     }
 
     /// Send with retry, returning whatever status came back.
-    async fn dispatch(&self, req: &Request, url: Option<&str>) -> Result<Response> {
+    async fn dispatch(&self, req: &Request, url: Option<&str>) -> Result<Answer> {
         let mut attempt = 1u32;
+        // Whether an earlier attempt may have been carried out, its answer lost. A rate limit
+        // refuses before anything is done.
+        let mut may_be_done = false;
         loop {
             let http = self.prepare(req, url)?;
             let replayable = http.body.is_replayable();
@@ -894,10 +918,17 @@ impl Client {
                     );
                     match decision {
                         retry::Decision::Retry { after, reason } => {
+                            may_be_done |= reason != retry::RetryReason::RateLimited;
                             self.wait(attempt, after, reason).await;
                             attempt += 1;
                         }
-                        retry::Decision::Fail => return Ok(resp),
+                        retry::Decision::Fail => {
+                            let gone = may_be_done && method == Method::DELETE && status == 404;
+                            if gone && let Some(tell) = &self.inner.on_gone {
+                                tell(&req.path);
+                            }
+                            return Ok(Answer { resp, gone });
+                        }
                     }
                 }
                 Err(e) => {
@@ -910,6 +941,7 @@ impl Client {
                     );
                     match decision {
                         retry::Decision::Retry { after, reason } => {
+                            may_be_done = true;
                             self.wait(attempt, after, reason).await;
                             attempt += 1;
                         }
@@ -1267,6 +1299,15 @@ impl ClientBuilder {
         self
     }
 
+    /// Called with the path of a `DELETE` that was answered 404 when it was sent again because the
+    /// answer to the first was lost. The first most likely did it, so the request is taken as
+    /// done, and this is where to say on what grounds. A 404 to a first attempt is an error like
+    /// any other.
+    pub fn on_gone<F: Fn(&str) + Send + Sync + 'static>(mut self, f: F) -> Self {
+        self.on_gone = Some(Arc::new(f));
+        self
+    }
+
     /// Called for each write as it is sent, whatever comes back: from then on the command may
     /// have changed something. A write a dry run withholds is not sent.
     pub fn on_write<F: Fn() + Send + Sync + 'static>(mut self, f: F) -> Self {
@@ -1316,6 +1357,7 @@ impl ClientBuilder {
                 caps: Mutex::new(None),
                 caps_gate: tokio::sync::Mutex::new(()),
                 on_wait: self.on_wait,
+                on_gone: self.on_gone,
                 verify_elsewhere,
             }),
         })
@@ -1867,6 +1909,74 @@ mod tests {
             .unwrap();
         c.value(Request::get("/user")).await.unwrap();
         assert_eq!(t.call_count(), 2);
+    }
+
+    /// Bug this prevents: `DELETE` carried out, its answer lost, sent again and answered 404, and
+    /// the command reporting that what it had just deleted was not found. Only after an attempt
+    /// that may have been carried out: a 404 to the first attempt is the answer, and so is one
+    /// after a rate limit, which refuses before anything is done.
+    #[tokio::test]
+    async fn a_404_to_a_repeated_delete_means_the_first_one_worked() {
+        let answers = |first: u16| {
+            let gone = Canned::json(404, r#"{"message":"not there"}"#);
+            let answers = if first == 404 { vec![gone] } else { vec![Canned::new(first), gone] };
+            let t =
+                FakeTransport::new().on_sequence(Method::DELETE, "/api/v1/user/keys/3", answers);
+            let told = Arc::new(Mutex::new(Vec::new()));
+            let said = Arc::clone(&told);
+            let c = Client::builder("https://git.example.org", Auth::token("t"))
+                .transport(Arc::new(t))
+                .retry(RetryPolicy { base: Duration::ZERO, jitter: 0.0, ..RetryPolicy::default() })
+                .on_gone(move |path| said.lock().unwrap().push(path.to_owned()))
+                .build()
+                .unwrap();
+            (c, told)
+        };
+        let delete = || Request::delete("/user/keys/3");
+
+        for first in [502, 503] {
+            let (c, told) = answers(first);
+            c.empty(delete()).await.unwrap();
+            assert_eq!(*told.lock().unwrap(), ["/user/keys/3"], "{first}");
+
+            // `fjo api -i` still shows what the server said.
+            let (c, _) = answers(first);
+            let raw = c.raw(delete()).await.unwrap();
+            assert_eq!((raw.status, raw.is_success()), (404, true));
+            assert!(c.classify_raw(&delete(), &raw).await.is_none());
+        }
+        // The connection lost after the request went out, which is the case that matters most.
+        struct LosesTheFirst(std::sync::atomic::AtomicBool);
+        impl transport::Transport for LosesTheFirst {
+            fn execute(&self, _: HttpRequest) -> futures::future::BoxFuture<'_, Result<Response>> {
+                let lost = !self.0.swap(true, std::sync::atomic::Ordering::Relaxed);
+                Box::pin(async move {
+                    if lost {
+                        let phase = crate::error::Phase::Headers;
+                        let (host, after) = ("git.example.org".into(), Duration::from_secs(1));
+                        return Err(Error::new(ErrorKind::Timeout { host, phase, after }));
+                    }
+                    Ok(Response {
+                        status: http::StatusCode::NOT_FOUND,
+                        headers: HeaderMap::new(),
+                        body: transport::empty_stream(),
+                    })
+                })
+            }
+        }
+        let c = Client::builder("https://git.example.org", Auth::token("t"))
+            .transport(Arc::new(LosesTheFirst(false.into())))
+            .retry(RetryPolicy { base: Duration::ZERO, jitter: 0.0, ..RetryPolicy::default() })
+            .build()
+            .unwrap();
+        c.empty(delete()).await.unwrap();
+
+        for first in [404, 429] {
+            let (c, told) = answers(first);
+            let e = c.empty(delete()).await.unwrap_err();
+            assert_eq!(e.exit_code(), 5, "{first}: {e:?}");
+            assert!(told.lock().unwrap().is_empty(), "{first}");
+        }
     }
 
     /// The rule, end to end: one attempt, no more, whatever the server says.

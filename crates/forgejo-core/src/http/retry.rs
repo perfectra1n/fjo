@@ -114,7 +114,7 @@ pub struct WaitNotice {
 ///
 /// `GET` and `HEAD` are obvious. `PUT` and `DELETE` are idempotent *by definition* in HTTP —
 /// `PUT` sets state to a value, `DELETE` removes a thing that is then already gone (a second
-/// `DELETE` returning 404 is a correct, harmless outcome we surface as-is). `POST` and `PATCH`
+/// `DELETE` returning 404 is taken as done; see [`super::ClientBuilder::on_gone`]). `POST` and `PATCH`
 /// are absent, and that absence is the point of this module.
 pub fn is_idempotent(method: &Method) -> bool {
     matches!(*method, Method::GET | Method::HEAD | Method::PUT | Method::DELETE | Method::OPTIONS)
