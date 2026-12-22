@@ -933,6 +933,12 @@ fn cloning_a_fork_adds_a_remote_for_the_repository_it_was_forked_from() {
         remotes.contains("upstream") && remotes.contains(&format!("{}.git", source.slug())),
         "a fork's clone must get a remote for the repository it was forked from: {remotes}"
     );
+
+    // `--no-upstream` leaves the parent out: the fork's own remote, and nothing else.
+    inst.fjo_in(scratch.path(), ["repo", "clone", &fork, "bare-fork", "--no-upstream"])
+        .assert_ok("fjo repo clone --no-upstream");
+    let names = git(&scratch.path().join("bare-fork"), &["remote"]);
+    assert_eq!(names.trim(), "origin", "--no-upstream added a remote");
 }
 
 /// `repo set-default` writes `remote.<name>.fjo-resolved` into git config, and the only thing that
