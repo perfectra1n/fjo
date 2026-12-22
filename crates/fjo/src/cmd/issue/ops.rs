@@ -1065,7 +1065,12 @@ async fn unpin(cx: &mut Cx, a: &TargetArgs) -> Result<()> {
     cx.api.issue().unpin_issue(cx.owner()?, cx.name()?, a.number.get()).await?;
     if cx.emit.machine() {
         // Unpinning answers with no body, so the document comes from a fresh read.
-        let issue = shared::get_issue(cx, a.number).await?;
+        let mut steps = Steps::default();
+        steps.done(format!("#{} was unpinned", a.number));
+        let issue = shared::get_issue(cx, a.number).await.map_err(|e| {
+            let retry = cx.command("issue view").operand(&a.number.to_string());
+            steps.failed(format!("read #{} back", a.number), e, [retry.into()])
+        })?;
         return cx.emit.json(&issue);
     }
     cx.emit.text(&format!("Unpinned issue #{}\n", a.number))

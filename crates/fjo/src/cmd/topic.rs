@@ -131,20 +131,20 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 show(emit, window, &fetch(&api, &slug, window).await?)
             }
             Cmd::Add(_) => {
-                each(&slug, &names, ("add", "added"), async |name| {
+                let steps = each(&slug, &names, ("add", "added"), async |name| {
                     api.repo().add_topic(&slug.owner, &slug.name, name).await
                 })
                 .await?;
                 emit.done(&plural("added", &names));
-                show(emit, Window::ALL, &fetch(&api, &slug, Window::ALL).await?)
+                show_now(emit, &api, &slug, &steps).await
             }
             Cmd::Remove(_) => {
-                each(&slug, &names, ("remove", "removed"), async |name| {
+                let steps = each(&slug, &names, ("remove", "removed"), async |name| {
                     api.repo().delete_topic(&slug.owner, &slug.name, name).await
                 })
                 .await?;
                 emit.done(&plural("removed", &names));
-                show(emit, Window::ALL, &fetch(&api, &slug, Window::ALL).await?)
+                show_now(emit, &api, &slug, &steps).await
             }
             Cmd::Set(a) => {
                 if names.is_empty() {
@@ -155,8 +155,10 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 }
                 let body = RepoTopicOptions { topics: Some(names.clone()) };
                 api.repo().update_topics(&slug.owner, &slug.name, &body).await?;
+                let mut steps = Steps::default();
+                steps.done(format!("{slug} now has {}", plural_count(names.len())));
                 emit.done(&format!("{slug} now has {}", plural_count(names.len())));
-                show(emit, Window::ALL, &fetch(&api, &slug, Window::ALL).await?)
+                show_now(emit, &api, &slug, &steps).await
             }
         }
     })
@@ -170,7 +172,7 @@ async fn each(
     names: &[String],
     (verb, done): (&str, &str),
     act: impl AsyncFn(&str) -> Result<()>,
-) -> Result<()> {
+) -> Result<Steps> {
     let mut steps = Steps::default();
     for (i, name) in names.iter().enumerate() {
         act(name).await.map_err(|e| {
@@ -180,7 +182,16 @@ async fn each(
         })?;
         steps.done(format!("topic {name} was {done}"));
     }
-    Ok(())
+    Ok(steps)
+}
+
+/// The list as it is once `steps` are done: read again, since the write routes answer nothing.
+async fn show_now(emit: &mut Emit, api: &Api, slug: &RepoSlug, steps: &Steps) -> Result<()> {
+    let topics = fetch(api, slug, Window::ALL).await.map_err(|e| {
+        let retry = support::command("topic list").with_repo(slug);
+        steps.failed("read the topics back", e, [retry.into()])
+    })?;
+    show(emit, Window::ALL, &topics)
 }
 
 /// The repository's topics, as the API returns them.

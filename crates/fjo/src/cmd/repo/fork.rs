@@ -232,7 +232,7 @@ fn clone_the_fork(
 }
 
 /// The step that records `upstream` as the base repository of the checkout in `dir`.
-fn base_is<'a>(
+pub(super) fn base_is<'a>(
     dir: Option<&Path>,
     upstream: &str,
     act: impl FnOnce() -> Result<()> + 'a,

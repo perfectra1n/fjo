@@ -1,0 +1,653 @@
+//! The commands a partly done report prints, run.
+//!
+//! Each command line runs against a server and a checkout that keep what they are sent, once
+//! without a failure and then once for each request and git step it makes, with that one refused.
+//! Whatever the report then says to run is run. Afterwards the server and the checkout must be as
+//! the run without a failure left them, and must have been sent the same writes, each once.
+
+use std::cell::{Cell, RefCell};
+use std::path::Path;
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+
+use forgejo_core::context::git::{FakeGit, GitOutput};
+use forgejo_core::error::{Error, ErrorKind};
+use forgejo_core::http::FakeTransport;
+use forgejo_core::http::transport::{Canned, RecordedCall};
+use serde_json::{Value, json};
+
+use crate::cmd::support::testing;
+
+const NO: &str = r#"{"message":"not allowed"}"#;
+
+/// The instance: `o/r` with an issue 5, a pull request 6, a release `v1`, a run 7 with two failed
+/// jobs, and a board, all in one JSON document.
+struct Forge {
+    state: Value,
+    /// Every write that went through, git's among them.
+    writes: Vec<String>,
+    /// How many requests and git steps there have been, and which of them is refused.
+    asked: usize,
+    refused: Option<usize>,
+}
+
+impl Forge {
+    fn new(refused: Option<usize>) -> Self {
+        let label = |id: i64, name: &str| json!({"id": id, "name": name, "color": "ff0000"});
+        let state = json!({
+            "issues": {"5": issue(5, &[label(1, "bug"), label(2, "to do")])},
+            "labels": {"o/r": [label(1, "bug"), label(2, "to do"), label(3, "new")],
+                       "x/y": [label(1, "bug"), label(2, "a b"), label(3, "c")]},
+            "comments": [],
+            "pull": {"id": 60, "number": 6, "title": "T", "state": "open",
+                "html_url": "https://forge.test/o/r/pulls/6",
+                "head": side("fix/a"), "base": side("main")},
+            "branches": ["main", "fix/a"],
+            "reviewers": [],
+            "resolved": [],
+            "releases": [{"id": 7, "tag_name": "v1", "assets": [{"id": 1, "name": "Cargo.toml"}]}],
+            "tags": ["v1"],
+            "topics": ["old"],
+            "synced": [],
+            "users": {},
+            "repos": [],
+            "jobs": {"11": job(11, 7), "12": job(12, 7), "13": job(13, 8)},
+            "threads": {"1": "unread", "2": "unread", "3": "unread"},
+            "board": {"on": [], "todo": []},
+        });
+        Self { state, writes: Vec::new(), asked: 0, refused }
+    }
+
+    /// Whether this one is refused.
+    fn refuses(&mut self) -> bool {
+        self.asked += 1;
+        self.refused == Some(self.asked - 1)
+    }
+
+    fn answer(&mut self, call: &RecordedCall) -> Canned {
+        let web = !call.path.starts_with("/api/");
+        if self.refuses() {
+            return if web { Canned::html(400, "<p>no</p>") } else { Canned::json(403, NO) };
+        }
+        let method = call.method.to_string();
+        let body = call.body_str();
+        let sent: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+        let path = call.path.trim_start_matches("/api/v1/").trim_start_matches('/');
+        let parts: Vec<&str> = path.split('/').collect();
+        let reply = self.route(&method, &parts, &sent, call);
+        let Some((status, reply)) = reply else {
+            panic!("the server has nothing at {method} {} ({body})", call.path)
+        };
+        if method != "GET" && status < 400 {
+            let body = if call.body.is_some() { body } else { "a file".to_owned() };
+            // An empty list asks for nothing, so it is the same request without it.
+            let body = body.replace(",\"team_reviewers\":[]", "");
+            let query = if call.query.is_empty() { "" } else { "?" };
+            self.writes.push(format!("{method} {}{query}{} {body}", call.path, call.query));
+        }
+        let link = "<https://forge.test/x?page=1>; rel=\"first\"";
+        match reply {
+            Value::String(page) => Canned::html(status, page),
+            Value::Null => Canned::json(status, ""),
+            other => Canned::json(status, other.to_string()).with_header("link", link),
+        }
+    }
+
+    fn route(
+        &mut self,
+        method: &str,
+        parts: &[&str],
+        sent: &Value,
+        call: &RecordedCall,
+    ) -> Option<(u16, Value)> {
+        let s = &mut self.state;
+        let ok = |v: &Value| Some((200, v.clone()));
+        let gone = Some((404, json!({"message": "not there"})));
+        let done = Some((204, Value::Null));
+        Some(match (method, parts) {
+            ("GET", ["user"]) => (200, json!({"id": 1, "login": "ann"})),
+            ("GET", ["repos", owner, name]) => (200, repo(owner, name)),
+
+            ("GET", ["repos", "o", "r", "issues", n]) => return ok(&s["issues"][*n]),
+            ("PATCH", ["repos", "o", "r", "issues", n]) => {
+                let issue = &mut s["issues"][*n];
+                for (key, value) in sent.as_object()? {
+                    issue[key] = match key.as_str() {
+                        "assignees" => {
+                            value.as_array()?.iter().map(|u| json!({"login": u})).collect()
+                        }
+                        _ => value.clone(),
+                    };
+                }
+                (201, issue.clone())
+            }
+            ("POST", ["repos", "o", "r", "issues", n, "comments"]) => {
+                push(&mut s["comments"], json!([n, sent["body"]]));
+                (201, json!({"id": 1}))
+            }
+            ("POST", ["repos", "o", "r", "issues", n, "labels"]) => {
+                let known = s["labels"]["o/r"].as_array()?.clone();
+                for id in sent["labels"].as_array()? {
+                    let label = known.iter().find(|l| l["id"] == *id)?;
+                    push(&mut s["issues"][*n]["labels"], label.clone());
+                }
+                return ok(&s["issues"][*n]["labels"]);
+            }
+            // By name, as Forgejo reads it before it takes it for an id.
+            ("DELETE", ["repos", "o", "r", "issues", n, "labels", name]) => {
+                let name = name.replace("%20", " ");
+                return if take(&mut s["issues"][*n]["labels"], |l| l["name"] == *name) {
+                    done
+                } else {
+                    gone
+                };
+            }
+            ("POST", ["repos", "o", "r", "issues", n, "pin"]) => {
+                if s["issues"][*n]["pin_order"] != 0 {
+                    return Some((400, json!({"message": "already pinned"})));
+                }
+                s["issues"][*n]["pin_order"] = json!(1);
+                return done;
+            }
+            ("DELETE", ["repos", "o", "r", "issues", n, "pin"]) => {
+                s["issues"][*n]["pin_order"] = json!(0);
+                return done;
+            }
+            ("PATCH", ["repos", "o", "r", "issues", n, "pin", at]) => {
+                s["issues"][*n]["pin_order"] = json!(at.parse::<i64>().ok()?);
+                return done;
+            }
+
+            ("GET", ["repos", owner, name, "labels"]) => {
+                return ok(&s["labels"][format!("{owner}/{name}")]);
+            }
+            ("POST", ["repos", "o", "r", "labels"]) => {
+                let labels = &mut s["labels"]["o/r"];
+                let mut label = sent.clone();
+                label["id"] = json!(10 + labels.as_array()?.len());
+                push(labels, label.clone());
+                (201, label)
+            }
+            ("PATCH", ["repos", "o", "r", "labels", id]) => {
+                let labels = s["labels"]["o/r"].as_array_mut()?;
+                let label = labels.iter_mut().find(|l| is_id(&l["id"], id))?;
+                for (key, value) in sent.as_object()? {
+                    label[key] = value.clone();
+                }
+                (200, label.clone())
+            }
+
+            ("GET", ["repos", "o", "r", "pulls", "6"]) => return ok(&s["pull"]),
+            ("PATCH", ["repos", "o", "r", "pulls", "6"]) => {
+                s["pull"]["state"] = sent["state"].clone();
+                (201, s["pull"].clone())
+            }
+            ("POST", ["repos", "o", "r", "pulls"]) => {
+                push(&mut s["repos"], json!({"pull": sent["title"]}));
+                (201, s["pull"].clone())
+            }
+            ("POST", ["repos", "o", "r", "pulls", "6", "requested_reviewers"]) => {
+                push(&mut s["reviewers"], sent["reviewers"].clone());
+                (201, json!([]))
+            }
+            ("GET", ["repos", "o", "r", "pulls", "6", "reviews"]) => {
+                (200, json!([{"id": 9, "state": "COMMENT", "comments_count": 2}]))
+            }
+            ("GET", ["repos", "o", "r", "pulls", "6", "reviews", "9", "comments"]) => {
+                let thread = |id: i64, path: &str| json!({"id": id, "pull_request_review_id": 9, "path": path, "position": id});
+                (200, json!([thread(123, "a.rs"), thread(130, "b.rs")]))
+            }
+            ("POST", ["repos", "o", "r", "pulls", "6", "reviews", "9", "comments"]) => {
+                push(&mut s["comments"], json!(["6", sent["body"]]));
+                (
+                    201,
+                    json!({"id": 124, "html_url": "https://forge.test/o/r/pulls/6#issuecomment-124"}),
+                )
+            }
+            ("POST", ["o", "r", "issues", "resolve_conversation"]) => {
+                push(&mut s["resolved"], json!(call.body_str()));
+                (200, json!("<p>ok</p>"))
+            }
+            ("DELETE", ["repos", "o", "r", kind @ ("branches" | "tags"), name]) => {
+                let name = name.replace("%2F", "/");
+                return if take(&mut s[*kind], |b| *b == name) { done } else { gone };
+            }
+
+            ("GET", ["repos", "o", "r", "releases", "tags", tag]) => {
+                let mut releases = s["releases"].as_array()?.iter();
+                return match releases.find(|r| r["tag_name"] == *tag) {
+                    Some(release) => ok(release),
+                    None => gone,
+                };
+            }
+            ("POST", ["repos", "o", "r", "releases"]) => {
+                let tag = &sent["tag_name"];
+                let release = json!({"id": 8, "tag_name": tag, "assets": [],
+                    "html_url": format!("https://forge.test/o/r/releases/tag/{}", tag.as_str()?)});
+                push(&mut s["releases"], release.clone());
+                (201, release)
+            }
+            ("DELETE", ["repos", "o", "r", "releases", id]) => {
+                return if take(&mut s["releases"], |r| is_id(&r["id"], id)) { done } else { gone };
+            }
+            (_, ["repos", "o", "r", "releases", id, rest @ ..]) => {
+                let releases = s["releases"].as_array_mut()?;
+                let release = releases.iter_mut().find(|r| is_id(&r["id"], id))?;
+                match (method, rest) {
+                    ("GET", []) => return ok(release),
+                    ("POST", ["assets"]) => {
+                        let id = 20 + call.query.len();
+                        let asset = json!({"id": id, "name": call.query_param("name")?});
+                        push(&mut release["assets"], asset.clone());
+                        (201, asset)
+                    }
+                    ("DELETE", ["assets", id]) => {
+                        return if take(&mut release["assets"], |a| is_id(&a["id"], id)) {
+                            done
+                        } else {
+                            gone
+                        };
+                    }
+                    _ => return None,
+                }
+            }
+
+            ("GET", ["repos", "o", "r", "topics"]) => (200, json!({"topics": s["topics"]})),
+            ("PUT", ["repos", "o", "r", "topics"]) => {
+                s["topics"] = sent["topics"].clone();
+                return done;
+            }
+            ("PUT", ["repos", "o", "r", "topics", topic]) => {
+                push(&mut s["topics"], json!(topic));
+                return done;
+            }
+            ("DELETE", ["repos", "o", "r", "topics", topic]) => {
+                return if take(&mut s["topics"], |t| t == topic) { done } else { gone };
+            }
+            ("GET", ["repos", "o", "r", "push_mirrors"]) => (200, json!([{"remote_name": "m"}])),
+            ("POST", ["repos", "o", "r", sync @ ("mirror-sync" | "push_mirrors-sync")]) => {
+                push(&mut s["synced"], json!(sync));
+                (200, Value::Null)
+            }
+            ("POST", ["admin", "users"]) => {
+                let login = sent["username"].as_str()?;
+                s["users"][login] = json!({"admin": false});
+                (201, json!({"login": login}))
+            }
+            ("GET", ["users", login]) => (200, json!({"id": 3, "login": login})),
+            ("PATCH", ["admin", "users", login]) => {
+                s["users"][*login]["admin"] = sent["admin"].clone();
+                (200, json!({"login": login}))
+            }
+            ("POST", ["user", "repos"]) => {
+                push(&mut s["repos"], sent["name"].clone());
+                (201, repo("o", "r"))
+            }
+            ("POST", ["repos", "o", "r", "forks"]) => {
+                if s["repos"].as_array()?.iter().any(|r| r == "me/r") {
+                    return Some((409, json!({"message": "already exists"})));
+                }
+                push(&mut s["repos"], json!("me/r"));
+                (202, repo("me", "r"))
+            }
+
+            ("GET", ["repos", "o", "r", "commits", ..]) => (200, json!({"sha": SHA})),
+            ("GET", ["repos", "o", "r", "actions", "runs"]) => {
+                (200, json!({"total_count": 2, "workflow_runs": [run(7), run(8)]}))
+            }
+            ("GET", ["repos", "o", "r", "actions", "runs", id]) => (200, run(id.parse().ok()?)),
+            ("GET", ["repos", "o", "r", "actions", "runs", id, "jobs"]) => {
+                let jobs = s["jobs"].as_object()?.values();
+                (200, jobs.filter(|j| is_id(&j["run_id"], id)).cloned().collect())
+            }
+            ("GET", ["repos", "o", "r", "actions", "jobs", id]) => return ok(&s["jobs"][*id]),
+            ("POST", ["repos", "o", "r", "actions", "jobs", id, "rerun"]) => {
+                s["jobs"][*id]["status"] = json!("waiting");
+                s["jobs"][*id]["attempt"] = json!(2);
+                (201, Value::Null)
+            }
+            ("PATCH", ["notifications", "threads", id]) => {
+                s["threads"][*id] = json!(call.query_param("to-status")?);
+                (205, json!({"id": id.parse::<i64>().ok()?}))
+            }
+
+            ("GET", ["o", "r", "projects"]) => {
+                let link = r#"<li class="milestone-card"><a class="muted tw-break-anywhere" href="/o/r/projects/1">Board</a></li>"#;
+                (200, json!(link))
+            }
+            ("GET", ["o", "r", "projects", "1"]) => {
+                let page = r#"<h2 class="tw-mb-0 tw-flex-1 tw-break-anywhere">Board</h2><div class="project-column" data-id="3" data-sorting="0"><p class="project-column-title-label">To do</p></div>"#;
+                (200, json!(page))
+            }
+            ("GET", ["o", "r", "issues", _]) => (200, json!(r#"<div data-issue-id="50"></div>"#)),
+            ("POST", ["o", "r", "issues", "projects"]) => {
+                push(&mut s["board"]["on"], json!(call.body_str()));
+                (200, json!("<p>ok</p>"))
+            }
+            ("POST", ["o", "r", "projects", "1", "3", "move"]) => {
+                push(&mut s["board"]["todo"], sent.clone());
+                (200, json!("<p>ok</p>"))
+            }
+            // Most of it is not here: what the server says of itself, a label of a team.
+            ("GET", _) => return gone,
+            _ => return None,
+        })
+    }
+}
+
+const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+
+fn issue(number: i64, labels: &[Value]) -> Value {
+    json!({"id": number * 10, "number": number, "title": "T", "body": "B", "state": "open",
+        "pin_order": 0, "assignees": [], "labels": labels})
+}
+
+fn side(branch: &str) -> Value {
+    json!({"ref": branch, "sha": SHA,
+        "repo": {"full_name": "o/r", "name": "r", "owner": {"login": "o"}}})
+}
+
+fn job(id: i64, run: i64) -> Value {
+    json!({"id": id, "run_id": run, "name": format!("job-{id}"), "status": "failure", "attempt": 1})
+}
+
+fn run(id: i64) -> Value {
+    json!({"id": id, "index_in_repo": id, "status": "failure", "commit_sha": SHA,
+        "workflow_id": format!("w{id}.yml")})
+}
+
+fn repo(owner: &str, name: &str) -> Value {
+    let at = format!("https://forge.test/{owner}/{name}");
+    let mut repo = json!({"id": 9, "name": name, "full_name": format!("{owner}/{name}"),
+        "html_url": at, "clone_url": format!("{at}.git"), "mirror": true,
+        "owner": {"login": owner}});
+    if owner == "me" {
+        repo["fork"] = json!(true);
+        repo["parent"] = self::repo("o", name);
+    }
+    repo
+}
+
+fn push(list: &mut Value, item: Value) {
+    list.as_array_mut().expect("a list").push(item);
+}
+
+/// Whether `value` is the number a path names as `id`.
+fn is_id(value: &Value, id: &str) -> bool {
+    value.as_i64().is_some_and(|n| id.parse() == Ok(n))
+}
+
+fn take(list: &mut Value, is: impl Fn(&Value) -> bool) -> bool {
+    let list = list.as_array_mut().expect("a list");
+    let before = list.len();
+    list.retain(|item| !is(item));
+    list.len() < before
+}
+
+thread_local! {
+    /// The checkout, which every git of a run and of the commands after it works in.
+    static CHECKOUT: RefCell<FakeGit> = RefCell::new(FakeGit::repo());
+}
+
+/// The server and the checkout of one run, and of the commands that finish it.
+struct World {
+    forge: Arc<Mutex<Forge>>,
+    transport: Arc<FakeTransport>,
+}
+
+/// What a run came to: the server, the checkout's remotes and configuration, and every write.
+type After = (Value, Vec<String>, Vec<String>);
+
+impl World {
+    /// With the request or git step number `refused` refused.
+    fn new(git: fn() -> FakeGit, refused: Option<usize>) -> Self {
+        let forge = Arc::new(Mutex::new(Forge::new(refused)));
+        let server = Arc::clone(&forge);
+        let answer = move |call: &RecordedCall| server.lock().expect("the server").answer(call);
+        let transport = Arc::new(testing::transport().fallback_fn(answer));
+        CHECKOUT.with(|c| *c.borrow_mut() = git());
+        let at_git = Arc::clone(&forge);
+        crate::runtime::testing::watch_git(Some(Rc::new(move |dir, words| {
+            let writes = matches!(words[0].as_str(), "clone" | "push")
+                || words[0] == "remote" && words.len() > 2
+                || words[0] == "config" && words.len() == 4;
+            if !writes {
+                return None;
+            }
+            let mut forge = at_git.lock().expect("the server");
+            if forge.refuses() {
+                return Some(GitOutput::failure(128, "fatal: the disk is full"));
+            }
+            forge.writes.push(git_line(dir, words));
+            None
+        })));
+        Self { forge, transport }
+    }
+
+    fn fjo(&self, argv: &[&str]) -> Result<(), Error> {
+        testing::run_argv(argv, Arc::clone(&self.transport), || {
+            CHECKOUT.with(|c| c.borrow().clone())
+        })
+    }
+
+    /// Paste `line`: commands joined by `&&`, each run only once the one before it worked.
+    fn paste(&self, line: &str) -> Result<(), String> {
+        line.split(" && ").try_for_each(|command| {
+            let words = testing::shell_words(command);
+            let words: Vec<&str> = words.iter().map(String::as_str).collect();
+            match words.as_slice() {
+                ["fjo", argv @ ..] => {
+                    let ran = self.fjo(argv).map_err(|e| format!("{command}: {e:?}"));
+                    // A body it was given in a file of its own.
+                    if let Some(at) = argv.iter().position(|w| *w == "--body-file") {
+                        std::fs::remove_file(argv[at + 1])
+                            .map_err(|e| format!("{command}: {e}"))?;
+                    }
+                    ran
+                }
+                ["git", "-C", dir, argv @ ..] => git(Some(Path::new(dir)), argv),
+                ["git", argv @ ..] => git(None, argv),
+                _ => Err(format!("not a command: {command}")),
+            }
+        })
+    }
+
+    fn after(&self) -> After {
+        use forgejo_core::context::git::GitCtx as _;
+        let forge = self.forge.lock().expect("the server");
+        let git = CHECKOUT.with(|c| c.borrow().clone());
+        let remotes = git.remotes().expect("remotes").into_iter();
+        let mut kept: Vec<String> = remotes.map(|r| format!("{} {:?}", r.name, r.fetch)).collect();
+        kept.extend(git.config_snapshot().into_iter().map(|(k, v)| format!("{k}={v}")));
+        kept.sort();
+        let mut writes = forge.writes.clone();
+        writes.sort();
+        (forge.state.clone(), kept, writes)
+    }
+}
+
+/// What `after` has that `clean` does not, and the other way round.
+fn difference(after: &After, clean: &After) -> String {
+    let mut out = String::new();
+    for (sign, one, other) in [("+", after, clean), ("-", clean, after)] {
+        for (key, value) in one.0.as_object().expect("the state") {
+            if other.0[key] != *value {
+                out.push_str(&format!("\n  {sign} {key} {value}"));
+            }
+        }
+        for (ours, theirs) in [(&one.1, &other.1), (&one.2, &other.2)] {
+            let mut theirs = theirs.clone();
+            for line in ours {
+                match theirs.iter().position(|l| l == line) {
+                    Some(at) => _ = theirs.remove(at),
+                    None => out.push_str(&format!("\n  {sign} {line}")),
+                }
+            }
+        }
+    }
+    out
+}
+
+fn git_line(dir: Option<&Path>, words: &[String]) -> String {
+    let at = dir.map(|d| format!(" -C {}", d.display())).unwrap_or_default();
+    format!("git{at} {}", words.join(" "))
+}
+
+/// `git <argv>` in `dir`, as pasted.
+fn git(dir: Option<&Path>, argv: &[&str]) -> Result<(), String> {
+    let ran = crate::runtime::testing::run_git(dir, || CHECKOUT.with(|c| c.borrow().clone()), argv);
+    ran.map_err(|e| format!("git {argv:?}: {e:?}"))
+}
+
+/// The commands `e` says to run, as they are printed, or `None` for an error that says nothing
+/// was done.
+fn printed(e: &Error) -> Option<Vec<String>> {
+    match e.kind() {
+        ErrorKind::PartlyDone { retry, .. } => {
+            Some(retry.iter().map(ToString::to_string).collect())
+        }
+        ErrorKind::TargetsFailed { retry, .. } => {
+            Some(retry.iter().map(ToString::to_string).collect())
+        }
+        _ => None,
+    }
+}
+
+/// A command line, and the checkout it runs in.
+type Case<'a> = (&'a [&'a str], fn() -> FakeGit);
+
+/// Bug this prevents: a report whose commands do not finish the job: one that fails when it is
+/// pasted, one that repeats what was done, one that leaves something out.
+#[test]
+fn the_commands_a_partly_done_report_prints_finish_what_the_command_began() {
+    let clone: fn() -> FakeGit = testing::checkout;
+    let elsewhere: fn() -> FakeGit =
+        || FakeGit::repo().with_branch("main").with_remote("mine", "https://forge.test/z/z.git");
+    let other_origin: fn() -> FakeGit =
+        || FakeGit::repo().with_branch("main").with_remote("origin", "https://forge.test/z/z.git");
+    let cases: &[Case] = &[
+        (&["issue", "close", "5", "-c", "done"], clone),
+        (
+            &[
+                "issue",
+                "edit",
+                "5",
+                "--add-label",
+                "new",
+                "--remove-label",
+                "bug",
+                "--remove-label",
+                "to do",
+                "--title",
+                "New one",
+            ],
+            clone,
+        ),
+        (
+            &[
+                "issue",
+                "edit",
+                "5",
+                "--remove-label",
+                "bug",
+                "-b",
+                "one\ntwo",
+                "--add-assignee",
+                "bob",
+            ],
+            clone,
+        ),
+        (&["issue", "pin", "5", "--position", "2"], clone),
+        (&["issue", "unpin", "5", "--json", "number"], clone),
+        (&["pr", "close", "6", "-c", "done", "-d"], clone),
+        (
+            &[
+                "pr", "create", "-B", "main", "-H", "fix/a", "--title", "T", "-b", "", "-r", "@me",
+                "-r", "bob",
+            ],
+            clone,
+        ),
+        (&["pr", "reply", "6", "--to", "123", "-b", "ok", "--resolve"], clone),
+        (&["pr", "resolve", "6", "--comment", "123", "--comment", "130"], clone),
+        (&["release", "delete", "v1", "--cleanup-tag", "--yes"], clone),
+        (&["release", "create", "v2", "Cargo.toml", "src/lib.rs"], clone),
+        (&["release", "create", "v2", "Cargo.toml", "--json", "assets"], clone),
+        (&["release", "upload", "v1", "Cargo.toml", "src/lib.rs", "--clobber"], clone),
+        (&["release", "upload", "v1", "Cargo.toml", "--name=-x"], clone),
+        (&["topic", "add", "aa", "bb", "cc"], clone),
+        (&["topic", "remove", "old"], clone),
+        (&["topic", "set", "aa", "bb"], clone),
+        (&["mirror", "sync"], clone),
+        (
+            &[
+                "admin",
+                "user",
+                "create",
+                "ann",
+                "--email",
+                "a@example.org",
+                "--password",
+                "x",
+                "--admin",
+            ],
+            clone,
+        ),
+        (&["label", "clone", "x/y"], clone),
+        (&["label", "clone", "x/y", "--overwrite"], clone),
+        (&["run", "rerun", "7", "--failed"], clone),
+        (&["ci", "rerun", SHA], clone),
+        (&["notification", "read", "1", "2", "3"], clone),
+        (&["repo", "create", "r", "--private", "--source", "/src/r", "--push"], elsewhere),
+        (&["repo", "create", "r", "--private", "--clone"], elsewhere),
+        (&["repo", "create", "r", "--private", "--clone", "--cwd", "/"], elsewhere),
+        (&["repo", "clone", "me/r"], elsewhere),
+        (&["repo", "clone", "me/r", "there", "--cwd", "/"], elsewhere),
+        (&["repo", "fork", "o/r", "--clone"], elsewhere),
+        (&["repo", "fork", "o/r", "--clone", "--cwd", "/"], elsewhere),
+        (&["repo", "fork", "o/r", "--remote"], clone),
+        (&["repo", "fork", "o/r", "--remote"], elsewhere),
+        (&["repo", "fork", "o/r", "--remote"], other_origin),
+        (&["project", "card", "add", "5", "--project", "Board", "--column", "To do"], clone),
+    ];
+    let wrong = RefCell::new(Vec::new());
+    let reports = Cell::new(0);
+    for (argv, checkout) in cases {
+        let clean = World::new(*checkout, None);
+        clean.fjo(argv).unwrap_or_else(|e| panic!("{argv:?}: {e:?}"));
+        let steps = clean.forge.lock().expect("the server").asked;
+        let clean = clean.after();
+        for refused in 0..steps {
+            let world = World::new(*checkout, Some(refused));
+            let say =
+                |what: String| wrong.borrow_mut().push(format!("{argv:?} at {refused}: {what}"));
+            match world.fjo(argv) {
+                Ok(()) => {}
+                Err(e) => {
+                    let Some(commands) = printed(&e) else {
+                        let writes = world.after().2;
+                        if !writes.is_empty() {
+                            say(format!("says only {e}, after {writes:?}"));
+                        }
+                        continue;
+                    };
+                    reports.set(reports.get() + 1);
+                    if commands.is_empty() {
+                        say(format!("prints no command: {e:?}"));
+                    }
+                    for line in &commands {
+                        if let Err(e) = world.paste(line) {
+                            say(format!("`{line}` fails: {e}"));
+                        }
+                    }
+                    if world.after() != clean {
+                        say(format!("{commands:?} differ: {}", difference(&world.after(), &clean)));
+                    }
+                }
+            }
+        }
+    }
+    crate::runtime::testing::watch_git(None);
+    let wrong = wrong.into_inner();
+    assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
+    assert!(reports.get() > cases.len(), "only {} reports", reports.get());
+}

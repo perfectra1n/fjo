@@ -129,6 +129,9 @@ pub fn delete_by_api(
 }
 
 #[cfg(test)]
+mod replay;
+
+#[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
