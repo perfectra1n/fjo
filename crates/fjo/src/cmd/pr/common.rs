@@ -93,11 +93,13 @@ async fn locate(
     selector: Option<&PrSelector>,
 ) -> Result<Found> {
     let Some(selector) = selector else {
-        let slug = rt.repo(globals)?.slug.clone();
-        let branch = support::resolve::current_branch(
+        let repo = rt.repo(globals)?;
+        let branch = support::resolve::current_branch_of(
             rt.git(),
+            repo,
             "a pull request's number, URL or branch name",
         )?;
+        let slug = repo.slug.clone();
         let pr = by_branch(api, &slug, &branch).await?;
         return Ok(Found { slug, pr });
     };

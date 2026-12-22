@@ -174,8 +174,13 @@ pub(crate) async fn resolve_target(
             // Before the repository: outside a checkout, "you did not say what" is the problem,
             // and a repository-resolution error would bury it.
             let here = locate_here(rt.git())?;
-            let slug = rt.repo(globals)?.slug.clone();
-            resolve_here(rt.git(), api, &slug, here).await
+            let repo = rt.repo(globals)?;
+            support::resolve::in_checkout_of(
+                rt.git(),
+                repo,
+                "a [TARGET]: a pull request (42), a branch, or a commit SHA",
+            )?;
+            resolve_here(rt.git(), api, &repo.slug, here).await
         }
         Some(Target::Branch(b)) => {
             let slug = rt.repo(globals)?.slug.clone();
@@ -184,7 +189,8 @@ pub(crate) async fn resolve_target(
         Some(Target::Commit(c)) => {
             let ctx = rt.repo(globals)?;
             // The checkout's objects only say anything about the checkout's repository.
-            let local = ctx.source.is_checkout().then(|| rt.git());
+            let local = crate::cmd::repo::is_checkout_of(rt.git(), ctx).unwrap_or(false);
+            let local = local.then(|| rt.git());
             resolve_commit(local, api, &ctx.slug, c).await
         }
     }?;

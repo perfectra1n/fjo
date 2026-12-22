@@ -55,6 +55,7 @@ use std::path::PathBuf;
 
 use clap::Args as ClapArgs;
 use forgejo_client::Api;
+use forgejo_core::context::RepoContext;
 use forgejo_core::context::git::{AgitPush, AgitRef, FetchSpec, GitCtx};
 use forgejo_core::types::RepoSlug;
 use forgejo_core::types::ids::LabelId;
@@ -166,7 +167,10 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
         let api = support::api(&rt);
-        let slug = rt.repo(globals)?.slug.clone();
+        let repo = rt.repo(globals)?;
+        let slug = repo.slug.clone();
+        // Before any request. AGit names no head: it pushes what is checked out.
+        let head = if args.agit && !args.web { None } else { Some(head_for(&rt, repo, args)?) };
         // The base branch falls back to the repository's own default, which is one request and
         // the difference between `fjo pr create --fill` working and needing `-B main` every
         // time. Asked for only when it is actually the answer: this used to be unconditional,
@@ -204,8 +208,10 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         let draft =
             Draft::assemble(&rt, args, &slug, &base, remote.as_deref(), server_base.as_deref())?;
 
-        if args.web {
-            return open_compare(&rt, &slug, &base, &head_for(&rt, args)?);
+        if args.web
+            && let Some(head) = &head
+        {
+            return open_compare(&rt, &slug, &base, head);
         }
 
         // Written before anything is sent, so a 422 five lines below cannot destroy an editor
@@ -215,10 +221,9 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             None => draft.save(&rt, &slug),
         };
 
-        let created = if args.agit {
-            agit(&rt, &api, args, &slug, &base, &draft, remote.as_deref()).await
-        } else {
-            classic(&rt, &api, args, &slug, &base, &draft).await
+        let created = match head {
+            None => agit(&rt, &api, args, &slug, &base, &draft, remote.as_deref()).await,
+            Some(head) => classic(&api, args, &slug, &base, head, &draft).await,
         };
 
         let pr = match created {
@@ -448,19 +453,18 @@ fn fill_range(
 // ------------------------------------------------------------------------------- the classic path
 
 async fn classic(
-    rt: &Runtime,
     api: &Api,
     args: &Args,
     slug: &RepoSlug,
     base: &str,
+    head: String,
     draft: &Draft,
 ) -> Result<PullRequest> {
-    let head = head_for(rt, args)?;
     let mut body = CreatePullRequestOption {
         title: Some(draft.title.clone()),
         body: Some(draft.body.clone()),
         base: Some(base.to_owned()),
-        head: Some(head.clone()),
+        head: Some(head),
         ..CreatePullRequestOption::default()
     };
     // Three read-only lookups that depend on nothing but the command line, so they run at the
@@ -496,11 +500,13 @@ async fn classic(
 /// Plain `branch` for a pull request inside one repository. `owner:branch` when the branch lives in
 /// a *fork* — which is the normal contributor shape, and the one Forgejo cannot infer, because the
 /// request is made against the base repository and there may be many forks with that branch name.
-fn head_for(rt: &Runtime, args: &Args) -> Result<String> {
+///
+/// The branch checked out here is one of the repository's only in a checkout of it.
+fn head_for(rt: &Runtime, repo: &RepoContext, args: &Args) -> Result<String> {
     if let Some(head) = &args.head {
         return Ok(head.clone());
     }
-    support::resolve::current_branch(rt.git(), "-H/--head")
+    support::resolve::current_branch_of(rt.git(), repo, "-H/--head")
 }
 
 async fn request_reviews(api: &Api, args: &Args, slug: &RepoSlug, pr: &PullRequest) -> Result<()> {

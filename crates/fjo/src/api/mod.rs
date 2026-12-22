@@ -490,6 +490,7 @@ fn strip_api_prefix(endpoint: &str) -> String {
 /// a repository whose name contains a `/` (rejected by Forgejo, but reachable through `-R`)
 /// would otherwise silently address a different route.
 fn substitute(endpoint: &str, rt: &Runtime, globals: &GlobalOpts) -> Result<String> {
+    use crate::cmd::support::resolve::{current_branch, current_branch_of};
     if !endpoint.contains('{') {
         return Ok(endpoint.to_owned());
     }
@@ -504,10 +505,15 @@ fn substitute(endpoint: &str, rt: &Runtime, globals: &GlobalOpts) -> Result<Stri
         let value = match name {
             "owner" => rt.repo(globals)?.slug.owner.clone(),
             "repo" => rt.repo(globals)?.slug.name.clone(),
-            "branch" => crate::cmd::support::resolve::current_branch(
-                rt.git(),
-                "the branch in the path instead of {branch}",
-            )?,
+            "branch" => {
+                let instead = "the branch in the path instead of {branch}";
+                // A path that spells its repository out does not ask which one this is.
+                if endpoint.contains("{owner}") || endpoint.contains("{repo}") {
+                    current_branch_of(rt.git(), rt.repo(globals)?, instead)?
+                } else {
+                    current_branch(rt.git(), instead)?
+                }
+            }
             other => {
                 return Err(usage(format!(
                     "{{{other}}} is not a placeholder fjo substitutes; \

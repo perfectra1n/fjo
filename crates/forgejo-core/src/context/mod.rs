@@ -183,9 +183,14 @@ impl RepoSource {
     /// Whether the repository was inferred from the current checkout's remotes, so that the
     /// checkout's objects and branches are that repository's.
     ///
-    /// `-R`, `$FJO_REPO` and a URL can name any repository, whatever is checked out here.
+    /// `-R`, `$FJO_REPO` and a URL can name any repository, whatever is checked out here, and so
+    /// can a repository saved by name in `fjo-resolved`: only `base` says it is the remote's.
     pub fn is_checkout(&self) -> bool {
-        matches!(self, Self::Remote { .. } | Self::GitConfig { .. })
+        match self {
+            Self::Remote { .. } => true,
+            Self::GitConfig { value, .. } => value == RESOLVED_BASE,
+            Self::Flag | Self::Env { .. } | Self::Url => false,
+        }
     }
 }
 

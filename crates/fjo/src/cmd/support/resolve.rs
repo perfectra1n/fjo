@@ -591,20 +591,41 @@ pub fn current_branch(git: &dyn GitCtx, instead: &str) -> Result<String> {
     })
 }
 
+/// The branch checked out in `git`, for a command about `repo`: refused when this is not a
+/// checkout of `repo`, whose branch of the same name is another one. `instead` is as for
+/// [`current_branch`].
+pub fn current_branch_of(git: &dyn GitCtx, repo: &RepoContext, instead: &str) -> Result<String> {
+    let branch = current_branch(git, instead)?;
+    in_checkout_of(git, repo, instead)?;
+    Ok(branch)
+}
+
+/// Refuses to go by what is checked out in `git` when it is not `repo`.
+pub fn in_checkout_of(git: &dyn GitCtx, repo: &RepoContext, instead: &str) -> Result<()> {
+    if crate::cmd::repo::is_checkout_of(git, repo)? {
+        return Ok(());
+    }
+    Err(usage(format!(
+        "this is not a checkout of {}, so what is checked out here does not say what to act on \
+         there; pass {instead}",
+        repo.slug
+    )))
+}
+
 /// The branch checked out in `git` when it is a checkout of `repo`, else `repo`'s default branch.
 ///
 /// Another repository's checkout says nothing about `repo`: under `-R other/repo` its branch
-/// would be one `repo` may not have, or has with something else on it. The request is made only when there is no checked-out branch, so a command run inside a
-/// checkout stays offline. Failing to ask git is the same as having no branch: the default is
+/// would be one `repo` may not have, or has with something else on it. The request is made only
+/// when there is no checked-out branch, so a command run inside a checkout stays offline. Failing to ask git is the same as having no branch: the default is
 /// still a good answer.
 pub async fn current_or_default_branch(
     git: &dyn GitCtx,
     api: &Api,
     repo: &RepoContext,
 ) -> Result<String> {
-    let here = repo.source.is_checkout()
-        || crate::cmd::repo::remote_in(git, repo.host.key(), &repo.slug).is_ok_and(|r| r.is_some());
-    if here && let Ok(Some(branch)) = git.current_branch() {
+    if crate::cmd::repo::is_checkout_of(git, repo).unwrap_or(false)
+        && let Ok(Some(branch)) = git.current_branch()
+    {
         return Ok(branch);
     }
     default_branch(api, &repo.slug).await
