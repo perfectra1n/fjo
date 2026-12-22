@@ -412,6 +412,67 @@ fn every_template_catalogue_lists_names_that_can_be_fetched_back_by_name() {
     );
 }
 
+/// The porcelain over the same catalogues: what `repo create --license/--gitignore/--label-set`
+/// accept, listed and shown without a checkout.
+///
+/// `repo license view` prints the licence text itself, so the assertion is on words every MIT
+/// licence carries; a missing licence is the not-found exit, not an empty page.
+#[test]
+fn the_instance_offers_licences_gitignores_and_label_sets() {
+    let inst = instance_or_skip!();
+    cover!(
+        porcelain: [
+            "repo license list",
+            "repo license view",
+            "repo gitignore list",
+            "repo gitignore view",
+            "repo label-set list",
+            "repo label-set view",
+        ],
+        hits: [
+            "listLicenseTemplates",
+            "getLicenseTemplateInfo",
+            "listGitignoresTemplates",
+            "getGitignoreTemplateInfo",
+            "listLabelTemplates",
+            "getLabelTemplateInfo",
+        ]
+    );
+
+    // Every page: Forgejo ships the whole SPDX list, more than any fixed window.
+    let keys = inst.fjo(["repo", "license", "list", "--paginate", "--json", "key"]);
+    keys.assert_ok("fjo repo license list --json key");
+    assert!(
+        keys.json().as_array().expect("an array").iter().any(|l| l["key"] == "MIT"),
+        "MIT is among the licences every Forgejo ships: {}",
+        keys.stdout
+    );
+    inst.fjo(["repo", "license", "view", "MIT"])
+        .assert_ok("fjo repo license view MIT")
+        .assert_says("Permission is hereby granted");
+    inst.fjo(["repo", "license", "view", "no-such-licence"])
+        .assert_code(5, "a licence the instance does not have")
+        .assert_says("fjo repo license list");
+
+    inst.fjo(["repo", "gitignore", "list", "--paginate"])
+        .assert_ok("fjo repo gitignore list")
+        .assert_says("Rust");
+    inst.fjo(["repo", "gitignore", "view", "Rust"])
+        .assert_ok("fjo repo gitignore view Rust")
+        .assert_says("target");
+
+    inst.fjo(["repo", "label-set", "list"])
+        .assert_ok("fjo repo label-set list")
+        .assert_says("Default");
+    let set = inst.fjo(["repo", "label-set", "view", "Default", "--json", "name"]);
+    set.assert_ok("fjo repo label-set view Default");
+    assert!(
+        set.json().as_array().is_some_and(|a| !a.is_empty()),
+        "the Default label set holds labels: {}",
+        set.stdout
+    );
+}
+
 /// `/version`, `/signing-key.gpg` and `/signing-key.ssh` — three operations that between them
 /// exercise every non-JSON exit in `crates/fjo/src/raw.rs`.
 ///

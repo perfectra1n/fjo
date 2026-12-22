@@ -32,6 +32,7 @@ pub mod fork;
 pub mod list;
 pub mod set_default;
 pub mod sync;
+pub mod templates;
 pub mod view;
 
 use clap::{Args as ClapArgs, Subcommand};
@@ -82,6 +83,22 @@ pub enum Cmd {
     SetDefault(set_default::Args),
     /// Show what happened in a repository: pushes, issues, reviews, releases
     Activity(activity::Args),
+    /// List and view the licence templates `repo create --license` takes
+    License {
+        #[command(subcommand)]
+        command: templates::LicenseCmd,
+    },
+    /// List and view the .gitignore templates `repo create --gitignore` takes
+    Gitignore {
+        #[command(subcommand)]
+        command: templates::GitignoreCmd,
+    },
+    /// List and view the label sets `repo create --label-set` takes
+    #[command(name = "label-set")]
+    LabelSet {
+        #[command(subcommand)]
+        command: templates::LabelSetCmd,
+    },
 }
 
 impl Cmd {
@@ -99,6 +116,9 @@ impl Cmd {
             // The new address, and the name recorded.
             Self::Rename(_) | Self::SetDefault(_) => FieldTable::MESSAGE,
             Self::Activity(_) => FieldTable::Model(forgejo_client::fields::FIELDS_ACTIVITY),
+            Self::License { command } => command.fields(),
+            Self::Gitignore { command } => command.fields(),
+            Self::LabelSet { command } => command.fields(),
         }
     }
 }
@@ -148,6 +168,15 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         Cmd::Activity(a) => {
             in_runtime(globals, emit, async |rt, out| activity::run(rt, globals, a, out).await)
         }
+        Cmd::License { command } => in_runtime(globals, emit, async |rt, out| {
+            templates::run_license(rt, globals, command, out).await
+        }),
+        Cmd::Gitignore { command } => in_runtime(globals, emit, async |rt, out| {
+            templates::run_gitignore(rt, globals, command, out).await
+        }),
+        Cmd::LabelSet { command } => in_runtime(globals, emit, async |rt, out| {
+            templates::run_label_set(rt, globals, command, out).await
+        }),
     }
 }
 
@@ -354,6 +383,40 @@ mod output_contract {
         let fake = t::on(fake, "DELETE", "/api/v1/repos/o/r", t::empty());
         let fake =
             t::on(fake, "GET", "/api/v1/user", Canned::json(200, r#"{"id":7,"login":"me"}"#));
+        let fake = t::on(
+            fake,
+            "GET",
+            "/api/v1/licenses",
+            Canned::json(200, r#"[{"key":"MIT","name":"MIT License","url":"u"}]"#),
+        );
+        let fake = t::on(
+            fake,
+            "GET",
+            "/api/v1/licenses/MIT",
+            Canned::json(
+                200,
+                r#"{"key":"MIT","name":"MIT License","url":"u","implementation":"","body":"MIT License\n"}"#,
+            ),
+        );
+        let fake =
+            t::on(fake, "GET", "/api/v1/gitignore/templates", Canned::json(200, r#"["Rust"]"#));
+        let fake = t::on(
+            fake,
+            "GET",
+            "/api/v1/gitignore/templates/Rust",
+            Canned::json(200, r#"{"name":"Rust","source":"/target\n"}"#),
+        );
+        let fake =
+            t::on(fake, "GET", "/api/v1/label/templates", Canned::json(200, r#"["Default"]"#));
+        let fake = t::on(
+            fake,
+            "GET",
+            "/api/v1/label/templates/Default",
+            Canned::json(
+                200,
+                r#"[{"name":"Kind/Bug","color":"ee0701","exclusive":true,"description":"Broken"}]"#,
+            ),
+        );
         Arc::new(fake)
     }
 
@@ -391,6 +454,22 @@ mod output_contract {
             &["repo", "archive", "o/r", "--yes"],
             &["repo", "unarchive", "o/r", "--yes", "--json"],
             &["repo", "delete", "o/r", "--yes"],
+            &["repo", "license", "list"],
+            &["repo", "license", "list", "--json", "key"],
+            &["repo", "license", "list", "--jq", ".[].name"],
+            &["repo", "license", "list", "--json"],
+            &["repo", "license", "view", "MIT"],
+            &["repo", "license", "view", "MIT", "--json", "key,name"],
+            &["repo", "gitignore", "list"],
+            &["repo", "gitignore", "list", "--json", "name"],
+            &["repo", "gitignore", "list", "--json"],
+            &["repo", "gitignore", "view", "Rust"],
+            &["repo", "gitignore", "view", "Rust", "--jq", ".source"],
+            &["repo", "label-set", "list"],
+            &["repo", "label-set", "list", "--jq", ".[].name"],
+            &["repo", "label-set", "view", "Default"],
+            &["repo", "label-set", "view", "Default", "--json", "name,exclusive"],
+            &["repo", "label-set", "view", "Default", "--json"],
         ];
         insta::assert_snapshot!(t::output_report(runs, &fake(), t::checkout));
     }
