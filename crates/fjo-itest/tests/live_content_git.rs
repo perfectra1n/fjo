@@ -1108,8 +1108,9 @@ fn deleting_a_release_by_tag_leaves_the_git_tag_behind() {
 ///   the command follows `browser_download_url` under the instance's *web* root. That is a
 ///   different host path, a different auth surface, and the only way to know it works is to
 ///   compare the bytes that come back with the bytes that went up.
-/// * **`upload --clobber` is delete-then-upload**, not a replace, so a failure between the two
-///   loses the asset. Asserting the final contents is what distinguishes the two outcomes.
+/// * **`upload --clobber` replaces an asset in three steps** (upload under a temporary name,
+///   delete the old one, rename), asserted end to end in
+///   `release_assets_rename_and_the_latest_release_is_the_default`.
 #[test]
 fn the_release_porcelain_drives_a_whole_lifecycle_including_the_web_download() {
     let inst = instance_or_skip!();
@@ -1260,6 +1261,246 @@ fn the_release_porcelain_drives_a_whole_lifecycle_including_the_web_download() {
         .assert_ok("fjo release delete");
     let (code, _) = repo.api("GET", "releases/tags/v1.0.0", None);
     assert_eq!(code, 404, "the release survived its own deletion");
+}
+
+/// The release verbs that pick a release or an asset for you, against a real Forgejo: the latest
+/// release when no tag is given, an asset renamed by name, the list sorted by publish date, a
+/// draft's `--target`, and several releases and assets deleted in one call.
+///
+/// What it pins about the server:
+///
+/// * **`/releases/latest` skips drafts and prereleases**, so `view` and `download` with no tag
+///   land on the newest *published* release even though a draft was made after it.
+/// * **`target_commitish` on a draft is stored** and read back, which is what `--target` is for.
+/// * **A rename is a PATCH of the attachment**, and the bytes stay reachable under the new name.
+#[test]
+fn release_assets_rename_and_the_latest_release_is_the_default() {
+    let inst = instance_or_skip!();
+    cover!(
+        porcelain: [
+            "release edit-asset",
+            "release view",
+            "release download",
+            "release list",
+            "release edit",
+            "release delete",
+            "release delete-asset",
+            "release upload"
+        ],
+        hits: [
+            "repoGetLatestRelease",
+            "repoCreateReleaseAttachment",
+            "repoEditReleaseAttachment",
+            "repoDeleteReleaseAttachment",
+            "repoDeleteRelease"
+        ]
+    );
+    let repo = TestRepo::create_initialized(inst, "release-more");
+    let slug = repo.slug();
+    let scratch = Scratch::new("release-more");
+    let (one, two) = (scratch.join("one.txt"), scratch.join("two.txt"));
+    std::fs::write(&one, b"first file").expect("write one.txt");
+    std::fs::write(&two, b"second file").expect("write two.txt");
+
+    inst.fjo(["release", "create", "v1.0.0", "-R", &slug, "-n", "old"]).assert_ok("create v1");
+    inst.fjo([
+        "release",
+        "create",
+        "v2.0.0",
+        "-R",
+        &slug,
+        "-n",
+        "new",
+        &one.to_string_lossy(),
+        &two.to_string_lossy(),
+    ])
+    .assert_ok("create v2");
+    inst.fjo(["release", "create", "v3.0.0-draft", "-R", &slug, "--draft", "--target", "main"])
+        .assert_ok("create the draft");
+
+    let latest = inst.fjo(["release", "view", "-R", &slug, "--json", "tag_name"]);
+    latest.assert_ok("fjo release view with no tag");
+    assert_eq!(latest.json()["tag_name"], "v2.0.0", "not the latest published: {}", latest.stdout);
+
+    let dir = scratch.join("latest");
+    inst.fjo(["release", "download", "-R", &slug, "-p", "one.*", "-D", &dir.to_string_lossy()])
+        .assert_ok("fjo release download with no tag");
+    assert_eq!(std::fs::read(dir.join("one.txt")).expect("one.txt downloaded"), b"first file");
+
+    inst.fjo(["release", "edit-asset", "v2.0.0", "one.txt", "--name", "uno.txt", "-R", &slug])
+        .assert_ok("fjo release edit-asset");
+    let viewed = inst.fjo(["release", "view", "v2.0.0", "-R", &slug, "--json", "assets"]);
+    viewed.assert_ok("fjo release view v2.0.0");
+    let mut names: Vec<String> = viewed.json()["assets"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .map(|a| a["name"].as_str().unwrap_or_default().to_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["two.txt", "uno.txt"], "the rename did not land: {}", viewed.stdout);
+    let renamed = scratch.join("renamed");
+    inst.fjo([
+        "release",
+        "download",
+        "v2.0.0",
+        "-R",
+        &slug,
+        "-p",
+        "uno.txt",
+        "-D",
+        &renamed.to_string_lossy(),
+    ])
+    .assert_ok("download the renamed asset");
+    assert_eq!(std::fs::read(renamed.join("uno.txt")).expect("uno.txt"), b"first file");
+
+    // `--clobber` uploads the new file under a temporary name, deletes the old asset, then
+    // renames the new one: only a server proves the rename lands and leaves exactly one.
+    let replacement = scratch.join("uno.txt");
+    std::fs::write(&replacement, b"replaced file").expect("write the replacement");
+    inst.fjo([
+        "release",
+        "upload",
+        "v2.0.0",
+        "-R",
+        &slug,
+        "--clobber",
+        &replacement.to_string_lossy(),
+    ])
+    .assert_ok("fjo release upload --clobber");
+    let viewed = inst.fjo(["release", "view", "v2.0.0", "-R", &slug, "--json", "assets"]);
+    viewed.assert_ok("fjo release view after --clobber");
+    let mut names: Vec<String> = viewed.json()["assets"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .map(|a| a["name"].as_str().unwrap_or_default().to_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["two.txt", "uno.txt"], "--clobber left the wrong assets: {}", viewed.stdout);
+    let clobbered = scratch.join("clobbered");
+    inst.fjo([
+        "release",
+        "download",
+        "v2.0.0",
+        "-R",
+        &slug,
+        "-p",
+        "uno.txt",
+        "-D",
+        &clobbered.to_string_lossy(),
+    ])
+    .assert_ok("download the replaced asset");
+    assert_eq!(std::fs::read(clobbered.join("uno.txt")).expect("uno.txt"), b"replaced file");
+
+    let listed = inst.fjo([
+        "release", "list", "-R", &slug, "--draft", "false", "--order", "asc", "--json", "tag_name",
+    ]);
+    listed.assert_ok("fjo release list --order asc");
+    let tags: Vec<String> = listed
+        .json()
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .map(|r| r["tag_name"].as_str().unwrap_or_default().to_owned())
+        .collect();
+    assert_eq!(tags, ["v1.0.0", "v2.0.0"], "not oldest first: {}", listed.stdout);
+
+    let (code, body) =
+        repo.api("POST", "branches", Some(r#"{"new_branch_name":"next","old_ref_name":"main"}"#));
+    assert_eq!(code, 201, "{body}");
+    inst.fjo(["release", "edit", "v3.0.0-draft", "--target", "next", "-R", &slug])
+        .assert_ok("fjo release edit --target");
+    let (code, body) = repo.api("GET", "releases?draft=true", None);
+    assert_eq!(code, 200, "{body}");
+    let drafts: serde_json::Value = serde_json::from_str(&body).expect("releases");
+    let draft = drafts
+        .as_array()
+        .and_then(|a| a.iter().find(|r| r["tag_name"] == "v3.0.0-draft"))
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(draft["target_commitish"], "next", "--target was not stored: {body}");
+
+    inst.fjo(["release", "delete-asset", "v2.0.0", "uno.txt", "two.txt", "-R", &slug, "--yes"])
+        .assert_ok("fjo release delete-asset with two names");
+    let (_, body) = repo.api("GET", "releases/tags/v2.0.0", None);
+    let rel: serde_json::Value = serde_json::from_str(&body).expect("a release");
+    assert_eq!(rel["assets"].as_array().map(Vec::len), Some(0), "assets left: {body}");
+
+    // One missing tag stops the whole call before anything is deleted.
+    let refused = inst.fjo(["release", "delete", "v1.0.0", "v9.9.9", "-R", &slug, "--yes"]);
+    // The failed check's own code: a missing release is not found, 5.
+    assert_eq!(refused.code, Some(5), "a missing tag fails the call: {}", refused.stderr);
+    let (code, _) = repo.api("GET", "releases/tags/v1.0.0", None);
+    assert_eq!(code, 200, "v1.0.0 was deleted although v9.9.9 does not exist");
+
+    let deleted = inst
+        .fjo(["release", "delete", "v1.0.0", "v2.0.0", "-R", &slug, "--yes", "--json", "tag_name"]);
+    deleted.assert_ok("fjo release delete with two tags");
+    assert_eq!(deleted.json().as_array().map(Vec::len), Some(2), "{}", deleted.stdout);
+    for tag in ["v1.0.0", "v2.0.0"] {
+        let (code, _) = repo.api("GET", &format!("releases/tags/{tag}"), None);
+        assert_eq!(code, 404, "{tag} survived the bulk delete");
+    }
+}
+
+/// Two answers of Forgejo's that read as a success and are not one: an edit with empty notes, which
+/// keeps the notes, and the deletion of a tag that does not exist.
+#[test]
+fn empty_notes_and_a_drafts_missing_tag_are_not_taken_for_done() {
+    let inst = instance_or_skip!();
+    cover!(
+        porcelain: ["release edit", "release create", "release delete"],
+        hits: ["repoGetTag", "repoDeleteTag", "repoEditRelease"]
+    );
+    let repo = TestRepo::create_initialized(inst, "release-quiet");
+    let slug = repo.slug();
+
+    // Forgejo takes an empty body for "leave it", so `edit` refuses one. If this ever fails, the
+    // refusal can go.
+    let created =
+        inst.fjo(["release", "create", "v2.0.0", "-n", "new", "-R", &slug, "--json", "id"]);
+    created.assert_ok("fjo release create");
+    let id = created.json()["id"].as_i64().expect("an id");
+    let (code, body) = repo.api("PATCH", &format!("releases/{id}"), Some(r#"{"body":""}"#));
+    assert_eq!(code, 200, "{body}");
+    let after: serde_json::Value = serde_json::from_str(&body).expect("a release");
+    assert_eq!(after["body"], "new", "Forgejo now clears the notes: {body}");
+    let refused = inst.fjo(["release", "edit", "v2.0.0", "-n", "", "-R", &slug]);
+    assert_eq!(refused.code, Some(2), "empty notes: {}", refused.stderr);
+
+    inst.fjo(["release", "create", "v3.0.0-draft", "-R", &slug, "--draft"])
+        .assert_ok("create a draft of a new tag");
+    // A draft has no git tag until it is published, unless its tag was there first. Forgejo
+    // answers the deletion of a tag that does not exist with a success, so only the lookup
+    // before it can tell the two apart.
+    let (code, body) =
+        repo.api("POST", "tags", Some(r#"{"tag_name":"v4.0.0-draft","target":"main"}"#));
+    assert_eq!(code, 201, "{body}");
+    inst.fjo(["release", "create", "v4.0.0-draft", "-R", &slug, "--draft"])
+        .assert_ok("create a draft of an existing tag");
+    let drafts = inst.fjo([
+        "release",
+        "delete",
+        "v3.0.0-draft",
+        "v4.0.0-draft",
+        "--cleanup-tag",
+        "--yes",
+        "-R",
+        &slug,
+    ]);
+    drafts.assert_ok("fjo release delete --cleanup-tag with two drafts");
+    let said = format!("{}{}", drafts.stdout, drafts.stderr);
+    assert!(
+        said.contains("v4.0.0-draft and its git tag"),
+        "the tag it deleted is not named: {said}"
+    );
+    assert!(!said.contains("v3.0.0-draft and its git tag"), "a tag that never existed: {said}");
+    let (code, _) = repo.api("GET", "tags/v4.0.0-draft", None);
+    assert_eq!(code, 404, "the draft's tag survived --cleanup-tag");
 }
 
 // ----------------------------------------------------------------------------------- wiki

@@ -1,48 +1,34 @@
 //! `fjo release` — releases and their assets.
 //!
-//! # Uploads stream; they are never buffered
-//!
-//! `forgejo_core::http::multipart` builds the body from a `Part::file`, which is read as a
-//! stream, so a 2 GB asset never lands in RAM. Nothing here reads a file into a `Vec` — that is
-//! the single most important property of this module, and it is why `upload` hands the client a
-//! `Part` and a `Progress` rather than bytes.
-//!
-//! # HTTP 413 is Forgejo's quota, not a size limit
-//!
-//! Forgejo counts LFS objects, packages and release assets against one quota and answers 413
-//! when it is exceeded. `ErrorKind::QuotaExceeded` already renders that with a remedy, so every
-//! upload error is returned untouched: wrapping it in a local "upload failed" would throw away
-//! both the reason and the remedy. See [`upload_one`].
-//!
-//! # Assets are downloaded from the web root, not from the API
-//!
-//! There is no API route that returns an asset's bytes:
-//! `GET /repos/{o}/{r}/releases/{id}/assets/{attachment_id}` answers with JSON metadata.
-//! Downloads therefore go to `Attachment.browser_download_url`, which is under the instance's
-//! *web* root. See [`web_get`] for how that is reached.
+//! Their assets are in [`assets`].
 
-use std::io::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use clap::{Args as ClapArgs, Subcommand};
 use forgejo_client::query::RepoCompareDiffQuery;
+use forgejo_core::dry_run::withheld;
 use forgejo_core::error::{Error, Result};
-use forgejo_core::http::{Part, Progress};
 use forgejo_core::types::sha::abbreviate;
 use forgejo_core::types::{CommitSha, RepoSlug};
-use forgejo_model::{Attachment, AttachmentType, Release};
-use futures::StreamExt;
+use forgejo_model::Release;
+use futures::{StreamExt, TryStreamExt};
 
-use crate::args::YesArg;
+use crate::args::{SortOrder, YesArg};
 use crate::cmd::issue::shared::{self, Cx, ReleasePatch};
 use crate::cmd::support;
 use crate::cmd::support::editor::{BodyNames, BodySource};
 use crate::cmd::support::emit::{Emit, FieldTable, Prepared};
+use crate::cmd::support::interact::{self, Holds};
 use crate::cmd::support::render::Blank;
 use crate::cmd::support::steps::{self, Steps};
 use crate::cmd::support::targets::Plan;
+use crate::cmd::support::transfer::{self, Save};
 use crate::global::GlobalOpts;
-use crate::output::{self, Dest, Table, Term, escape};
+use crate::output::{Table, Term, escape};
+
+mod assets;
+
+use assets::Upload;
 
 #[derive(Debug, ClapArgs)]
 #[command(long_about = LONG_ABOUT)]
@@ -60,7 +46,10 @@ Uploads are streamed. Downloads use the server's web URLs.
   fjo release create v1.0.0 ./dist/* --generate-notes
   fjo release upload v1.0.0 ./dist/extra.tar.gz
   fjo release download v1.0.0 -p '*.tar.gz' -D ./dl
-  fjo release download v1.0.0 -A tar.gz -O - | tar tzf -";
+  fjo release download v1.0.0 -A tar.gz -O - | tar tzf -
+  fjo release view                       # the latest release
+  fjo release edit v1.0.0 -e             # its notes, in your editor
+  fjo release edit-asset v1.0.0 fjo.tgz --name fjo-linux.tgz";
 
 #[derive(Debug, Subcommand)]
 pub enum Cmd {
@@ -72,14 +61,16 @@ pub enum Cmd {
     View(ViewArgs),
     /// Change a release's title, notes or flags
     Edit(EditArgs),
-    /// Delete a release
+    /// Delete releases
     Delete(DeleteArgs),
     /// Upload assets to an existing release
     Upload(UploadArgs),
     /// Download a release's assets, or its source archive
     Download(DownloadArgs),
-    /// Delete one asset from a release
+    /// Delete assets from a release
     DeleteAsset(DeleteAssetArgs),
+    /// Rename an asset of a release
+    EditAsset(EditAssetArgs),
 }
 
 /// A release, by tag.
@@ -90,7 +81,15 @@ pub struct TagArgs {
     pub tag: String,
 }
 
-#[derive(Debug, ClapArgs)]
+/// A release by tag, or the latest one.
+#[derive(Debug, Default, ClapArgs)]
+pub struct MaybeTagArgs {
+    /// Tag name. Defaults to the latest release that is neither a draft nor a prerelease
+    #[arg(value_name = "TAG", value_parser = crate::args::ref_name)]
+    pub tag: Option<String>,
+}
+
+#[derive(Debug, Default, ClapArgs)]
 pub struct ListArgs {
     /// Only drafts, or only published releases
     #[arg(long, value_name = "BOOL")]
@@ -99,6 +98,10 @@ pub struct ListArgs {
     /// Only prereleases, or only stable releases
     #[arg(long, value_name = "BOOL")]
     pub prerelease: Option<bool>,
+
+    /// Newest first (desc, the default), or oldest first
+    #[arg(long, value_enum, value_name = "ORDER")]
+    pub order: Option<SortOrder>,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -122,6 +125,10 @@ pub struct CreateArgs {
     /// Read the notes from a file; '-' reads stdin
     #[arg(short = 'F', long = "notes-file", value_name = "FILE")]
     pub notes_file: Option<String>,
+
+    /// Write the notes in the editor, starting from the ones the other flags give
+    #[arg(short = 'e', long)]
+    pub editor: bool,
 
     /// Write the notes from the commits since the previous release
     #[arg(long)]
@@ -147,7 +154,7 @@ pub struct CreateArgs {
 #[derive(Debug, ClapArgs)]
 pub struct ViewArgs {
     #[command(flatten)]
-    pub target: TagArgs,
+    pub target: MaybeTagArgs,
 
     /// Open the release in a browser
     #[arg(short = 'w', long)]
@@ -171,6 +178,14 @@ pub struct EditArgs {
     #[arg(short = 'F', long = "notes-file", value_name = "FILE")]
     pub notes_file: Option<String>,
 
+    /// Edit the notes in the editor, starting from the ones it has
+    #[arg(short = 'e', long, conflicts_with_all = ["notes", "notes_file"])]
+    pub editor: bool,
+
+    /// Branch or commit the tag is made at when a draft is published
+    #[arg(long = "target", value_name = "REF", value_parser = crate::args::ref_name)]
+    pub commitish: Option<String>,
+
     /// Make it a draft, or publish it
     #[arg(long, value_name = "BOOL")]
     pub draft: Option<bool>,
@@ -189,8 +204,9 @@ pub struct EditArgs {
 
 #[derive(Debug, ClapArgs)]
 pub struct DeleteArgs {
-    #[command(flatten)]
-    pub target: TagArgs,
+    /// The releases to delete, by tag. All are checked before any is deleted
+    #[arg(value_name = "TAG", required = true, value_parser = crate::args::ref_name)]
+    pub tags: Vec<String>,
 
     /// Also delete the git tag
     #[arg(long)]
@@ -214,38 +230,25 @@ pub struct UploadArgs {
     pub clobber: bool,
 
     /// Name the asset something other than the file's basename. Only with one file
-    #[arg(long, value_name = "NAME")]
+    #[arg(long, value_name = "NAME", value_parser = transfer::file_name)]
     pub name: Option<String>,
 }
 
 #[derive(Debug, ClapArgs)]
 pub struct DownloadArgs {
     #[command(flatten)]
-    pub target: TagArgs,
+    pub target: MaybeTagArgs,
 
-    /// Only assets whose name matches this glob. Repeatable
+    /// Only the asset with this name, or those whose name matches this glob (*, ?). Repeatable
     #[arg(short = 'p', long, value_name = "GLOB")]
     pub pattern: Vec<String>,
 
     /// Download the source archive instead of the assets
-    #[arg(short = 'A', long, value_name = "FORMAT", value_enum)]
+    #[arg(short = 'A', long, value_name = "FORMAT", value_enum, conflicts_with = "pattern")]
     pub archive: Option<Archive>,
 
-    /// Directory to write into. Created if missing
-    #[arg(short = 'D', long, value_name = "DIR")]
-    pub dir: Option<PathBuf>,
-
-    /// Write to this file; '-' is stdout. Only with a single asset
-    #[arg(short = 'O', value_name = "FILE")]
-    pub output: Option<String>,
-
-    /// Overwrite files that already exist
-    #[arg(long, conflicts_with = "skip_existing")]
-    pub clobber: bool,
-
-    /// Leave files that already exist alone
-    #[arg(long)]
-    pub skip_existing: bool,
+    #[command(flatten)]
+    pub save: Save,
 }
 
 /// The two archive formats Forgejo serves for a tag.
@@ -271,17 +274,31 @@ pub struct DeleteAssetArgs {
     #[command(flatten)]
     pub target: TagArgs,
 
-    /// The asset's name, as `fjo release view` prints it
-    #[arg(value_name = "NAME")]
-    pub name: String,
+    /// The assets to delete, by name. All are checked before any is deleted
+    #[arg(value_name = "NAME", required = true)]
+    pub names: Vec<String>,
 
     #[command(flatten)]
     pub yes: YesArg,
 }
 
+#[derive(Debug, ClapArgs)]
+pub struct EditAssetArgs {
+    #[command(flatten)]
+    pub target: TagArgs,
+
+    /// The asset's name, as `fjo release view` prints it
+    #[arg(value_name = "NAME")]
+    pub name: String,
+
+    /// Its new name
+    #[arg(long = "name", value_name = "NEW-NAME", value_parser = transfer::file_name)]
+    pub new_name: String,
+}
+
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     let table = match &args.command {
-        Cmd::Upload(_) | Cmd::DeleteAsset(_) => {
+        Cmd::Upload(_) | Cmd::DeleteAsset(_) | Cmd::EditAsset(_) => {
             FieldTable::Model(forgejo_client::fields::FIELDS_ATTACHMENT)
         }
         Cmd::Download(_) => FieldTable::Prose("`release download` writes files, not a document"),
@@ -301,9 +318,10 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             Cmd::View(a) => view(cx, a).await,
             Cmd::Edit(a) => edit(cx, a).await,
             Cmd::Delete(a) => delete(cx, a).await,
-            Cmd::Upload(a) => upload(cx, a).await,
-            Cmd::Download(a) => download(cx, globals, a).await,
-            Cmd::DeleteAsset(a) => delete_asset(cx, a).await,
+            Cmd::Upload(a) => assets::upload(cx, a).await,
+            Cmd::Download(a) => assets::download(cx, globals, a).await,
+            Cmd::DeleteAsset(a) => assets::delete(cx, a).await,
+            Cmd::EditAsset(a) => assets::edit(cx, a).await,
         }
     })
 }
@@ -322,13 +340,21 @@ async fn list(cx: &mut Cx, globals: &GlobalOpts, a: &ListArgs) -> Result<()> {
     let support::Fetched { items: releases, total, window } = {
         let (owner, name) = (cx.owner()?, cx.name()?);
         let ops = cx.api.repo();
-        support::fetch(
-            globals,
-            support::Window::new(globals),
-            ops.list_releases(owner, name, &query),
-            |p| ops.list_releases_page(owner, name, &query, p),
-        )
-        .await?
+        let window = support::Window::new(globals);
+        if a.order == Some(SortOrder::Asc) {
+            // Forgejo lists them newest first and takes no order, so the oldest are at the end.
+            let mut items: Vec<Release> =
+                ops.list_releases(owner, name, &query).try_collect().await?;
+            items.reverse();
+            let total = Some(items.len() as u64);
+            window.apply_vec(&mut items);
+            support::Fetched { items, total, window }
+        } else {
+            support::fetch(globals, window, ops.list_releases(owner, name, &query), |p| {
+                ops.list_releases_page(owner, name, &query, p)
+            })
+            .await?
+        }
     };
 
     if cx.emit.machine() {
@@ -387,10 +413,7 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
     // Every asset is checked before the release exists. Creating a release and *then* failing on
     // a mistyped path leaves a published, empty release behind, which somebody has to clean up
     // by hand — and which a CI job has already announced.
-    for path in &a.assets {
-        check_readable(path)?;
-    }
-    distinct_names(&a.assets)?;
+    assets::check(&a.assets)?;
 
     if a.verify_tag {
         // gh's `--verify-tag`: refuse rather than create the tag. Forgejo creates a tag from
@@ -419,6 +442,11 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
         }
     }
 
+    if a.editor {
+        // Saved empty, it is a release without notes, as in `gh`.
+        notes = cx.interact.edit(&notes, support::Ext::Markdown, Holds::Notes)?;
+    }
+
     let body = forgejo_model::CreateReleaseOption {
         tag_name: a.tag.clone(),
         target_commitish: a.target.clone(),
@@ -429,11 +457,12 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
         ..forgejo_model::CreateReleaseOption::default()
     };
     let release = cx.api.repo().create_release(cx.owner()?, cx.name()?, &body).await?;
+    interact::delivered();
 
     let mut steps = Steps::default();
     steps.done(format!("release {} was created ({})", release.tag_name, release.html_url));
     let to = Upload { release: &release, rename: None, clobber: false };
-    let uploaded = upload_all(cx, &to, &a.assets, &mut steps).await?;
+    let uploaded = assets::upload_all(cx, &to, &a.assets, &mut steps).await?;
 
     if cx.emit.machine() {
         // The release as it is *after* the uploads, so `--json assets` is not empty.
@@ -510,7 +539,7 @@ async fn generate_notes(cx: &Cx, tag: &str) -> Result<String> {
 // ---------------------------------------------------------------------------------- view
 
 async fn view(cx: &mut Cx, a: &ViewArgs) -> Result<()> {
-    let release = shared::release_by_tag(cx, &a.target.tag).await?;
+    let release = shared::release_for(cx, a.target.tag.as_deref()).await?;
     if a.web {
         return cx.interact.open(&support::WebUrl::from_server(&release.html_url));
     }
@@ -560,42 +589,81 @@ async fn edit(cx: &mut Cx, a: &EditArgs) -> Result<()> {
     let notes =
         BodySource { text: a.notes.as_deref(), file: a.notes_file.as_deref(), names: NOTES }
             .read(&mut std::io::stdin())?;
+    if a.title.as_deref().is_some_and(str::is_empty) {
+        return Err(kept_as_is("title", "--title"));
+    }
+    if notes.as_deref().is_some_and(str::is_empty) {
+        return Err(kept_as_is("notes", "the notes"));
+    }
 
-    let patch = ReleasePatch {
+    let mut patch = ReleasePatch {
         tag_name: a.new_tag.clone(),
+        target_commitish: a.commitish.clone(),
         name: a.title.clone(),
         body: notes,
         draft: a.draft,
         prerelease: a.prerelease,
-        ..ReleasePatch::default()
     };
-    if patch.is_empty() {
+    if patch.is_empty() && !a.editor {
         return Err(support::usage(
-            "nothing to change; pass --title, -n/--notes, -F/--notes-file, --draft, \
-             --prerelease or --tag",
+            "nothing to change; pass --title, -n/--notes, -F/--notes-file, -e/--editor, --draft, \
+             --prerelease, --tag or --target",
         ));
     }
 
     let existing = shared::release_by_tag(cx, &a.target.tag).await?;
+    if a.editor {
+        let seed = support::editor::prose(&existing.body);
+        let edited = cx.interact.edit(&seed, support::Ext::Markdown, Holds::Notes)?;
+        if edited.is_empty() && !seed.is_empty() {
+            return Err(kept_as_is("notes", "the notes"));
+        }
+        patch.body = (edited != seed).then_some(edited);
+        if patch.is_empty() {
+            return Err(support::usage("nothing to change: the notes were saved as they were"));
+        }
+    }
+    if a.commitish.is_some() && !existing.draft {
+        support::warn(&format!(
+            "note: {} is published, so its tag exists already, and --target does not move it",
+            existing.tag_name
+        ));
+    }
     // A sparse patch matters most here: `EditReleaseOption` sends `draft: false` whether or not
     // the user asked, so a `-n notes` edit of a draft release would publish it.
     let release = shared::patch_release(cx, existing.id, &patch).await?;
+    interact::delivered();
     cx.emit.one_text(&release, |_| {
         format!("Updated {} {}\n{}\n", kind(&release), release.tag_name, release.html_url)
     })
+}
+
+/// Forgejo takes an empty title or empty notes in an edit for ones that were not sent, and answers
+/// as though the edit had been made.
+fn kept_as_is(what: &str, empty: &str) -> Error {
+    support::usage(format!(
+        "{empty} cannot be empty: Forgejo keeps the {what} a release has when an edit gives none"
+    ))
 }
 
 // -------------------------------------------------------------------------------- delete
 
 async fn delete(cx: &mut Cx, a: &DeleteArgs) -> Result<()> {
     let plan = Plan::resolve(
-        &[a.target.tag.as_str()],
-        async |tag: &&str| shared::release_by_tag(cx, tag).await,
-        |release| release.id,
+        &a.tags,
+        async |tag: &String| {
+            let release = shared::release_by_tag(cx, tag).await?;
+            // Forgejo makes a draft's tag when it is published, so one that never was has none.
+            // Asked now, because deleting the tag of such a draft answers as though it had one.
+            let tagged =
+                a.cleanup_tag && (!release.draft || has_tag(cx, &release.tag_name).await?);
+            Ok((release, tagged))
+        },
+        |(release, _)| release.id,
     )
     .await?;
     let repo = cx.repo()?.to_string();
-    plan.confirm(a.yes, |release| {
+    plan.confirm(a.yes, |(release, _)| {
         format!(
             "Delete {} {} and its {} asset(s) from {repo}",
             kind(release),
@@ -603,19 +671,62 @@ async fn delete(cx: &mut Cx, a: &DeleteArgs) -> Result<()> {
             release.assets.len()
         )
     })?;
-    plan.run(async |release| {
-        cx.api.repo().delete_release(cx.owner()?, cx.name()?, release.id.get()).await?;
-        let mut tag = "";
-        if a.cleanup_tag {
-            tag = delete_tag(cx, &release.tag_name).await?;
+    let several = a.tags.len() > 1;
+    plan.run(async |(release, tagged)| {
+        let tag = &release.tag_name;
+        let deleted = cx.api.repo().delete_release(cx.owner()?, cx.name()?, release.id.get()).await;
+        // A dry run goes on to the tag, which the release's own write says nothing about.
+        let preview = match deleted {
+            Err(e) if withheld(&e) => Some(e),
+            other => other.map(|()| None)?,
+        };
+        let how = if tagged {
+            match delete_tag(cx, tag).await {
+                Err(e) if withheld(&e) => "",
+                Err(e) => {
+                    // One of several ends in a line that has no room for a command, and its
+                    // release is one of those deleted.
+                    if several {
+                        let by_hand = steps::delete_by_api(cx.repo()?, "tags", tag);
+                        support::warn(&match by_hand {
+                            Some(c) => {
+                                format!("the git tag {tag} is still there; `{c}` deletes it")
+                            }
+                            None => format!("the git tag {tag} is still there"),
+                        });
+                        cx.emit.one_text(&release, |_| {
+                            format!("Deleted release {tag}, but not its git tag\n")
+                        })?;
+                    }
+                    return Err(e);
+                }
+                Ok(how) => how,
+            }
+        } else {
+            if a.cleanup_tag {
+                support::note(&cx.term, &format!("there is no git tag {tag} to delete"));
+            }
+            ""
+        };
+        match preview {
+            Some(e) => Err(e),
+            None => cx.emit.one_text(&release, |_| format!("Deleted release {tag}{how}\n")),
         }
-        cx.emit.one_text(&release, |_| format!("Deleted release {}{tag}\n", release.tag_name))
     })
     .await
 }
 
+/// Whether the repository has a git tag called `tag`.
+async fn has_tag(cx: &Cx, tag: &str) -> Result<bool> {
+    match cx.api.repo().get_tag(cx.owner()?, cx.name()?, tag).await {
+        Ok(_) => Ok(true),
+        Err(e) if e.answered_not_found() => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 /// Delete the git tag `tag`, whose release was just deleted, and answer how that ends the
-/// sentence about the release. A draft may never have had one.
+/// sentence about the release.
 async fn delete_tag(cx: &Cx, tag: &str) -> Result<&'static str> {
     match cx.api.repo().delete_tag(cx.owner()?, cx.name()?, tag).await {
         Ok(()) => Ok(" and its git tag"),
@@ -632,528 +743,8 @@ async fn delete_tag(cx: &Cx, tag: &str) -> Result<&'static str> {
     }
 }
 
-async fn delete_asset(cx: &mut Cx, a: &DeleteAssetArgs) -> Result<()> {
-    let release = shared::release_by_tag(cx, &a.target.tag).await?;
-    let plan = Plan::resolve(
-        &[a.name.as_str()],
-        async |name: &&str| {
-            shared::asset_by_name(&release, name)
-                .cloned()
-                .ok_or_else(|| unknown_asset(&release, name))
-        },
-        |asset| asset.id,
-    )
-    .await?;
-    plan.confirm(a.yes, |asset| {
-        format!("Delete asset {:?} from {}", asset.name, release.tag_name)
-    })?;
-    plan.run(async |asset| {
-        cx.api
-            .repo()
-            .delete_release_attachment(cx.owner()?, cx.name()?, release.id.get(), asset.id.get())
-            .await?;
-        cx.emit.one_text(&asset, |_| {
-            format!("Deleted asset {:?} from {}\n", asset.name, release.tag_name)
-        })
-    })
-    .await
-}
-
-fn unknown_asset(release: &Release, name: &str) -> Error {
-    let mut names: Vec<&str> = release.assets.iter().map(|a| a.name.as_str()).collect();
-    names.sort_unstable();
-    support::usage(format!(
-        "{} has no asset called {name:?}; it has: {}",
-        release.tag_name,
-        if names.is_empty() { "none".to_owned() } else { names.join(", ") }
-    ))
-}
-
-// -------------------------------------------------------------------------------- upload
-
-async fn upload(cx: &mut Cx, a: &UploadArgs) -> Result<()> {
-    if a.name.is_some() && a.assets.len() > 1 {
-        return Err(support::usage(
-            "--name renames one asset, so it cannot be used with several files",
-        ));
-    }
-    for path in &a.assets {
-        check_readable(path)?;
-    }
-    distinct_names(&a.assets)?;
-    let release = shared::release_by_tag(cx, &a.target.tag).await?;
-    let to = Upload { release: &release, rename: a.name.as_deref(), clobber: a.clobber };
-    // Every name is checked before the first upload, so one already taken changes nothing.
-    for path in &a.assets {
-        to.replaces(path)?;
-    }
-    let uploaded = upload_all(cx, &to, &a.assets, &mut Steps::default()).await?;
-
-    cx.emit.one_text(&uploaded, |_| {
-        uploaded
-            .iter()
-            .map(|asset| {
-                format!("Uploaded {} ({})\n", asset.name, crate::args::bytes::human(asset.size))
-            })
-            .collect()
-    })
-}
-
-/// The asset name of a file no `--name` renames: its own.
-fn asset_name(path: &Path) -> Result<String> {
-    path.file_name().map(|n| n.to_string_lossy().into_owned()).ok_or_else(|| {
-        support::usage(format!("{} has no file name to use as the asset name", path.display()))
-    })
-}
-
-/// Refuse two files that would be one asset name: Forgejo keeps both under it, and `--clobber`
-/// would replace the first with the second.
-fn distinct_names(paths: &[PathBuf]) -> Result<()> {
-    let mut seen: Vec<(String, &PathBuf)> = Vec::new();
-    for path in paths {
-        let name = asset_name(path)?;
-        if let Some((_, first)) = seen.iter().find(|(taken, _)| *taken == name) {
-            return Err(support::usage(format!(
-                "{} and {} would both be the asset {name:?}; rename one, or upload it on its own \
-                 with `release upload --name`",
-                first.display(),
-                path.display()
-            )));
-        }
-        seen.push((name, path));
-    }
-    Ok(())
-}
-
-/// Where `release upload` and `release create` put files, and under which names.
-struct Upload<'a> {
-    release: &'a Release,
-    rename: Option<&'a str>,
-    clobber: bool,
-}
-
-impl Upload<'_> {
-    /// The asset name `path` is uploaded as.
-    fn name(&self, path: &Path) -> Result<String> {
-        match self.rename {
-            Some(n) => Ok(n.to_owned()),
-            None => asset_name(path),
-        }
-    }
-
-    /// The asset that `path` replaces, which only `--clobber` allows.
-    fn replaces(&self, path: &Path) -> Result<Option<&Attachment>> {
-        let name = self.name(path)?;
-        let old = self.release.assets.iter().find(|a| a.name == name);
-        if old.is_some() && !self.clobber {
-            // `Usage`, not `ErrorKind::Conflict`: nothing has been sent, so a headline saying
-            // the *server* refused a conflict would point at the wrong place.
-            return Err(support::usage(format!(
-                "an asset called {name:?} is already attached to this release (uploading {}); \
-                 pass --clobber to replace it",
-                path.display()
-            )));
-        }
-        Ok(old)
-    }
-}
-
-/// Upload each of `paths`, in order. One that fails ends the command, with what `steps` holds by
-/// then said to be done and a command for the files left.
-async fn upload_all(
-    cx: &Cx,
-    to: &Upload<'_>,
-    paths: &[PathBuf],
-    steps: &mut Steps,
-) -> Result<Vec<Attachment>> {
-    let mut uploaded = Vec::new();
-    for (i, path) in paths.iter().enumerate() {
-        match upload_one(cx, to, path, steps).await {
-            Ok(asset) => {
-                steps.done(format!("{} was uploaded", asset.name));
-                uploaded.push(asset);
-            }
-            Err(e) => {
-                let mut retry = cx.command("release upload").operand(&to.release.tag_name);
-                for left in &paths[i..] {
-                    retry = retry.operand(&left.to_string_lossy());
-                }
-                if let Some(name) = to.rename {
-                    retry = retry.flag_value("--name", name);
-                }
-                if to.clobber {
-                    retry = retry.flag("--clobber");
-                }
-                return Err(steps.failed(format!("upload {}", path.display()), e, [retry.into()]));
-            }
-        }
-    }
-    Ok(uploaded)
-}
-
-/// Upload one file, streaming it, with a progress bar on a terminal.
-///
-/// **Errors are returned untouched.** A 413 here is `ErrorKind::QuotaExceeded`, which the
-/// renderer turns into a message naming the quota and what to delete; replacing it with
-/// "could not upload asset.tar.gz" would discard the only useful part.
-async fn upload_one(
-    cx: &Cx,
-    to: &Upload<'_>,
-    path: &Path,
-    steps: &mut Steps,
-) -> Result<Attachment> {
-    let name = to.name(path)?;
-    let release = to.release.id;
-    if let Some(old) = to.replaces(path)? {
-        // Deleted first: Forgejo happily accepts two assets with the same name, and a release
-        // with two `fjo-x86_64.tar.gz` files is worse than a failed upload.
-        cx.api
-            .repo()
-            .delete_release_attachment(cx.owner()?, cx.name()?, release.get(), old.id.get())
-            .await?;
-        steps.done(format!("the old {name} was deleted"));
-    }
-
-    let bar =
-        ProgressBar::for_upload(&cx.term, &name, std::fs::metadata(path).ok().map(|m| m.len()));
-    let progress = bar.hook();
-    let part = Part::file("attachment", path.to_path_buf()).with_filename(name.clone());
-    let query = forgejo_client::query::RepoCreateReleaseAttachmentQuery::default().with_name(&name);
-
-    let result = cx
-        .api
-        .repo()
-        .create_release_attachment(
-            cx.owner()?,
-            cx.name()?,
-            release.get(),
-            Some(part),
-            None,
-            &query,
-            progress,
-        )
-        .await;
-    bar.finish();
-    result
-}
-
-/// An `indicatif` bar on a terminal, and nothing at all otherwise.
-///
-/// A progress bar drawn into a pipe becomes thousands of carriage-return-separated lines in a CI
-/// log, so this is a no-op unless stdout is a terminal. It also draws to **stderr**, so
-/// `fjo release upload … --json` stays parseable while the bar is running.
-struct ProgressBar(Option<indicatif::ProgressBar>);
-
-impl ProgressBar {
-    fn for_upload(term: &Term, name: &str, total: Option<u64>) -> Self {
-        if !term.tty {
-            return Self(None);
-        }
-        let bar = match total {
-            Some(n) => indicatif::ProgressBar::new(n),
-            // An unknown length (a stream) gets a spinner rather than a bar that never fills.
-            None => indicatif::ProgressBar::new_spinner(),
-        };
-        bar.set_style(
-            indicatif::ProgressStyle::with_template(
-                "{msg} {bar:30} {bytes}/{total_bytes} {bytes_per_sec}",
-            )
-            .unwrap_or_else(|_| indicatif::ProgressStyle::default_bar()),
-        );
-        bar.set_message(name.to_owned());
-        Self(Some(bar))
-    }
-
-    /// A [`Progress`] that drives the bar. Safe to hand to the client either way: with no bar
-    /// the callback is absent and the client's counter is the only cost.
-    fn hook(&self) -> Progress {
-        match &self.0 {
-            None => Progress::new(),
-            Some(bar) => {
-                let bar = bar.clone();
-                Progress::new().with_callback(move |sent, total| {
-                    if let Some(t) = total {
-                        bar.set_length(t);
-                    }
-                    bar.set_position(sent);
-                })
-            }
-        }
-    }
-
-    fn set(&self, sent: u64, total: Option<u64>) {
-        if let Some(bar) = &self.0 {
-            if let Some(t) = total {
-                bar.set_length(t);
-            }
-            bar.set_position(sent);
-        }
-    }
-
-    fn finish(&self) {
-        if let Some(bar) = &self.0 {
-            bar.finish_and_clear();
-        }
-    }
-}
-
-// ------------------------------------------------------------------------------ download
-
-async fn download(cx: &mut Cx, globals: &GlobalOpts, a: &DownloadArgs) -> Result<()> {
-    if let Some(format) = a.archive {
-        return download_archive(cx, globals, a, format).await;
-    }
-
-    let release = shared::release_by_tag(cx, &a.target.tag).await?;
-    let wanted: Vec<&Attachment> = if a.pattern.is_empty() {
-        release.assets.iter().collect()
-    } else {
-        release
-            .assets
-            .iter()
-            .filter(|asset| a.pattern.iter().any(|p| glob_match(p, &asset.name)))
-            .collect()
-    };
-
-    if wanted.is_empty() {
-        // Not an error when the release simply has no assets; a pattern that matched nothing is
-        // a mistake worth reporting, because the exit code is what a script checks.
-        if a.pattern.is_empty() {
-            support::note(&cx.term, &format!("{} has no assets", release.tag_name));
-            return Ok(());
-        }
-        let mut names: Vec<&str> = release.assets.iter().map(|x| x.name.as_str()).collect();
-        names.sort_unstable();
-        return Err(support::usage(format!(
-            "no asset of {} matches {}; it has: {}",
-            release.tag_name,
-            a.pattern.join(", "),
-            if names.is_empty() { "none".to_owned() } else { names.join(", ") }
-        )));
-    }
-    if a.output.is_some() && wanted.len() > 1 {
-        return Err(support::usage(format!(
-            "-O writes one file, and {} assets matched; use -D/--dir, or narrow -p/--pattern",
-            wanted.len()
-        )));
-    }
-
-    for asset in wanted {
-        let dest = destination(a, &asset.name)?;
-        if let Some(path) = existing_path(&dest) {
-            if a.skip_existing {
-                support::note(&cx.term, &format!("{} exists; skipping", path.display()));
-                continue;
-            }
-            if !a.clobber {
-                return Err(support::usage(format!(
-                    "{} already exists; pass --clobber to overwrite it or --skip-existing to \
-                     leave it alone",
-                    path.display()
-                )));
-            }
-        }
-        stream_to(cx, asset, &dest, globals).await?;
-    }
-    Ok(())
-}
-
-async fn download_archive(
-    cx: &mut Cx,
-    globals: &GlobalOpts,
-    a: &DownloadArgs,
-    format: Archive,
-) -> Result<()> {
-    // `{tag}.zip` / `{tag}.tar.gz` — the format is part of the path, and this is one of the few
-    // API routes that answers with bytes rather than JSON.
-    let name = format!("{}.{}", a.target.tag, format.suffix());
-    let dest = destination(a, &name)?;
-    if let Some(path) = existing_path(&dest) {
-        if a.skip_existing {
-            support::note(&cx.term, &format!("{} exists; skipping", path.display()));
-            return Ok(());
-        }
-        if !a.clobber {
-            return Err(support::usage(format!(
-                "{} already exists; pass --clobber to overwrite it",
-                path.display()
-            )));
-        }
-    }
-
-    let (mime, mut body) = cx.api.repo().get_archive(cx.owner()?, cx.name()?, &name).await?;
-    let bar = ProgressBar::for_upload(&cx.term, &name, None);
-    let written = write_stream(mime.as_str(), &mut body, &dest, cx, globals, &bar).await?;
-    bar.finish();
-    report_written(cx, &dest, &name, written)
-}
-
-/// Where one asset goes: `-O` wins, then `-D`, then the working directory.
-fn destination(a: &DownloadArgs, name: &str) -> Result<Dest> {
-    if let Some(out) = &a.output {
-        return Ok(if out == "-" { Dest::Stdout } else { Dest::File(PathBuf::from(out)) });
-    }
-    let dir = a.dir.clone().unwrap_or_else(|| PathBuf::from("."));
-    // Created up front so that a whole multi-asset download does not fail on the second file.
-    std::fs::create_dir_all(&dir)
-        .map_err(|e| support::usage(format!("-D/--dir {}: {e}", dir.display())))?;
-    // The server chose the name, so it must not be able to choose the *directory*: an asset
-    // called `../../.ssh/authorized_keys` would otherwise escape `-D`.
-    let base = Path::new(name).file_name().ok_or_else(|| {
-        support::usage(format!("the asset name {name:?} is not a usable file name"))
-    })?;
-    Ok(Dest::File(dir.join(base)))
-}
-
-fn existing_path(dest: &Dest) -> Option<PathBuf> {
-    match dest {
-        Dest::File(p) if p.exists() => Some(p.clone()),
-        _ => None,
-    }
-}
-
-async fn stream_to(
-    cx: &mut Cx,
-    asset: &Attachment,
-    dest: &Dest,
-    globals: &GlobalOpts,
-) -> Result<()> {
-    let name = &asset.name;
-    // The server does not know how large a file on another host is.
-    let size = u64::try_from(asset.size).ok().filter(|_| asset.r#type != AttachmentType::External);
-    let (mime, mut body) = web_get(cx, asset).await?;
-    let bar = ProgressBar::for_upload(&cx.term, name, size);
-    let written = write_stream(&mime, &mut body, dest, cx, globals, &bar).await?;
-    bar.finish();
-    report_written(cx, dest, name, written)
-}
-
-/// Copy a byte stream to its destination, refusing to put binary on a terminal.
-///
-/// The guard runs **before the first byte is written**: a few kilobytes of a tarball interpreted
-/// as terminal input can leave a session needing `reset`. `--force` overrides it, and a pipe or a
-/// file never triggers it.
-async fn write_stream(
-    mime: &str,
-    body: &mut forgejo_core::http::ByteStream,
-    dest: &Dest,
-    cx: &Cx,
-    globals: &GlobalOpts,
-    bar: &ProgressBar,
-) -> Result<u64> {
-    let mut sink = output::open_body(mime, dest, &cx.term, globals.force)?;
-    let mut total = 0u64;
-    while let Some(chunk) = body.next().await {
-        let chunk = chunk?;
-        total += chunk.len() as u64;
-        sink.write_all(&chunk)?;
-        bar.set(total, None);
-    }
-    sink.finish()?;
-    Ok(total)
-}
-
-fn report_written(cx: &mut Cx, dest: &Dest, name: &str, bytes: u64) -> Result<()> {
-    match dest {
-        // Nothing on stdout: the bytes *are* the output, and a "wrote N bytes" line would be
-        // appended to the file the user is piping into.
-        Dest::Stdout => {
-            support::note(
-                &cx.term,
-                &format!("wrote {} of {name} to stdout", crate::args::bytes::human(bytes as i64)),
-            );
-            Ok(())
-        }
-        Dest::File(path) => cx.emit.text(&format!(
-            "Downloaded {} ({})\n",
-            path.display(),
-            crate::args::bytes::human(bytes as i64)
-        )),
-    }
-}
-
-/// GET a release asset. No API route returns its bytes — `GET /releases/{id}/assets/{id}` answers
-/// with JSON — so the only way to fetch one is `Attachment.browser_download_url`. The instance's
-/// own is asked for at the configured address with the token; an external one, a link the release's
-/// author gave, at its own without.
-async fn web_get(cx: &Cx, asset: &Attachment) -> Result<(String, forgejo_core::http::ByteStream)> {
-    let client = cx.api.client();
-    let given = &asset.browser_download_url;
-    let trace = |url: &str| cx.trace(&format!("GET {}", forgejo_core::http::redact::url(url)));
-    let (mime, body) = if asset.r#type == AttachmentType::External {
-        trace(given);
-        client.external_bytes(given).await?
-    } else {
-        let url = own_asset_path(given, &asset.uuid)
-            .map_or_else(|| given.clone(), |path| format!("{}/{path}", client.web_base()));
-        trace(&url);
-        client.web_bytes(&url).await?
-    };
-    Ok((mime.as_str().to_owned(), body))
-}
-
-/// The path of one of the instance's own assets below its root, from the URL the server gives for
-/// it: `attachments/UUID`, or `OWNER/REPO/releases/download/TAG/NAME`.
-///
-/// That URL starts with the server's `ROOT_URL`, which need not be the address fjo reaches it at
-/// — in a job that is often an internal `http://forgejo:3000` — so only its end is of use. What
-/// comes before is `ROOT_URL`'s own path prefix. `None` for anything else.
-fn own_asset_path(url: &str, uuid: &str) -> Option<String> {
-    let (_, rest) = url.split_once("://")?;
-    let (_, path) = rest.split(['?', '#']).next()?.split_once('/')?;
-    let segments: Vec<&str> = path.split('/').collect();
-    let last = |n: usize| segments.len().checked_sub(n).and_then(|at| segments.get(at..));
-    let own = match last(2) {
-        Some(["attachments", id]) if !id.is_empty() && *id == uuid => last(2),
-        _ => last(6).filter(|s| matches!(s, [_, _, "releases", "download", _, _])),
-    };
-    own.map(|segments| segments.join("/"))
-}
-
-// ------------------------------------------------------------------------------- helpers
-
-fn check_readable(path: &Path) -> Result<()> {
-    let meta = std::fs::metadata(path)
-        .map_err(|e| support::usage(format!("cannot attach {}: {e}", path.display())))?;
-    if meta.is_dir() {
-        return Err(support::usage(format!(
-            "{} is a directory; name the files instead (a shell glob such as ./dist/* expands to \
-             them)",
-            path.display()
-        )));
-    }
-    Ok(())
-}
-
-/// `*` and `?` globbing on a single asset name.
-///
-/// Hand-written because `-p '*.tar.gz'` is the whole use case and a glob crate would be a new
-/// dependency for eleven lines. There is no `/` to be special about: an asset name is one
-/// segment, so `*` may match anything including dots.
-fn glob_match(pattern: &str, name: &str) -> bool {
-    let (p, n): (Vec<char>, Vec<char>) = (pattern.chars().collect(), name.chars().collect());
-    // Classic two-pointer wildcard match: `star`/`mark` remember where to resume after a `*`,
-    // which keeps it linear instead of exponential on patterns like `*a*a*a*`.
-    let (mut pi, mut ni) = (0usize, 0usize);
-    let (mut star, mut mark) = (None, 0usize);
-    while ni < n.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == n[ni]) {
-            pi += 1;
-            ni += 1;
-        } else if pi < p.len() && p[pi] == '*' {
-            star = Some(pi);
-            mark = ni;
-            pi += 1;
-        } else if let Some(s) = star {
-            pi = s + 1;
-            mark += 1;
-            ni = mark;
-        } else {
-            return false;
-        }
-    }
-    p[pi..].iter().all(|c| *c == '*')
-}
+#[cfg(test)]
+mod command_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1179,6 +770,10 @@ mod tests {
         let api = forgejo_client::Api::new(client);
         let slug = Some(RepoSlug::new("perf3ct", "fjo"));
         Cx::for_test(api, slug, term, globals, forgejo_client::fields::FIELDS_RELEASE, buf)
+    }
+
+    fn maybe(tag: &str) -> MaybeTagArgs {
+        MaybeTagArgs { tag: Some(tag.to_owned()) }
     }
 
     fn text(buf: &Buffer) -> String {
@@ -1211,9 +806,7 @@ mod tests {
         let buf = Buffer::default();
         let globals = GlobalOpts::default();
         let mut cx = cx(fake, &buf, &globals, Term::tty(80));
-        view(&mut cx, &ViewArgs { target: TagArgs { tag: "v1.0.0".to_owned() }, web: false })
-            .await
-            .unwrap();
+        view(&mut cx, &ViewArgs { target: maybe("v1.0.0"), web: false }).await.unwrap();
         insta::assert_snapshot!("view_human", text(&buf));
     }
 
@@ -1239,7 +832,7 @@ mod tests {
         let buf = Buffer::default();
         let globals = GlobalOpts::default();
         let mut cx = cx(fake, &buf, &globals, Term::tty(80));
-        let args = ListArgs { draft: None, prerelease: None };
+        let args = ListArgs::default();
         list(&mut cx, &globals, &args).await.unwrap();
         insta::assert_snapshot!("list_human", text(&buf));
     }
@@ -1261,9 +854,7 @@ mod tests {
         let buf = Buffer::default();
         let globals = GlobalOpts::default();
         let mut cx = cx(fake, &buf, &globals, Term::piped());
-        let e = view(&mut cx, &ViewArgs { target: TagArgs { tag: "v9".to_owned() }, web: false })
-            .await
-            .unwrap_err();
+        let e = view(&mut cx, &ViewArgs { target: maybe("v9"), web: false }).await.unwrap_err();
         assert_eq!(e.exit_code(), 5);
         let ErrorKind::ResourceNotFound { kind, id, .. } = e.kind() else {
             panic!("expected ResourceNotFound, got {:?}", e.kind());
@@ -1309,9 +900,7 @@ mod tests {
             ..GlobalOpts::default()
         };
         let mut cx = cx(fake, &buf, &globals, Term::piped());
-        view(&mut cx, &ViewArgs { target: TagArgs { tag: "v1.0.0".to_owned() }, web: false })
-            .await
-            .unwrap();
+        view(&mut cx, &ViewArgs { target: maybe("v1.0.0"), web: false }).await.unwrap();
         insta::assert_snapshot!("view_json", text(&buf));
     }
 
@@ -1336,10 +925,68 @@ mod tests {
             draft: None,
             prerelease: None,
             new_tag: None,
+            editor: false,
+            commitish: None,
         };
         edit(&mut cx, &args).await.unwrap();
         let patch = fake.calls_to(&method!("PATCH"), "/api/v1/repos/perf3ct/fjo/releases/3");
         assert_eq!(patch[0].body_str(), r#"{"body":"new notes"}"#);
+    }
+
+    /// `release edit v1.0.0 -e`, with `script` as the editor: the outcome, the notes it was given,
+    /// and the body of each PATCH.
+    #[cfg(unix)]
+    async fn edited(script: &str) -> (Result<()>, String, Vec<String>) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let fake = Arc::new(by_tag().on(
+            method!("PATCH"),
+            "/api/v1/repos/perf3ct/fjo/releases/3",
+            Canned::json(200, RELEASE),
+        ));
+        let dir = tempfile::tempdir().unwrap();
+        let (editor, seed) = (dir.path().join("editor"), dir.path().join("seed"));
+        let text = format!("#!/bin/sh\ncp \"$1\" '{}'\n{script}\n", seed.display());
+        std::fs::write(&editor, text).unwrap();
+        std::fs::set_permissions(&editor, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (buf, globals) = (Buffer::default(), GlobalOpts::default());
+        let mut cx = cx(fake.clone(), &buf, &globals, Term::piped());
+        cx.interact = support::Interact::for_test(&editor.display().to_string());
+        let args = EditArgs {
+            target: TagArgs { tag: "v1.0.0".to_owned() },
+            title: None,
+            notes: None,
+            notes_file: None,
+            editor: true,
+            commitish: None,
+            draft: None,
+            prerelease: None,
+            new_tag: None,
+        };
+        let result = edit(&mut cx, &args).await;
+        let sent = fake.calls_to(&method!("PATCH"), "/api/v1/repos/perf3ct/fjo/releases/3");
+        let sent = sent.iter().map(|c| c.body_str().to_owned()).collect();
+        (result, std::fs::read_to_string(seed).unwrap(), sent)
+    }
+
+    /// `edit -e` starts from the notes there are, and sends only what became of them.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_editor_starts_from_the_notes_there_are() {
+        let (result, seed, sent) = edited("printf 'more\\n' >> \"$1\"").await;
+        result.unwrap();
+        assert_eq!(seed.trim_end(), "notes here");
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].contains("notes here") && sent[0].contains("more"), "{sent:?}");
+        assert!(!sent[0].contains("draft"), "{sent:?}");
+
+        let (result, _, sent) = edited("true").await;
+        assert!(result.unwrap_err().to_string().contains("nothing to change"));
+        assert!(sent.is_empty(), "{sent:?}");
+
+        // Forgejo would keep the old notes, and answer as though they had been cleared.
+        let (result, _, sent) = edited(": > \"$1\"").await;
+        assert!(result.unwrap_err().to_string().contains("Forgejo keeps the notes"));
+        assert!(sent.is_empty(), "{sent:?}");
     }
 
     /// Bug this prevents: uploading a second asset with a name that is already taken, leaving a
@@ -1360,7 +1007,7 @@ mod tests {
             clobber: false,
             name: None,
         };
-        let e = upload(&mut cx, &args).await.unwrap_err();
+        let e = assets::upload(&mut cx, &args).await.unwrap_err();
         assert_eq!(e.exit_code(), 2);
         assert!(e.to_string().contains("--clobber"), "{e}");
         assert!(e.to_string().contains("checksums.txt"), "{e}");
@@ -1383,15 +1030,17 @@ mod tests {
         let mut cx = cx(fake.clone(), &buf, &globals, Term::piped());
         let dir = tempfile::tempdir().unwrap();
         let args = DownloadArgs {
-            target: TagArgs { tag: "v1.0.0".to_owned() },
+            target: maybe("v1.0.0"),
             pattern: Vec::from(["checksums*".to_owned()]),
             archive: None,
-            dir: Some(dir.path().to_path_buf()),
-            output: None,
-            clobber: false,
-            skip_existing: false,
+            save: Save {
+                dir: Some(dir.path().to_path_buf()),
+                output: None,
+                clobber: false,
+                skip_existing: false,
+            },
         };
-        download(&mut cx, &globals, &args).await.unwrap();
+        assets::download(&mut cx, &globals, &args).await.unwrap();
 
         let get = fake
             .calls()
@@ -1401,95 +1050,6 @@ mod tests {
         // From the web root, rather than asking the API for bytes it does not serve.
         assert_eq!(get.path, "/perf3ct/fjo/releases/download/v1.0.0/checksums.txt", "{}", get.url);
         assert_eq!(std::fs::read(dir.path().join("checksums.txt")).unwrap(), b"deadbeef");
-    }
-
-    /// Bug this prevents: following an *external* attachment URL with the user's token attached.
-    /// Forgejo lets a release point an asset at any host, so the URL is server-controlled data.
-    #[tokio::test]
-    async fn an_external_asset_is_downloaded_without_a_credential() {
-        let fake = Arc::new(FakeTransport::new().fallback(Canned::new(200).with_body("bytes")));
-        let buf = Buffer::default();
-        let globals = GlobalOpts::default();
-        let cx = cx(fake.clone(), &buf, &globals, Term::piped());
-        // The second is on the instance: the author of a release chose it all the same.
-        for url in ["https://me:pw@files.example.net/x.tar.gz", "https://git.example.org/x"] {
-            let asset = asset(url, AttachmentType::External);
-            assert!(web_get(&cx, &asset).await.is_ok(), "{url}");
-            let call = fake.calls().pop().expect("one request");
-            assert_eq!(call.url, url.replace("me:pw@", ""));
-            assert!(call.header("authorization").is_none(), "{url}");
-        }
-        // One the server calls its own and whose address says otherwise is not asked for.
-        // The second shares the instance's name as a prefix.
-        let sent = fake.call_count();
-        for url in [
-            "https://evil.example.net/x.tar.gz",
-            "https://git.example.org.evil.example/x.tar.gz",
-            "http://git.example.org/x.tar.gz",
-        ] {
-            let odd = asset(url, AttachmentType::Attachment);
-            // `unwrap_err` would need `Debug` on a `ByteStream`, which is a trait object.
-            let Err(e) = web_get(&cx, &odd).await else { panic!("refused: {url}") };
-            assert_eq!(e.exit_code(), 2);
-            assert!(e.to_string().contains("is outside https://git.example.org"), "{e}");
-            assert!(e.to_string().contains("will not send your token"), "{e}");
-        }
-        assert_eq!(fake.call_count(), sent, "not one byte is sent anywhere");
-    }
-
-    fn asset(url: &str, r#type: AttachmentType) -> Attachment {
-        Attachment {
-            browser_download_url: url.to_owned(),
-            r#type,
-            uuid: "6f1c".to_owned(),
-            ..Attachment::default()
-        }
-    }
-
-    /// Bug this prevents: `release download` failing wherever the instance is reached by another
-    /// address than its `ROOT_URL`, as in most jobs.
-    #[tokio::test]
-    async fn an_asset_is_fetched_at_the_address_the_instance_is_configured_with() {
-        let fake = Arc::new(FakeTransport::new().fallback(Canned::new(200).with_body("bytes")));
-        for (base, given, asked) in [
-            (
-                "http://forgejo:3000",
-                "https://git.example.org/attachments/6f1c",
-                "/attachments/6f1c",
-            ),
-            (
-                "http://forgejo:3000",
-                "https://example.org/git/attachments/6f1c",
-                "/attachments/6f1c",
-            ),
-            (
-                "https://example.org/in",
-                "http://example.org:3000/a/b/o/r/releases/download/v1%2F0/x%20y.tgz",
-                "/o/r/releases/download/v1%2F0/x%20y.tgz",
-            ),
-            (
-                "http://forgejo:3000",
-                "https://git.example.org/attachments/attachments/releases/download/attachments/x",
-                "/attachments/attachments/releases/download/attachments/x",
-            ),
-        ] {
-            let client = Client::builder(base, Auth::token("t"))
-                .transport(fake.clone())
-                .build()
-                .expect("a well-formed base URL");
-            let cx = Cx::for_test(
-                forgejo_client::Api::new(client),
-                Some(RepoSlug::new("o", "r")),
-                Term::piped(),
-                &GlobalOpts::default(),
-                forgejo_client::fields::FIELDS_RELEASE,
-                &Buffer::default(),
-            );
-            assert!(web_get(&cx, &asset(given, AttachmentType::Attachment)).await.is_ok());
-            let call = fake.calls().pop().expect("one request");
-            assert_eq!(call.url, format!("{base}{asked}"));
-            assert_eq!(call.header("authorization"), Some("token t"));
-        }
     }
 
     /// Bug this prevents: wrapping an upload failure in a local message. Forgejo answers 413
@@ -1516,7 +1076,7 @@ mod tests {
             clobber: false,
             name: None,
         };
-        let e = upload(&mut cx, &args).await.unwrap_err();
+        let e = assets::upload(&mut cx, &args).await.unwrap_err();
         assert!(
             matches!(&*e.kind, ErrorKind::QuotaExceeded { .. }),
             "a 413 must stay a quota error, not become a local message: {:?}",
@@ -1531,15 +1091,12 @@ mod tests {
         let globals = GlobalOpts::default();
         let mut cx = cx(fake, &buf, &globals, Term::piped());
         let args = DownloadArgs {
-            target: TagArgs { tag: "v1.0.0".to_owned() },
+            target: maybe("v1.0.0"),
             pattern: Vec::from(["*.deb".to_owned()]),
             archive: None,
-            dir: None,
-            output: None,
-            clobber: false,
-            skip_existing: false,
+            save: Save { dir: None, output: None, clobber: false, skip_existing: false },
         };
-        let e = download(&mut cx, &globals, &args).await.unwrap_err();
+        let e = assets::download(&mut cx, &globals, &args).await.unwrap_err();
         assert!(e.to_string().contains("checksums.txt"), "{e}");
     }
 
@@ -1559,62 +1116,21 @@ mod tests {
             std::fs::write(dir.path().join(name), "OLD CONTENTS").unwrap();
         }
         let args = DownloadArgs {
-            target: TagArgs { tag: "v1.0.0".to_owned() },
+            target: maybe("v1.0.0"),
             pattern: Vec::new(),
             archive: None,
-            dir: Some(dir.path().to_path_buf()),
-            output: None,
-            clobber: true,
-            skip_existing: false,
+            save: Save {
+                dir: Some(dir.path().to_path_buf()),
+                output: None,
+                clobber: true,
+                skip_existing: false,
+            },
         };
-        download(&mut cx, &globals, &args).await.unwrap();
+        assets::download(&mut cx, &globals, &args).await.unwrap();
         for name in ["fjo-x86_64.tar.gz", "checksums.txt"] {
             let got = std::fs::read_to_string(dir.path().join(name)).unwrap();
             assert_eq!(got, "NEW", "{name}");
         }
-    }
-
-    /// Bug this prevents: a server-chosen asset name escaping `-D/--dir`. `browser_download_url`
-    /// and the name beside it are both server data.
-    #[test]
-    fn an_asset_name_cannot_escape_the_download_directory() {
-        let dir = tempfile::tempdir().unwrap();
-        let args = DownloadArgs {
-            target: TagArgs { tag: "v1".to_owned() },
-            pattern: Vec::new(),
-            archive: None,
-            dir: Some(dir.path().to_path_buf()),
-            output: None,
-            clobber: false,
-            skip_existing: false,
-        };
-        let dest = destination(&args, "../../etc/passwd").unwrap();
-        assert_eq!(dest, Dest::File(dir.path().join("passwd")));
-    }
-
-    #[test]
-    fn dash_means_stdout() {
-        let args = DownloadArgs {
-            target: TagArgs { tag: "v1".to_owned() },
-            pattern: Vec::new(),
-            archive: None,
-            dir: None,
-            output: Some("-".to_owned()),
-            clobber: false,
-            skip_existing: false,
-        };
-        assert_eq!(destination(&args, "x.tgz").unwrap(), Dest::Stdout);
-    }
-
-    #[test]
-    fn globs_match_the_way_a_shell_would() {
-        assert!(glob_match("*.tar.gz", "fjo-x86_64.tar.gz"));
-        assert!(glob_match("fjo-*", "fjo-x86_64.tar.gz"));
-        assert!(glob_match("*", "anything"));
-        assert!(glob_match("checksums.???", "checksums.txt"));
-        assert!(!glob_match("*.deb", "fjo.tar.gz"));
-        // The pathological pattern that makes a naive recursive matcher hang.
-        assert!(!glob_match("*a*a*a*a*a*a*b", &"a".repeat(40)));
     }
 
     #[tokio::test]
@@ -1631,6 +1147,8 @@ mod tests {
             draft: None,
             prerelease: None,
             new_tag: None,
+            editor: false,
+            commitish: None,
         };
         assert_eq!(edit(&mut cx, &args).await.unwrap_err().exit_code(), 2);
         assert_eq!(fake.call_count(), 0);

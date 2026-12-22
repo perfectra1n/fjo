@@ -24,6 +24,7 @@ If you are coming from `tea` rather than `gh`, jump to [`-R` means something els
 | `--paginate` | `gh api` only | every list too | One way to say "all of it"; see 11 below |
 | `--web` in a pipe | opens a browser | prints the URL | A script has no browser; see 11 below |
 | updating what exists | `label create --force` | `--update-existing` | `--force` is a global flag; see 12 below |
+| replacing a release asset | deletes, then uploads | uploads, then deletes and renames | A failed upload leaves the old asset; see 13 below |
 
 Details below. Divergences 1–3 are also covered in [output.md](output.md), which owns the full output contract; this document adds the flag-level ones.
 
@@ -197,3 +198,12 @@ In `gh`, `--paginate` belongs to `gh api`, and a list is read in full by giving 
 - **`--update-existing`** updates instead of leaving alone or refusing, on `label create`, `label import` and `label clone` (which called it `--overwrite`, still accepted). Without it, `label create` refuses a name the scope already has, ignoring case. Forgejo would accept the duplicate, and `fjo` addresses labels by name. `gh label create --force` updates in the same way; `--force` is a global flag in `fjo`.
 - **`fjo label list -S/--search TEXT --sort created|name --order asc|desc -w`** filter and sort after reading every label, because Forgejo's label routes have no search and cannot sort by creation. `gh label list` has the same flags.
 - **`fjo label delete a b`** takes several labels. All of them are looked up before the first is deleted.
+
+## 13. Releases: names, assets and drafts
+
+- **`fjo release view` and `fjo release download` without a tag** use the latest release that is neither a draft nor a prerelease, as in `gh`, and name it on stderr.
+- **`fjo release edit-asset TAG NAME --name NEW-NAME`** renames an asset. `gh` has no such command.
+- **`fjo release upload --clobber`** uploads the new file under a temporary name, `fjo-replacing-NAME`, deletes the old asset and then renames the new one. `gh` deletes first, so a failed upload leaves the release without the asset. If a later step fails, `fjo` prints the commands that finish the replacement. Both files are on the server for a moment, so under a storage quota there must be room for both.
+- **`fjo release delete v1 v2` and `fjo release delete-asset v1 a.tgz b.tgz`** take several, and look all of them up before the first is deleted. An asset is found by its name whatever the case, and an exact match wins.
+- **`fjo release edit TAG -e` and `fjo release create TAG -e`** open the notes in the editor. `gh` does so only from its prompts. `fjo release edit` refuses empty notes or an empty title, because Forgejo ignores them and reports success.
+- **`fjo release list --order asc`** reads every release and reverses the list, because Forgejo has no order parameter.

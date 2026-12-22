@@ -195,6 +195,7 @@ mod tests {
     const LABELS: &str = r#"[{"id":1,"name":"bug","color":"ff0000"},{"id":2,"name":"to do","color":"00ff00"},{"id":3,"name":"new","color":"00ff00"}]"#;
     const PR: &str = r#"{"id":50,"number":5,"title":"T","state":"open","html_url":"https://forge.test/o/r/pulls/5","head":{"ref":"fix/a","sha":"abc","repo":{"full_name":"o/r","name":"r","owner":{"login":"o"}}},"base":{"ref":"main","sha":"def","repo":{"full_name":"o/r","name":"r","owner":{"login":"o"}}}}"#;
     const RELEASE: &str = r#"{"id":7,"tag_name":"v1","html_url":"https://forge.test/o/r/releases/tag/v1","assets":[{"id":1,"name":"Cargo.toml"}]}"#;
+    const INTERIM: &str = r#"{"id":2,"name":"fjo-replacing-Cargo.toml"}"#;
     const REPO: &str = r#"{"id":9,"name":"r","full_name":"o/r","html_url":"https://forge.test/o/r","clone_url":"https://forge.test/o/r.git","mirror":true}"#;
     const FORK: &str = r#"{"id":10,"name":"r","full_name":"me/r","html_url":"https://forge.test/me/r","clone_url":"https://forge.test/me/r.git"}"#;
     const THREADS: &str = r#"[{"id":123,"pull_request_review_id":9,"path":"a.rs","position":1},{"id":130,"pull_request_review_id":9,"path":"b.rs","position":4}]"#;
@@ -358,15 +359,34 @@ mod tests {
                 &["fjo release upload v1 Cargo.toml -R o/r"],
             ),
             (
+                &["release", "upload", "v1", "Cargo.toml", "src/lib.rs", "--clobber"],
+                &[
+                    ("GET repos/o/r/releases/tags/v1", 200, RELEASE),
+                    ("POST repos/o/r/releases/7/assets", 201, INTERIM),
+                    ("DELETE repos/o/r/releases/7/assets/1", 403, NO),
+                ],
+                &["Cargo.toml was uploaded as fjo-replacing-Cargo.toml"],
+                "delete the old Cargo.toml",
+                &[
+                    "fjo api -X DELETE repos/o/r/releases/7/assets/1",
+                    "fjo release edit-asset v1 fjo-replacing-Cargo.toml -R o/r --name Cargo.toml",
+                    "fjo release upload v1 src/lib.rs -R o/r --clobber",
+                ],
+            ),
+            (
                 &["release", "upload", "v1", "Cargo.toml", "--clobber"],
                 &[
                     ("GET repos/o/r/releases/tags/v1", 200, RELEASE),
+                    ("POST repos/o/r/releases/7/assets", 201, INTERIM),
                     ("DELETE repos/o/r/releases/7/assets/1", 204, ""),
-                    ("POST repos/o/r/releases/7/assets", 403, NO),
+                    ("PATCH repos/o/r/releases/7/assets/2", 403, NO),
                 ],
-                &["the old Cargo.toml was deleted"],
-                "upload Cargo.toml",
-                &["fjo release upload v1 Cargo.toml -R o/r --clobber"],
+                &[
+                    "Cargo.toml was uploaded as fjo-replacing-Cargo.toml",
+                    "the old Cargo.toml was deleted",
+                ],
+                "rename fjo-replacing-Cargo.toml to Cargo.toml",
+                &["fjo release edit-asset v1 fjo-replacing-Cargo.toml -R o/r --name Cargo.toml"],
             ),
             (
                 &["topic", "add", "aa", "bb", "cc"],

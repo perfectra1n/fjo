@@ -251,6 +251,12 @@ impl Forge {
                         push(&mut release["assets"], asset.clone());
                         (201, asset)
                     }
+                    ("PATCH", ["assets", id]) => {
+                        let assets = release["assets"].as_array_mut()?;
+                        let asset = assets.iter_mut().find(|a| is_id(&a["id"], id))?;
+                        asset["name"] = sent["name"].clone();
+                        (201, asset.clone())
+                    }
                     ("DELETE", ["assets", id]) => {
                         return if take(&mut release["assets"], |a| is_id(&a["id"], id)) {
                             done
@@ -596,6 +602,7 @@ fn the_commands_a_partly_done_report_prints_finish_what_the_command_began() {
         (&["release", "create", "v2", "Cargo.toml", "--json", "assets"], clone),
         (&["release", "upload", "v1", "Cargo.toml", "src/lib.rs", "--clobber"], clone),
         (&["release", "upload", "v1", "Cargo.toml", "--name=-x"], clone),
+        (&["release", "upload", "v1", "src/lib.rs", "--name", "Cargo.toml", "--clobber"], clone),
         (&["topic", "add", "aa", "bb", "cc"], clone),
         (&["topic", "remove", "old"], clone),
         (&["topic", "set", "aa", "bb"], clone),
@@ -615,7 +622,8 @@ fn the_commands_a_partly_done_report_prints_finish_what_the_command_began() {
             clone,
         ),
         (&["label", "clone", "x/y"], clone),
-        (&["label", "clone", "x/y", "--overwrite"], clone),
+        (&["label", "clone", "x/y", "--update-existing"], clone),
+        (&["label", "import", "src/cmd/dry_run_tests/fixtures/labels.txt"], clone),
         (&["run", "rerun", "7", "--failed"], clone),
         (&["ci", "rerun", SHA], clone),
         (&["notification", "read", "1", "2", "3"], clone),
