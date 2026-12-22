@@ -75,6 +75,7 @@ const NOT_LISTS: &[(&str, &str)] = &[
     ("run logs", "one log"),
     ("run view", "one run"),
     ("run watch", "one run"),
+    ("runner view", "one runner"),
     ("schema", "the shapes of one command"),
     ("search code", "always fails: the API has no code search"),
     ("secret get", "always fails"),
@@ -300,6 +301,7 @@ const LISTS: &[List] = &[
     list(&["run", "list"], "/api/v1/repos/o/r/actions/runs", r#"{"id":#,"status":"success"}"#)
         .serves(Serves::Counted("workflow_runs", "total_count")),
     list(&["run", "runners"], "/api/v1/repos/o/r/actions/runners", NAMED),
+    list(&["runner", "list"], "/api/v1/repos/o/r/actions/runners", NAMED),
     list(&["search", "issues", "x"], "/api/v1/repos/issues/search", ISSUE),
     list(&["search", "prs", "x"], "/api/v1/repos/issues/search", ISSUE),
     list(&["search", "repos", "x"], "/api/v1/repos/search", REPO).serves(Serves::Envelope("data")),

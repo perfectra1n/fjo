@@ -78,6 +78,9 @@ A leaf that edits text opens the editor between 4 and 6 (`BodyOpts::resolve`, or
 | A pull request positional | `args::PrSelector` (`PrRef::{Number, Url, Branch}`); a `PrRef::Url` is read only through `url.on(rt.host())?` |
 | A user flag that takes `@me` | `args::UserArg`; `UserArg::resolve` / `resolve_or_me`, or `args::resolve_users` for a list (one `GET /user`) |
 | A repository argument | `args::RepoArg` + `RepoArg::complete(host, api, DefaultOwner::Me \| Org(..))` |
+| A run positional | `Option<RunRef>` and `run::pick::run_or_pick(.., Pickable::…)`, which asks on a terminal; one that must be typed: `RunRef` and `resolve_run` |
+| A workflow by file or name | `workflow::named_or_file` for its file, `workflow::id_of` to filter runs by |
+| A `NAME=value` file | `secret::read_env_file(file, check_name)` and `secret::set_each` |
 | Repo, org, user or instance scope | `args::OwnerScope::from_flags(org, mine, global, \|\| repo)` |
 | A deadline or a time window | `args::Deadline` (bare date = UTC midnight), `args::TimeBound` (bare date = local midnight) |
 | A tracked-time duration | `args::WorkDuration` (`1h25m`); `args::duration::format` to print one |
@@ -109,6 +112,9 @@ A leaf that edits text opens the editor between 4 and 6 (`BodyOpts::resolve`, or
 | A secret, a password | `interact::read_secret(given, &SecretAsk { .., piped, ask: Ask::Once \| Confirmed, in_dry_run: InDryRun::Mask })`: the flag's value, its file, a hidden prompt, a pipe, in that order |
 | Table cells | `support::render::{ago, date, local_time, rfc3339, yes_no, state_cell, label_chip, markdown, dash}` |
 | Poll until something finishes, `-i/--interval` | `support::Interval` as the flag type (bare seconds or `5s`, `1m`); `poll::changes` for `name: before → after` lines |
+| Wait for a run or its jobs | `run::wait::Wait` (its clock, `--timeout`, outages and resume hint), `run::watch::poll`, `run::follow::Follow`; a run just started: `run::follow_to_its_end` |
+| Print an Actions log | flatten `run::LogShape` (`--timestamps`, `--tail`); `run::fetch_logs` |
+| Unpack an archive the server sent | `support::unzip::{spool, Unpack}`: every entry is placed before any is written |
 | A usage error | `support::usage(..)`; a missing value that cannot be asked for: `support::missing(flag, what)` |
 | A 404 that names what the user typed | `err.retarget_not_found(Resource::…, id, Some(slug))`; extra advice: `err.with_hint(..)`; a local miss: `support::not_found(Resource::…, id, slug)`; test with `err.is_not_found()` |
 | Let the user pick a row of a list (`--select`) | flatten `support::select::SelectArg` (`cmd::policy` refuses what it cannot be combined with); `impl Selectable` for the row (its view and follow-up commands); `select::ensure_can_pick(rt)?` before fetching, then `select::pick(rt, &rows, noun, window, select::carry_globals(rt, globals))` inside the runtime, and run the returned `Picked` **after** `in_runtime` returns |

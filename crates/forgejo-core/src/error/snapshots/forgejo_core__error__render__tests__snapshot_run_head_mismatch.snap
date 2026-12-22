@@ -1,0 +1,14 @@
+---
+source: crates/forgejo-core/src/error/render.rs
+expression: out
+---
+error: workflow run 918 is of commit f36d1a7, not the expected 0000000
+
+  run:          918
+  run's commit: f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed
+  expected:     0000000c0ffee0ddba11f00dfeedface0b5e55ed
+
+what to do:
+  this run is not the one for your commit.
+  1. git push  (if the commit is not on the server yet)
+  2. fjo run list --commit 0000000c0ffee0ddba11f00dfeedface0b5e55ed -R perf3ct/fjo  (find the run of the expected commit)

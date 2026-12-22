@@ -31,6 +31,8 @@ If you are coming from `tea` rather than `gh`, jump to [`-R` means something els
 | import credentials | none | files, stdin or a prompt only | A value on the command line lands in shell history; see 14 below |
 | updating what exists | `label create --force` | `--update-existing` | `--force` is a global flag; see 15 below |
 | replacing a release asset | deletes, then uploads | uploads, then deletes and renames | A failed upload leaves the old asset; see 16 below |
+| Actions logs | with timestamps | without, unless `--timestamps` | See 18 below |
+| runners | none | `fjo runner` | See 19 below |
 
 Details below. Divergences 1–3 are also covered in [output.md](output.md), which owns the full output contract; this document adds the flag-level ones.
 
@@ -192,7 +194,7 @@ And several groups have no GitHub counterpart to copy from, so their shape is `f
 
 ## 9. Global flags `gh` does not have
 
-- **`--dry-run` is global and stops at the first write.** `gh` has `--dry-run` on a handful of commands, each implemented separately. In `fjo` the API client and the `git` runner withhold every write, so any command can be previewed; the command stops at its first write, because the steps after it usually depend on the server's answer (the number of the pull request it would have created). The report is printed and the exit code is 0. Commands whose effect is local — `config set`, `auth login`, `upgrade`, `release download`, `browse` — refuse `--dry-run` rather than pretending. For a single `fjo raw` operation, `--dry-run` describes the request and sends nothing at all, reads included.
+- **`--dry-run` is global and stops at the first write.** `gh` has `--dry-run` on a handful of commands, each implemented separately. In `fjo` the API client and the `git` runner withhold every write, so any command can be previewed; the command stops at its first write, because the steps after it usually depend on the server's answer (the number of the pull request it would have created). The report is printed and the exit code is 0. Commands whose effect is local — `config set`, `auth login`, `upgrade`, `release download`, `run download`, `browse` — refuse `--dry-run` rather than pretending. For a single `fjo raw` operation, `--dry-run` describes the request and sends nothing at all, reads included.
 - **`--page N`** shows the Nth slice of `--limit` items, counted by items rather than by the server's pages (Forgejo clamps page sizes, so its page 3 is not the same items on every instance). Every list takes it; a command that is not a list refuses it.
 - **`--csv FIELDS`** writes the `--json` fields as CSV.
 - **`--no-input`** never prompts and never opens an editor; a missing value is a usage error naming its flag. `FJO_PROMPT_DISABLED` does the same from the environment.
@@ -281,3 +283,23 @@ Visibility follows `fjo repo create`: `--public` or `--private`, or the prompt, 
 - **`fjo project card remove ISSUE`** takes an issue off its board. An issue is on at most one, so naming it is optional; `--project` makes sure it is the one you mean. `gh project item-delete` takes an item id.
 - **`fjo project close|reopen|delete A B`** take several boards, and find all of them before the first is changed.
 - **The card type is shown by the board's edit form only**, so `fjo project view --json` does not have it.
+
+## 18. Actions runs: finding, waiting for, downloading and cancelling them
+
+- **RUN may be left out** on `run view`, `logs`, `jobs`, `watch`, `rerun`, `cancel` and `download`: on a terminal you pick one, as in `gh`; anywhere else it is a usage error.
+- **A run is named by its id (`6442`), its number (`'#3623'`) or its URL.** The web UI shows the number, which starts at 1 in each repository.
+- **`fjo run list -W/--workflow`** takes a workflow's file or its name (`-w` is `--web` everywhere in `fjo`). `--commit` takes a short SHA or a revision such as `HEAD`. `--user` and the time flags filter here, because Forgejo has no such filter.
+- **Logs have no timestamps** unless `--timestamps` asks for them; `--tail N` keeps the last lines of each job. `run logs --failed` prints only the steps that failed. `run logs --follow` prints a job's log as it is written, which `gh` cannot do.
+- **`fjo run watch --timeout` and `run logs --follow --timeout`** exit 8 with the command that resumes the wait. `run watch --expect-head REV` exits 1 when the run is of another commit, before any wait. A wait rides out an instance that is unreachable for a while.
+- **`fjo run download`** unpacks artifacts as `gh run download` does. `--zip` keeps the archives, and `--logs` saves the archive of the run's logs. Nothing is written unless everything can be, and an archive with a path outside the directory is refused whole. `-p/--pattern` is not there; `-n` is repeatable.
+- **`fjo run cancel`** refuses a run that has ended, where Forgejo answers success. There is no `--force`: Forgejo cannot cancel a run any harder.
+- **`fjo run rerun` deletes the run's artifacts**, because Forgejo does, whatever part of the run is rerun.
+
+## 19. Runners, workflows, secrets and variables
+
+- **`fjo runner list|view|create|delete|token`** works on this repository's runners, or with `--org`, `--user` or `--admin` on an organization's, yours or the instance's. `gh` has no such group. A runner is named by its id or its name; a name two runners share is refused with both ids. Bare digits are an id: only `view` falls back to a runner with that name, and says so, so `delete 12` never takes the runner named 12 (`name:12` does). `create` prints the token one runner connects with, and Forgejo shows it only once. `token` prints the older registration token, which Forgejo 15 deprecated. Forgejo cannot rename, enable or disable a runner.
+- **A workflow is named by its file or its name** on `workflow view`, `run`, `enable`, `disable` and `run list -W`. Two workflows of one name are refused with their files.
+- **`fjo workflow enable` and `disable` need a web session** (`fjo auth login --with-password`), because Forgejo's API has no route for them, and none that says which workflows are disabled. A disabled workflow can still be started with `workflow run`.
+- **`fjo workflow run --follow`** prints the logs of the run it started, then exits 1 unless the run passed, or 8 at `--timeout`. On a terminal, inputs that were left out are asked for, as in `gh`, but not those the workflow gives a default: Forgejo applies it.
+- **`fjo workflow run` refuses an input the workflow does not declare**, and a value its choice does not list. Forgejo drops the one and takes the other without a word. Where a workflow's `on:` is written in YAML `fjo` does not read (an anchor, `{…}`), it warns instead, and `workflow list` shows `?` under DISPATCH.
+- **`fjo secret set` and `variable set` take `-f/--env-file`**, as `gh` does, and check every name before the first is set. Names Forgejo keeps for itself (`FORGEJO_…`, `GITEA_…`, `GITHUB_…`, and `CI` for a variable) are refused before a request. Forgejo keeps no description of either.
