@@ -217,9 +217,7 @@ fn clone_the_fork(
                 Ok(())
             }),
         },
-        base_is(Some(dir), upstream, || {
-            there().config_set_local(&resolved_key(upstream), RESOLVED_BASE)
-        }),
+        base_is(dir, upstream, || there().config_set_local(&resolved_key(upstream), RESOLVED_BASE)),
     ])?;
     support::note(
         rt.term(),
@@ -231,16 +229,16 @@ fn clone_the_fork(
     Ok(())
 }
 
-/// The step that records `upstream` as the base repository of the checkout in `dir`.
+/// The step that records `upstream` as the base repository of the new clone in `dir`.
 pub(super) fn base_is<'a>(
-    dir: Option<&Path>,
+    dir: &Path,
     upstream: &str,
     act: impl FnOnce() -> Result<()> + 'a,
 ) -> Local<'a> {
     Local {
         doing: format!("make {upstream} the base repository"),
         done: format!("{upstream} is the base repository"),
-        by: steps::git(dir, &["config", "--local", &resolved_key(upstream), RESOLVED_BASE]),
+        by: steps::git(Some(dir), &["config", "--local", &resolved_key(upstream), RESOLVED_BASE]),
         act: Box::new(act),
     }
 }
@@ -354,9 +352,11 @@ fn rewire_here(
             }),
         });
     }
-    plan.push(base_is(None, upstream, || {
-        git.config_set_local(&resolved_key(upstream), RESOLVED_BASE)
-    }));
+    let renamed = match &rewiring.upstream {
+        Upstream::Rename(existing) => Some(existing.as_str()),
+        Upstream::Named | Upstream::Add { .. } => None,
+    };
+    plan.extend(super::set_default::default_is(git, upstream, RESOLVED_BASE, renamed)?);
     steps.take(plan)
 }
 

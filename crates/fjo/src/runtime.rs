@@ -1429,7 +1429,7 @@ pub mod testing {
             self.run(&["config", "--local", key, value]).map(|_| ())
         }
         fn config_unset_local(&self, key: &str) -> Result<()> {
-            self.fake().config_unset_local(key)
+            self.run(&["config", "--local", "--unset", key]).map(|_| ())
         }
         fn current_branch(&self) -> Result<Option<String>> {
             self.fake().current_branch()

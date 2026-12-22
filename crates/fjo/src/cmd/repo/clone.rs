@@ -104,7 +104,7 @@ fn clone(rt: &Runtime, args: &Args, slug: &RepoSlug, repo: &Repository) -> Resul
         });
     }
     // The point of the whole exercise: pull requests belong to the parent.
-    plan.push(super::fork::base_is(Some(&dir), upstream, || {
+    plan.push(super::fork::base_is(&dir, upstream, || {
         git.config_set_local(&resolved_key(upstream), RESOLVED_BASE)
     }));
     done.take(plan)?;

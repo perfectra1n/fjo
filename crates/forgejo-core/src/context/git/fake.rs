@@ -329,6 +329,10 @@ impl GitCtx for FakeGit {
                 }
                 return Ok(GitOutput::success());
             }
+            ["config", "--local", "--unset", key] => {
+                self.config.borrow_mut().remove(*key);
+                return Ok(GitOutput::success());
+            }
             ["config", "--local", key, value] => {
                 self.config.borrow_mut().insert((*key).to_owned(), (*value).to_owned());
                 return Ok(GitOutput::success());
