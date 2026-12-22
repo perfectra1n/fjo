@@ -27,6 +27,7 @@ const ADVERTISED_PAGE: usize = 3;
 
 /// Read-only leaves that show one thing, or a fixed summary, and so have no pages.
 const NOT_LISTS: &[(&str, &str)] = &[
+    ("admin user view", "one account"),
     ("auth export", "one block of settings"),
     ("auth status", "every configured host, always"),
     ("auth token", "one token"),
@@ -69,6 +70,9 @@ const NOT_LISTS: &[(&str, &str)] = &[
     ("stopwatch status", "the running stopwatches, at most a few"),
     ("team view", "one team"),
     ("transfer status", "one repository"),
+    ("user gpg-key token", "one token"),
+    ("user gpg-key view", "one key"),
+    ("user ssh-key view", "one key"),
     ("user view", "one account"),
     ("variable get", "one variable"),
     ("webhook view", "one webhook"),
@@ -165,6 +169,7 @@ const LISTS: &[List] = &[
         .serves(Serves::Whole),
     list(&["admin", "repo", "list"], "/api/v1/repos/search", REPO).serves(Serves::Envelope("data")),
     list(&["admin", "runner", "list"], "/api/v1/admin/actions/runners", NAMED),
+    list(&["admin", "user", "key", "list", "u"], "/api/v1/users/u/keys", ID),
     list(&["admin", "user", "list"], "/api/v1/admin/users", LOGIN),
     list(&["block", "list"], "/api/v1/user/list_blocked", r#"{"block_id":#}"#).key(".block_id"),
     list(
@@ -206,6 +211,11 @@ const LISTS: &[List] = &[
         &["package", "list", "o"],
         "/api/v1/packages/o",
         r#"{"id":#,"name":"p#","version":"1","type":"generic"}"#,
+    ),
+    list(
+        &["package", "versions", "p", "--owner", "o"],
+        "/api/v1/packages/o",
+        r#"{"id":#,"name":"p","version":"1.#","type":"generic"}"#,
     ),
     list(&["pr", "files", "4"], "/api/v1/repos/o/r/pulls/4/files", r#"{"filename":"f#"}"#)
         .key(".filename")

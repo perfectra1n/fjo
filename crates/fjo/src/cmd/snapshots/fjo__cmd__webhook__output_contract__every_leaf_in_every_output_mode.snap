@@ -3,7 +3,7 @@ source: crates/fjo/src/cmd/webhook.rs
 expression: "t::output_report(&runs, &fake, t::checkout)"
 ---
 $ fjo webhook list
-4	forgejo	https://ci.test/hook	push	active
+4	forgejo	https://ci.test/<redacted>	push	active
 -> ok
 
 $ fjo webhook list --json id,active
@@ -39,7 +39,7 @@ $ fjo webhook list --org acme --json id
 $ fjo webhook view 4
 id	4
 type	forgejo
-url	https://ci.test/hook
+url	https://ci.test/<redacted>
 content_type	json
 active	true
 events	push
@@ -52,7 +52,7 @@ $ fjo webhook view 4 --json events
 $ fjo webhook create --url https://ci.test/hook
 id	4
 type	forgejo
-url	https://ci.test/hook
+url	https://ci.test/<redacted>
 content_type	json
 active	true
 events	push
@@ -65,7 +65,7 @@ $ fjo webhook create --url https://ci.test/hook --jq .id
 $ fjo webhook edit 4 --url https://ci.test/hook
 id	4
 type	forgejo
-url	https://ci.test/hook
+url	https://ci.test/<redacted>
 content_type	json
 active	true
 events	push

@@ -193,6 +193,157 @@ fn creating_an_account_and_editing_it_changes_exactly_the_settings_named() {
     assert_eq!(code, 404, "the account should be gone after delete: HTTP {code}: {body}");
 }
 
+/// A password from a file, and the settings `CreateUserOption` cannot carry.
+///
+/// `--prohibit-login` is a second request after the create, so only reading the account back
+/// shows it landed; the allow-* toggles are each a key that a typo would make Forgejo ignore while
+/// the command still exits 0. The password file's second line must not become part of the
+/// password, which only a successful sign-in with the first line proves.
+#[test]
+fn a_password_file_and_the_follow_up_settings_reach_the_account() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["admin user create", "admin user edit"], hits: ["adminCreateUser", "adminEditUser"]);
+
+    let name = inst.unique_repo_name("adm-pwfile");
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let first = dir.path().join("first");
+    std::fs::write(&first, "fjo-itest-pw-file-1\nnot part of it\n").expect("write the password");
+    let first = first.display().to_string();
+
+    inst.fjo([
+        "admin",
+        "user",
+        "create",
+        &name,
+        "--email",
+        &format!("{name}@example.invalid"),
+        "--password-file",
+        &first,
+        "--no-must-change-password",
+        "--prohibit-login",
+    ])
+    .assert_ok("fjo admin user create --password-file --prohibit-login");
+    let user = Cleanup { inst, name: name.clone() };
+
+    let (code, body) = inst.api("GET", &format!("users/{name}"), None);
+    assert_eq!(code, 200, "{body}");
+    let read: serde_json::Value = serde_json::from_str(&body).expect("a user");
+    assert_eq!(read["prohibit_login"], true, "--prohibit-login was not applied: {read}");
+
+    inst.fjo(["admin", "user", "edit", &name, "--no-allow-create-organization", "--allow-login"])
+        .assert_ok("fjo admin user edit --no-allow-create-organization");
+    let (_, body) = inst.api("GET", &format!("users/{name}"), None);
+    let read: serde_json::Value = serde_json::from_str(&body).expect("a user");
+    assert_eq!(read["prohibit_login"], false, "--allow-login was not applied: {read}");
+
+    // Forgejo's `User` does not report the setting, so it is read from what it does: the account
+    // may no longer create an organization.
+    let org = format!("{name}-org");
+    let code = as_user(
+        inst,
+        &name,
+        "fjo-itest-pw-file-1",
+        "POST",
+        "orgs",
+        &format!(r#"{{"username":"{org}"}}"#),
+    );
+    let _ = inst.api("DELETE", &format!("orgs/{org}"), None);
+    assert_eq!(code, 403, "--no-allow-create-organization did not stop the account making {org}");
+
+    // The first line, alone, is the password: Basic auth with it works.
+    let signed_in = signs_in(inst, &name, "fjo-itest-pw-file-1");
+    assert!(signed_in, "the password from the file's first line does not sign in");
+
+    let second = dir.path().join("second");
+    std::fs::write(&second, "fjo-itest-pw-file-2\n").expect("write the password");
+    inst.fjo(["admin", "user", "edit", &name, "--password-file", &second.display().to_string()])
+        .assert_ok("fjo admin user edit --password-file");
+    assert!(signs_in(inst, &name, "fjo-itest-pw-file-2"), "the edited password does not sign in");
+    drop(user);
+}
+
+/// Whether `user`/`password` authenticates over HTTP Basic, without any token.
+fn signs_in(inst: &Instance, user: &str, password: &str) -> bool {
+    as_user(inst, user, password, "GET", "user", "") == 200
+}
+
+/// The HTTP status of one API call made as `user` over HTTP Basic, without any token.
+fn as_user(
+    inst: &Instance,
+    user: &str,
+    password: &str,
+    method: &str,
+    path: &str,
+    body: &str,
+) -> i32 {
+    let mut c = std::process::Command::new("curl");
+    c.args(["-s", "-o", "/dev/null", "-w", "%{http_code}", "-X", method, "-u"])
+        .arg(format!("{user}:{password}"))
+        .args(["-H", "Content-Type: application/json"]);
+    if !body.is_empty() {
+        c.args(["-d", body]);
+    }
+    let out = c.arg(format!("{}/{path}", inst.api_base())).output().expect("curl runs");
+    String::from_utf8_lossy(&out.stdout).trim().parse().unwrap_or(0)
+}
+
+/// An account this test made through `fjo`, purged on drop like [`TempUser`].
+struct Cleanup<'a> {
+    inst: &'a Instance,
+    name: String,
+}
+
+impl Drop for Cleanup<'_> {
+    fn drop(&mut self) {
+        let _ = self.inst.api("DELETE", &format!("admin/users/{}?purge=true", self.name), None);
+    }
+}
+
+/// `list`, `view` and `rename`, each against the server's own idea of the account.
+///
+/// The rename is the one with a consequence a mock cannot show: afterwards the new login answers,
+/// and the old one redirects to it. The account is renamed back so its fixture can
+/// clean it up by its original name.
+#[test]
+fn an_account_is_listed_viewed_and_renamed() {
+    let inst = instance_or_skip!();
+    cover!(
+        porcelain: ["admin user view", "admin user rename", "admin user list"],
+        hits: ["userGet", "adminRenameUser", "adminSearchUsers"],
+    );
+    let user = TempUser::create(inst, "renamed");
+
+    let listed = inst.fjo(["admin", "user", "list", "--paginate", "--json", "login"]);
+    listed.assert_ok("fjo admin user list --paginate");
+    let logins: Vec<String> = listed
+        .json()
+        .as_array()
+        .expect("an array")
+        .iter()
+        .filter_map(|u| u["login"].as_str().map(str::to_owned))
+        .collect();
+    assert!(logins.contains(&user.name), "the list did not name {}: {logins:?}", user.name);
+
+    let viewed = inst.fjo(["admin", "user", "view", &user.name, "--json", "login,is_admin,email"]);
+    viewed.assert_ok("fjo admin user view");
+    assert_eq!(viewed.json()["login"], user.name.as_str());
+    assert_eq!(viewed.json()["email"], user.email().as_str());
+
+    let new_name = format!("{}-2", user.name);
+    inst.fjo(["admin", "user", "rename", &user.name, &new_name, "--yes"])
+        .assert_ok("fjo admin user rename");
+    inst.fjo(["admin", "user", "view", &new_name]).assert_ok("the new login after rename");
+    // Forgejo keeps a redirect from the old login until another account takes it, which is why
+    // the rename's help says links keep working only until then: the old name answers with the
+    // renamed account.
+    let old = inst.fjo(["admin", "user", "view", &user.name, "--json", "login"]);
+    old.assert_ok("the old login after rename");
+    assert_eq!(old.json()["login"], new_name.as_str(), "the old login did not follow the rename");
+
+    inst.fjo(["admin", "user", "rename", &new_name, &user.name, "--yes"])
+        .assert_ok("fjo admin user rename back");
+}
+
 /// Forgejo refuses to delete an account that still owns repositories, and that refusal is worth a
 /// live test for two reasons. It is enforced entirely server-side, so a mock decides the outcome
 /// itself; and the failing call is a `DELETE`, the one shape where "the command exited non-zero"
@@ -282,21 +433,29 @@ fn deleting_an_account_that_still_owns_a_repository_is_refused_until_purge() {
 #[test]
 fn an_admin_added_ssh_key_lands_on_the_named_account_and_disappears_with_it() {
     let inst = instance_or_skip!();
-    cover!(raw: ["adminCreatePublicKey", "adminDeleteUserPublicKey"]);
+    cover!(
+        porcelain: ["admin user key add", "admin user key list", "admin user key delete"],
+        hits: ["adminCreatePublicKey", "adminDeleteUserPublicKey", "userListKeys"],
+    );
 
     let user = TempUser::create(inst, "adm-key");
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let key_file = dir.path().join("id_ed25519.pub");
+    std::fs::write(&key_file, format!("{SSH_KEY_ADMIN_CREATE}\n")).expect("write the key");
 
     let created = inst.fjo([
-        "raw",
         "admin",
-        "create-public-key",
+        "user",
+        "key",
+        "add",
         &user.name,
+        &key_file.display().to_string(),
         "--title",
         "fjo-itest-admin-key",
-        "--key",
-        SSH_KEY_ADMIN_CREATE,
+        "--json",
+        "id",
     ]);
-    created.assert_ok("fjo raw admin create-public-key");
+    created.assert_ok("fjo admin user key add");
     let key_id = created.json()["id"].as_i64().expect("the new key's id");
 
     let keys = keys_of(inst, &user.name);
@@ -308,14 +467,36 @@ fn an_admin_added_ssh_key_lands_on_the_named_account_and_disappears_with_it() {
         "the server stored different key material than we sent"
     );
 
-    inst.fjo(["raw", "admin", "delete-user-public-key", &user.name, &key_id.to_string()])
-        .assert_ok("fjo raw admin delete-user-public-key");
+    let shown = inst.fjo(["admin", "user", "key", "list", &user.name, "--json", "id,title"]);
+    shown.assert_ok("fjo admin user key list");
+    assert_eq!(
+        shown.json()[0]["id"],
+        key_id,
+        "the listing is not this account's: {}",
+        shown.json()
+    );
+
+    // An id that is not this account's is refused, and deletes nothing.
+    inst.fjo([
+        "admin",
+        "user",
+        "key",
+        "delete",
+        &user.name,
+        &(key_id + 100_000).to_string(),
+        "--yes",
+    ])
+    .assert_code(5, "deleting another account's key id");
+    assert_eq!(keys_of(inst, &user.name).as_array().map(Vec::len), Some(1));
+
+    inst.fjo(["admin", "user", "key", "delete", &user.name, &key_id.to_string(), "--yes"])
+        .assert_ok("fjo admin user key delete");
 
     let keys = keys_of(inst, &user.name);
     assert_eq!(
         keys.as_array().map(Vec::len),
         Some(0),
-        "the key should be gone after delete-user-public-key: {keys}"
+        "the key should be gone after admin user key delete: {keys}"
     );
 }
 

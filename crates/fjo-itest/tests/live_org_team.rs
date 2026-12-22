@@ -3,10 +3,9 @@
 //! This is the corner of the API where a mock is least useful, because almost nothing about it
 //! is addressed the way a user thinks about it. Team routes take a **numeric id**
 //! (`PUT /teams/{id}/members/{u}`), organization membership *is* team membership, and the two
-//! routes that publicise a membership refuse the instance admin outright — Forgejo answers
-//! `403 Cannot publicize another member`, so only the member's own token can drive them. A
-//! `FakeTransport` test cannot discover any of that: it returns whatever the test author
-//! believed, which is exactly the belief under examination.
+//! routes that publicise a membership work only with the *member's own* token — an admin gets a
+//! `403`. A `FakeTransport` test cannot discover any of that: it returns whatever the test
+//! author believed, which is exactly the belief under examination.
 //!
 //! Every test here therefore reads its mutation back **out of band** through `inst.api`, and
 //! every test owns a freshly created organization so the suite can run on parallel threads
@@ -100,6 +99,13 @@ impl Drop for TestOrg<'_> {
         }
         let _ = self.inst.api("DELETE", &format!("orgs/{}", self.name), None);
     }
+}
+
+/// A team as the server has it, by id.
+fn team_by_id(inst: &Instance, id: i64) -> serde_json::Value {
+    let (code, body) = inst.api("GET", &format!("teams/{id}"), None);
+    assert_eq!(code, 200, "{body}");
+    serde_json::from_str(&body).expect("a team")
 }
 
 /// Create a team through `fjo raw org create-team` and return the id the server assigned.
@@ -383,14 +389,11 @@ fn org_membership_is_reported_by_every_route_that_answers_for_it() {
 #[test]
 fn a_member_can_publicise_and_conceal_their_own_membership() {
     let inst = instance_or_skip!();
-    cover!(raw: [
-        "orgCreateTeam",
-        "orgAddTeamMember",
-        "orgPublicizeMember",
-        "orgIsPublicMember",
-        "orgListPublicMembers",
-        "orgConcealMember",
-    ]);
+    cover!(raw: ["orgCreateTeam", "orgAddTeamMember", "orgIsPublicMember", "orgListPublicMembers"]);
+    cover!(
+        porcelain: ["org member publicize", "org member conceal"],
+        hits: ["orgPublicizeMember", "orgConcealMember", "userGetCurrent"],
+    );
 
     let org = TestOrg::create(inst, "orgpublic");
     let member = inst.scoped_user("orgpub", MEMBER_SCOPES).expect("a second account");
@@ -401,17 +404,17 @@ fn a_member_can_publicise_and_conceal_their_own_membership() {
     inst.fjo(["raw", "org", "is-public-member", org.name(), member.name.as_str()])
         .assert_code(5, "is-public-member before publicising");
 
-    // The admin is refused, and that refusal is the documented behaviour rather than a bug.
-    // Asserted on the exit code and a stable substring, never on the server's whole sentence.
-    inst.fjo(["raw", "org", "publicize-member", org.name(), member.name.as_str()])
-        .assert_code(1, "publicize-member as somebody other than the member")
-        .assert_says("403");
+    // Forgejo lets nobody but the member change it: the harness's site administrator is refused
+    // too, and is told who can. Asserted on the exit code and stable substrings, never on the
+    // server's whole sentence.
+    inst.fjo(["org", "member", "publicize", org.name(), member.name.as_str()])
+        .assert_code(1, "org member publicize as somebody other than the member")
+        .assert_says("403")
+        .assert_says(&format!("only {}", member.name));
 
-    inst.fjo_as(
-        &member.token,
-        ["raw", "org", "publicize-member", org.name(), member.name.as_str()],
-    )
-    .assert_ok("fjo raw org publicize-member, as the member");
+    // No user: the member's own membership.
+    inst.fjo_as(&member.token, ["org", "member", "publicize", org.name()])
+        .assert_ok("fjo org member publicize, as the member");
     inst.fjo(["raw", "org", "is-public-member", org.name(), member.name.as_str()])
         .assert_ok("fjo raw org is-public-member, after publicising");
 
@@ -425,10 +428,35 @@ fn a_member_can_publicise_and_conceal_their_own_membership() {
         run.stdout
     );
 
-    inst.fjo_as(&member.token, ["raw", "org", "conceal-member", org.name(), member.name.as_str()])
-        .assert_ok("fjo raw org conceal-member, as the member");
+    inst.fjo_as(&member.token, ["org", "member", "conceal", org.name(), "@me"])
+        .assert_ok("fjo org member conceal @me, as the member");
     inst.fjo(["raw", "org", "is-public-member", org.name(), member.name.as_str()])
         .assert_code(5, "is-public-member after concealing");
+}
+
+/// The team-access setting is a plain boolean in Forgejo's option structs, so an edit that did
+/// not mention it would reset it unless the current value is sent back; and the create must send
+/// what the flag says rather than Forgejo's default.
+#[test]
+fn the_repo_admin_team_access_setting_is_set_on_create_and_toggled_on_edit() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["org create", "org edit"], hits: ["orgCreate", "orgEdit", "orgGet"]);
+
+    let org = TestOrg::reserve(inst, "orgaccess");
+    inst.fjo(["org", "create", org.name(), "--repo-admins-change-team-access"])
+        .assert_ok("fjo org create --repo-admins-change-team-access");
+    assert_eq!(org.get()["repo_admin_change_team_access"], true, "{}", org.get());
+
+    inst.fjo(["org", "edit", org.name(), "-d", "unrelated"]).assert_ok("fjo org edit -d");
+    assert_eq!(
+        org.get()["repo_admin_change_team_access"],
+        true,
+        "an edit that did not name the setting reset it"
+    );
+
+    inst.fjo(["org", "edit", org.name(), "--no-repo-admins-change-team-access"])
+        .assert_ok("fjo org edit --no-repo-admins-change-team-access");
+    assert_eq!(org.get()["repo_admin_change_team_access"], false, "{}", org.get());
 }
 
 /// `org member add` takes `--team` because there is no other way in, and the name has to be
@@ -484,11 +512,23 @@ fn org_member_add_puts_the_user_in_the_named_team_and_remove_takes_them_out() {
         );
     }
 
+    // Somebody outside the organization is told 404 of a member who is not public, and may not
+    // remove one: that is a refusal, not "nothing to remove".
+    inst.fjo_as(&member.token, ["org", "member", "conceal", org.name()])
+        .assert_ok("fjo org member conceal, as the member");
+    let outsider = inst.scoped_user("orgmemo", MEMBER_SCOPES).expect("a third account");
+    let remove = ["org", "member", "remove", org.name(), member.name.as_str(), "--yes"];
+    inst.fjo_as(&outsider.token, remove).assert_code(1, "removing a member as an outsider");
+
     inst.fjo(["org", "member", "remove", org.name(), member.name.as_str(), "--yes"])
         .assert_ok("fjo org member remove --yes");
     let (code, body) =
         inst.api("GET", &format!("orgs/{}/members/{}", org.name(), member.name), None);
     assert_eq!(code, 404, "the member was reported removed but is still there: {body}");
+    // Forgejo answers 204 to a second removal as well.
+    inst.fjo(["org", "member", "remove", org.name(), member.name.as_str(), "--yes"])
+        .assert_ok("fjo org member remove of somebody who is not in it")
+        .assert_says("nothing to remove");
 }
 
 // ------------------------------------------------------------------------------------ teams
@@ -646,14 +686,9 @@ fn editing_a_team_keeps_the_units_and_permission_it_was_not_asked_to_change() {
     // And the two flags that change access do change it. Forgejo derives a below-admin team's
     // level from `units_map` and ignores the `units` list beside one, so before fjo sent the map
     // carrying the change, both of these exited 0 and changed nothing.
-    let read_team = |id: i64| -> serde_json::Value {
-        let (code, body) = inst.api("GET", &format!("teams/{id}"), None);
-        assert_eq!(code, 200, "{body}");
-        serde_json::from_str(&body).expect("a team")
-    };
     inst.fjo(["team", "edit", org.name(), "Dev", "--permission", "read"])
         .assert_ok("fjo team edit --permission read");
-    let after = read_team(id);
+    let after = team_by_id(inst, id);
     assert_eq!(after["permission"], "read", "--permission was ignored: {after}");
     assert_eq!(
         reachable_units(&after),
@@ -664,15 +699,54 @@ fn editing_a_team_keeps_the_units_and_permission_it_was_not_asked_to_change() {
         "--permission did not re-level the units the team reaches: {after}"
     );
 
+    inst.fjo(["team", "edit", org.name(), "Dev", "--permission", "write"])
+        .assert_ok("fjo team edit --permission write");
+
+    // `--unit` changes the units it names and keeps the others.
+    inst.fjo(["team", "edit", org.name(), "Dev", "--unit", "repo.issues=read"])
+        .assert_ok("fjo team edit --unit repo.issues=read");
+    let after = team_by_id(inst, id);
+    assert_eq!(after["units_map"]["repo.issues"], "read", "the unit level did not stick: {after}");
+    assert_eq!(after["units_map"]["repo.code"], "write", "an unnamed unit changed: {after}");
+
+    // `--permission` beside `--unit` is the named unit's level, and is said nowhere else.
     inst.fjo(["team", "edit", org.name(), "Dev", "--unit", "repo.wiki", "--permission", "write"])
-        .assert_ok("fjo team edit --unit --permission");
-    let after = read_team(id);
-    assert_eq!(after["permission"], "write", "{after}");
+        .assert_ok("fjo team edit --unit repo.wiki --permission write")
+        .assert_says("repo.wiki: none -> write");
+    let after = team_by_id(inst, id);
+    assert_eq!(after["units_map"]["repo.wiki"], "write", "the unit level did not stick: {after}");
+    assert_eq!(after["units_map"]["repo.issues"], "read", "an unnamed unit was raised: {after}");
+
+    inst.fjo(["team", "edit", org.name(), "Dev", "--unit", "wiki=none"])
+        .assert_ok("fjo team edit --unit wiki=none");
+    inst.fjo(["team", "edit", org.name(), "Dev", "--unit", "issues=none", "--no-can-create-repos"])
+        .assert_ok("fjo team edit --unit issues=none --no-can-create-repos");
+    let after = team_by_id(inst, id);
     assert_eq!(
         reachable_units(&after),
-        BTreeMap::from([("repo.wiki".to_owned(), "write".to_owned())]),
-        "--unit did not replace the units the team reaches: {after}"
+        BTreeMap::from([("repo.code".to_owned(), "write".to_owned())]),
+        "none did not take the unit away: {after}"
     );
+    assert_eq!(after["can_create_org_repo"], false, "--no-can-create-repos: {after}");
+
+    // The owners team: Forgejo marks it, and only it, `owner`; narrowing, renaming or deleting it
+    // is refused before anything is sent.
+    let owners = teams
+        .as_array()
+        .and_then(|t| t.iter().find(|t| t["name"] == "Owners"))
+        .unwrap_or_else(|| panic!("no Owners team in {teams}"))
+        .clone();
+    assert_eq!(owners["permission"], "owner", "{owners}");
+    assert!(
+        teams.as_array().into_iter().flatten().filter(|t| t["permission"] == "owner").count() == 1,
+        "more than one team reads as the owners team: {teams}"
+    );
+    inst.fjo(["team", "edit", org.name(), "Owners", "--permission", "read"])
+        .assert_code(2, "narrowing the owners team")
+        .assert_says("owners team");
+    inst.fjo(["team", "delete", org.name(), "Owners", "--yes"])
+        .assert_code(2, "deleting the owners team");
+    assert_eq!(team_by_id(inst, owners["id"].as_i64().expect("an id"))["permission"], "owner");
 
     // Bare list, then the filtered form — which is a different route (`teamSearch`) behind one
     // command, so both are driven.
@@ -746,6 +820,9 @@ fn team_membership_appears_on_the_member_routes_and_goes_away_on_removal() {
         .assert_ok("fjo team member remove");
     let (code, body) = inst.api("GET", &format!("teams/{id}/members/{}", member.name), None);
     assert_eq!(code, 404, "the member was reported removed but is still in the team: {body}");
+    let remove = |user: &str| inst.fjo(["team", "member", "remove", org.name(), "Dev", user]);
+    remove(&member.name).assert_ok("removing them again").assert_says("nothing to remove");
+    remove("nobody-by-this-name").assert_code(5, "removing a user who does not exist");
 }
 
 // ---------------------------------------------------------------------- team repositories
@@ -848,6 +925,22 @@ fn a_team_reaches_only_the_repositories_it_has_been_given() {
         .assert_ok("fjo team repo remove");
     let (code, body) = inst.api("GET", &format!("teams/{id}/repos/{}/{granted}", org.name()), None);
     assert_eq!(code, 404, "the team still reaches the repository it lost: {body}");
+    let remove = |repo: &str| inst.fjo(["team", "repo", "remove", org.name(), "Dev", repo]);
+    remove(&granted).assert_ok("removing it again").assert_says("nothing to remove");
+    remove("no-such-repository").assert_code(5, "removing a repository that does not exist");
+
+    // A team with every repository cannot lose one, and ending that takes none away.
+    let edit = |flag: &str| inst.fjo(["team", "edit", org.name(), "Dev", flag]);
+    edit("--all-repositories").assert_ok("fjo team edit --all-repositories");
+    remove(&granted)
+        .assert_code(2, "fjo team repo remove from a team with every repository")
+        .assert_says("--no-all-repositories");
+    edit("--no-all-repositories")
+        .assert_ok("fjo team edit --no-all-repositories")
+        .assert_says("still reaches every repository");
+    let (code, body) = inst.api("GET", &format!("teams/{id}/repos/{}/{granted}", org.name()), None);
+    assert_eq!(code, 200, "ending the setting took a repository away: {body}");
+    remove(&granted).assert_ok("fjo team repo remove, once the setting is off");
 
     // Creating those two repositories is an organization activity, so the feed gets something in
     // it — which is the only way to tell a feed route that works from one that always answers

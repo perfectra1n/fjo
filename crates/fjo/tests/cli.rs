@@ -1206,3 +1206,47 @@ fn a_workflow_in_a_directory_forgejo_may_not_read_is_noted() {
         }
     }
 }
+
+/// A webhook's signing secret and Authorization header read from files never reach either
+/// stream, even under `--debug`, which traces every request. The run fails at connect, after the
+/// files were read and the request was built and traced.
+#[test]
+fn webhook_secret_and_header_files_never_appear_in_debug_output() {
+    const SECRET: &str = "fjo-test-hook-secret-3b9d-do-not-log";
+    const HEADER: &str = "Bearer fjo-test-hook-header-7c1e-do-not-log";
+    let dir = tmp();
+    std::fs::write(
+        dir.path().join("hosts.toml"),
+        "active = \"127.0.0.1:1\"\n\
+         [[hosts]]\n\
+         name = \"127.0.0.1:1\"\n\
+         url = \"http://127.0.0.1:1\"\n\
+         active_login = \"me\"\n\
+         [[hosts.logins]]\n\
+         user = \"me\"\n",
+    )
+    .unwrap();
+    let secret = dir.path().join("secret");
+    let header = dir.path().join("header");
+    std::fs::write(&secret, format!("{SECRET}\n")).unwrap();
+    std::fs::write(&header, format!("{HEADER}\n")).unwrap();
+    let (secret, header) = (secret.display().to_string(), header.display().to_string());
+
+    for extra in [&[][..], &["--dry-run"][..]] {
+        let out = cmd(dir.path())
+            .env("FJO_TOKEN", "x")
+            .args(["webhook", "create", "--url", "https://ci.test/hook", "-R", "o/r"])
+            .args(["--secret-file", &secret, "--authorization-header-file", &header])
+            .args(["--debug", "--no-retry"])
+            .args(extra)
+            .output()
+            .expect("fjo runs");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        for value in [SECRET, HEADER] {
+            assert!(!stdout.contains(value), "{extra:?}: a file's value reached stdout:\n{stdout}");
+            assert!(!stderr.contains(value), "{extra:?}: a file's value reached stderr:\n{stderr}");
+        }
+        assert!(stderr.contains("debug:"), "--debug printed no trace at all:\n{stderr}");
+    }
+}
