@@ -34,6 +34,7 @@ fn an_answer_cut_short_is_a_network_failure_everywhere() {
     let file = file.to_str().expect("a UTF-8 path");
     for argv in [
         &["api", "version"][..],
+        &["api", "-X", "POST", "repos/o/r/issues", "-f", "title=x"],
         &["api", "version", "--output", file],
         &["raw", "misc", "get-version"],
         &["repo", "view", "o/r", "--json", "id"],
@@ -55,6 +56,10 @@ fn an_answer_cut_short_is_a_network_failure_everywhere() {
         assert_eq!(out.status.code(), Some(6), "{argv:?}: {said}");
         assert!(said.contains("the connection was lost partway through"), "{argv:?}: {said}");
         assert!(!said.contains("disk space"), "{argv:?}: {said}");
+        // Bug this prevents: a write told only that it can be repeated, which would do it twice.
+        let said = said.split_whitespace().collect::<Vec<_>>().join(" ");
+        let advice = "Check the result before retrying a write.";
+        assert!(said.contains(advice), "{argv:?}: {said}");
         assert!(!std::path::Path::new(file).exists(), "{argv:?} left half a file");
     }
 }

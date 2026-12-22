@@ -1770,7 +1770,11 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
         BodyCut { host, cause } => a
             .fact("host", host)
             .fact("cause", cause)
-            .todo(Line::text("the answer is incomplete. A request that only reads can be repeated."))
+            // What the request was is not known here: its answer is read after it was sent.
+            .todo(Line::text(
+                "the answer is incomplete. A request that only reads can be repeated. Check the \
+                 result before retrying a write.",
+            ))
             .todo(
                 Line::step(1, here(ctx, Some(host), "api version", None))
                     .and_text("  (check server availability)"),
