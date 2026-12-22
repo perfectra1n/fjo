@@ -305,7 +305,7 @@ async fn fetch(
     if kept.is_empty()
         && let Some(login) = &assignee
     {
-        filters::someone_is(api, login).await?;
+        filters::exists(api, login).await?;
     }
     // Stopped by the bound, not by the end of the list: fewer rows than were asked for do not mean
     // that there are no more.
@@ -608,6 +608,33 @@ mod tests {
         assert!(said.out.contains("sort=oldest"), "{}", said.out);
         assert!(said.out.contains("assignee=-1"), "{}", said.out);
         assert!(said.err.contains("--draft"), "{}", said.err);
+    }
+
+    /// Bug this prevents: `-a typo` answering "no open pull requests", as if there were somebody
+    /// of that name without any, and `-A typo` answering Forgejo's bare 400.
+    #[test]
+    fn a_user_who_does_not_exist_is_an_error() {
+        use crate::cmd::support::testing as t;
+        use forgejo_core::http::transport::Canned;
+        let run = |argv: &[&str]| {
+            let fake = t::on_fn(t::transport(), "GET", "/api/v1/repos/o/r/pulls", |c| {
+                match c.query_param("poster") {
+                    Some("typo") => Canned::json(400, r#"{"message":"user does not exist"}"#),
+                    _ => t::one_page("[]"),
+                }
+            });
+            let fake = t::on(fake, "GET", "/api/v1/users/typo", Canned::json(404, "{}"));
+            let ada = Canned::json(200, r#"{"id":2,"login":"ada"}"#);
+            let fake = std::sync::Arc::new(t::on(fake, "GET", "/api/v1/users/ada", ada));
+            t::run_captured(&[&["pr", "list"], argv].concat(), fake, t::checkout)
+        };
+        for flag in ["-a", "-A"] {
+            let (result, out) = run(&[flag, "typo"]);
+            let e = result.expect_err(flag);
+            assert_eq!((e.exit_code(), out.as_str()), (5, ""), "{flag}: {e}");
+            assert!(e.to_string().contains("typo"), "{flag}: {e}");
+            run(&[flag, "ada"]).0.expect(flag);
+        }
     }
 
     #[test]

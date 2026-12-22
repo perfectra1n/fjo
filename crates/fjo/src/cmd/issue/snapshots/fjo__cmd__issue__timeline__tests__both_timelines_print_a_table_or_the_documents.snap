@@ -1,0 +1,31 @@
+---
+source: crates/fjo/src/cmd/issue/timeline.rs
+expression: "t::output_report(&[&[\"issue\", \"timeline\", \"4\", \"-R\", \"o/r\"],\n&[\"issue\", \"timeline\", \"4\", \"-R\", \"o/r\", \"--json\", \"id,type\"],\n&[\"issue\", \"timeline\", \"4\", \"-R\", \"o/r\", \"-L\", \"2\"],\n&[\"issue\", \"timeline\", \"9\", \"-R\", \"o/r\"],\n&[\"issue\", \"timeline\", \"9\", \"-R\", \"o/r\", \"--json\", \"id\"],\n&[\"pr\", \"timeline\", \"4\", \"-R\", \"o/r\"],], &Arc::new(fake), t::checkout,)"
+---
+$ fjo issue timeline 4 -R o/r
+—	ann	commented
+—	bob	added label bug
+—	ann	closed this
+-> ok
+
+$ fjo issue timeline 4 -R o/r --json id,type
+[{"id":1,"type":"comment"},{"id":2,"type":"label"},{"id":3,"type":"close"}]
+-> ok
+
+$ fjo issue timeline 4 -R o/r -L 2
+—	ann	commented
+—	bob	added label bug
+-> ok
+
+$ fjo issue timeline 9 -R o/r
+-> ok
+
+$ fjo issue timeline 9 -R o/r --json id
+[]
+-> ok
+
+$ fjo pr timeline 4 -R o/r
+—	ann	commented
+—	bob	added label bug
+—	ann	closed this
+-> ok

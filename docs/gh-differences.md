@@ -282,7 +282,26 @@ Visibility follows `fjo repo create`: `--public` or `--private`, or the prompt, 
 - **`fjo project close|reopen|delete A B`** take several boards, and find all of them before the first is changed.
 - **The card type is shown by the board's edit form only**, so `fjo project view --json` does not have it.
 
-## 18. Pull requests: what `fjo` adds to `gh pr`
+## 18. Issues and pull requests
+
+- **A filter on a name that does not exist is an error.** Forgejo leaves out a label or milestone it does not know and answers with every issue. So `fjo issue list` looks the names of `-l` and `-m` up first, and refuses one that is not there (exit 2). Upper and lower case differ in both filters, and the error says which name is close. A user who does not exist is an error too (exit 5), also for `fjo pr list`.
+- **`--kind issues|pulls|all`** on `fjo issue list`. Forgejo's issue route holds pull requests too; `fjo issue list` leaves them out unless asked. With `all`, a `KIND` column tells them apart. `gh` has `is:pr` in its search syntax, which Forgejo's does not know.
+- **`--no-assignee`** has no filter on the server, so `fjo` applies it while it reads: `-L 5 --no-assignee` is five unassigned issues.
+- **`--since` and `--until`** compare the time an issue was last updated, the only time Forgejo filters by. A bare date given to `--until` includes that day.
+- **`fjo issue close`, `reopen`, `delete`, `lock` and `unlock` take several issues**, and the `fjo pr` verbs of the same names several pull requests. All are looked up before any is changed. `gh` takes one.
+- **The issue verbs leave a pull request alone.** Forgejo's issue routes accept its number, `gh issue close` closes it, and `fjo issue close` refuses and names the `fjo pr` command.
+- **`lock` needs a reason** (`-r`). Forgejo requires one and shows it on the conversation. It takes free text besides the four that `gh` knows, so `-r 'moved to the forum'` works.
+- **`fjo pr close -d` keeps a head branch that another open pull request uses**, and says so. Forgejo closes every open pull request that has a deleted branch as its head or its base. A branch with other commits than an earlier close left on it is kept too.
+- **`fjo issue timeline` and `fjo pr timeline`** list what happened: comments, labels, references, pushes and the rest, one row each. `gh` has no command for it. All of it is shown unless `-L` or `--page` cuts it.
+- **Due dates, dependencies and a branch.** `create` and `edit` of both take `--deadline DATE`; `create` takes `--blocked-by` and `--blocks`, and `edit` an `--add-` and a `--remove-` form of each; an issue also has `--ref BRANCH`. `gh` has none of these. A due date is a day: the date as you write it, wherever you and the server are.
+- **Dependencies are made after the issue exists**, one request each. When one fails, the rest are still made, and the error prints the `fjo issue edit` command for what is left.
+- **An issue is on one project board.** So `-p/--project TITLE` on `edit` moves it there from the board it is on, and `--remove-project` takes it off; `gh` has `--add-project` and `--remove-project TITLE`. The title is looked for among the repository's boards, then its owner's. Forgejo has no API for boards, so this needs a web session (`fjo auth login --with-password`), which is checked before anything is written.
+- **Files can be attached to issues, pull requests and comments** with `fjo issue attachment` and `fjo pr attachment` (`list`, `upload`, `download`, `edit`, `delete`), and to a new issue or a comment with `--attachment`. GitHub's API has no way to do this. Forgejo accepts several files of one name; `upload` refuses to add another, or replaces it with `--clobber`, and `--id` picks one of several.
+- **`fjo issue comment` and `fjo pr comment` also edit and delete by id**: `--edit ID` and `--delete ID`, beside `gh`'s `--edit-last` and `--delete-last`. The id must be of a comment on the issue or pull request you name. `--attachment FILE` adds files to the comment. There is no `--create-if-none`.
+- **`fjo milestone`** has no counterpart in `gh`. Milestones are named by title, in any case. `view` shows one with its progress, `issues --kind pulls` or `--kind all` lists the pull requests in it, and `issue add TITLE NUMBER…` and `issue remove` put issues and pull requests in and take them out. Forgejo accepts two milestones of one title; `create` refuses to make a second, or changes the one there is with `--update-existing`.
+- **What Forgejo leaves out is said.** Somebody who cannot write to the repository may open an issue, and Forgejo then drops its labels, milestone, assignees and due date without an error. `fjo issue create` warns about it, and `fjo pr edit` fails.
+
+## 19. Pull requests: what `fjo` adds to `gh pr`
 
 - **`pr list --local`** lists the branches of this clone instead, each with its pull request, its state and its checks. An open pull request comes before a closed one. It lists every branch, unless `-L` is given. `--json` has its own fields here: `branch`, `current`, `commit`, `number`, `state`, `title`, `url`, `head_sha` and `checks`.
 - **`pr list --milestone`, `--draft`, `--no-assignee` and `--sort`.** Forgejo's list knows neither drafts nor assignees, so `fjo` picks those out of what it answers, looks at ten pull requests for each one asked for, and says when it stopped there. Several `-l` mean all of them. A user or label nobody has is an error, not an empty list.

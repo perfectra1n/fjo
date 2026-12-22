@@ -2,6 +2,10 @@
 
 use std::io::{BufRead, BufReader, Write};
 
+use common::kept_in;
+
+mod common;
+
 /// A server that promises more than it sends, and closes. Its version answers whole.
 fn cutting_server() -> String {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
@@ -43,6 +47,7 @@ fn an_answer_cut_short_is_a_network_failure_everywhere() {
             .env_clear()
             .env("PATH", "")
             .env("HOME", dir.path())
+            .envs(kept_in(dir.path()))
             .env("FJO_CONFIG_DIR", dir.path())
             .env("FJO_HOST", &server)
             .env("FJO_TOKEN", "t")

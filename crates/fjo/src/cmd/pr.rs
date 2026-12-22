@@ -34,6 +34,7 @@ pub mod create;
 pub mod delete;
 pub mod diff;
 pub mod files;
+pub mod head_branch;
 pub mod list;
 pub mod local;
 pub mod merge;
@@ -48,7 +49,9 @@ pub mod view;
 use clap::{Args as ClapArgs, Subcommand};
 use forgejo_core::Result;
 
-use crate::cmd::support::{Emit, FieldTable, Prepared, in_runtime};
+use crate::cmd::issue::attachment::AttachmentCmd;
+use crate::cmd::issue::lock::Change;
+use crate::cmd::support::{self, Emit, FieldTable, Prepared, in_runtime};
 use crate::global::GlobalOpts;
 
 #[derive(Debug, ClapArgs)]
@@ -71,18 +74,27 @@ pub enum Cmd {
     Diff(diff::Args),
     /// Merge a pull request
     Merge(merge::Args),
-    /// Close a pull request without merging
+    // `about` and not a doc comment, which would hide the long help that the arguments bring.
+    #[command(about = "Close one or more pull requests without merging")]
     Close(state::CloseArgs),
-    /// Reopen a closed pull request
+    #[command(about = "Reopen one or more closed pull requests")]
     Reopen(state::ReopenArgs),
+    #[command(about = "Show what happened on a pull request, oldest first")]
+    Timeline(state::TimelineArgs),
+    #[command(
+        about = "Lock the conversation on one or more pull requests, so only collaborators can comment"
+    )]
+    Lock(state::LockArgs),
+    #[command(about = "Unlock the conversation on one or more pull requests")]
+    Unlock(state::UnlockArgs),
     /// Take a pull request out of draft
     Ready(state::ReadyArgs),
     /// Review a pull request, or list, submit, dismiss or delete its reviews
     #[command(long_about = review::LONG_ABOUT)]
     Review(Box<review::Args>),
-    /// Comment on a pull request
+    #[command(about = "Add a comment to a pull request, or edit or delete one")]
     Comment(state::CommentArgs),
-    /// Change a pull request's title, body, base or metadata
+    #[command(about = "Change a pull request's title, body, base or metadata")]
     Edit(state::EditArgs),
     /// State, mergeability and checks, at a glance
     Status(checks::StatusArgs),
@@ -107,6 +119,18 @@ pub enum Cmd {
     Unpin(pin::UnpinArgs),
     /// Delete pull requests permanently
     Delete(delete::DeleteArgs),
+    /// Files attached to a pull request, or to a comment on it
+    #[command(
+        subcommand,
+        long_about = "\
+Files attached to a pull request, or with --comment to a comment on it. The pull
+request is always named, by its number, URL or branch.
+
+  fjo pr attachment upload 42 before.png after.png
+  fjo pr attachment list my-branch
+  fjo pr attachment download 42 --comment 1234 -D shots"
+    )]
+    Attachment(AttachmentCmd<state::AttachedTo>),
 }
 
 impl Cmd {
@@ -123,9 +147,11 @@ impl Cmd {
             | Self::Pin(_)
             | Self::Unpin(_)
             | Self::Delete(_) => FieldTable::Model(fields::FIELDS_PULL_REQUEST),
+            Self::Attachment(a) => a.fields(),
             Self::Comment(_) => FieldTable::Model(fields::FIELDS_COMMENT),
             Self::Review(_) => review::fields(),
             Self::Checks(_) => FieldTable::Model(fields::FIELDS_COMBINED_STATUS),
+            Self::Timeline(_) => FieldTable::Model(fields::FIELDS_TIMELINE_COMMENT),
             Self::Files(_) => FieldTable::Model(fields::FIELDS_CHANGED_FILE),
             Self::Threads(_) | Self::Reply(_) => {
                 FieldTable::Model(fields::FIELDS_PULL_REVIEW_COMMENT)
@@ -135,6 +161,8 @@ impl Cmd {
             | Self::Merge(_)
             | Self::Close(_)
             | Self::Reopen(_)
+            | Self::Lock(_)
+            | Self::Unlock(_)
             | Self::Ready(_)
             | Self::Resolve(_)
             | Self::Unresolve(_)
@@ -175,6 +203,19 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         Cmd::Reopen(a) => {
             in_runtime(globals, emit, async |rt, _| state::run_reopen(rt, globals, a).await)
         }
+        Cmd::Timeline(a) => in_runtime(globals, emit, async |rt, out| {
+            state::run_timeline(rt, globals, a, out).await
+        }),
+        Cmd::Lock(a) => {
+            let reason = a.reason.or_asked(support::may_prompt())?;
+            let change = Change::Lock(&reason);
+            in_runtime(globals, emit, async |rt, _| {
+                state::run_lock(rt, globals, &a.prs, change).await
+            })
+        }
+        Cmd::Unlock(a) => in_runtime(globals, emit, async |rt, _| {
+            state::run_lock(rt, globals, &a.prs, Change::Unlock).await
+        }),
         Cmd::Ready(a) => {
             in_runtime(globals, emit, async |rt, _| state::run_ready(rt, globals, a).await)
         }
@@ -231,6 +272,9 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         Cmd::Delete(a) => {
             in_runtime(globals, emit, async |rt, out| delete::run(rt, globals, a, out).await)
         }
+        Cmd::Attachment(a) => in_runtime(globals, emit, async |rt, out| {
+            state::run_attachment(rt, globals, a, out).await
+        }),
     }
 }
 

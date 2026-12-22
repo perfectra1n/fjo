@@ -8,6 +8,9 @@ use std::sync::{Arc, Mutex};
 
 use assert_cmd::Command;
 
+mod common;
+use common::kept_in;
+
 /// A Forgejo that refuses the first thing it is asked to create, and keeps every body it was sent.
 struct Server {
     url: String,
@@ -69,7 +72,7 @@ fn hermetic(mut c: Command, home: &Path) -> Command {
             c.env_remove(&var);
         }
     }
-    c.env("FJO_CONFIG_DIR", home.join("config")).env("TMPDIR", home).env("FORGEJO_TOKEN", "t");
+    c.env("FJO_CONFIG_DIR", home.join("config")).envs(kept_in(home)).env("FORGEJO_TOKEN", "t");
     c.current_dir(home);
     c
 }

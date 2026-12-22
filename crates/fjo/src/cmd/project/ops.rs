@@ -48,10 +48,10 @@ impl<'a> Scope<'a> {
     pub fn resolve(rt: &Runtime, globals: &'a GlobalOpts, owner: Option<&'a str>) -> Result<Self> {
         let (base, whose) = match owner {
             // The `-` is Forgejo's own placeholder for "this owner, not a repository".
-            Some(o) => (format!("{o}/-/projects"), Whose::Owner(o)),
+            Some(o) => (index_of_owner(o), Whose::Owner(o)),
             None => {
                 let slug = rt.repo(globals)?.slug.clone();
-                (format!("{slug}/projects"), Whose::Repo(slug))
+                (index_of_repo(&slug), Whose::Repo(slug))
             }
         };
         Ok(Self { base, whose, reach: Reach::of(globals) })
@@ -92,12 +92,27 @@ impl<'a> Scope<'a> {
     }
 }
 
+/// The page that lists the boards of `slug`.
+pub fn index_of_repo(slug: &RepoSlug) -> String {
+    format!("{slug}/projects")
+}
+
+/// The page that lists the boards of `owner`.
+pub fn index_of_owner(owner: &str) -> String {
+    format!("{owner}/-/projects")
+}
+
 /// Every board on the index, for one state.
 pub async fn list(
     rt: &mut Runtime,
     scope: &Scope<'_>,
     state: StateFilter,
 ) -> Result<Vec<ProjectRef>> {
+    list_at(rt, scope.index(), state).await
+}
+
+/// The same, of the page `index`.
+pub async fn list_at(rt: &mut Runtime, index: &str, state: StateFilter) -> Result<Vec<ProjectRef>> {
     // `all` is two requests rather than a `state=all` guess: the template offers only open and
     // closed, and a query value Forgejo does not understand would silently return one of them.
     let states: &[OpenClosed] = match state {
@@ -115,7 +130,7 @@ pub async fn list(
         // walk pushes the ones already read onto the next page.
         let mut previous: Vec<ProjectId> = Vec::new();
         for page in 1.. {
-            let path = format!("{}?state={s}&page={page}", scope.index());
+            let path = format!("{}?state={s}&page={page}", index);
             let resp = crate::web::page(rt, &path).await?;
             let boards = parse_index(&resp.text())?;
             let ids: Vec<ProjectId> = boards.iter().map(|b| b.id).collect();

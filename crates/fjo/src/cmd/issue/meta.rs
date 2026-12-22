@@ -1,0 +1,935 @@
+//! What an issue or pull request carries beside its text, for `create` and `edit` of both: a due
+//! date, the branch an issue refers to, and what it waits for.
+//!
+//! The due date and the branch travel in the request that writes the text. A dependency is a
+//! request of its own ([`Links`]), sent once the issue exists, so it is one of several steps that
+//! do not need one another: [`Rest`] takes them all and reports the ones that failed together,
+//! with one command that makes exactly those.
+
+use std::str::FromStr;
+
+use clap::Args as ClapArgs;
+use forgejo_client::Api;
+use forgejo_core::error::render::{Carried, Command};
+use forgejo_core::error::{Error, Result};
+use forgejo_core::types::ids::{IssueIndex, LabelId};
+use forgejo_core::types::{RepoSlug, same_name_ci};
+use forgejo_model::{Issue, IssueMeta, PullRequest};
+use futures::TryStreamExt;
+use serde::ser::SerializeMap;
+use serde::{Serialize, Serializer};
+
+use crate::args::{DueDay, Refusal};
+use crate::cmd::support::steps::Steps;
+use crate::cmd::support::{self, Compare, SetEdit};
+use crate::output::Term;
+
+// ------------------------------------------------------------------------------- due date
+
+/// `--deadline` on `edit`, or its removal.
+#[derive(Debug, Default, ClapArgs)]
+pub struct DueEdit {
+    /// Set the due date: YYYY-MM-DD, or an RFC 3339 timestamp, of which the date is kept
+    #[arg(long, value_name = "DATE")]
+    pub deadline: Option<DueDay>,
+
+    /// Clear the due date
+    #[arg(long, conflicts_with = "deadline")]
+    pub remove_deadline: bool,
+}
+
+impl DueEdit {
+    pub fn change(&self) -> Option<Due> {
+        match (self.deadline, self.remove_deadline) {
+            (Some(day), _) => Some(Due::On(day)),
+            (None, true) => Some(Due::Never),
+            (None, false) => None,
+        }
+    }
+}
+
+/// A change of due date.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Due {
+    On(DueDay),
+    Never,
+}
+
+impl Due {
+    /// The property of a `PATCH` body that makes it. Only one is ever sent: Forgejo reads
+    /// `unset_due_date` first, and would clear a date sent beside it.
+    pub fn property(self) -> (&'static str, serde_json::Value) {
+        match self {
+            Self::On(day) => ("due_date", day.edit_form().into()),
+            Self::Never => ("unset_due_date", true.into()),
+        }
+    }
+
+    /// `cmd` with the flag that asks for it.
+    pub fn flag(self, cmd: Command) -> Command {
+        match self {
+            Self::On(day) => cmd.flag_value("--deadline", &day.to_string()),
+            Self::Never => cmd.flag("--remove-deadline"),
+        }
+    }
+}
+
+impl Serialize for Due {
+    /// [`Due::property`], to be flattened into a body.
+    fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        let (name, value) = self.property();
+        let mut map = s.serialize_map(Some(1))?;
+        map.serialize_entry(name, &value)?;
+        map.end()
+    }
+}
+
+// ------------------------------------------------------------------------------------ ref
+
+/// The branch or tag an issue refers to. Never empty: an empty one is how the API clears it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
+pub struct IssueRef(String);
+
+impl IssueRef {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl FromStr for IssueRef {
+    type Err = Refusal;
+
+    fn from_str(text: &str) -> std::result::Result<Self, Refusal> {
+        match text.trim() {
+            "" => Err(Refusal::new("a branch or tag is needed")),
+            name => Ok(Self(name.to_owned())),
+        }
+    }
+}
+
+/// `--ref` on `issue edit`, or its removal.
+#[derive(Debug, Default, ClapArgs)]
+pub struct RefEdit {
+    /// Set the branch the issue refers to; a tag is refs/tags/NAME
+    #[arg(long = "ref", value_name = "BRANCH")]
+    pub set: Option<IssueRef>,
+
+    /// Clear the branch the issue refers to
+    #[arg(long, conflicts_with = "set")]
+    pub remove_ref: bool,
+}
+
+impl RefEdit {
+    /// The `ref` to send: the new one, or `""` to clear it.
+    pub fn change(&self) -> Option<String> {
+        match (&self.set, self.remove_ref) {
+            (Some(name), _) => Some(name.as_str().to_owned()),
+            (None, true) => Some(String::new()),
+            (None, false) => None,
+        }
+    }
+
+    /// `cmd` with the flag given.
+    pub fn flag(&self, cmd: Command) -> Command {
+        match (&self.set, self.remove_ref) {
+            (Some(name), _) => cmd.flag_value("--ref", name.as_str()),
+            (None, true) => cmd.flag("--remove-ref"),
+            (None, false) => cmd,
+        }
+    }
+}
+
+// --------------------------------------------------------------------------- dependencies
+
+/// Which way a dependency points, seen from the issue it is asked about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Direction {
+    /// `/issues/{index}/dependencies`: the other issue must be finished first.
+    BlockedBy,
+    /// `/issues/{index}/blocks`: the other issue is waiting for this one.
+    Blocks,
+}
+
+impl Direction {
+    /// Its value in the JSON's `dependency` field.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::BlockedBy => "blocked_by",
+            Self::Blocks => "blocks",
+        }
+    }
+
+    pub fn words(self) -> &'static str {
+        match self {
+            Self::BlockedBy => "blocked by",
+            Self::Blocks => "blocks",
+        }
+    }
+}
+
+/// Whether a dependency is put there or taken away.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Change {
+    Add,
+    Remove,
+}
+
+/// One change to what an issue waits for, or to what waits for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Link {
+    pub other: IssueIndex,
+    pub direction: Direction,
+    pub change: Change,
+}
+
+impl Link {
+    /// `this` as it then is: `#42 is now blocked by #7`.
+    pub fn done(self, this: IssueIndex) -> String {
+        let other = self.other;
+        match (self.change, self.direction) {
+            (Change::Add, Direction::BlockedBy) => format!("#{this} is now blocked by #{other}"),
+            (Change::Add, Direction::Blocks) => format!("#{this} now blocks #{other}"),
+            (Change::Remove, Direction::BlockedBy) => {
+                format!("#{this} is no longer blocked by #{other}")
+            }
+            (Change::Remove, Direction::Blocks) => format!("#{this} no longer blocks #{other}"),
+        }
+    }
+
+    /// `this` when there was nothing to change: `#42 is already blocked by #7`.
+    pub fn already(self, this: IssueIndex) -> String {
+        let other = self.other;
+        match (self.change, self.direction) {
+            (Change::Add, Direction::BlockedBy) => {
+                format!("#{this} is already blocked by #{other}")
+            }
+            (Change::Add, Direction::Blocks) => format!("#{this} already blocks #{other}"),
+            (Change::Remove, Direction::BlockedBy) => {
+                format!("#{this} is not blocked by #{other}")
+            }
+            (Change::Remove, Direction::Blocks) => format!("#{this} does not block #{other}"),
+        }
+    }
+
+    /// The step, for a report: `record that #42 is blocked by #7`.
+    fn step(self, this: IssueIndex) -> String {
+        let what = match self.change {
+            Change::Add => "record",
+            Change::Remove => "no longer record",
+        };
+        match self.direction {
+            Direction::BlockedBy => format!("{what} that #{this} is blocked by #{}", self.other),
+            Direction::Blocks => format!("{what} that #{this} blocks #{}", self.other),
+        }
+    }
+
+    /// Make it. Forgejo answers with `this`.
+    pub async fn send(self, at: At<'_>, this: IssueIndex, other: &IssueMeta) -> Result<Issue> {
+        let (api, RepoSlug { owner, name, .. }, n) = (at.api.issue(), at.slug, this.get());
+        match (self.change, self.direction) {
+            (Change::Add, Direction::BlockedBy) => {
+                api.create_issue_dependencies(owner, name, n, other).await
+            }
+            (Change::Remove, Direction::BlockedBy) => {
+                api.remove_issue_dependencies(owner, name, n, other).await
+            }
+            (Change::Add, Direction::Blocks) => {
+                api.create_issue_blocking(owner, name, n, other).await
+            }
+            (Change::Remove, Direction::Blocks) => {
+                api.remove_issue_blocking(owner, name, n, other).await
+            }
+        }
+    }
+
+    /// The flag of `edit` that asks for it.
+    fn flag(self) -> &'static str {
+        match (self.change, self.direction) {
+            (Change::Add, Direction::BlockedBy) => "--add-blocked-by",
+            (Change::Add, Direction::Blocks) => "--add-blocks",
+            (Change::Remove, Direction::BlockedBy) => "--remove-blocked-by",
+            (Change::Remove, Direction::Blocks) => "--remove-blocks",
+        }
+    }
+}
+
+/// `--blocked-by` and `--blocks` on `create`.
+#[derive(Debug, Default, Clone, ClapArgs, serde::Serialize, serde::Deserialize)]
+pub struct LinksArg {
+    /// It must wait for this issue or pull request. Repeatable
+    #[arg(long, value_name = "NUMBER", value_parser = crate::args::refusing::<IssueIndex>)]
+    #[serde(default)]
+    pub blocked_by: Vec<IssueIndex>,
+
+    /// This issue or pull request must wait for it. Repeatable
+    #[arg(long, value_name = "NUMBER", value_parser = crate::args::refusing::<IssueIndex>)]
+    #[serde(default)]
+    pub blocks: Vec<IssueIndex>,
+}
+
+impl LinksArg {
+    /// Every dependency the flags name, each once.
+    pub fn links(&self) -> Result<Vec<Link>> {
+        refuse_both_ways([("--blocked-by", &self.blocked_by), ("--blocks", &self.blocks)])?;
+        Ok(each_once([
+            (&self.blocked_by, Direction::BlockedBy, Change::Add),
+            (&self.blocks, Direction::Blocks, Change::Add),
+        ]))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.blocked_by.is_empty() && self.blocks.is_empty()
+    }
+}
+
+/// `--add-blocked-by`, `--remove-blocked-by`, `--add-blocks` and `--remove-blocks` on `edit`.
+#[derive(Debug, Default, ClapArgs)]
+pub struct LinksEdit {
+    /// Make it wait for this issue or pull request. Repeatable
+    #[arg(long, value_name = "NUMBER", value_parser = crate::args::refusing::<IssueIndex>)]
+    pub add_blocked_by: Vec<IssueIndex>,
+
+    /// Stop it waiting for this issue or pull request. Repeatable
+    #[arg(long, value_name = "NUMBER", value_parser = crate::args::refusing::<IssueIndex>)]
+    pub remove_blocked_by: Vec<IssueIndex>,
+
+    /// Make this issue or pull request wait for it. Repeatable
+    #[arg(long, value_name = "NUMBER", value_parser = crate::args::refusing::<IssueIndex>)]
+    pub add_blocks: Vec<IssueIndex>,
+
+    /// Stop this issue or pull request waiting for it. Repeatable
+    #[arg(long, value_name = "NUMBER", value_parser = crate::args::refusing::<IssueIndex>)]
+    pub remove_blocks: Vec<IssueIndex>,
+}
+
+impl LinksEdit {
+    /// Every change the flags ask for, each once, the removals first: a dependency turned round
+    /// (`--remove-blocks 7 --add-blocked-by 7`) would be refused as a circle the other way.
+    pub fn links(&self) -> Result<Vec<Link>> {
+        let words = |ns: &[IssueIndex]| ns.iter().map(ToString::to_string).collect::<Vec<_>>();
+        for (flag, add, remove) in [
+            ("blocked-by", &self.add_blocked_by, &self.remove_blocked_by),
+            ("blocks", &self.add_blocks, &self.remove_blocks),
+        ] {
+            SetEdit::new(&words(add), &words(remove)).validate(flag, Compare::Exact)?;
+        }
+        refuse_both_ways([
+            ("--add-blocked-by", &self.add_blocked_by),
+            ("--add-blocks", &self.add_blocks),
+        ])?;
+        Ok(each_once([
+            (&self.remove_blocked_by, Direction::BlockedBy, Change::Remove),
+            (&self.remove_blocks, Direction::Blocks, Change::Remove),
+            (&self.add_blocked_by, Direction::BlockedBy, Change::Add),
+            (&self.add_blocks, Direction::Blocks, Change::Add),
+        ]))
+    }
+}
+
+/// Refuse a number on both sides: two issues that wait for one another are never finished, and
+/// Forgejo refuses the second of the two with the first one made.
+fn refuse_both_ways(sides: [(&str, &Vec<IssueIndex>); 2]) -> Result<()> {
+    let [(one, these), (other, those)] = sides;
+    match these.iter().find(|n| those.contains(n)) {
+        None => Ok(()),
+        Some(n) => Err(support::usage(format!(
+            "#{n} is named by both {one} and {other}, and two issues cannot wait for one another; \
+             drop one"
+        ))),
+    }
+}
+
+fn each_once<const N: usize>(flags: [(&Vec<IssueIndex>, Direction, Change); N]) -> Vec<Link> {
+    let mut links: Vec<Link> = Vec::new();
+    for (numbers, direction, change) in flags {
+        for &other in numbers {
+            let link = Link { other, direction, change };
+            if !links.contains(&link) {
+                links.push(link);
+            }
+        }
+    }
+    links
+}
+
+/// The dependency changes of one command, every other issue looked up.
+#[derive(Debug, Default)]
+pub struct Links {
+    links: Vec<(Link, IssueMeta)>,
+}
+
+impl Links {
+    /// Read the other issue of each of `links`, so that a number with no issue is refused before
+    /// anything is written. `this` is the issue they are changed on, when it exists already.
+    pub async fn find(
+        api: &Api,
+        slug: &RepoSlug,
+        this: Option<IssueIndex>,
+        links: Vec<Link>,
+    ) -> Result<Self> {
+        if links.iter().any(|l| Some(l.other) == this) {
+            return Err(support::usage("an issue cannot depend on itself"));
+        }
+        if !links.is_empty() {
+            dependencies_are_on(api, slug).await?;
+        }
+        let mut found: Vec<(Link, IssueMeta)> = Vec::new();
+        for link in links {
+            let index = link.other.get();
+            let meta = match found.iter().find(|(l, _)| l.other == link.other) {
+                Some((_, meta)) => meta.clone(),
+                None => {
+                    let issue = api.issue().get_issue(&slug.owner, &slug.name, index).await?;
+                    named_as_stored(slug, index, &issue)
+                }
+            };
+            found.push((link, meta));
+        }
+        Ok(Self { links: found })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.links.is_empty()
+    }
+
+    /// `cmd`, an `edit`, with the flags that ask for every one of them.
+    pub fn flags(&self, cmd: Command) -> Command {
+        self.links.iter().fold(cmd, |cmd, (link, _)| ask(cmd, *link))
+    }
+
+    /// Make each change on `this`, as steps of `rest`. One already made is left alone: Forgejo
+    /// answers a second dependency on the same issue with a 500, and the removal of one that is
+    /// not there with success.
+    pub async fn write(
+        &self,
+        at: At<'_>,
+        this: IssueIndex,
+        written: Written,
+        rest: &mut Rest,
+    ) -> Result<()> {
+        let mut now: Vec<(Direction, Vec<i64>)> = Vec::new();
+        for direction in [Direction::BlockedBy, Direction::Blocks] {
+            let asked = |link: &Link| link.direction == direction;
+            if !self.links.iter().any(|(link, _)| asked(link)) {
+                continue;
+            }
+            match written {
+                Written::Now => now.push((direction, Vec::new())),
+                Written::Before => match current(at, this, direction).await {
+                    Ok(others) => now.push((direction, others)),
+                    Err(e) => {
+                        let links = self.links.iter().map(|(link, _)| *link).filter(asked);
+                        rest.failed(format!("read what #{this} depends on"), e, |cmd| {
+                            links.fold(cmd, ask)
+                        })?;
+                    }
+                },
+            }
+        }
+        for (link, meta) in &self.links {
+            let Some((_, others)) = now.iter().find(|(d, _)| *d == link.direction) else {
+                continue;
+            };
+            if others.contains(&meta.index) == (link.change == Change::Add) {
+                support::note(at.term, &link.already(this));
+                continue;
+            }
+            match link.send(at, this, meta).await {
+                Ok(_) => rest.done(link.done(this)),
+                Err(e) => rest.failed(link.step(this), e, |cmd| ask(cmd, *link))?,
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Refuse a repository that has issue dependencies switched off. Forgejo answers a change to one
+/// there with the 404 of an issue that does not exist, and a new issue would be made by then.
+async fn dependencies_are_on(api: &Api, slug: &RepoSlug) -> Result<()> {
+    let repo = api.repo().get(&slug.owner, &slug.name).await?;
+    match repo.internal_tracker.and_then(|tracker| tracker.enable_issue_dependencies) {
+        Some(false) => Err(support::usage(format!(
+            "issue dependencies are switched off in {slug}; an administrator of the repository \
+             can switch them on in its settings, under the issue tracker"
+        ))),
+        _ => Ok(()),
+    }
+}
+
+/// `e`, from a request about dependencies: the reason for a 404 when it is that `slug` does not
+/// use them, and `e` itself otherwise.
+pub async fn explained(api: &Api, slug: &RepoSlug, e: Error) -> Error {
+    if !e.answered_not_found() {
+        return e;
+    }
+    match dependencies_are_on(api, slug).await {
+        Err(off) if matches!(off.kind(), forgejo_core::error::ErrorKind::Usage(_)) => off,
+        _ => e,
+    }
+}
+
+fn ask(cmd: Command, link: Link) -> Command {
+    cmd.flag_value(link.flag(), &link.other.to_string())
+}
+
+/// `issue`, as a dependency names it. Its repository is spelled as Forgejo has it: the names are
+/// compared to the letter there, and an `-R O/R` for `o/r` would make it one between two
+/// repositories, which an instance may not allow.
+fn named_as_stored(slug: &RepoSlug, index: i64, issue: &Issue) -> IssueMeta {
+    let stored = issue.repository.as_ref().filter(|r| !r.owner.is_empty() && !r.name.is_empty());
+    let (owner, repo) = match stored {
+        Some(repo) => (repo.owner.clone(), repo.name.clone()),
+        None => (slug.owner.clone(), slug.name.clone()),
+    };
+    IssueMeta { index, owner, repo }
+}
+
+/// The numbers `this` depends on, or that depend on it, in its own repository.
+async fn current(at: At<'_>, this: IssueIndex, direction: Direction) -> Result<Vec<i64>> {
+    let (api, RepoSlug { owner, name, .. }, n) = (at.api.issue(), at.slug, this.get());
+    let issues: Vec<Issue> = match direction {
+        Direction::BlockedBy => {
+            let query = Default::default();
+            api.list_issue_dependencies(owner, name, n, &query).try_collect().await?
+        }
+        Direction::Blocks => {
+            api.list_blocks(owner, name, n, &Default::default()).try_collect().await?
+        }
+    };
+    let here = |issue: &Issue| {
+        issue
+            .repository
+            .as_ref()
+            .is_none_or(|r| r.full_name.is_empty() || at.slug.is_full_name(&r.full_name))
+    };
+    Ok(issues.into_iter().filter(here).map(|i| i.number.get()).collect())
+}
+
+/// Whether the issue a step is about was written by this command, and so has nothing yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Written {
+    Now,
+    Before,
+}
+
+/// Where the steps after a write are taken.
+#[derive(Clone, Copy)]
+pub struct At<'a> {
+    pub api: &'a Api,
+    pub slug: &'a RepoSlug,
+    pub term: &'a Term,
+}
+
+// ------------------------------------------------------------------------- several steps
+
+/// The last steps of a `create` or an `edit`, which do not need one another: each is tried, and
+/// [`Rest::finish`] answers for those that failed.
+pub struct Rest {
+    steps: Steps,
+    /// `fjo issue edit 42`, for the failed ones to be asked for again with.
+    again: Command,
+    asked: bool,
+    failed: Vec<(String, Error)>,
+    /// Commands for what no flag of `again` does.
+    others: Vec<Carried>,
+    withheld: Option<Error>,
+}
+
+impl Rest {
+    /// After `steps`; `again` is the `edit` command of the issue they are on.
+    pub fn after(steps: Steps, again: Command) -> Self {
+        let (failed, others) = (Vec::new(), Vec::new());
+        Self { steps, again, asked: false, failed, others, withheld: None }
+    }
+
+    pub fn done(&mut self, step: String) {
+        self.steps.done(step);
+    }
+
+    /// `step` failed with `e`; `flags` adds to the `edit` command what asks for it again.
+    ///
+    /// The error itself, at once, when nothing at all was done: running the command again repeats
+    /// nothing. A write that a dry run withheld is no failure, and the next one is shown too.
+    pub fn failed(
+        &mut self,
+        step: String,
+        e: Error,
+        flags: impl FnOnce(Command) -> Command,
+    ) -> Result<()> {
+        if self.take(step, e)? {
+            self.again = flags(self.again.clone());
+            self.asked = true;
+        }
+        Ok(())
+    }
+
+    /// `step` failed with `e`, and `other` is the command that takes it.
+    pub fn failed_apart(&mut self, step: &str, e: Error, other: Option<Carried>) -> Result<()> {
+        if self.take(step.to_owned(), e)? {
+            self.others.extend(other);
+        }
+        Ok(())
+    }
+
+    /// `others` are the commands of steps that were not tried.
+    pub fn left(&mut self, others: impl IntoIterator<Item = Carried>) {
+        self.others.extend(others);
+    }
+
+    /// Whether `e`, of `step`, is a failure to report at the end.
+    fn take(&mut self, step: String, e: Error) -> Result<bool> {
+        if forgejo_core::dry_run::withheld(&e) {
+            self.withheld.get_or_insert(e);
+            return Ok(false);
+        }
+        if !self.steps.reports(&e) {
+            return Err(e);
+        }
+        self.failed.push((step, e));
+        Ok(true)
+    }
+
+    /// The end of the command: an error when a step failed or a dry run withheld one.
+    pub fn finish(self) -> Result<()> {
+        if self.failed.is_empty() {
+            return self.withheld.map_or(Ok(()), Err);
+        }
+        let again = self.asked.then(|| self.again.into());
+        match self.steps.several(self.failed, again.into_iter().chain(self.others)) {
+            Ok(e) => Err(e),
+            Err(failed) => failed.into_iter().next().map_or(Ok(()), |(_, e)| Err(e)),
+        }
+    }
+}
+
+// ----------------------------------------------------------------------- what came of it
+
+/// The part of a write that Forgejo leaves out, with a success, when the caller may not write to
+/// the repository's issues or pull requests (`CreateIssue` and `EditPullRequest` in
+/// `routers/api/v1/repo`).
+#[derive(Debug, Default)]
+pub struct Asked {
+    pub labels: Option<Vec<LabelId>>,
+    pub milestone: Option<i64>,
+    pub assignees: Option<Vec<String>>,
+    pub due: bool,
+}
+
+/// The same part of an issue or pull request as it is.
+#[derive(Debug, Default)]
+pub struct Got {
+    labels: Vec<LabelId>,
+    milestone: i64,
+    assignees: Vec<String>,
+    due: bool,
+}
+
+impl From<&Issue> for Got {
+    fn from(issue: &Issue) -> Self {
+        Self {
+            labels: issue.labels.iter().map(|l| l.id).collect(),
+            milestone: issue.milestone.as_ref().map_or(0, |m| m.id.get()),
+            assignees: issue.assignees.iter().map(|u| u.login.clone()).collect(),
+            due: issue.due_date.is_some_and(|t| !t.is_unset()),
+        }
+    }
+}
+
+impl From<&PullRequest> for Got {
+    fn from(pr: &PullRequest) -> Self {
+        Self {
+            labels: pr.labels.iter().map(|l| l.id).collect(),
+            milestone: pr.milestone.as_ref().map_or(0, |m| m.id.get()),
+            assignees: pr.assignees.iter().map(|u| u.login.clone()).collect(),
+            due: pr.due_date.is_some_and(|t| !t.is_unset()),
+        }
+    }
+}
+
+impl Asked {
+    /// What was to change and is `now` as it was `before`: `labels, milestone`. `None` when
+    /// nothing is. A set that somebody else changed meanwhile counts as changed.
+    pub fn left_out(&self, before: &Got, now: &Got) -> Option<String> {
+        let ids = |a: &[LabelId], b: &[LabelId]| same_set(a, b, |a, b| a == b);
+        let names = |a: &[String], b: &[String]| same_set(a, b, |a, b| same_name_ci(a, b));
+        let labels = self
+            .labels
+            .as_ref()
+            .is_some_and(|asked| !ids(asked, &before.labels) && ids(&now.labels, &before.labels));
+        let assignees = self.assignees.as_ref().is_some_and(|asked| {
+            !names(asked, &before.assignees) && names(&now.assignees, &before.assignees)
+        });
+        let milestone = self
+            .milestone
+            .is_some_and(|asked| asked != before.milestone && now.milestone == before.milestone);
+        let left: Vec<&str> = [
+            ("labels", labels),
+            ("milestone", milestone),
+            ("assignees", assignees),
+            ("due date", self.due && !now.due),
+        ]
+        .into_iter()
+        .filter_map(|(what, left)| left.then_some(what))
+        .collect();
+        (!left.is_empty()).then(|| left.join(", "))
+    }
+}
+
+fn same_set<T>(a: &[T], b: &[T], same: impl Fn(&T, &T) -> bool) -> bool {
+    let within = |these: &[T], those: &[T]| these.iter().all(|x| those.iter().any(|y| same(x, y)));
+    within(a, b) && within(b, a)
+}
+
+/// The error of an edit that Forgejo answered with success and left `what` out of.
+pub fn not_made(what: &str, slug: &RepoSlug) -> Error {
+    support::usage(format!(
+        "the {what} did not change: Forgejo ignores that part of an edit, and answers with \
+         success, for an account that cannot write to {slug}"
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use forgejo_core::error::ErrorKind;
+    use forgejo_core::http::FakeTransport;
+    use forgejo_core::http::transport::Canned;
+    use serde_json::json;
+
+    use super::*;
+    use crate::cmd::support::testing as t;
+
+    const ISSUES: &str = "/api/v1/repos/o/r/issues";
+    const PULL: &str = "/api/v1/repos/o/r/pulls/6";
+
+    fn at(n: &str) -> String {
+        format!("{ISSUES}/{n}")
+    }
+
+    /// `o/r`, which the server spells `O/R`: issues 5, 7 and 8 and pull request 6. Issue 5 waits for 8,
+    /// and every write is accepted and answered as Forgejo does for somebody who may make it.
+    fn server() -> FakeTransport {
+        with_dependencies(true)
+    }
+
+    fn with_dependencies(on: bool) -> FakeTransport {
+        let mut fake = t::transport().fallback(Canned::json(404, r#"{"message":"no"}"#));
+        for n in [5, 7, 8] {
+            let issue = json!({"id": n * 10, "number": n, "title": "T", "state": "open",
+                "repository": {"owner": "O", "name": "R", "full_name": "O/R"}});
+            fake = t::on(fake, "GET", &at(&n.to_string()), Canned::json(200, issue.to_string()));
+            fake = t::on(fake, "PATCH", &at(&n.to_string()), Canned::json(201, issue.to_string()));
+        }
+        let repo = format!(r#"{{"internal_tracker":{{"enable_issue_dependencies":{on}}}}}"#);
+        fake = t::on(fake, "GET", "/api/v1/repos/o/r", Canned::json(200, repo));
+        for (n, waits) in [("5", r#"[{"id":80,"number":8}]"#), ("6", "[]")] {
+            for (side, there) in [("dependencies", waits), ("blocks", "[]")] {
+                let path = format!("{}/{side}", at(n));
+                fake = t::on(fake, "GET", &path, t::one_page(there));
+                for method in ["POST", "DELETE"] {
+                    fake = t::on(fake, method, &path, Canned::json(201, r#"{"id":50,"number":5}"#));
+                }
+            }
+        }
+        let pull = r#"{"id":60,"number":6,"title":"T","state":"open","html_url":"https://forge.test/o/r/pulls/6","milestone":{"id":4,"title":"1.0"}}"#;
+        let fake = t::on(fake, "GET", PULL, Canned::json(200, pull));
+        let fake = t::on(fake, "PATCH", PULL, Canned::json(201, pull));
+        let fake = t::on(fake, "PATCH", &at("6"), Canned::json(201, r#"{"id":61,"number":6}"#));
+        t::on_fn(fake, "GET", "/api/v1/repos/o/r/labels", |c| {
+            t::paged(c, r#"[{"id":2,"name":"bug"}]"#)
+        })
+    }
+
+    /// `METHOD path body` of each write.
+    fn writes(fake: &FakeTransport) -> Vec<String> {
+        let calls = fake.calls().into_iter().filter(|c| c.method.as_str() != "GET");
+        calls
+            .map(|c| {
+                let path = c.path.trim_start_matches("/api/v1/repos/o/r/");
+                format!("{} {path} {}", c.method, c.body_str())
+            })
+            .collect()
+    }
+
+    fn run(argv: &[&str]) -> (Result<()>, Vec<String>, String) {
+        let fake = Arc::new(server());
+        let argv: Vec<&str> = argv.iter().copied().chain(["-R", "o/r"]).collect();
+        let (ran, said) = t::run_said(&argv, fake.clone(), t::checkout);
+        (ran, writes(&fake), said)
+    }
+
+    /// Bug this prevents: a due date and its removal in one body, which Forgejo reads as a removal.
+    #[test]
+    fn a_due_date_is_one_property() {
+        let day = "2026-12-31".parse::<DueDay>().unwrap();
+        let sent = |due: Due| serde_json::to_value(due).unwrap();
+        assert_eq!(sent(Due::On(day)), json!({"due_date": "2026-12-31T23:59:59+13:00"}));
+        assert_eq!(sent(Due::Never), json!({"unset_due_date": true}));
+    }
+
+    #[test]
+    fn a_ref_is_never_empty() {
+        assert!("  ".parse::<IssueRef>().is_err());
+        assert_eq!(" main ".parse::<IssueRef>().unwrap().as_str(), "main");
+        assert_eq!(RefEdit { set: None, remove_ref: true }.change().as_deref(), Some(""));
+        assert_eq!(RefEdit::default().change(), None);
+    }
+
+    /// Bug this prevents: a dependency already there sent again, which Forgejo answers with a 500;
+    /// one that is not there reported as removed; and a repository spelled as `-R` had it, which
+    /// Forgejo takes for another one.
+    #[test]
+    fn only_dependencies_that_change_are_written_in_the_repositorys_own_spelling() {
+        let (ran, wrote, _) = run(&[
+            "issue",
+            "edit",
+            "5",
+            "--add-blocked-by",
+            "8",
+            "--add-blocked-by",
+            "7",
+            "--add-blocked-by",
+            "7",
+            "--remove-blocks",
+            "7",
+        ]);
+        ran.unwrap();
+        let sent = r#"{"index":7,"owner":"O","repo":"R"}"#;
+        assert_eq!(wrote.len(), 1, "{wrote:?}");
+        assert!(wrote[0].starts_with("POST ") && wrote[0].ends_with(sent), "{wrote:?}");
+        assert!(wrote[0].contains("issues/5/dependencies"), "{wrote:?}");
+    }
+
+    /// Bug this prevents: a dependency turned round by adding the new one first, which Forgejo
+    /// refuses as a circle while the old one is there.
+    #[test]
+    fn a_dependency_is_turned_round_by_removing_it_first() {
+        let (ran, wrote, _) =
+            run(&["issue", "edit", "5", "--add-blocks", "8", "--remove-blocked-by", "8"]);
+        ran.unwrap();
+        let told: Vec<&str> = wrote.iter().filter_map(|w| w.split(" {").next()).collect();
+        assert_eq!(told.len(), 2, "{wrote:?}");
+        assert!(told[0].starts_with("DELETE") && told[0].ends_with("5/dependencies"), "{told:?}");
+        assert!(told[1].starts_with("POST") && told[1].ends_with("5/blocks"), "{told:?}");
+    }
+
+    /// Bug this prevents: an issue created, or its other changes made, and only then a dependency
+    /// found to be on an issue nobody has, or on itself.
+    #[test]
+    fn a_dependency_that_cannot_be_is_refused_before_anything_is_written() {
+        let create = &["issue", "create", "--title", "T", "-b", "x"];
+        let cases: &[(&[&str], &[&str], i32)] = &[
+            (create, &["--blocked-by", "99"], 5),
+            (create, &["--blocked-by", "7", "--blocks", "7"], 2),
+            (&["issue", "edit", "5", "--title", "N"], &["--add-blocks", "99"], 5),
+            (&["issue", "edit", "5", "--title", "N"], &["--add-blocks", "5"], 2),
+            (
+                &["issue", "edit", "5", "--title", "N"],
+                &["--add-blocks", "7", "--remove-blocks", "7"],
+                2,
+            ),
+            (&["pr", "edit", "6", "--title", "N"], &["--add-blocked-by", "99"], 5),
+            (&["pr", "edit", "6", "--title", "N"], &["--add-blocked-by", "6"], 2),
+            (&["pr", "create", "-B", "main", "-H", "x", "--title", "T"], &["--blocks", "99"], 5),
+        ];
+        for (command, flags, exit) in cases {
+            let argv: Vec<&str> = command.iter().chain(*flags).copied().collect();
+            let (ran, wrote, _) = run(&argv);
+            let e = ran.expect_err("refused");
+            assert_eq!(e.exit_code(), *exit, "{argv:?}: {e:?}");
+            assert_eq!(wrote, [""; 0], "{argv:?}");
+        }
+    }
+
+    /// Bug this prevents: an issue created, and then "there is no issue 1", in a repository that
+    /// has dependencies switched off: Forgejo answers a change to one with a bare 404 there.
+    #[test]
+    fn dependencies_that_are_switched_off_are_said_before_anything_is_written() {
+        let cases: &[(&[&str], usize)] = &[
+            (&["issue", "create", "--title", "T", "-b", "x", "--blocked-by", "7"], 0),
+            (&["issue", "edit", "5", "--title", "N", "--add-blocks", "7"], 0),
+            (&["pr", "edit", "6", "--title", "N", "--remove-blocked-by", "7"], 0),
+            // These two write nothing else, so the reason is looked for only after the 404.
+            (&["issue", "depends", "list", "7"], 0),
+            (&["issue", "depends", "add", "7", "--blocks", "5"], 1),
+        ];
+        for (argv, sent) in cases {
+            let fake = Arc::new(with_dependencies(false));
+            let argv: Vec<&str> = argv.iter().copied().chain(["-R", "o/r"]).collect();
+            let (ran, _) = t::run_said(&argv, fake.clone(), t::checkout);
+            let e = ran.expect_err("refused");
+            assert_eq!(e.exit_code(), 2, "{argv:?}: {e:?}");
+            assert!(e.to_string().contains("switched off in o/r"), "{argv:?}: {e}");
+            assert_eq!(writes(&fake).len(), *sent, "{argv:?}");
+        }
+    }
+
+    /// Bug this prevents: an empty title, which Forgejo ignores, reported as an update.
+    #[test]
+    fn an_empty_title_is_refused() {
+        for argv in [["issue", "edit", "5", "--title", " "], ["pr", "edit", "6", "--title", ""]] {
+            let (ran, wrote, _) = run(&argv);
+            assert_eq!(ran.expect_err("refused").exit_code(), 2);
+            assert_eq!(wrote, [""; 0]);
+        }
+    }
+
+    /// Bug this prevents: `pr edit -m ''` sending `milestone: 0` to the pull request, which its
+    /// route reads as "leave the milestone" and answers with success.
+    #[test]
+    fn a_pull_requests_milestone_is_cleared_through_its_issue() {
+        let (ran, wrote, _) = run(&["pr", "edit", "6", "-m", "", "--deadline", "2026-12-31"]);
+        ran.unwrap();
+        assert_eq!(
+            wrote,
+            [
+                r#"PATCH pulls/6 {"due_date":"2026-12-31T23:59:59+13:00"}"#,
+                r#"PATCH issues/6 {"milestone":0}"#,
+            ]
+        );
+    }
+
+    /// Bug this prevents: "Created" and "Updated" for labels, assignees or a milestone that
+    /// Forgejo left out because the caller may not set them. It says so with nothing but what it
+    /// answers.
+    #[test]
+    fn what_forgejo_leaves_out_is_said() {
+        let made =
+            r#"{"id":90,"number":9,"title":"T","html_url":"https://forge.test/o/r/issues/9"}"#;
+        let fake = t::on(server(), "POST", ISSUES, Canned::json(201, made));
+        let argv = ["issue", "create", "--title", "T", "-b", "x", "-l", "bug", "-a", "ann"];
+        let argv: Vec<&str> =
+            argv.into_iter().chain(["--deadline", "2026-12-31", "-R", "o/r"]).collect();
+        let t::Said { result: ran, out: printed, err: said } =
+            t::run_both(&argv, &Arc::new(fake), t::checkout);
+        ran.expect("the issue is there");
+        assert!(printed.contains("issues/9"), "{printed}");
+        assert!(said.contains("without its labels, assignees, due date"), "{said}");
+
+        let (ran, ..) = run(&["pr", "edit", "6", "--add-label", "bug"]);
+        let e = ran.expect_err("nothing changed");
+        assert_eq!(e.exit_code(), 2, "{e:?}");
+        assert!(e.to_string().contains("labels"), "{e}");
+
+        let (ran, ..) = run(&["pr", "edit", "6", "--add-label", "bug", "--title", "N"]);
+        let e = ran.expect_err("the label did not change");
+        let ErrorKind::PartlyDone { what, failed, .. } = e.kind() else { panic!("{e:?}") };
+        assert_eq!((what.as_str(), failed[0].0.as_str()), ("#6 was updated", "change the labels"));
+    }
+
+    /// A set changed by somebody else as well is not one that was left out.
+    #[test]
+    fn a_set_that_changed_at_all_was_not_left_out() {
+        let labels = |ids: &[i64]| Got {
+            labels: ids.iter().map(|id| LabelId::new(*id)).collect(),
+            ..Got::default()
+        };
+        let asked = |ids: &[i64]| Asked { labels: Some(labels(ids).labels), ..Asked::default() };
+        assert_eq!(asked(&[1, 2]).left_out(&labels(&[1]), &labels(&[2, 1, 3])), None);
+        assert_eq!(asked(&[1]).left_out(&labels(&[1]), &labels(&[1])), None);
+        let gone = asked(&[]).left_out(&labels(&[1]), &labels(&[1]));
+        assert_eq!(gone.as_deref(), Some("labels"));
+    }
+}

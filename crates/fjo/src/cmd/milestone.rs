@@ -13,14 +13,21 @@
 
 use clap::{Args as ClapArgs, Subcommand};
 use forgejo_core::error::Result;
-use forgejo_model::{Issue, Milestone};
+use forgejo_core::types::ids::IssueIndex;
+use forgejo_model::{
+    CreateMilestoneOption, CreateMilestoneOptionState, Issue, Milestone, StateType,
+};
+use futures::TryStreamExt;
 
-use crate::args::{Deadline, OpenClosed, StateFilter, YesArg};
-use crate::cmd::issue::shared::{self, Cx, MilestonePatch};
+use crate::args::{Deadline, IssueKind, OpenClosed, StateFilter, YesArg};
+use crate::cmd::issue::shared::{self, Cx, IssuePatch, MilestonePatch};
+use crate::cmd::issue::{list as issue_list, meta};
 use crate::cmd::support;
 use crate::cmd::support::emit::{Emit, FieldTable, Prepared};
+use crate::cmd::support::interact::{self, Holds};
 use crate::cmd::support::render::Blank;
 use crate::cmd::support::targets::Plan;
+use crate::cmd::support::value_file::{self, FileArg, Shape};
 use crate::global::GlobalOpts;
 
 #[derive(Debug, ClapArgs)]
@@ -37,7 +44,10 @@ Select milestones by title, not ID. Both open and closed milestones are searched
 
   fjo milestone list -s all
   fjo milestone create 1.0 -d 2026-12-31 --description 'first stable release'
-  fjo milestone issues 1.0
+  fjo milestone create 0.9 -s closed -F notes.md --update-existing
+  fjo milestone view 1.0
+  fjo milestone issues 1.0 --kind all
+  fjo milestone issue add 1.0 12 13 14
   fjo milestone close 1.0";
 
 #[derive(Debug, Subcommand)]
@@ -54,8 +64,46 @@ pub enum Cmd {
     Reopen(TitleArgs),
     /// Delete a milestone
     Delete(DeleteArgs),
-    /// List the issues in a milestone
+    /// List the issues or pull requests in a milestone
     Issues(IssuesArgs),
+    /// Show one milestone: its state, due date and progress
+    View(ViewArgs),
+    /// Put issues or pull requests in a milestone, or take them out
+    #[command(subcommand)]
+    Issue(IssueCmd),
+}
+
+#[derive(Debug, ClapArgs)]
+pub struct ViewArgs {
+    #[command(flatten)]
+    pub target: TitleArgs,
+
+    /// Open the milestone in a browser
+    #[arg(short = 'w', long)]
+    pub web: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum IssueCmd {
+    /// Put issues or pull requests in a milestone, out of the one they are in
+    Add(MembersArgs),
+    /// Take issues or pull requests out of a milestone
+    Remove(MembersArgs),
+}
+
+#[derive(Debug, ClapArgs)]
+pub struct MembersArgs {
+    #[command(flatten)]
+    pub target: TitleArgs,
+
+    /// Issue or pull request numbers: 42 or '#42'. All are checked before any is changed
+    #[arg(
+        value_name = "NUMBER",
+        required = true,
+        num_args = 1..,
+        value_parser = crate::args::refusing::<IssueIndex>
+    )]
+    pub numbers: Vec<IssueIndex>,
 }
 
 /// A milestone, by title.
@@ -83,9 +131,55 @@ pub struct CreateArgs {
     #[arg(short = 'd', long, value_name = "DATE")]
     pub deadline: Option<Deadline>,
 
+    #[command(flatten)]
+    pub description: DescriptionArgs,
+
+    /// Whether it is open, which is the default, or already closed
+    #[arg(short = 's', long, value_enum, value_name = "STATE")]
+    pub state: Option<OpenClosed>,
+
+    /// When a milestone with exactly this title exists, change it to what the other flags say
+    /// instead of refusing
+    #[arg(long)]
+    pub update_existing: bool,
+}
+
+/// The description of a milestone, given in any of three ways.
+#[derive(Debug, Default, ClapArgs)]
+pub struct DescriptionArgs {
     /// What the milestone is for
-    #[arg(long, value_name = "TEXT")]
+    #[arg(long, value_name = "TEXT", conflicts_with = "description_file")]
     pub description: Option<String>,
+
+    /// Read the description from a file; '-' reads stdin
+    #[arg(short = 'F', long, value_name = "FILE")]
+    pub description_file: Option<FileArg>,
+
+    /// Write the description in the editor, starting from the one given or the one it has
+    #[arg(short = 'e', long)]
+    pub editor: bool,
+}
+
+impl DescriptionArgs {
+    fn given(&self) -> bool {
+        self.description.is_some() || self.description_file.is_some() || self.editor
+    }
+
+    /// The description to send for the milestone that is `there`, or for a new one.
+    fn text(&self, cx: &Cx, there: Option<&Milestone>) -> Result<Option<String>> {
+        let given = match &self.description_file {
+            Some(file) => {
+                Some(value_file::read_value("--description-file", file, Shape::Verbatim)?)
+            }
+            None => self.description.clone(),
+        };
+        if !self.editor {
+            return Ok(given);
+        }
+        let there = there.map(|m| m.description.as_str());
+        let seed = given.as_deref().or(there).unwrap_or_default();
+        cx.interact.edit(seed, support::Ext::Markdown, Holds::Description).map(Some)
+    }
 }
 
 #[derive(Debug, ClapArgs)]
@@ -101,9 +195,8 @@ pub struct EditArgs {
     #[arg(short = 'd', long, value_name = "DATE")]
     pub deadline: Option<Deadline>,
 
-    /// New description
-    #[arg(long, value_name = "TEXT")]
-    pub description: Option<String>,
+    #[command(flatten)]
+    pub description: DescriptionArgs,
 
     /// Set the state directly, instead of using close/reopen
     #[arg(short = 's', long, value_enum)]
@@ -127,19 +220,24 @@ pub struct IssuesArgs {
     /// Which issues to show
     #[arg(short = 's', long, value_enum, default_value_t = StateFilter::Open)]
     pub state: StateFilter,
+
+    /// Issues, pull requests, or both: a milestone holds either
+    #[arg(long, value_enum, default_value_t = IssueKind::Issues)]
+    pub kind: IssueKind,
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     // `issues` answers with issues; everything else with milestones. The table has to be right
     // before the first request, because bare `--json` is answered without one.
     let table = match &args.command {
-        Cmd::Issues(_) => forgejo_client::fields::FIELDS_ISSUE,
+        Cmd::Issues(_) | Cmd::Issue(_) => forgejo_client::fields::FIELDS_ISSUE,
         Cmd::List(_)
         | Cmd::Create(_)
         | Cmd::Edit(_)
         | Cmd::Close(_)
         | Cmd::Reopen(_)
-        | Cmd::Delete(_) => forgejo_client::fields::FIELDS_MILESTONE,
+        | Cmd::Delete(_)
+        | Cmd::View(_) => forgejo_client::fields::FIELDS_MILESTONE,
     };
     let Prepared::Ready(emit) = Emit::prepare(globals, FieldTable::Model(table))? else {
         return Ok(());
@@ -155,6 +253,9 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             Cmd::Reopen(a) => set_state(cx, a, OpenClosed::Open).await,
             Cmd::Delete(a) => delete(cx, a).await,
             Cmd::Issues(a) => issues(cx, globals, a).await,
+            Cmd::View(a) => view(cx, a).await,
+            Cmd::Issue(IssueCmd::Add(a)) => members(cx, a, Change::Add).await,
+            Cmd::Issue(IssueCmd::Remove(a)) => members(cx, a, Change::Remove).await,
         }
     })
 }
@@ -209,16 +310,58 @@ async fn list(cx: &mut Cx, globals: &GlobalOpts, a: &ListArgs) -> Result<()> {
 // -------------------------------------------------------------------------------- create
 
 async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
-    let mut body = forgejo_model::CreateMilestoneOption {
-        title: Some(a.title.clone()),
-        description: a.description.clone(),
-        ..forgejo_model::CreateMilestoneOption::default()
+    let title = usable(&a.title)?;
+    // Forgejo takes a second milestone of one title, and every later look by that title is then
+    // refused. Settled before the description is read or the editor opens.
+    let slug = cx.repo()?.clone();
+    let all = support::resolve::milestones(&cx.api, &slug).await?;
+    let there = match all.iter().any(|m| m.title == title) {
+        true => Some(support::resolve::milestone_among(&all, &slug, title)?),
+        false => None,
     };
-    if let Some(Deadline(due)) = a.deadline {
-        body.due_on = Some(due);
+    let due_on = a.deadline.map(|Deadline(due)| due);
+    let Some(there) = there else {
+        let body = CreateMilestoneOption {
+            title: Some(title.to_owned()),
+            description: a.description.text(cx, None)?,
+            due_on,
+            state: a.state.map(|s| CreateMilestoneOptionState::from(s.as_str())),
+        };
+        let milestone = cx.api.issue().create_milestone(&slug.owner, &slug.name, &body).await?;
+        interact::delivered();
+        return emit(cx, &milestone, "Created");
+    };
+    if !a.update_existing {
+        let edit = cx.command("milestone edit").operand(title);
+        return Err(support::usage(format!(
+            "{slug} already has a milestone titled {title:?} (id {}); --update-existing changes \
+             it, and so does `{edit}`",
+            there.id
+        )));
     }
-    let milestone = cx.api.issue().create_milestone(cx.owner()?, cx.name()?, &body).await?;
-    emit(cx, &milestone, "Created")
+    // Only what differs from the milestone as it is.
+    let patch = MilestonePatch {
+        description: a.description.text(cx, Some(there))?.filter(|d| *d != there.description),
+        state: a.state.filter(|s| there.state != StateType::from(s.as_str())),
+        due_on: due_on.filter(|due| there.due_on.as_ref() != Some(due)),
+        ..MilestonePatch::default()
+    };
+    if patch.is_empty() {
+        interact::delivered();
+        return emit_as(cx, there, &format!("Milestone {title:?} is already as asked"));
+    }
+    let milestone = shared::patch_milestone(cx, there.id, &patch).await?;
+    interact::delivered();
+    emit(cx, &milestone, "Updated")
+}
+
+/// `title` as Forgejo stores it. It takes a blank one for a new milestone, and leaves one out of
+/// an edit without an error.
+fn usable(title: &str) -> Result<&str> {
+    match title.trim() {
+        "" => Err(support::usage("a milestone needs a title that is not blank")),
+        title => Ok(title),
+    }
 }
 
 // ---------------------------------------------------------------------- edit, close, reopen
@@ -229,23 +372,35 @@ async fn edit(cx: &mut Cx, a: &EditArgs) -> Result<()> {
         .map(OpenClosed::try_from)
         .transpose()
         .map_err(|_| support::usage("-s/--state on an edit takes open or closed, not all"))?;
+    let title = a.new_title.as_deref().map(usable).transpose()?;
     let mut patch = MilestonePatch {
-        title: a.new_title.clone(),
-        description: a.description.clone(),
+        title: title.map(str::to_owned),
         state,
+        due_on: a.deadline.map(|Deadline(due)| due),
         ..MilestonePatch::default()
     };
-    if let Some(Deadline(due)) = a.deadline {
-        patch.due_on = Some(due);
-    }
-    if patch.is_empty() {
+    if patch.is_empty() && !a.description.given() {
         return Err(support::usage(
-            "nothing to change; pass --title, -d/--deadline, --description or -s/--state",
+            "nothing to change; pass --title, -d/--deadline, --description, \
+             -F/--description-file, -e/--editor or -s/--state",
         ));
     }
 
-    let existing = support::resolve::milestone(&cx.api, cx.repo()?, &a.target.title).await?;
-    let milestone = shared::patch_milestone(cx, existing.id, &patch).await?;
+    let slug = cx.repo()?.clone();
+    let all = support::resolve::milestones(&cx.api, &slug).await?;
+    let there = support::resolve::milestone_among(&all, &slug, &a.target.title)?;
+    if let Some(title) = title
+        && let Some(other) = all.iter().find(|m| m.title == title && m.id != there.id)
+    {
+        return Err(support::usage(format!(
+            "{slug} already has a milestone titled {title:?} (id {}), and two of one title could \
+             not be told apart",
+            other.id
+        )));
+    }
+    patch.description = a.description.text(cx, Some(there))?;
+    let milestone = shared::patch_milestone(cx, there.id, &patch).await?;
+    interact::delivered();
     emit(cx, &milestone, "Updated")
 }
 
@@ -298,20 +453,29 @@ async fn issues(cx: &mut Cx, globals: &GlobalOpts, a: &IssuesArgs) -> Result<()>
     // empty list that looks like a finished milestone.
     let milestone = support::resolve::milestone(&cx.api, cx.repo()?, &a.target.title).await?;
 
-    // `type=issues` for the same reason as `fjo issue list`: this endpoint answers with pull
-    // requests too. `milestones` takes the title; the id would also work, but the title is what
-    // the `Link` header then echoes, which keeps `--paginate` legible in `--debug`.
-    let query = forgejo_client::query::IssueListIssuesQuery::default()
+    // Forgejo splits the value at its commas, looks each part up as a title and then as an id, and
+    // drops what it does not find; with nothing left it lists the whole repository.
+    let id = milestone.id;
+    let which = match milestone.title.contains(',') {
+        true => id.to_string(),
+        false => milestone.title.clone(),
+    };
+    let mut query = forgejo_client::query::IssueListIssuesQuery::default()
         .with_state(a.state.as_query())
-        .with_type("issues")
-        .with_milestones(&milestone.title);
+        .with_milestones(&which);
+    // The route lists pull requests too.
+    query.r#type = a.kind.as_query().map(str::to_owned);
     let window = support::Window::new(globals);
-    let found: Vec<Issue> =
-        window.drain(cx.api.issue().list_issues(cx.owner()?, cx.name()?, &query)).await?;
+    // The id may be another milestone's title, which is looked at first.
+    let found = cx.api.issue().list_issues(cx.owner()?, cx.name()?, &query).try_filter(|issue| {
+        std::future::ready(issue.milestone.as_ref().is_none_or(|m| m.id == id))
+    });
+    let found: Vec<Issue> = window.drain(found).await?;
 
     if found.is_empty() && !cx.emit.machine() {
+        let (_, many) = a.kind.noun();
         let otherwise =
-            format!("no {} issues in milestone {:?}", a.state.as_query(), milestone.title);
+            format!("no {} {many} in milestone {:?}", a.state.as_query(), milestone.title);
         support::note(&cx.term, &window.empty_note(None, otherwise));
     }
     let term = *cx.emit.term();
@@ -319,21 +483,7 @@ async fn issues(cx: &mut Cx, globals: &GlobalOpts, a: &IssuesArgs) -> Result<()>
         if found.is_empty() {
             return;
         }
-        table.headers(["NUMBER", "STATE", "TITLE", "LABELS", "UPDATED"]);
-        for issue in &found {
-            table.row([
-                format!("#{}", issue.number),
-                issue.state.to_string(),
-                issue.title.clone(),
-                issue
-                    .labels
-                    .iter()
-                    .map(|l| support::render::label_chip(&term, l))
-                    .collect::<Vec<_>>()
-                    .join(", "),
-                support::render::ago(issue.updated_at.as_ref(), Blank::EmDash),
-            ]);
-        }
+        issue_list::rows(table, &found, &term, a.kind);
         // The milestone's own counters, which is the number people are after: "2 of 5 done".
         table.banner(format!(
             "Milestone {:?}: {} open, {} closed, due {}",
@@ -345,13 +495,90 @@ async fn issues(cx: &mut Cx, globals: &GlobalOpts, a: &IssuesArgs) -> Result<()>
     })
 }
 
+// ---------------------------------------------------------------------------------- view
+
+async fn view(cx: &mut Cx, a: &ViewArgs) -> Result<()> {
+    let m = support::resolve::milestone(&cx.api, cx.repo()?, &a.target.title).await?;
+    let page = cx.web.clone().repo(cx.repo()?)?.segment("milestone")?.segment(&m.id.to_string())?;
+    if a.web {
+        return cx.interact.open(&page);
+    }
+    let blank = || Blank::EmDash.as_str().to_owned();
+    // Of everything in it, how much is done.
+    let all = m.open_issues + m.closed_issues;
+    let progress = (m.closed_issues * 100).checked_div(all);
+    let description = support::render::markdown(&cx.term, &m.description);
+    let rows = [
+        ("Title", m.title.clone()),
+        ("State", m.state.to_string()),
+        ("Due", support::render::date(m.due_on.as_ref(), Blank::EmDash)),
+        ("Open", m.open_issues.to_string()),
+        ("Closed", m.closed_issues.to_string()),
+        ("Progress", progress.map_or_else(blank, |percent| format!("{percent}%"))),
+        ("Description", if m.description.trim().is_empty() { blank() } else { description }),
+        ("URL", page.to_string()),
+    ];
+    let rows = rows.map(|(label, value)| (label.to_owned(), value.trim_end().to_owned()));
+    cx.emit.detail(support::to_value(&m)?, rows.into())
+}
+
+// ---------------------------------------------------------------------- issue add, remove
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Change {
+    Add,
+    Remove,
+}
+
+/// Put every number in the milestone, or take it out. A pull request is one of the issues here.
+async fn members(cx: &mut Cx, a: &MembersArgs, change: Change) -> Result<()> {
+    let slug = cx.repo()?.clone();
+    let milestone = support::resolve::milestone(&cx.api, &slug, &a.target.title).await?;
+    let get = async |n: &IssueIndex| shared::get_issue(cx, *n).await;
+    let plan = Plan::resolve(&a.numbers, get, |issue| issue.number).await?;
+    let within = |issue: &Issue| issue.milestone.as_ref().is_some_and(|m| m.id == milestone.id);
+    let wanted = change == Change::Add;
+    plan.run(async |issue| {
+        let (now, changed) = if within(&issue) == wanted {
+            (issue, false)
+        } else {
+            // 0 is Forgejo's "no milestone".
+            let id = if wanted { milestone.id.get() } else { 0 };
+            let patch = IssuePatch { milestone: Some(id), ..IssuePatch::default() };
+            let now = shared::patch_issue(cx, issue.number, &patch).await?;
+            if within(&now) != wanted {
+                return Err(meta::not_made("milestone", &slug));
+            }
+            (now, true)
+        };
+        cx.emit.one_text(&now, |_| {
+            let (n, name, title) = (now.number, &now.title, &milestone.title);
+            match (change, changed) {
+                (Change::Add, true) => format!("Added #{n} ({name}) to milestone {title:?}\n"),
+                (Change::Add, false) => {
+                    format!("#{n} ({name}) is already in milestone {title:?}\n")
+                }
+                (Change::Remove, true) => {
+                    format!("Removed #{n} ({name}) from milestone {title:?}\n")
+                }
+                (Change::Remove, false) => format!("#{n} ({name}) is not in milestone {title:?}\n"),
+            }
+        })
+    })
+    .await
+}
+
 // ------------------------------------------------------------------------------- helpers
 
 fn emit(cx: &mut Cx, milestone: &Milestone, verb: &str) -> Result<()> {
+    emit_as(cx, milestone, &format!("{verb} milestone {:?}", milestone.title))
+}
+
+/// `milestone`, said to be `said`, with its state and due date.
+fn emit_as(cx: &mut Cx, milestone: &Milestone, said: &str) -> Result<()> {
     cx.emit.one_text(milestone, |_| {
         format!(
-            "{verb} milestone {:?} ({}, due {})\n",
-            milestone.title,
+            "{said} ({}, due {})\n",
             milestone.state,
             support::render::date(milestone.due_on.as_ref(), Blank::EmDash)
         )
@@ -558,8 +785,11 @@ mod tests {
         let globals = GlobalOpts::default();
         let mut cx =
             cx(fake.clone(), &buf, &globals, Term::tty(90), forgejo_client::fields::FIELDS_ISSUE);
-        let args =
-            IssuesArgs { target: TitleArgs { title: "1.0".to_owned() }, state: StateFilter::Open };
+        let args = IssuesArgs {
+            target: TitleArgs { title: "1.0".to_owned() },
+            state: StateFilter::Open,
+            kind: IssueKind::Issues,
+        };
         issues(&mut cx, &globals, &args).await.unwrap();
 
         let call = fake
@@ -588,7 +818,7 @@ mod tests {
             target: TitleArgs { title: "1.0".to_owned() },
             new_title: None,
             deadline: None,
-            description: None,
+            description: DescriptionArgs::default(),
             state: None,
         };
         assert_eq!(edit(&mut cx, &args).await.unwrap_err().exit_code(), 2);
@@ -635,16 +865,28 @@ mod output_contract {
             }
         });
 
-        let runs: [&[&str]; 26] = [
+        let issue = |n: i64, more: &str| {
+            let body = format!(r#"{{"number":{n},"title":"t{n}","state":"open"{more}}}"#);
+            Canned::json(200, body)
+        };
+        let within = r#","milestone":{"id":7,"title":"1.0"}"#;
+        let fake = [(1, within, ""), (2, "", within), (3, r#","pull_request":{}"#, within)]
+            .into_iter()
+            .fold(fake, |fake, (n, before, after)| {
+                let at = format!("/api/v1/repos/o/r/issues/{n}");
+                t::on(t::on(fake, "GET", &at, issue(n, before)), "PATCH", &at, issue(n, after))
+            });
+
+        let runs: [&[&str]; 35] = [
             &["milestone", "list"],
             &["milestone", "list", "--json", "title,open_issues"],
             &["milestone", "list", "--jq", ".[].title"],
             &["milestone", "list", "--json"],
             &["milestone", "list", "-R", "o/empty"],
             &["milestone", "list", "-R", "o/empty", "--json", "title"],
-            &["milestone", "create", "1.0"],
-            &["milestone", "create", "1.0", "--json", "id,title"],
-            &["milestone", "create", "1.0", "--jq", ".due_on"],
+            &["milestone", "create", "3.0"],
+            &["milestone", "create", "3.0", "--json", "id,title"],
+            &["milestone", "create", "3.0", "--jq", ".due_on"],
             &["milestone", "edit", "1.0", "--description", "x"],
             &["milestone", "edit", "1.0", "--description", "x", "--json", "state"],
             &["milestone", "close", "1.0"],
@@ -662,7 +904,192 @@ mod output_contract {
             &["milestone", "issues", "1.0", "--json"],
             &["milestone", "issues", "2.0"],
             &["milestone", "issues", "2.0", "--json", "number"],
+            &["milestone", "create", "1.0", "-s", "closed", "--update-existing"],
+            &["milestone", "issues", "1.0", "--kind", "all"],
+            &["milestone", "view", "1.0"],
+            &["milestone", "view", "1.0", "--json", "title,open_issues"],
+            &["milestone", "view", "2.0"],
+            &["milestone", "view", "2.0", "-w"],
+            &["milestone", "issue", "add", "1.0", "1", "2", "3"],
+            &["milestone", "issue", "add", "1.0", "1", "2", "--json", "number"],
+            &["milestone", "issue", "remove", "1.0", "1", "2"],
         ];
         insta::assert_snapshot!(t::output_report(&runs, &Arc::new(fake), t::checkout));
+    }
+}
+
+#[cfg(test)]
+mod writes {
+    use std::sync::Arc;
+
+    use forgejo_core::error::Result;
+    use forgejo_core::http::FakeTransport;
+    use forgejo_core::http::transport::Canned;
+    use serde_json::json;
+
+    use crate::cmd::support::testing as t;
+
+    const STONES: &str = "/api/v1/repos/o/r/milestones";
+    const ISSUES: &str = "/api/v1/repos/o/r/issues";
+
+    /// `Beta` (7), `1.0` (8), which is closed, and twice `Two` (9, 10). Issue 1 is in `Beta`, 2 is
+    /// in `1.0`, 3 is a pull request in none, 4 is not there. `may` is whether you can write.
+    fn forge(may: bool) -> FakeTransport {
+        let stones = json!([
+            {"id": 7, "title": "Beta", "state": "open", "description": "old",
+             "due_on": "2026-12-31T00:00:00Z"},
+            {"id": 8, "title": "1.0", "state": "closed"},
+            {"id": 9, "title": "Two", "state": "open"}, {"id": 10, "title": "Two", "state": "open"},
+        ]);
+        let fake = t::on(t::transport(), "GET", STONES, t::one_page(&stones.to_string()));
+        let new = json!({"id": 11, "title": "new", "state": "open"}).to_string();
+        let fake = t::on(fake, "POST", STONES, Canned::json(201, new.clone()));
+        let fake = t::on(fake, "PATCH", &format!("{STONES}/7"), Canned::json(200, new));
+        let gone = Canned::json(404, r#"{"message":"no"}"#);
+        let fake = t::on(fake, "GET", &format!("{ISSUES}/4"), gone);
+        [(1, 7), (2, 8), (3, 0)].into_iter().fold(fake, |fake, (n, id)| {
+            let at = format!("{ISSUES}/{n}");
+            let issue = move |id: i64| {
+                let stone = if id == 0 { json!(null) } else { json!({"id": id, "title": "x"}) };
+                Canned::json(200, json!({"number": n, "milestone": stone}).to_string())
+            };
+            let fake = t::on(fake, "GET", &at, issue(id));
+            t::on_fn(fake, "PATCH", &at, move |call| {
+                let sent: serde_json::Value = serde_json::from_str(&call.body_str()).expect("JSON");
+                issue(if may { sent["milestone"].as_i64().expect("an id") } else { id })
+            })
+        })
+    }
+
+    /// `fjo milestone <argv> -R o/r`: how it ended, what it printed, and its writes.
+    fn run(argv: &[&str], may: bool) -> (Result<()>, String, Vec<String>) {
+        let fake = Arc::new(forge(may));
+        let argv: Vec<&str> =
+            ["milestone"].iter().chain(argv).chain(&["-R", "o/r"]).copied().collect();
+        let (ran, out) = t::run_captured(&argv, fake.clone(), t::checkout);
+        let writes = fake.calls().into_iter().filter(|c| c.method != "GET").map(|c| {
+            let at = c.path.trim_start_matches("/api/v1/repos/o/r/").to_owned();
+            format!("{} {at} {}", c.method, c.body_str())
+        });
+        (ran, out, writes.collect())
+    }
+
+    /// Bug this prevents: a second milestone of one title, which every later look by that title
+    /// refuses. The editor is not opened: a test that opens one panics.
+    #[test]
+    fn a_title_that_is_taken_or_blank_is_refused_before_the_editor() {
+        for argv in [
+            &["create", "Beta", "-e"][..],
+            // Forgejo trims it.
+            &["create", " Beta ", "-e"],
+            &["create", "Two", "--update-existing", "-e"],
+            &["create", "  ", "-e"],
+            &["edit", "Beta", "--title", " 1.0 ", "-e"],
+            &["edit", "Beta", "--title", " "],
+        ] {
+            let (ran, _, writes) = run(argv, true);
+            let e = ran.expect_err("refused");
+            assert_eq!((e.exit_code(), writes.len()), (2, 0), "{argv:?}: {e:?}");
+            t::assert_pasteable(&e.to_string());
+        }
+    }
+
+    #[test]
+    fn what_is_sent_is_what_was_asked_for() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let notes = dir.path().join("notes.md");
+        std::fs::write(&notes, "the plan\n").expect("a file");
+        let notes = notes.display().to_string();
+        for (argv, sent) in [
+            (
+                &["create", " 2.0 ", "-s", "closed", "-F", &notes][..],
+                r#"POST milestones {"description":"the plan\n","state":"closed","title":"2.0"}"#,
+            ),
+            // Another title than `Beta`, though a look by it finds that one.
+            (&["create", "beta", "--update-existing"], r#"POST milestones {"title":"beta"}"#),
+            (
+                &["create", "Beta", "--update-existing", "-s", "closed", "--description", "old"],
+                r#"PATCH milestones/7 {"state":"closed"}"#,
+            ),
+            // Its own title in another case is not somebody else's.
+            (&["edit", "Beta", "--title", "BETA"], r#"PATCH milestones/7 {"title":"BETA"}"#),
+            (&["edit", "Beta", "-F", &notes], r#"PATCH milestones/7 {"description":"the plan\n"}"#),
+        ] {
+            let (ran, _, writes) = run(argv, true);
+            ran.unwrap_or_else(|e| panic!("{argv:?}: {e:?}"));
+            assert_eq!(writes, [sent], "{argv:?}");
+        }
+        let (ran, out, writes) =
+            run(&["create", "Beta", "--update-existing", "-d", "2026-12-31"], true);
+        assert!(ran.is_ok() && out.contains("already as asked"), "{out}");
+        assert_eq!(writes.len(), 0);
+    }
+
+    /// Bug this prevents: an editor that opens empty on a milestone with a description, so that
+    /// saving it erases that.
+    #[test]
+    fn the_editor_starts_from_the_description_there_is() {
+        for argv in [&["edit", "Beta", "-e"][..], &["create", "Beta", "--update-existing", "-e"]] {
+            crate::runtime::testing::configure("editor", "sed -i -e '1s/^/very /'");
+            let (ran, _, writes) = run(argv, true);
+            ran.unwrap_or_else(|e| panic!("{argv:?}: {e:?}"));
+            assert_eq!(writes, [r#"PATCH milestones/7 {"description":"very old"}"#], "{argv:?}");
+        }
+    }
+
+    #[test]
+    fn issues_are_put_in_a_milestone_and_taken_out() {
+        for (argv, sent) in [
+            // One that is there already is left alone, and one in another milestone is moved.
+            (
+                &["issue", "add", "beta", "1", "#2", "3"][..],
+                &[r#"PATCH issues/2 {"milestone":7}"#, r#"PATCH issues/3 {"milestone":7}"#][..],
+            ),
+            // One in another milestone stays there.
+            (&["issue", "remove", "Beta", "1", "2", "3"], &[r#"PATCH issues/1 {"milestone":0}"#]),
+        ] {
+            let (ran, out, writes) = run(argv, true);
+            ran.unwrap_or_else(|e| panic!("{argv:?}: {e:?}"));
+            assert_eq!(writes, sent, "{argv:?}");
+            assert_eq!(out.lines().count(), 3, "{out}");
+        }
+        // Every number is looked up before the first write.
+        let (ran, _, writes) = run(&["issue", "add", "Beta", "2", "4"], true);
+        assert!(ran.is_err() && writes.is_empty(), "{writes:?}");
+    }
+
+    /// Bug this prevents: "Added" said to the author of an issue who may not write to the
+    /// repository: Forgejo leaves the milestone out of the edit and answers with success.
+    #[test]
+    fn a_milestone_that_forgejo_left_out_is_a_failure() {
+        for argv in [["issue", "add", "Beta", "3"], ["issue", "remove", "Beta", "1"]] {
+            let (ran, out, writes) = run(&argv, false);
+            assert!(ran.expect_err("nothing changed").to_string().contains("cannot write"));
+            assert_eq!((out.as_str(), writes.len()), ("", 1), "{argv:?}");
+        }
+    }
+
+    /// Bug this prevents: `milestone issues 'a, b'` listing the whole repository, since Forgejo
+    /// splits the value at its commas and drops titles it does not know; or, by the id, the
+    /// issues of the milestone that has the number for its title.
+    #[test]
+    fn a_title_with_a_comma_is_asked_for_by_its_id() {
+        let stones = r#"[{"id":7,"title":"a, b"},{"id":8,"title":"7"}]"#;
+        let issues = r#"[{"number":1,"milestone":{"id":7}},{"number":2,"milestone":{"id":8}}]"#;
+        let fake = t::on(t::transport(), "GET", STONES, t::one_page(stones));
+        let fake = Arc::new(t::on(fake, "GET", ISSUES, t::one_page(issues)));
+        let argv = ["milestone", "issues", "a, b", "--jq", ".[].number", "-R", "o/r"];
+        let (ran, out) = t::run_captured(&argv, fake.clone(), t::checkout);
+        ran.expect("listed");
+        assert_eq!(out, "1\n");
+        let call = t::calls(&fake, "GET", ISSUES).pop().expect("the list");
+        assert_eq!(
+            (call.query_param("milestones"), call.query_param("type")),
+            (Some("7"), Some("issues"))
+        );
+        let argv = ["milestone", "issues", "7", "--kind", "all", "-R", "o/r"];
+        t::run_captured(&argv, fake.clone(), t::checkout).0.expect("listed");
+        let call = t::calls(&fake, "GET", ISSUES).pop().expect("the list");
+        assert_eq!((call.query_param("milestones"), call.query_param("type")), (Some("7"), None));
     }
 }

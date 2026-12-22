@@ -372,9 +372,9 @@ pub async fn blame_the_author(api: &Api, e: Error, login: &str) -> Error {
     }
 }
 
-/// Refuse a list filtered here by `login` that kept nothing, when nobody a search could find has that
-/// name: "nothing matched" would hide a typo. A lookup that fails says nothing either way.
-pub async fn someone_is(api: &Api, login: &str) -> Result<()> {
+/// Refuse a login that no list can be filtered by, one nobody has first of all. A lookup that
+/// fails says nothing.
+pub async fn exists(api: &Api, login: &str) -> Result<()> {
     match look_up(api, login).await {
         Account::Missing => Err(no_user(login)),
         Account::Refused(why) => Err(why),

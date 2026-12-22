@@ -3,43 +3,48 @@
 //! Split from the argument definitions so that the clap surface can be read in one screen and
 //! reviewed against `docs/porcelain-conventions.md` without scrolling past request assembly.
 //!
-//! Two behaviours here are load-bearing and easy to regress:
+//! One behaviour here is load-bearing and easy to regress:
 //!
-//! * **`list` sends `type=issues`.** `GET /repos/{o}/{r}/issues` returns pull requests as well
-//!   as issues, so without it `fjo issue list` shows pull requests — and then
-//!   `fjo issue close` on one of them mangles a pull request.
 //! * **`edit` adds and removes labels through the label endpoints, never through the issue
 //!   body.** `PUT /issues/{i}/labels` replaces the whole set, so an edit that used it would
 //!   silently discard a label somebody else added between the read and the write.
 
+use std::path::PathBuf;
+
 use forgejo_client::fields;
 use forgejo_client::query::{
     IssueGetCommentsQuery, IssueListBlocksQuery, IssueListIssueDependenciesQuery,
-    IssueListIssuesQuery,
 };
 use forgejo_core::error::render::Command;
 use forgejo_core::error::{Error, Result};
-use forgejo_core::types::ids::{CommentId, IssueIndex, LabelId};
+use forgejo_core::types::ids::{IssueIndex, LabelId};
 use forgejo_model::{Comment, Issue, Label};
 use futures::TryStreamExt;
 
-use crate::args::{OpenClosed, UserArg, resolve_users};
+use crate::args::{DueDay, UserArg, resolve_users};
 use crate::cmd::conversation::{self, Kind};
 use crate::cmd::support::render::Blank;
 use crate::global::GlobalOpts;
 use crate::output::escape;
+use crate::runtime::Runtime;
 
+use super::attachment::{self, Files, Host};
+use super::comment::On;
+use super::list::list;
+use super::meta::{
+    Asked, At, Change, Direction, Got, IssueRef, Link, Links, LinksArg, Rest, Written, explained,
+};
 use super::shared::{self, Cx, IssuePatch};
 use super::{
-    Args, Cmd, CommentArgs, CreateArgs, DeleteArgs, DependsArgs, DependsCmd, EditArgs, ListArgs,
-    PinArgs, TargetArgs, ViewArgs,
+    Args, Cmd, CommentArgs, CreateArgs, DependsArgs, DependsCmd, EditArgs, PinArgs, TargetArgs,
+    ViewArgs,
 };
+use super::{board, state, timeline};
 use crate::cmd::support::editor::BodySource;
 use crate::cmd::support::emit::{Emit, FieldTable, Prepared};
 use crate::cmd::support::interact::{Holds, Needed};
 use crate::cmd::support::resolve::{IdFallback, Matching, Miss, pick};
 use crate::cmd::support::steps::Steps;
-use crate::cmd::support::targets::Plan;
 use crate::cmd::support::{self, Compare, SetEdit};
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
@@ -47,7 +52,9 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     // able to answer before anything is built. `comment` produces a Comment; everything that
     // produces output at all produces an Issue.
     let table = match &args.command {
-        Cmd::Comment(_) => fields::FIELDS_COMMENT,
+        Cmd::Attachment(a) => a.fields(),
+        Cmd::Comment(_) => FieldTable::Model(fields::FIELDS_COMMENT),
+        Cmd::Timeline(_) => FieldTable::Model(fields::FIELDS_TIMELINE_COMMENT),
         Cmd::Create(_)
         | Cmd::List(_)
         | Cmd::View(_)
@@ -57,28 +64,43 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         | Cmd::Delete(_)
         | Cmd::Pin(_)
         | Cmd::Unpin(_)
-        | Cmd::Depends(_) => fields::FIELDS_ISSUE,
+        | Cmd::Lock(_)
+        | Cmd::Unlock(_)
+        | Cmd::Depends(_) => FieldTable::Model(fields::FIELDS_ISSUE),
     };
-    let Prepared::Ready(emit) = Emit::prepare(globals, FieldTable::Model(table))? else {
+    let Prepared::Ready(emit) = Emit::prepare(globals, table)? else {
         return Ok(());
     };
 
     support::with_runtime(globals, async |rt| {
         let cx = &mut Cx::in_repo(rt, globals, emit)?;
         match &args.command {
-            Cmd::Create(a) => create(cx, a).await,
+            Cmd::Create(a) => create(cx, rt, a).await,
             Cmd::List(a) => list(cx, globals, a).await,
             Cmd::View(a) => view(cx, a).await,
-            Cmd::Close(a) => close(cx, &a.target, a.comment.as_deref()).await,
-            Cmd::Reopen(a) => reopen(cx, a).await,
+            Cmd::Close(a) => state::close(cx, a).await,
+            Cmd::Reopen(a) => state::reopen(cx, a).await,
             Cmd::Comment(a) => comment(cx, a).await,
-            Cmd::Edit(a) => edit(cx, a).await,
-            Cmd::Delete(a) => delete(cx, a).await,
+            Cmd::Edit(a) => edit(cx, rt, a).await,
+            Cmd::Delete(a) => state::delete(cx, a).await,
             Cmd::Pin(a) => pin(cx, a).await,
             Cmd::Unpin(a) => unpin(cx, a).await,
+            Cmd::Timeline(a) => {
+                let slug = cx.repo()?.clone();
+                timeline::show(&cx.api, &slug, a.target.number, &a.opts, globals, &mut cx.emit)
+                    .await
+            }
+            Cmd::Lock(a) => state::lock(cx, a).await,
+            Cmd::Unlock(a) => state::unlock(cx, a).await,
             Cmd::Depends(DependsCmd::List(a)) => depends_list(cx, globals, a).await,
-            Cmd::Depends(DependsCmd::Add(a)) => depends_write(cx, a, true).await,
-            Cmd::Depends(DependsCmd::Remove(a)) => depends_write(cx, a, false).await,
+            Cmd::Depends(DependsCmd::Add(a)) => depends_write(cx, a, Change::Add).await,
+            Cmd::Depends(DependsCmd::Remove(a)) => depends_write(cx, a, Change::Remove).await,
+            Cmd::Attachment(a) => {
+                let slug = cx.repo()?.clone();
+                let at = At { api: &cx.api, slug: &slug, term: &cx.term };
+                let on = On { at, index: a.target().number, group: "issue" };
+                attachment::run(on, a, globals, &mut cx.emit).await
+            }
         }
     })
 }
@@ -100,9 +122,20 @@ struct Draft {
     assignees: Vec<UserArg>,
     #[serde(default)]
     milestone: Option<String>,
+    #[serde(default)]
+    deadline: Option<DueDay>,
+    #[serde(default, rename = "ref")]
+    refers_to: Option<IssueRef>,
+    #[serde(flatten)]
+    links: LinksArg,
+    #[serde(default)]
+    project: Option<String>,
+    /// From the root, since the draft may be sent from another directory.
+    #[serde(default)]
+    attachments: Vec<PathBuf>,
 }
 
-async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
+async fn create(cx: &mut Cx, rt: &mut Runtime, a: &CreateArgs) -> Result<()> {
     let (mut draft, template) = compose(cx, a).await?;
     if a.web {
         if a.editor {
@@ -115,6 +148,19 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
     }
     // Looked up before the editor opens: a label that is not there must not cost the text.
     let option = create_option(cx, &draft).await?;
+    let links = Links::find(&cx.api, cx.repo()?, None, draft.links.links()?).await?;
+    let board = match &draft.project {
+        Some(title) => Some(board::Move::onto(rt, cx.repo()?, title).await?),
+        None => None,
+    };
+    let attachments = draft.attachments.clone();
+    let files = Files::named(&attachments, None)?;
+    let asked = Asked {
+        labels: option.labels.clone().map(|ids| ids.into_iter().map(LabelId::new).collect()),
+        milestone: option.milestone,
+        assignees: option.assignees.clone(),
+        due: option.due_date.is_some(),
+    };
     if a.editor {
         edit_draft(cx, &mut draft)?;
     }
@@ -142,7 +188,28 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
         }
     };
     support::interact::delivered();
-    emit_issue(cx, &issue, "Created")
+    if let Some(left) = asked.left_out(&Got::default(), &Got::from(&issue)) {
+        support::warn(&format!(
+            "#{} was created without its {left}: Forgejo leaves them out, without an error, for \
+             an account that cannot write to the issues of {}",
+            issue.number,
+            cx.repo()?
+        ));
+    }
+
+    let mut steps = Steps::default();
+    steps.done(format!("#{} was created ({})", issue.number, issue.html_url));
+    let edit = cx.command("issue edit").operand(&issue.number.to_string());
+    let mut rest = Rest::after(steps, edit);
+    links.write(cx.at()?, issue.number, Written::Now, &mut rest).await?;
+    if let Some(board) = board {
+        board.write(rt, cx.repo()?, (issue.number, issue.id), &mut rest).await?;
+    }
+    let on = On { at: cx.at()?, index: issue.number, group: "issue" };
+    files.attach(Host { on, comment: None }, None, &mut rest).await?;
+    // It is there whatever failed after it, so it is printed before the error.
+    state::emit(cx, &issue, "Created")?;
+    rest.finish()
 }
 
 /// What an issue's editor buffer is: its title, then its body.
@@ -186,6 +253,11 @@ async fn compose(
             labels: a.label.clone(),
             assignees: a.assignee.clone(),
             milestone: a.milestone.clone(),
+            deadline: a.deadline,
+            refers_to: a.refers_to.clone(),
+            links: a.links.clone(),
+            project: a.project.clone(),
+            attachments: a.attach.from_the_root(),
             ..Draft::default()
         },
     };
@@ -215,14 +287,23 @@ async fn compose(
     Ok((draft, template))
 }
 
-/// The draft saved at `path` by a failed create, with any label, assignee or milestone flag
-/// given now taking precedence over the saved one.
+/// The draft saved at `path` by a failed create, with any flag given now taking precedence over
+/// what was saved of it.
 fn recovered(cx: &Cx, a: &CreateArgs, path: &std::path::Path) -> Result<Draft> {
     let saved: Draft = support::drafts::load(path, &cx.host, cx.repo()?)?;
     Ok(Draft {
         labels: if a.label.is_empty() { saved.labels } else { a.label.clone() },
         assignees: if a.assignee.is_empty() { saved.assignees } else { a.assignee.clone() },
         milestone: a.milestone.clone().or(saved.milestone),
+        deadline: a.deadline.or(saved.deadline),
+        refers_to: a.refers_to.clone().or(saved.refers_to),
+        links: if a.links.is_empty() { saved.links } else { a.links.clone() },
+        project: a.project.clone().or(saved.project),
+        attachments: if a.attach.files.is_empty() {
+            saved.attachments
+        } else {
+            a.attach.from_the_root()
+        },
         title: saved.title,
         body: saved.body,
     })
@@ -293,6 +374,8 @@ async fn create_option(cx: &Cx, draft: &Draft) -> Result<forgejo_model::CreateIs
         assignees: Some(assignees),
         labels: Some(label_ids.into_iter().map(LabelId::get).collect()),
         milestone: milestone.map(|m| m.get()),
+        due_date: draft.deadline.map(DueDay::instant),
+        r#ref: draft.refers_to.as_ref().map(|r| r.as_str().to_owned()),
         ..forgejo_model::CreateIssueOption::default()
     })
 }
@@ -320,6 +403,12 @@ async fn open_new_issue(
         &[
             ("--label", !draft.labels.is_empty()),
             ("--assignee", !draft.assignees.is_empty()),
+            ("--deadline", draft.deadline.is_some()),
+            ("--ref", draft.refers_to.is_some()),
+            ("--blocked-by", !draft.links.blocked_by.is_empty()),
+            ("--blocks", !draft.links.blocks.is_empty()),
+            ("--project", draft.project.is_some()),
+            ("--attachment", !draft.attachments.is_empty()),
             ("--body", lost && a.body.is_some()),
             ("--body-file", lost && a.body_file.is_some()),
             ("--editor", lost && a.editor),
@@ -373,96 +462,6 @@ async fn pick_template(cx: &Cx, name: &str) -> Result<forgejo_model::IssueTempla
             hits.iter().map(|t| t.file_name.as_str()).collect::<Vec<_>>().join(", ")
         ))),
     }
-}
-
-// ---------------------------------------------------------------------------------- list
-
-async fn list(cx: &mut Cx, globals: &GlobalOpts, a: &ListArgs) -> Result<()> {
-    if a.web {
-        let filters = support::ListPage {
-            state: a.state.as_query(),
-            search: a.search.as_deref(),
-            labels: &a.label,
-            milestone: a.milestone.as_deref(),
-            author: a.author.as_ref(),
-            assignee: a.assignee.as_ref(),
-        };
-        let url = cx
-            .web
-            .clone()
-            .repo(cx.repo()?)?
-            .segment("issues")?
-            .query(&filters.query(&cx.api, cx.repo()?).await?);
-        return cx.interact.open(&url);
-    }
-
-    // `type=issues`: this endpoint answers with pull requests too, and a pull request that
-    // arrives in `fjo issue list` is one `fjo issue close` away from real damage.
-    let mut query =
-        IssueListIssuesQuery::default().with_state(a.state.as_query()).with_type("issues");
-    if !a.label.is_empty() {
-        query = query.with_labels(&a.label.join(","));
-    }
-    if let Some(m) = &a.milestone {
-        // The API takes names and falls back to ids, so a title goes straight through — and
-        // unlike `create`, a missing milestone here means "no matches", not an error.
-        query = query.with_milestones(m);
-    }
-    if let Some(user) = &a.assignee {
-        query = query.with_assigned_by(&user.resolve(&cx.api).await?);
-    }
-    if let Some(user) = &a.author {
-        query = query.with_created_by(&user.resolve(&cx.api).await?);
-    }
-    if let Some(q) = &a.search {
-        query = query.with_q(q);
-    }
-
-    let support::Fetched { items: issues, total, window } = {
-        let (owner, name, ops) = (cx.owner()?, cx.name()?, cx.api.issue());
-        support::fetch(
-            globals,
-            support::Window::new(globals),
-            ops.list_issues(owner, name, &query),
-            |p| ops.list_issues_page(owner, name, &query, p),
-        )
-        .await?
-    };
-    cx.trace(&format!("{} issue(s) after a cap of {}", issues.len(), window.cap()));
-
-    if cx.emit.machine() {
-        return cx.emit.json(&issues);
-    }
-    let repo = cx.repo()?.clone();
-    if issues.is_empty() {
-        let otherwise = format!("no {} issues in {repo}", a.state.as_query());
-        support::note(&cx.term, &window.empty_note(total, otherwise));
-    }
-    let n = total.unwrap_or(issues.len() as u64);
-    let noun = format!("{} issue{} in {repo}", a.state.as_query(), support::plural_s(n));
-    let term = *cx.emit.term();
-    // Still exit 0, with an empty table: emptiness is not an error.
-    cx.emit.one(&issues, |table| {
-        if issues.is_empty() {
-            return;
-        }
-        table.headers(["NUMBER", "STATE", "TITLE", "LABELS", "UPDATED"]);
-        for issue in &issues {
-            table.row([
-                format!("#{}", issue.number),
-                issue.state.to_string(),
-                issue.title.clone(),
-                issue
-                    .labels
-                    .iter()
-                    .map(|l| support::render::label_chip(&term, l))
-                    .collect::<Vec<_>>()
-                    .join(", "),
-                support::render::ago(issue.updated_at.as_ref(), Blank::EmDash),
-            ]);
-        }
-        table.banner(support::banner(issues.len(), total, &noun));
-    })
 }
 
 // ---------------------------------------------------------------------------------- view
@@ -564,155 +563,35 @@ async fn all_comments(cx: &Cx, index: IssueIndex) -> Result<Vec<Comment>> {
     cx.api.issue().get_comments(cx.owner()?, cx.name()?, index.get(), &q).await
 }
 
-// ------------------------------------------------------------------- close, reopen, delete
-
-async fn close(cx: &mut Cx, target: &TargetArgs, comment_text: Option<&str>) -> Result<()> {
-    let plan = numbered(&target.number).await?;
-    plan.run(async |index| {
-        let mut steps = Steps::default();
-        // The comment goes first: closing and *then* failing to explain why is the worse order.
-        if let Some(text) = comment_text {
-            let body = forgejo_model::CreateIssueCommentOption {
-                body: text.to_owned(),
-                ..forgejo_model::CreateIssueCommentOption::default()
-            };
-            cx.api.issue().create_comment(cx.owner()?, cx.name()?, index.get(), &body).await?;
-            steps.done(format!("the comment was added to #{index}"));
-        }
-        let patch = IssuePatch { state: Some(OpenClosed::Closed), ..IssuePatch::default() };
-        let issue = shared::patch_issue(cx, index, &patch).await.map_err(|e| {
-            let retry = cx.command("issue close").operand(&index.to_string());
-            steps.failed(format!("close #{index}"), e, [retry.into()])
-        })?;
-        emit_issue(cx, &issue, "Closed")
-    })
-    .await
-}
-
-async fn reopen(cx: &mut Cx, a: &TargetArgs) -> Result<()> {
-    let plan = numbered(&a.number).await?;
-    plan.run(async |index| {
-        let patch = IssuePatch { state: Some(OpenClosed::Open), ..IssuePatch::default() };
-        let issue = shared::patch_issue(cx, index, &patch).await?;
-        emit_issue(cx, &issue, "Reopened")
-    })
-    .await
-}
-
-/// The plan for a state change. An issue number needs no lookup to be acted on: the write is
-/// what finds a missing one, so the request sequence stays one `PATCH` per issue.
-async fn numbered(number: &IssueIndex) -> Result<Plan<IssueIndex>> {
-    Plan::resolve(std::slice::from_ref(number), async |n: &IssueIndex| Ok(*n), |n| *n).await
-}
-
-async fn delete(cx: &mut Cx, a: &DeleteArgs) -> Result<()> {
-    let plan = Plan::resolve(
-        std::slice::from_ref(&a.target.number),
-        async |n: &IssueIndex| shared::get_issue(cx, *n).await,
-        |issue| issue.number,
-    )
-    .await?;
-    let repo = cx.repo()?.to_string();
-    plan.confirm(a.yes, |issue| {
-        format!("Delete issue #{} ({}) from {repo}", issue.number, issue.title)
-    })?;
-    plan.run(async |issue| {
-        cx.api.issue().delete(cx.owner()?, cx.name()?, issue.number.get()).await?;
-        cx.emit.one_text(&issue, |_| format!("Deleted issue #{} ({})\n", issue.number, issue.title))
-    })
-    .await
-}
-
 // -------------------------------------------------------------------------------- comment
 
 async fn comment(cx: &mut Cx, a: &CommentArgs) -> Result<()> {
     if a.web {
-        support::left_behind(
-            "issue page",
-            &[
-                ("--body", a.body.is_some()),
-                ("--body-file", a.body_file.is_some()),
-                ("--editor", a.editor),
-                ("--edit", a.edit.is_some()),
-            ],
-        );
+        support::left_behind("issue page", &a.opts.given());
         let issue = shared::get_issue(cx, a.target.number).await?;
         return cx.interact.open(&support::WebUrl::from_server(&issue.html_url));
     }
 
-    let flags = BodySource {
-        text: a.body.as_deref(),
-        file: a.body_file.as_deref(),
-        names: support::editor::BODY,
-    };
-    let mut body = flags.read(&mut std::io::stdin())?.unwrap_or_default();
-
-    // Editing prefills the editor with what is there now, so `--edit <id> -e` is an amend
-    // rather than a blind overwrite.
-    if a.editor {
-        let seed = match a.edit {
-            Some(id) => existing_comment(cx, id).await?.body,
-            None => body.clone(),
-        };
-        body = cx.interact.edit(&seed, support::Ext::Markdown, Holds::Body)?;
-    }
-    if body.trim().is_empty() {
-        if !support::may_prompt() {
-            return Err(support::usage(
-                "a comment needs a body; pass -b/--body, -F/--body-file, or -e/--editor",
-            ));
-        }
-        body = support::interact::ask(Needed::Flag("--body"), "Comment", None)?;
-        if body.trim().is_empty() {
-            return Err(support::usage("a comment needs a body"));
-        }
-    }
-
-    let comment = match a.edit {
-        // A comment id, **not** an issue index: this is `/issues/comments/{id}`, a different
-        // route from `/issues/{index}`. Passing one where the other belongs edits a real
-        // comment on some other issue.
-        Some(id) => {
-            let option = forgejo_model::EditIssueCommentOption {
-                body,
-                ..forgejo_model::EditIssueCommentOption::default()
-            };
-            cx.api.issue().edit_comment(cx.owner()?, cx.name()?, id.get(), &option).await?
-        }
-        None => {
-            let option = forgejo_model::CreateIssueCommentOption {
-                body,
-                ..forgejo_model::CreateIssueCommentOption::default()
-            };
-            cx.api
-                .issue()
-                .create_comment(cx.owner()?, cx.name()?, a.target.number.get(), &option)
-                .await?
-        }
-    };
-    support::interact::delivered();
-
-    cx.emit.one_text(&comment, |_| format!("{}\n", comment.html_url))
-}
-
-async fn existing_comment(cx: &Cx, id: CommentId) -> Result<Comment> {
-    cx.api.issue().get_comment(cx.owner()?, cx.name()?, id.get()).await
+    let slug = cx.repo()?.clone();
+    let at = At { api: &cx.api, slug: &slug, term: &cx.term };
+    let on = On { at, index: a.target.number, group: "issue" };
+    super::comment::run(on, &a.opts, &cx.interact, &mut cx.emit).await
 }
 
 // ----------------------------------------------------------------------------------- edit
 
-async fn edit(cx: &mut Cx, a: &EditArgs) -> Result<()> {
-    let (issue, notes) = apply_edit(cx, a).await?;
+async fn edit(cx: &mut Cx, rt: &mut Runtime, a: &EditArgs) -> Result<()> {
+    let (issue, notes) = apply_edit(cx, rt, a).await?;
     for note in &notes {
         support::note(&cx.term, note);
     }
-    emit_issue(cx, &issue, "Updated")
+    state::emit(cx, &issue, "Updated")
 }
 
 /// The edit `a` asks for, written, and the issue as it is now with the notes about the edit (a
 /// `--remove-label` naming a label that is not attached). The notes come back only once the last
 /// write has gone through, so a failed edit never prints a note about a change it did not make.
-async fn apply_edit(cx: &mut Cx, a: &EditArgs) -> Result<(Issue, Vec<String>)> {
+async fn apply_edit(cx: &mut Cx, rt: &mut Runtime, a: &EditArgs) -> Result<(Issue, Vec<String>)> {
     let assignees = validate_edit(a)?;
 
     // Read up front when a flag will need it, so a missing issue is reported before stdin or
@@ -721,6 +600,9 @@ async fn apply_edit(cx: &mut Cx, a: &EditArgs) -> Result<(Issue, Vec<String>)> {
     if a.editor || !assignees.is_empty() {
         current.get(cx).await?;
     }
+    let number = a.target.number;
+    let links = Links::find(&cx.api, cx.repo()?, Some(number), a.links.links()?).await?;
+    let board = board::Move::asked(rt, cx.repo()?, &a.board).await?;
 
     // Everything the flags name is looked up before the text is read, so that no mistake in them
     // costs what is typed in the editor.
@@ -742,13 +624,16 @@ async fn apply_edit(cx: &mut Cx, a: &EditArgs) -> Result<(Issue, Vec<String>)> {
         patch.assignees = Some(edited_assignees(cx, &assignees, &mut current).await?);
     }
 
+    patch.due = a.due.change();
+    patch.r#ref = a.refers_to.change();
+
     let labels = plan_labels(cx, a, &mut current).await?;
     edit_text(cx, a, &mut current, &mut patch).await?;
 
     let mut steps = Steps::default();
-    edit_labels(cx, a, &labels, &patch, &mut steps).await?;
+    let edit = Edit { args: a, patch: &patch, links: &links, board: board.as_ref() };
+    edit_labels(cx, &edit, &labels, &mut steps).await?;
 
-    let number = a.target.number;
     let issue = if patch.is_empty() {
         shared::get_issue(cx, number).await.map_err(|e| {
             let retry = cx.command("issue view").operand(&number.to_string());
@@ -756,7 +641,7 @@ async fn apply_edit(cx: &mut Cx, a: &EditArgs) -> Result<(Issue, Vec<String>)> {
         })?
     } else {
         let issue = shared::patch_issue(cx, number, &patch).await.map_err(|e| {
-            let retry = steps.reports(&e).then(|| rest_of_edit(cx, a, &[], &patch).into());
+            let retry = steps.reports(&e).then(|| edit.rest(cx, &[]).into());
             steps.failed(format!("make the other changes to #{number}"), e, retry)
         })?;
         support::interact::delivered();
@@ -764,7 +649,14 @@ async fn apply_edit(cx: &mut Cx, a: &EditArgs) -> Result<(Issue, Vec<String>)> {
         issue
     };
     let detached = &labels.change.remove;
-    Ok((detach_missed(cx, number, issue, detached, &mut steps).await?, labels.notes))
+    let issue = detach_missed(cx, number, issue, detached, &mut steps).await?;
+    let mut rest = Rest::after(steps, cx.command("issue edit").operand(&number.to_string()));
+    links.write(cx.at()?, number, Written::Before, &mut rest).await?;
+    if let Some(board) = &board {
+        board.write(rt, cx.repo()?, (number, issue.id), &mut rest).await?;
+    }
+    rest.finish()?;
+    Ok((issue, labels.notes))
 }
 
 /// `label` coming off, as the [`Steps`] of an edit name it.
@@ -772,47 +664,65 @@ fn label_removed(label: &Label) -> String {
     format!("label {} was removed", label.name)
 }
 
-/// The command that does what is left of the edit `a` once its new labels are on: take `labels`
-/// off, and make the changes of `patch`. A body that is in no file and does not fit on the
-/// command line (it came from the editor or a pipe, or has several lines) is saved in one.
-fn rest_of_edit(cx: &Cx, a: &EditArgs, labels: &[Label], patch: &IssuePatch) -> Command {
-    let mut cmd = cx.command("issue edit").operand(&a.target.number.to_string());
-    for label in labels {
-        cmd = cmd.flag_value("--remove-label", &label.name);
-    }
-    if let Some(title) = &patch.title {
-        cmd = cmd.flag_value("--title", title);
-    }
-    if let Some(body) = &patch.body {
-        let file = a.body_file.as_deref().filter(|f| *f != "-" && !a.editor);
-        cmd = match file {
-            Some(file) => cmd.flag_value("--body-file", file),
-            None if a.body.is_some() && !a.editor && !body.contains('\n') => {
-                cmd.flag_value("--body", body)
-            }
-            None => match support::interact::save_body(body, support::Ext::Markdown) {
-                Some(saved) => {
-                    support::interact::delivered();
-                    cmd.flag_value("--body-file", &saved)
+/// An edit once everything it names is looked up, but for its labels.
+struct Edit<'a> {
+    args: &'a EditArgs,
+    patch: &'a IssuePatch,
+    links: &'a Links,
+    board: Option<&'a board::Move>,
+}
+
+impl Edit<'_> {
+    /// The command that does what is left of the edit once its new labels are on: take `labels`
+    /// off, and make its other changes. A body that is in no file and does not fit on the
+    /// command line (it came from the editor or a pipe, or has several lines) is saved in one.
+    fn rest(&self, cx: &Cx, labels: &[Label]) -> Command {
+        let Self { args: a, patch, links, board } = *self;
+        let mut cmd = cx.command("issue edit").operand(&a.target.number.to_string());
+        for label in labels {
+            cmd = cmd.flag_value("--remove-label", &label.name);
+        }
+        if let Some(title) = &patch.title {
+            cmd = cmd.flag_value("--title", title);
+        }
+        if let Some(body) = &patch.body {
+            let file = a.body_file.as_deref().filter(|f| *f != "-" && !a.editor);
+            cmd = match file {
+                Some(file) => cmd.flag_value("--body-file", file),
+                None if a.body.is_some() && !a.editor && !body.contains('\n') => {
+                    cmd.flag_value("--body", body)
                 }
-                // Long, but whole.
-                None => cmd.flag_value("--body", body),
-            },
-        };
+                None => match support::interact::save_body(body, support::Ext::Markdown) {
+                    Some(saved) => {
+                        support::interact::delivered();
+                        cmd.flag_value("--body-file", &saved)
+                    }
+                    // Long, but whole.
+                    None => cmd.flag_value("--body", body),
+                },
+            };
+        }
+        if let Some(title) = &a.milestone {
+            cmd = cmd.flag_value("--milestone", title);
+        }
+        if a.remove_milestone {
+            cmd = cmd.flag("--remove-milestone");
+        }
+        for user in &a.add_assignee {
+            cmd = cmd.flag_value("--add-assignee", user.as_ref());
+        }
+        for user in &a.remove_assignee {
+            cmd = cmd.flag_value("--remove-assignee", user.as_ref());
+        }
+        if let Some(due) = patch.due {
+            cmd = due.flag(cmd);
+        }
+        let cmd = links.flags(a.refers_to.flag(cmd));
+        match board {
+            Some(board) => board.flag(cmd),
+            None => cmd,
+        }
     }
-    if let Some(title) = &a.milestone {
-        cmd = cmd.flag_value("--milestone", title);
-    }
-    if a.remove_milestone {
-        cmd = cmd.flag("--remove-milestone");
-    }
-    for user in &a.add_assignee {
-        cmd = cmd.flag_value("--add-assignee", user.as_ref());
-    }
-    for user in &a.remove_assignee {
-        cmd = cmd.flag_value("--remove-assignee", user.as_ref());
-    }
-    cmd
 }
 
 /// Refuse an `edit` that names nothing to change, or one value on both sides of a set, and
@@ -822,6 +732,10 @@ fn validate_edit(a: &EditArgs) -> Result<SetEdit<'_, UserArg>> {
     let assignees = SetEdit::new(&a.add_assignee, &a.remove_assignee);
     labels.validate("label", Compare::IgnoreCase)?;
     assignees.validate("assignee", Compare::IgnoreCase)?;
+    if a.title.as_ref().is_some_and(|t| t.trim().is_empty()) {
+        // Forgejo leaves the title alone, and answers with success.
+        return Err(support::usage("--title was given no text; an issue needs a title"));
+    }
     let nothing = a.title.is_none()
         && a.body.is_none()
         && a.body_file.is_none()
@@ -829,12 +743,16 @@ fn validate_edit(a: &EditArgs) -> Result<SetEdit<'_, UserArg>> {
         && labels.is_empty()
         && assignees.is_empty()
         && a.milestone.is_none()
-        && !a.remove_milestone;
+        && !a.remove_milestone
+        && a.due.change().is_none()
+        && a.refers_to.change().is_none()
+        && a.links.links()?.is_empty()
+        && a.board.is_empty();
     if nothing {
         return Err(support::usage(
             "nothing to change; pass --title, -b/--body, -e/--editor, --add-label, \
-             --remove-label, --add-assignee, --remove-assignee, -m/--milestone or \
-             --remove-milestone",
+             --remove-label, --add-assignee, --remove-assignee, -m/--milestone, --deadline, \
+             --ref, --add-blocked-by or another flag of `issue edit --help`",
         ));
     }
     Ok(assignees)
@@ -909,15 +827,15 @@ async fn plan_labels(cx: &Cx, a: &EditArgs, current: &mut Current) -> Result<Lab
 /// Make the change of `labels` through the label endpoints. `PUT /labels` would replace the set,
 /// which is exactly the silent data loss `--add-label` exists to avoid.
 ///
-/// What goes through is recorded in `steps`; `patch` is the rest of the edit, for the command
-/// that finishes it when a removal fails.
+/// What goes through is recorded in `steps`; `edit` is for the command that finishes it when a
+/// removal fails.
 async fn edit_labels(
     cx: &Cx,
-    a: &EditArgs,
+    edit: &Edit<'_>,
     labels: &LabelEdit,
-    patch: &IssuePatch,
     steps: &mut Steps,
 ) -> Result<()> {
+    let a = edit.args;
     if !labels.change.add.is_empty() {
         shared::add_labels(cx, a.target.number, &labels.change.add).await?;
         steps.done(format!("the new labels were added to #{}", a.target.number));
@@ -925,7 +843,7 @@ async fn edit_labels(
     for (i, label) in labels.removing.iter().enumerate() {
         shared::detach_label(cx, a.target.number, label, &labels.attached).await.map_err(|e| {
             let left = &labels.removing[i..];
-            let retry = steps.reports(&e).then(|| rest_of_edit(cx, a, left, patch).into());
+            let retry = steps.reports(&e).then(|| edit.rest(cx, left).into());
             steps.failed(format!("remove label {}", label.name), e, retry)
         })?;
         steps.done(label_removed(label));
@@ -1023,7 +941,7 @@ async fn pin(cx: &mut Cx, a: &PinArgs) -> Result<()> {
     if before > 0 && a.position.is_none() {
         cx.trace(&format!("#{number} is already pinned at {before}"));
     }
-    emit_issue(cx, &issue, "Pinned")
+    state::emit(cx, &issue, "Pinned")
 }
 
 async fn unpin(cx: &mut Cx, a: &TargetArgs) -> Result<()> {
@@ -1048,11 +966,10 @@ async fn unpin(cx: &mut Cx, a: &TargetArgs) -> Result<()> {
 /// `/issues/{i}/dependencies` holds the issues that must be finished **before** `i`;
 /// `/issues/{i}/blocks` holds the ones that are waiting **on** `i`. Naming them after the
 /// endpoints would leave every reader guessing, so the flags are `--blocked-by` and `--blocks`.
-async fn depends_write(cx: &mut Cx, a: &DependsArgs, add: bool) -> Result<()> {
-    let slug = cx.repo()?.clone();
-    let (other, blocked_by) = match (a.blocked_by, a.blocks) {
-        (Some(n), None) => (n, true),
-        (None, Some(n)) => (n, false),
+async fn depends_write(cx: &mut Cx, a: &DependsArgs, change: Change) -> Result<()> {
+    let (other, direction) = match (a.blocked_by, a.blocks) {
+        (Some(n), None) => (n, Direction::BlockedBy),
+        (None, Some(n)) => (n, Direction::Blocks),
         // clap's ArgGroup makes both and neither unreachable; a panic here would be a crash on
         // a command line, so it is an error instead.
         _ => return Err(support::usage("pass exactly one of --blocked-by or --blocks")),
@@ -1061,36 +978,18 @@ async fn depends_write(cx: &mut Cx, a: &DependsArgs, add: bool) -> Result<()> {
         return Err(support::usage("an issue cannot depend on itself"));
     }
 
+    let (this, link) = (a.target.number, Link { other, direction, change });
+    let slug = cx.repo()?;
     let meta = forgejo_model::IssueMeta {
         index: other.get(),
         owner: slug.owner.clone(),
         repo: slug.name.clone(),
     };
-    let index = a.target.number.get();
-    let issue = match (add, blocked_by) {
-        (true, true) => {
-            cx.api.issue().create_issue_dependencies(&slug.owner, &slug.name, index, &meta).await?
-        }
-        (false, true) => {
-            cx.api.issue().remove_issue_dependencies(&slug.owner, &slug.name, index, &meta).await?
-        }
-        (true, false) => {
-            cx.api.issue().create_issue_blocking(&slug.owner, &slug.name, index, &meta).await?
-        }
-        (false, false) => {
-            cx.api.issue().remove_issue_blocking(&slug.owner, &slug.name, index, &meta).await?
-        }
+    let issue = match link.send(cx.at()?, this, &meta).await {
+        Ok(issue) => issue,
+        Err(e) => return Err(explained(&cx.api, cx.repo()?, e).await),
     };
-
-    // Spelled out per case rather than assembled from fragments: "#42 is now blocks #9" is
-    // what fragment-joining produces, and a sentence a user cannot parse is not a confirmation.
-    let this = a.target.number;
-    cx.emit.one_text(&issue, |_| match (add, blocked_by) {
-        (true, true) => format!("#{this} is now blocked by #{other}\n"),
-        (false, true) => format!("#{this} is no longer blocked by #{other}\n"),
-        (true, false) => format!("#{this} now blocks #{other}\n"),
-        (false, false) => format!("#{this} no longer blocks #{other}\n"),
-    })
+    cx.emit.one_text(&issue, |_| format!("{}\n", link.done(this)))
 }
 
 async fn depends_list(cx: &mut Cx, globals: &GlobalOpts, a: &TargetArgs) -> Result<()> {
@@ -1120,10 +1019,14 @@ async fn depends_list(cx: &mut Cx, globals: &GlobalOpts, a: &TargetArgs) -> Resu
     let (blockers, blocked) = futures::join!(walk_blockers, walk_blocked);
     // One list, blockers first, so that `--limit` and `--page` count the same rows in the table
     // and in the JSON.
-    let mut rows: Vec<(Dependency, Issue)> = blockers?
+    let blockers = match blockers {
+        Ok(blockers) => blockers,
+        Err(e) => return Err(explained(&cx.api, cx.repo()?, e).await),
+    };
+    let mut rows: Vec<(Direction, Issue)> = blockers
         .into_iter()
-        .map(|i| (Dependency::BlockedBy, i))
-        .chain(blocked?.into_iter().map(|i| (Dependency::Blocks, i)))
+        .map(|i| (Direction::BlockedBy, i))
+        .chain(blocked?.into_iter().map(|i| (Direction::Blocks, i)))
         .collect();
     let total = rows.len() as u64;
     let window = support::Window::whole(globals);
@@ -1162,45 +1065,11 @@ async fn depends_list(cx: &mut Cx, globals: &GlobalOpts, a: &TargetArgs) -> Resu
     })
 }
 
-/// Which way a dependency points from the issue asked about.
-#[derive(Debug, Clone, Copy)]
-enum Dependency {
-    BlockedBy,
-    Blocks,
-}
-
-impl Dependency {
-    /// Its value in the JSON's `dependency` field.
-    fn key(self) -> &'static str {
-        match self {
-            Self::BlockedBy => "blocked_by",
-            Self::Blocks => "blocks",
-        }
-    }
-
-    fn words(self) -> &'static str {
-        match self {
-            Self::BlockedBy => "blocked by",
-            Self::Blocks => "blocks",
-        }
-    }
-}
-
-// -------------------------------------------------------------------------------- output
-
-/// One issue, rendered the way every mutating verb renders it: JSON when asked, otherwise the
-/// line a human wants — what happened, and the URL to look at.
-fn emit_issue(cx: &mut Cx, issue: &Issue, verb: &str) -> Result<()> {
-    cx.emit.one_text(issue, |_| {
-        format!("{verb} issue #{} ({})\n{}\n", issue.number, issue.title, issue.html_url)
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::args::StateFilter;
-    use crate::cmd::issue::TargetArgs;
+    use crate::cmd::issue::{ListArgs, TargetArgs};
     use crate::cmd::support::testing;
     use crate::output::Term;
     use crate::output::capture::Buffer;
@@ -1223,6 +1092,14 @@ mod tests {
 
     fn slug() -> RepoSlug {
         RepoSlug::new("perf3ct", "fjo")
+    }
+
+    /// A runtime of its own, for what goes through a web session: nothing here does.
+    fn rt() -> Runtime {
+        use crate::cmd::support::testing;
+        use crate::runtime::testing::{Seam, install};
+        install(Seam { transport: Arc::new(testing::transport()), git: testing::checkout });
+        Runtime::new(&GlobalOpts::default()).expect("a runtime")
     }
 
     fn cx(fake: Arc<FakeTransport>, buf: &Buffer, globals: &GlobalOpts, term: Term) -> Cx {
@@ -1255,6 +1132,16 @@ mod tests {
 
     fn text(buf: &Buffer) -> String {
         buf.text()
+    }
+
+    /// The flags of a bare `issue list`.
+    fn list_args() -> ListArgs {
+        #[derive(clap::Parser)]
+        struct Harness {
+            #[command(flatten)]
+            args: ListArgs,
+        }
+        <Harness as clap::Parser>::try_parse_from(["list"]).expect("no flag is required").args
     }
 
     /// Issue #42, with its timestamps a fixed distance *behind now* rather than at a fixed
@@ -1368,8 +1255,12 @@ mod tests {
             remove_assignee: Vec::new(),
             milestone: None,
             remove_milestone: false,
+            due: Default::default(),
+            refers_to: Default::default(),
+            links: Default::default(),
+            board: Default::default(),
         };
-        edit(&mut cx, &args).await.unwrap();
+        edit(&mut cx, &mut rt(), &args).await.unwrap();
 
         let posts = fake.calls_to(&method!("POST"), "/api/v1/repos/perf3ct/fjo/issues/42/labels");
         assert_eq!(posts.len(), 1, "one additive call");
@@ -1403,6 +1294,10 @@ mod tests {
             remove_assignee: Vec::new(),
             milestone: None,
             remove_milestone: false,
+            due: Default::default(),
+            refers_to: Default::default(),
+            links: Default::default(),
+            board: Default::default(),
         }
     }
 
@@ -1429,7 +1324,7 @@ mod tests {
             let buf = Buffer::default();
             let globals = GlobalOpts::default();
             let mut cx = cx(fake.clone(), &buf, &globals, Term::piped());
-            let done = edit(&mut cx, &remove_label("bug")).await;
+            let done = edit(&mut cx, &mut rt(), &remove_label("bug")).await;
             assert_eq!(fake.calls_to(&method!("DELETE"), path).len(), 1, "{:?}", fake.calls());
             match done {
                 Ok(()) => assert!(removed),
@@ -1461,7 +1356,7 @@ mod tests {
         let globals = GlobalOpts::default();
         let mut cx = cx(fake.clone(), &buf, &globals, Term::piped());
         let args = remove_label("BUG");
-        edit(&mut cx, &args).await.unwrap();
+        edit(&mut cx, &mut rt(), &args).await.unwrap();
 
         let deletes =
             fake.calls_to(&method!("DELETE"), "/api/v1/repos/perf3ct/fjo/issues/42/labels/bug");
@@ -1524,7 +1419,7 @@ mod tests {
             let buf = Buffer::default();
             let globals = GlobalOpts::default();
             let mut cx = cx(Arc::new(fake), &buf, &globals, Term::piped());
-            edit(&mut cx, &remove_label(name)).await.unwrap();
+            edit(&mut cx, &mut rt(), &remove_label(name)).await.unwrap();
             let ids: Vec<i64> = labels.lock().unwrap().iter().map(|(id, _)| *id).collect();
             assert_eq!(&ids, left, "removing {name} from {attached:?}");
         }
@@ -1594,28 +1489,12 @@ mod tests {
             let globals = GlobalOpts::default();
             let fake = Arc::new(fake);
             let mut cx = cx(fake.clone(), &buf, &globals, Term::piped());
-            let done = edit(&mut cx, &remove_label(name)).await;
+            let done = edit(&mut cx, &mut rt(), &remove_label(name)).await;
             assert_eq!((done.is_ok(), *gone.lock().unwrap()), (*goes, *goes), "{repo:?}: {done:?}");
             // A number that is another label's name is not sent at all.
             let by_id = format!("{base}/issues/42/labels/{id}");
             assert_eq!(testing::calls(&fake, "DELETE", &by_id).len(), usize::from(*goes));
         }
-    }
-
-    /// Bug this prevents: closing an issue with the generated `EditIssueOption`, which also
-    /// sends `body:""` (erasing the body) and `assignees:[]` (unassigning everybody).
-    #[tokio::test]
-    async fn close_sends_only_the_state() {
-        let fake = Arc::new(FakeTransport::new().on(
-            method!("PATCH"),
-            "/api/v1/repos/perf3ct/fjo/issues/42",
-            Canned::json(200, issue_42()),
-        ));
-        let buf = Buffer::default();
-        let globals = GlobalOpts::default();
-        let mut cx = cx(fake.clone(), &buf, &globals, Term::piped());
-        close(&mut cx, &TargetArgs { number: IssueIndex::new(42) }, None).await.unwrap();
-        assert_eq!(fake.calls()[0].body_str(), r#"{"state":"closed"}"#);
     }
 
     /// Bug this prevents: `fjo issue list` showing pull requests, because
@@ -1640,7 +1519,13 @@ mod tests {
                         Canned::json(200, format!("[{}]", issue_42())),
                         Canned::json(200, "[]".to_owned()),
                     ]),
-                ),
+                )
+                .on_fn(method!("GET"), "/api/v1/repos/perf3ct/fjo/labels", |c| {
+                    testing::paged(c, r#"[{"id":4,"name":"bug"}]"#)
+                })
+                .on_fn(method!("GET"), "/api/v1/repos/perf3ct/fjo/milestones", |c| {
+                    testing::paged(c, r#"[{"id":7,"title":"1.0"}]"#)
+                }),
         );
         let buf = Buffer::default();
         let globals = GlobalOpts::default();
@@ -1650,9 +1535,10 @@ mod tests {
             assignee: None,
             author: None,
             label: Vec::from(["bug".to_owned()]),
-            milestone: Some("1.0".to_owned()),
+            milestone: Vec::from(["1.0".to_owned()]),
             search: None,
             web: false,
+            ..list_args()
         };
         list(&mut cx, &globals, &args).await.unwrap();
 
@@ -1706,9 +1592,10 @@ mod tests {
             assignee: None,
             author: None,
             label: Vec::new(),
-            milestone: None,
+            milestone: Vec::new(),
             search: None,
             web: false,
+            ..list_args()
         };
         list(&mut cx, &globals, &args).await.unwrap();
 
@@ -1764,9 +1651,10 @@ mod tests {
             assignee: None,
             author: None,
             label: Vec::new(),
-            milestone: None,
+            milestone: Vec::new(),
             search: None,
             web: false,
+            ..list_args()
         };
         list(&mut cx, &globals, &args).await.unwrap();
 
@@ -1962,13 +1850,13 @@ mod tests {
             blocked_by: Some(IssueIndex::new(7)),
             blocks: None,
         };
-        depends_write(&mut cx, &blocked_by, true).await.unwrap();
+        depends_write(&mut cx, &blocked_by, Change::Add).await.unwrap();
         let blocks = DependsArgs {
             target: TargetArgs { number: IssueIndex::new(42) },
             blocked_by: None,
             blocks: Some(IssueIndex::new(9)),
         };
-        depends_write(&mut cx, &blocks, true).await.unwrap();
+        depends_write(&mut cx, &blocks, Change::Add).await.unwrap();
 
         let calls = fake.calls();
         assert_eq!(calls[0].path, "/api/v1/repos/perf3ct/fjo/issues/42/dependencies");
@@ -2019,37 +1907,8 @@ mod tests {
             blocked_by: Some(IssueIndex::new(42)),
             blocks: None,
         };
-        assert_eq!(depends_write(&mut cx, &args, true).await.unwrap_err().exit_code(), 2);
+        assert_eq!(depends_write(&mut cx, &args, Change::Add).await.unwrap_err().exit_code(), 2);
         assert_eq!(fake.call_count(), 0, "a self-dependency is rejected before any request");
-    }
-
-    /// Bug this prevents: a comment edit addressed by issue index. `/issues/comments/{id}`
-    /// takes a **comment** id; sending 42 there edits comment 42, which belongs to some other
-    /// issue entirely.
-    #[tokio::test]
-    async fn editing_a_comment_uses_the_comment_id_route() {
-        let fake = Arc::new(FakeTransport::new().on(
-            method!("PATCH"),
-            "/api/v1/repos/perf3ct/fjo/issues/comments/555",
-            Canned::json(
-                200,
-                r#"{"id":555,"body":"fixed","html_url":"https://git.example.org/c/555"}"#,
-            ),
-        ));
-        let buf = Buffer::default();
-        let globals = GlobalOpts::default();
-        let mut cx = cx(fake.clone(), &buf, &globals, Term::piped());
-        let args = CommentArgs {
-            target: TargetArgs { number: IssueIndex::new(42) },
-            body: Some("fixed".to_owned()),
-            body_file: None,
-            editor: false,
-            edit: Some(CommentId::new(555)),
-            web: false,
-        };
-        comment(&mut cx, &args).await.unwrap();
-        assert_eq!(fake.calls()[0].path, "/api/v1/repos/perf3ct/fjo/issues/comments/555");
-        assert_eq!(text(&buf), "https://git.example.org/c/555\n");
     }
 
     #[tokio::test]
@@ -2071,9 +1930,10 @@ mod tests {
             assignee: None,
             author: None,
             label: Vec::new(),
-            milestone: None,
+            milestone: Vec::new(),
             search: None,
             web: false,
+            ..list_args()
         };
         list(&mut cx, &globals, &args).await.unwrap();
         assert_eq!(text(&buf), "", "an empty table, not a message, on stdout");
@@ -2110,18 +1970,22 @@ mod tests {
             remove_assignee: Vec::new(),
             milestone: None,
             remove_milestone: false,
+            due: Default::default(),
+            refers_to: Default::default(),
+            links: Default::default(),
+            board: Default::default(),
         };
         let buf = Buffer::default();
         let globals = GlobalOpts::default();
 
         let fake = routes(Canned::json(500, r#"{"message":"boom"}"#));
         let mut failing = cx(fake, &buf, &globals, Term::piped());
-        apply_edit(&mut failing, &args).await.expect_err("the PATCH fails");
+        apply_edit(&mut failing, &mut rt(), &args).await.expect_err("the PATCH fails");
 
         let patched = r#"{"number":4,"title":"x","state":"open","labels":[]}"#;
         let fake = routes(Canned::json(200, patched));
         let mut working = cx(fake, &buf, &globals, Term::piped());
-        let (issue, notes) = apply_edit(&mut working, &args).await.expect("edited");
+        let (issue, notes) = apply_edit(&mut working, &mut rt(), &args).await.expect("edited");
         assert_eq!(issue.title, "x");
         assert_eq!(notes, [r#"label "docs" is not attached; nothing to remove"#]);
     }
@@ -2146,8 +2010,12 @@ mod tests {
             remove_assignee: Vec::new(),
             milestone: None,
             remove_milestone: false,
+            due: Default::default(),
+            refers_to: Default::default(),
+            links: Default::default(),
+            board: Default::default(),
         };
-        let e = edit(&mut cx, &args).await.unwrap_err();
+        let e = edit(&mut cx, &mut rt(), &args).await.unwrap_err();
         assert_eq!(e.exit_code(), 2);
         assert!(e.to_string().contains("--add-label"), "{e}");
         assert_eq!(fake.call_count(), 0);

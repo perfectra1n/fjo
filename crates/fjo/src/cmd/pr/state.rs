@@ -1,4 +1,4 @@
-//! `fjo pr close`, `reopen`, `ready`, `comment` and `edit`.
+//! `fjo pr close`, `reopen`, `lock`, `unlock`, `ready`, `comment` and `edit`.
 //!
 //! # `ready` is a title edit
 //!
@@ -24,14 +24,21 @@ use forgejo_client::Api;
 use forgejo_core::types::RepoSlug;
 use forgejo_core::types::ids::LabelId;
 use forgejo_core::{Error, Result, http::Request, http::encode};
-use forgejo_model::{CreateIssueCommentOption, PullRequest};
+use forgejo_model::{CreateIssueCommentOption, PullRequest, StateType};
 use serde_json::{Map, Value};
 
 use super::common;
+use super::head_branch::{Closed, HeadBranch};
 use crate::args::{PrSelector, UserArg, resolve_users};
-use crate::cmd::support::branch::{self, Deleted};
+use crate::cmd::issue::attachment::{self, AttachmentCmd};
+use crate::cmd::issue::board::{BoardEdit, Move};
+use crate::cmd::issue::comment::{self, CommentOpts, On};
+use crate::cmd::issue::meta::{
+    Asked, At, DueEdit, Got, Link, Links, LinksEdit, Rest, Written, not_made,
+};
+use crate::cmd::issue::{lock, timeline};
 use crate::cmd::support::resolve::IdFallback;
-use crate::cmd::support::steps::{self, Steps};
+use crate::cmd::support::steps::Steps;
 use crate::cmd::support::targets::Plan;
 use crate::cmd::support::{self, BodyOpts, Compare, Emit, SetEdit, usage};
 use crate::global::GlobalOpts;
@@ -41,17 +48,18 @@ use crate::runtime::Runtime;
 
 #[derive(Debug, ClapArgs)]
 #[command(long_about = "\
-Close a pull request without merging.
+Close pull requests without merging.
 
-Use -c/--comment to add a comment before closing.
+Use -c/--comment to add a comment before closing. Every pull request named is
+found before any is closed; with none named, the branch you are on picks it.
 
   fjo pr close
   fjo pr close 42 -c 'superseded by #45'
-  fjo pr close 42 -d")]
+  fjo pr close 42 43 -d")]
 pub struct CloseArgs {
-    /// Pull request number, URL, or branch. Defaults to the branch you are on
-    #[arg(value_name = "PR")]
-    pub pr: Option<PrSelector>,
+    /// Pull request numbers, URLs, or branches. Defaults to the branch you are on
+    #[arg(value_name = "PR", num_args = 0..)]
+    pub prs: Vec<PrSelector>,
 
     /// Leave this comment before closing
     #[arg(short = 'c', long, value_name = "TEXT")]
@@ -64,21 +72,23 @@ pub struct CloseArgs {
 
 #[derive(Debug, ClapArgs)]
 #[command(long_about = "\
-Reopen a closed pull request.
+Reopen closed pull requests.
 
-Merged pull requests cannot be reopened.
+Merged pull requests cannot be reopened. Every pull request named is found
+before any is reopened; with none named, the branch you are on picks it.
 
-  fjo pr reopen 42")]
+  fjo pr reopen 42
+  fjo pr reopen 42 43")]
 pub struct ReopenArgs {
-    /// Pull request number, URL, or branch. Defaults to the branch you are on
-    #[arg(value_name = "PR")]
-    pub pr: Option<PrSelector>,
+    /// Pull request numbers, URLs, or branches. Defaults to the branch you are on
+    #[arg(value_name = "PR", num_args = 0..)]
+    pub prs: Vec<PrSelector>,
 }
 
 pub async fn run_close(rt: &Runtime, globals: &GlobalOpts, args: &CloseArgs) -> Result<()> {
     let api = support::api(rt);
     let plan = Plan::resolve(
-        &[Named(args.pr.as_ref())],
+        &Named::each(&args.prs),
         async |named: &Named<'_>| {
             let found = common::find(rt, globals, &api, named.0).await?;
             if found.pr.merged {
@@ -95,39 +105,66 @@ pub async fn run_close(rt: &Runtime, globals: &GlobalOpts, args: &CloseArgs) -> 
     plan.run(async |found| {
         let mut steps = Steps::default();
         let number = found.pr.number;
-        // The comment goes first, so a failure to close does not leave an explanation for
-        // something that is still open — and so the explanation is never lost to a failed close.
-        if let Some(text) = &args.comment {
-            let body = CreateIssueCommentOption { body: text.clone(), ..Default::default() };
-            api.issue()
-                .create_comment(&found.slug.owner, &found.slug.name, found.index(), &body)
-                .await?;
-            steps.done(format!("the comment was added to #{number}"));
+        let closed = if found.pr.state == StateType::Closed { Closed::Before } else { Closed::Now };
+        let head = match args.delete_branch {
+            true => Some(HeadBranch::of(&api, &found.slug, &found.pr, closed).await?),
+            false => None,
+        };
+        if closed == Closed::Before {
+            support::note(rt.term(), &format!("#{number} is already closed"));
+            if args.comment.is_some() {
+                support::warn(&format!(
+                    "#{number} is already closed, so the comment was not added"
+                ));
+            }
+        } else {
+            close(rt, globals, &api, &found, args, &mut steps).await?;
         }
-        patch(rt, &found.slug, found.index(), serde_json::json!({ "state": "closed" }))
-            .await
-            .map_err(|e| {
-                let retry = support::Reach::of(globals)
-                    .in_repo("pr close", &found.slug)
-                    .operand(&number.to_string());
-                let retry = if args.delete_branch { retry.flag("--delete-branch") } else { retry };
-                steps.failed(format!("close #{number}"), e, [retry.into()])
-            })?;
-        support::note(rt.term(), &format!("Closed #{number}"));
-        steps.done(format!("#{number} was closed"));
-
-        if args.delete_branch {
-            delete_head_branch(rt, &api, &found.slug, &found.pr, &steps).await?;
+        match head {
+            Some(head) => head.carry_out(rt.term(), &api, &found.slug, &steps).await,
+            None => Ok(()),
         }
-        Ok(())
     })
     .await
+}
+
+/// Comment on and close `found`, saying each in `steps`.
+async fn close(
+    rt: &Runtime,
+    globals: &GlobalOpts,
+    api: &Api,
+    found: &common::Found,
+    args: &CloseArgs,
+    steps: &mut Steps,
+) -> Result<()> {
+    let number = found.pr.number;
+    // The comment goes first, so a failure to close does not leave an explanation for
+    // something that is still open — and so the explanation is never lost to a failed close.
+    if let Some(text) = &args.comment {
+        let body = CreateIssueCommentOption { body: text.clone(), ..Default::default() };
+        api.issue()
+            .create_comment(&found.slug.owner, &found.slug.name, found.index(), &body)
+            .await?;
+        steps.done(format!("the comment was added to #{number}"));
+    }
+    patch(rt, &found.slug, found.index(), serde_json::json!({ "state": "closed" })).await.map_err(
+        |e| {
+            let retry = support::Reach::of(globals)
+                .in_repo("pr close", &found.slug)
+                .operand(&number.to_string());
+            let retry = if args.delete_branch { retry.flag("--delete-branch") } else { retry };
+            steps.failed(format!("close #{number}"), e, [retry.into()])
+        },
+    )?;
+    support::note(rt.term(), &format!("Closed #{number}"));
+    steps.done(format!("#{number} was closed"));
+    Ok(())
 }
 
 pub async fn run_reopen(rt: &Runtime, globals: &GlobalOpts, args: &ReopenArgs) -> Result<()> {
     let api = support::api(rt);
     let plan = Plan::resolve(
-        &[Named(args.pr.as_ref())],
+        &Named::each(&args.prs),
         async |named: &Named<'_>| {
             let found = common::find(rt, globals, &api, named.0).await?;
             if found.pr.merged {
@@ -142,6 +179,10 @@ pub async fn run_reopen(rt: &Runtime, globals: &GlobalOpts, args: &ReopenArgs) -
     )
     .await?;
     plan.run(async |found| {
+        if found.pr.state == StateType::Open {
+            support::note(rt.term(), &format!("#{} is already open", found.pr.number));
+            return Ok(());
+        }
         patch(rt, &found.slug, found.index(), serde_json::json!({ "state": "open" })).await?;
         support::note(rt.term(), &format!("Reopened #{}", found.pr.number));
         Ok(())
@@ -149,9 +190,130 @@ pub async fn run_reopen(rt: &Runtime, globals: &GlobalOpts, args: &ReopenArgs) -
     .await
 }
 
+// ------------------------------------------------------------------------------- lock and unlock
+
+#[derive(Debug, ClapArgs)]
+#[command(long_about = "\
+Lock the conversation on pull requests, so only collaborators can comment.
+
+The reason is shown on the pull request: too-heated, off-topic, resolved, spam,
+or your own words.
+
+  fjo pr lock 42 -r resolved
+  fjo pr lock 42 43 -r 'moved to the mailing list'")]
+pub struct LockArgs {
+    /// Pull request numbers, URLs, or branches. Defaults to the branch you are on
+    #[arg(value_name = "PR", num_args = 0..)]
+    pub prs: Vec<PrSelector>,
+
+    #[command(flatten)]
+    pub reason: lock::ReasonArg,
+}
+
+#[derive(Debug, ClapArgs)]
+#[command(long_about = "\
+Unlock the conversation on pull requests, so everyone can comment again.
+
+  fjo pr unlock 42")]
+pub struct UnlockArgs {
+    /// Pull request numbers, URLs, or branches. Defaults to the branch you are on
+    #[arg(value_name = "PR", num_args = 0..)]
+    pub prs: Vec<PrSelector>,
+}
+
+/// `pr lock` and `pr unlock`: the issue lock, by the pull request's number.
+pub async fn run_lock(
+    rt: &Runtime,
+    globals: &GlobalOpts,
+    prs: &[PrSelector],
+    change: lock::Change<'_>,
+) -> Result<()> {
+    let api = support::api(rt);
+    let plan = Plan::resolve(
+        &Named::each(prs),
+        async |named: &Named<'_>| common::find(rt, globals, &api, named.0).await,
+        |found| found.pr.id,
+    )
+    .await?;
+    plan.run(async |found| {
+        let number = found.pr.number;
+        let made = lock::apply(&api, &found.slug, number, found.pr.is_locked, change).await?;
+        let said = match made {
+            true => format!("{} #{number}", change.done()),
+            false => format!("#{number} is already {}", change.state()),
+        };
+        support::note(rt.term(), &said);
+        Ok(())
+    })
+    .await
+}
+
+// --------------------------------------------------------------------------------------- timeline
+
+#[derive(Debug, ClapArgs)]
+#[command(long_about = "\
+Show what happened on a pull request, oldest first: comments, reviews, pushes,
+labels, state changes, references and the rest. Comments on lines of the diff
+are left out by Forgejo; `fjo pr threads` lists those.
+
+  fjo pr timeline 42
+  fjo pr timeline 42 --since 7d")]
+pub struct TimelineArgs {
+    /// Pull request number, URL, or branch. Defaults to the branch you are on
+    #[arg(value_name = "PR")]
+    pub pr: Option<PrSelector>,
+
+    #[command(flatten)]
+    pub opts: timeline::Opts,
+}
+
+pub async fn run_timeline(
+    rt: &Runtime,
+    globals: &GlobalOpts,
+    args: &TimelineArgs,
+    emit: &mut Emit,
+) -> Result<()> {
+    let api = support::api(rt);
+    let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
+    timeline::show(&api, &found.slug, found.pr.number, &args.opts, globals, emit).await
+}
+
+/// The pull request `pr attachment` is about. It cannot be left out for the branch's own, since
+/// the names of files come after it.
+#[derive(Debug, ClapArgs)]
+pub struct AttachedTo {
+    /// Pull request number, URL, or branch
+    #[arg(value_name = "PR")]
+    pub pr: PrSelector,
+}
+
+pub async fn run_attachment(
+    rt: &Runtime,
+    globals: &GlobalOpts,
+    args: &AttachmentCmd<AttachedTo>,
+    emit: &mut Emit,
+) -> Result<()> {
+    let api = support::api(rt);
+    let found = common::find(rt, globals, &api, Some(&args.target().pr)).await?;
+    let at = At { api: &api, slug: &found.slug, term: rt.term() };
+    let on = On { at, index: found.pr.number, group: "pr" };
+    attachment::run(on, args, globals, emit).await
+}
+
 /// A pull request as the user named it, for a failure report: the selector they typed, or the
 /// current branch's when they typed none.
 struct Named<'a>(Option<&'a PrSelector>);
+
+impl<'a> Named<'a> {
+    /// Each pull request typed, or the current branch's when none was.
+    fn each(prs: &'a [PrSelector]) -> Vec<Self> {
+        if prs.is_empty() {
+            vec![Named(None)]
+        } else {
+            prs.iter().map(|p| Named(Some(p))).collect()
+        }
+    }
+}
 
 impl std::fmt::Display for Named<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -160,41 +322,6 @@ impl std::fmt::Display for Named<'_> {
             None => f.write_str("the current branch's pull request"),
         }
     }
-}
-
-/// Delete the head branch on the server after closing, which `steps` says was done.
-///
-/// An AGit pull request has no branch, and a fork's branch is not ours to delete — so both are
-/// skipped with a note rather than producing a 403 that looks like a failure of the close. A
-/// branch that is already gone is a note too.
-async fn delete_head_branch(
-    rt: &Runtime,
-    api: &Api,
-    slug: &RepoSlug,
-    pr: &PullRequest,
-    steps: &Steps,
-) -> Result<()> {
-    if common::is_agit(pr) {
-        support::note(rt.term(), "no head branch to delete: this pull request arrived over AGit");
-        return Ok(());
-    }
-    let Some(head) = pr.head.as_ref() else { return Ok(()) };
-    if !common::head_in_repo(slug, pr) {
-        support::note(rt.term(), "the head branch is in another repository, so it was left alone");
-        return Ok(());
-    }
-    let branch = &head.r#ref;
-    let said = match branch::delete_branch(api, slug, branch).await {
-        Ok(Deleted::Now) => format!("deleted branch {branch}"),
-        // By whoever owns it or with an earlier close: as asked.
-        Ok(Deleted::Before) => format!("branch {branch} was already gone"),
-        Err(e) => {
-            let retry = [steps::delete("branch delete", slug, branch)];
-            return Err(steps.failed(format!("delete branch {branch}"), e, retry));
-        }
-    };
-    support::note(rt.term(), &said);
-    Ok(())
 }
 
 // ------------------------------------------------------------------------------------------ ready
@@ -252,22 +379,24 @@ pub async fn run_ready(rt: &Runtime, globals: &GlobalOpts, args: &ReadyArgs) -> 
 
 #[derive(Debug, ClapArgs)]
 #[command(long_about = "\
-Add a comment to a pull request.
+Add a comment to a pull request, or edit or delete one that is there.
 
-Use -b for text, -F for a file (- for stdin), or -e to open an editor.
+Use -b for text, -F for a file (- for stdin), or -e to open an editor. A comment
+to edit or delete is named by its id, as `fjo pr view --comments` prints it, or
+is your last one. --attachment adds files to the comment that is written.
+Comments on lines of the diff are `fjo pr threads` and `fjo pr reply`.
 
   fjo pr comment -b 'rebased onto main'
   fjo pr comment 42 -F notes.md
-  fjo pr comment 42 -e")]
-// No title here: the editor buffer is the body whole, so `-e` says so.
-#[command(mut_arg("editor", |a| a.help(support::WHOLE_BUFFER_HELP)))]
+  fjo pr comment 42 --edit-last -e
+  fjo pr comment 42 --delete 1234")]
 pub struct CommentArgs {
     /// Pull request number, URL, or branch. Defaults to the branch you are on
     #[arg(value_name = "PR")]
     pub pr: Option<PrSelector>,
 
     #[command(flatten)]
-    pub body: BodyOpts,
+    pub opts: CommentOpts,
 }
 
 pub async fn run_comment(
@@ -278,37 +407,17 @@ pub async fn run_comment(
 ) -> Result<()> {
     let api = support::api(rt);
     let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
-
-    // The whole buffer: a comment has no title for an editor's first line to become.
-    let body = match args.body.read(rt, "", support::Ext::Markdown)? {
-        Some(b) if !b.trim().is_empty() => b,
-        _ if support::can_prompt(rt) => {
-            support::interact::ask(support::interact::Needed::Flag("--body"), "Comment", None)?
-        }
-        _ => return Err(support::missing("-b/--body or -F/--body-file", "a comment body")),
-    };
-    if body.trim().is_empty() {
-        return Err(support::interact::cancelled());
-    }
-
-    let option = CreateIssueCommentOption { body, ..Default::default() };
-    let comment = api
-        .issue()
-        .create_comment(&found.slug.owner, &found.slug.name, found.index(), &option)
-        .await?;
-    support::interact::delivered();
-
-    if emit.machine() {
-        return emit.json(&comment);
-    }
-    emit.line(&comment.html_url)
+    let at = At { api: &api, slug: &found.slug, term: rt.term() };
+    let on = On { at, index: found.pr.number, group: "pr" };
+    comment::run(on, &args.opts, &support::Interact::of(rt), emit).await
 }
 
 // ------------------------------------------------------------------------------------------- edit
 
 #[derive(Debug, ClapArgs)]
 #[command(long_about = "\
-Edit a pull request's title, body, base branch, labels, or assignees.
+Edit a pull request: its text, base branch, labels, assignees, milestone, due date,
+dependencies or project board.
 
 Use --add-label/--remove-label and --add-assignee/--remove-assignee to change sets.
 Use --title for titles; -t is reserved for output templates.
@@ -316,6 +425,7 @@ Use --title for titles; -t is reserved for output templates.
   fjo pr edit --title 'Teach the parser about tabs'
   fjo pr edit 42 --add-label bug --remove-label needs-triage
   fjo pr edit 42 -B main
+  fjo pr edit 42 --deadline 2026-12-31 --add-blocked-by 41
   fjo pr edit 42 -e")]
 pub struct EditArgs {
     /// Pull request number, URL, or branch. Defaults to the branch you are on
@@ -350,6 +460,15 @@ pub struct EditArgs {
     /// Milestone, by title. An empty value clears it
     #[arg(short = 'm', long, value_name = "TITLE")]
     pub milestone: Option<String>,
+
+    #[command(flatten)]
+    pub due: DueEdit,
+
+    #[command(flatten)]
+    pub links: LinksEdit,
+
+    #[command(flatten)]
+    pub board: BoardEdit,
 }
 
 /// `pr edit`'s label and assignee changes, each checked for a value both added and removed.
@@ -359,28 +478,32 @@ pub struct EditArgs {
 pub struct EditSets<'a> {
     labels: SetEdit<'a>,
     assignees: SetEdit<'a, UserArg>,
+    links: Vec<Link>,
 }
 
 impl<'a> EditSets<'a> {
-    /// Refuse `--add-X v --remove-X v`, for labels and for assignees.
+    /// Refuse `--add-X v --remove-X v`, for each of the sets, and an empty title, which Forgejo
+    /// ignores with a success.
     pub fn check(args: &'a EditArgs) -> Result<Self> {
         let labels = SetEdit::new(&args.add_label, &args.remove_label);
         let assignees = SetEdit::new(&args.add_assignee, &args.remove_assignee);
         labels.validate("label", Compare::IgnoreCase)?;
         assignees.validate("assignee", Compare::IgnoreCase)?;
-        Ok(Self { labels, assignees })
+        if args.title.as_ref().is_some_and(|t| t.trim().is_empty()) {
+            return Err(usage("--title was given no text; a pull request needs a title"));
+        }
+        Ok(Self { labels, assignees, links: args.links.links()? })
     }
 }
 
 pub async fn run_edit(
-    rt: &Runtime,
+    rt: &mut Runtime,
     globals: &GlobalOpts,
     args: &EditArgs,
     sets: EditSets<'_>,
     emit: &mut Emit,
 ) -> Result<()> {
-    let EditSets { labels, assignees } = sets;
-    let (updated, notes) = edit(rt, globals, args, labels, assignees).await?;
+    let (updated, notes) = edit(rt, globals, args, sets).await?;
     for line in &notes {
         support::note(rt.term(), line);
     }
@@ -396,11 +519,10 @@ pub async fn run_edit(
 /// The notes come back only once every lookup has succeeded and the `PATCH` has too, so a
 /// refused edit prints no note about a change it never made.
 async fn edit(
-    rt: &Runtime,
+    rt: &mut Runtime,
     globals: &GlobalOpts,
     args: &EditArgs,
-    labels: SetEdit<'_>,
-    assignees: SetEdit<'_, UserArg>,
+    EditSets { labels, assignees, links }: EditSets<'_>,
 ) -> Result<(PullRequest, Vec<String>)> {
     let api = support::api(rt);
     let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
@@ -454,6 +576,16 @@ async fn edit(
     };
     let resolved = futures::join!(resolve_milestone, resolve_labels, resolve_assignees);
     let (milestone, label_ids, assignee_names) = (resolved.0?, resolved.1?, resolved.2?);
+    let links = Links::find(&api, &found.slug, Some(found.pr.number), links).await?;
+    let board = Move::asked(rt, &found.slug, &args.board).await?;
+    let issue = match &board {
+        // A pull request's own id is another number, and the board takes the issue's.
+        Some(_) => {
+            let (owner, name) = (&found.slug.owner, &found.slug.name);
+            Some(api.issue().get_issue(owner, name, found.index()).await?.id)
+        }
+        None => None,
+    };
 
     // Seeded with the current title and body, so `-e` opens what is there rather than a blank
     // buffer — an editor that discards the existing description is a trap, not a convenience —
@@ -482,27 +614,85 @@ async fn edit(
     }
     // Inserted in the order the serial version inserted them, so the patch body is
     // byte-identical.
-    if let Some(id) = milestone {
+    // Without a milestone there is none to clear, and Forgejo's pull request route takes 0 for
+    // "leave it", so clearing one goes through the issue route.
+    let had = found.pr.milestone.is_some();
+    let clears = milestone == Some(0) && had;
+    if let Some(id) = milestone.filter(|id| *id != 0) {
         body.insert("milestone".to_owned(), Value::from(id));
     }
-    let mut notes = Vec::new();
+    if let Some(due) = args.due.change() {
+        let (name, value) = due.property();
+        body.insert(name.to_owned(), value);
+    }
+    let (mut notes, mut label_ids_sent) = (Vec::new(), Vec::new());
     if let Some((ids, label_notes)) = label_ids {
+        label_ids_sent.clone_from(&ids);
         let ids: Vec<i64> = ids.into_iter().map(LabelId::get).collect();
         body.insert("labels".to_owned(), Value::from(ids));
         notes = label_notes;
     }
+    let names_sent = assignee_names.clone();
     if let Some(names) = assignee_names {
         body.insert("assignees".to_owned(), Value::from(names));
     }
 
-    if body.is_empty() {
+    if body.is_empty() && milestone.is_none() && links.is_empty() && board.is_none() {
         return Err(usage(
             "no changes specified; see `fjo pr edit --help` for settings".to_owned(),
         ));
     }
 
-    let updated = patch(rt, &found.slug, found.index(), Value::Object(body)).await?;
-    support::interact::delivered();
+    let asked = Asked {
+        labels: body.get("labels").map(|_| label_ids_sent),
+        milestone: milestone.filter(|id| *id != 0),
+        assignees: names_sent,
+        // Set for whoever may edit the pull request at all.
+        due: false,
+    };
+    let (slug, number) = (&found.slug, found.pr.number);
+    let mut steps = Steps::default();
+    let before = Got::from(&found.pr);
+    let mut updated = found.pr;
+    if !body.is_empty() {
+        let others =
+            body.keys().any(|k| !["labels", "milestone", "assignees"].contains(&k.as_str()));
+        updated = patch(rt, slug, number.get(), Value::Object(body)).await?;
+        support::interact::delivered();
+        let left = asked.left_out(&before, &Got::from(&updated));
+        if left.is_none() || others {
+            steps.done(format!("#{number} was updated"));
+        }
+        if let Some(left) = left {
+            return Err(steps.failed(format!("change the {left}"), not_made(&left, slug), []));
+        }
+    }
+    let edit = support::Reach::of(globals).in_repo("pr edit", slug).operand(&number.to_string());
+    let mut rest = Rest::after(steps, edit);
+    if clears {
+        let path = format!(
+            "/repos/{}/{}/issues/{number}",
+            encode::seg(&slug.owner)?,
+            encode::seg(&slug.name)?
+        );
+        let sent = Request::patch(path).json_body(&serde_json::json!({ "milestone": 0 }))?;
+        match rt.client().json::<forgejo_model::Issue>(sent).await {
+            Ok(_) => {
+                updated.milestone = None;
+                rest.done(format!("the milestone of #{number} was cleared"));
+            }
+            Err(e) => rest.failed(format!("clear the milestone of #{number}"), e, |cmd| {
+                cmd.flag_value("--milestone", "")
+            })?,
+        }
+    }
+    links
+        .write(At { api: &api, slug, term: rt.term() }, number, Written::Before, &mut rest)
+        .await?;
+    if let (Some(board), Some(id)) = (&board, issue) {
+        board.write(rt, slug, (number, id), &mut rest).await?;
+    }
+    rest.finish()?;
     Ok((updated, notes))
 }
 
@@ -603,17 +793,14 @@ mod tests {
             seam::install(seam::Seam { transport: fake, git: testing::checkout });
             let globals = GlobalOpts::default();
             let line = Line::try_parse_from(argv).expect("parses");
-            let (labels, assignees) = (
-                SetEdit::new(&line.edit.add_label, &line.edit.remove_label),
-                SetEdit::new(&line.edit.add_assignee, &line.edit.remove_assignee),
-            );
+            let sets = EditSets::check(&line.edit).expect("no contradiction");
             let tokio = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .expect("a runtime");
             let result = tokio.block_on(async {
-                let rt = Runtime::new(&globals)?;
-                edit(&rt, &globals, &line.edit, labels, assignees).await
+                let mut rt = Runtime::new(&globals)?;
+                edit(&mut rt, &globals, &line.edit, sets).await
             });
             seam::clear();
             result
@@ -629,7 +816,8 @@ mod tests {
         run(&["edit", "7", "--remove-label", "dup", "-m", "1.0"], fake)
             .expect_err("the PATCH fails");
 
-        let fake = routes(Canned::json(200, pr));
+        let moved = r#"{"number":7,"labels":[],"milestone":{"id":5,"title":"1.0"}}"#;
+        let fake = routes(Canned::json(200, moved));
         let (updated, notes) =
             run(&["edit", "7", "--remove-label", "dup", "-m", "1.0"], fake).expect("edited");
         assert_eq!(updated.number.get(), 7);

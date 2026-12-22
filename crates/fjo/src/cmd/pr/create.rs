@@ -62,14 +62,16 @@ use forgejo_core::error::render::Carried;
 use forgejo_core::error::{ErrorKind, StepFailure};
 use forgejo_core::http::encode;
 use forgejo_core::types::RepoSlug;
-use forgejo_core::types::ids::LabelId;
+use forgejo_core::types::ids::{IssueIndex, LabelId};
 use forgejo_core::{Error, Result};
 use forgejo_model::{CreatePullRequestOption, PullRequest, PullReviewRequestOptions};
 use futures::StreamExt;
 
 use super::common;
-use crate::args::{StateFilter, UserArg, resolve_users};
+use crate::args::{DueDay, StateFilter, UserArg, resolve_users};
 
+use crate::cmd::issue::board::Move;
+use crate::cmd::issue::meta::{At, Links, LinksArg, Rest, Written};
 use crate::cmd::support::resolve::IdFallback;
 use crate::cmd::support::steps::Steps;
 use crate::cmd::support::{self, BodyOpts, Emit, usage};
@@ -139,6 +141,17 @@ pub struct Args {
     #[arg(short = 'm', long, value_name = "TITLE")]
     pub milestone: Option<String>,
 
+    /// Due date: YYYY-MM-DD, or an RFC 3339 timestamp, of which the date is kept
+    #[arg(long, value_name = "DATE")]
+    pub deadline: Option<DueDay>,
+
+    #[command(flatten)]
+    pub links: LinksArg,
+
+    /// Put it on this project board, by title: the repository's, or else its owner's
+    #[arg(short = 'p', long, value_name = "TITLE")]
+    pub project: Option<String>,
+
     /// Request a review. Repeatable; `@me` is you
     #[arg(short = 'r', long, value_name = "USER")]
     pub reviewer: Vec<UserArg>,
@@ -164,7 +177,45 @@ pub struct Args {
     pub remote: Option<String>,
 }
 
-pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emit) -> Result<()> {
+pub async fn run(
+    rt: &mut Runtime,
+    globals: &GlobalOpts,
+    args: &Args,
+    emit: &mut Emit,
+) -> Result<()> {
+    // Read here and written last: both take the web session, which no other step does.
+    let board = match &args.project {
+        Some(title) if !args.web => {
+            let slug = rt.repo(globals)?.slug.clone();
+            Some(Move::onto(rt, &slug, title).await?)
+        }
+        _ => None,
+    };
+    let Some((pr, slug, mut rest)) = open(rt, globals, args, board.as_ref()).await? else {
+        return Ok(());
+    };
+    if let Some(board) = &board {
+        let api = support::api(rt);
+        match api.issue().get_issue(&slug.owner, &slug.name, pr.number.get()).await {
+            // A pull request's own id is another number.
+            Ok(issue) => board.write(rt, &slug, (pr.number, issue.id), &mut rest).await?,
+            Err(e) => {
+                rest.failed(format!("read #{} as an issue", pr.number), e, |cmd| board.flag(cmd))?;
+            }
+        }
+    }
+    rest.finish()?;
+    emit.one_text(&pr, |_| format!("{}\n", pr.html_url))
+}
+
+/// Everything `pr create` does but its board, which is `board`, for a report that names it.
+/// `None` when it opened a browser and nothing else.
+async fn open(
+    rt: &Runtime,
+    globals: &GlobalOpts,
+    args: &Args,
+    board: Option<&Move>,
+) -> Result<Option<(PullRequest, RepoSlug, Rest)>> {
     let api = support::api(rt);
     let repo = rt.repo(globals)?;
     let slug = repo.slug.clone();
@@ -204,12 +255,16 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
                 ("--assignee", !args.assignee.is_empty()),
                 ("--label", !args.label.is_empty()),
                 ("--milestone", args.milestone.is_some()),
+                ("--deadline", args.deadline.is_some()),
+                ("--blocked-by", !args.links.blocked_by.is_empty()),
+                ("--blocks", !args.links.blocks.is_empty()),
+                ("--project", args.project.is_some()),
                 ("--reviewer", !args.reviewer.is_empty()),
                 ("--recover", args.recover),
                 ("--agit", args.agit),
             ],
         );
-        return open_compare(rt, &slug, &base, head);
+        return open_compare(rt, &slug, &base, head).map(|()| None);
     }
     // Resolved once: `--fill` needs it to find the base's remote-tracking ref, and `--agit`
     // needs it to know where to push.
@@ -241,37 +296,54 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
     }
     let opening =
         Opening { rt, globals, api: &api, args, slug: &slug, base: &base, head: head.as_deref() };
-    let Opened { pr, reviewers, unread } = match opening.open(draft, remote, &mut recovery).await {
-        Ok(opened) => opened,
-        Err(e) => {
-            recovery.offer(&e, &repo.command(&replay(args, head.as_deref())));
-            return Err(e);
-        }
-    };
+    let Opened { pr, reviewers, links, unread } =
+        match opening.open(draft, remote, &mut recovery).await {
+            Ok(opened) => opened,
+            Err(e) => {
+                recovery.offer(&e, &repo.command(&replay(args, head.as_deref())));
+                return Err(e);
+            }
+        };
     recovery.discard();
 
+    let edit = support::Reach::of(globals).in_repo("pr edit", &slug);
     if let Some(Unread { number }) = unread
-        && !reviewers.is_empty()
+        && !(reviewers.is_empty() && links.is_empty() && board.is_none())
     {
         let number = number.map_or_else(|| "NUMBER".to_owned(), |n| n.to_string());
-        let why = "the pull request could not be read back, so no review was requested";
-        return Err(Error::new(ErrorKind::PartlyDone {
-            what: "the pull request was opened by the push".to_owned(),
-            done: Vec::new(),
-            failed: vec![("request the reviews".to_owned(), StepFailure::from(why))],
-            retry: ask_reviewers(&reviewers, &slug, &number).into_iter().collect(),
-        }));
+        let why = "the pull request could not be read back, so this was not tried";
+        let mut failed = Vec::new();
+        let mut retry: Vec<Carried> = Vec::new();
+        if !links.is_empty() || board.is_some() {
+            let again = links.flags(edit.operand(&number));
+            retry.push(board.map_or(again.clone(), |board| board.flag(again)).into());
+        }
+        if !links.is_empty() {
+            failed.push(("record its dependencies".to_owned(), StepFailure::from(why)));
+        }
+        if board.is_some() {
+            failed.push(("put it on its board".to_owned(), StepFailure::from(why)));
+        }
+        if !reviewers.is_empty() {
+            failed.push(("request the reviews".to_owned(), StepFailure::from(why)));
+            retry.extend(ask_reviewers(&reviewers, &slug, &number));
+        }
+        let what = "the pull request was opened by the push".to_owned();
+        return Err(Error::new(ErrorKind::PartlyDone { what, done: Vec::new(), failed, retry }));
     }
-    request_reviews(&api, &reviewers, &slug, &pr).await.map_err(|e| {
-        let mut steps = Steps::default();
-        steps.done(format!("#{} was opened ({})", pr.number, pr.html_url));
-        steps.failed(
-            "request the reviews",
-            e,
-            ask_reviewers(&reviewers, &slug, &pr.number.to_string()),
-        )
-    })?;
-    emit.one_text(&pr, |_| format!("{}\n", pr.html_url))
+    let mut steps = Steps::default();
+    steps.done(format!("#{} was opened ({})", pr.number, pr.html_url));
+    let number = pr.number.to_string();
+    let mut rest = Rest::after(steps, edit.operand(&number));
+    // Over AGit the push may have been to a pull request that was there before.
+    let written = if args.agit { Written::Before } else { Written::Now };
+    let at = At { api: &api, slug: &slug, term: rt.term() };
+    links.write(at, pr.number, written, &mut rest).await?;
+    if let Err(e) = request_reviews(&api, &reviewers, &slug, &pr).await {
+        let other = ask_reviewers(&reviewers, &slug, &number);
+        rest.failed_apart("request the reviews", e, other)?;
+    }
+    Ok(Some((pr, slug, rest)))
 }
 
 /// One run of the command, with what it knows once its base branch is known.
@@ -298,6 +370,7 @@ enum Route {
 struct Opened {
     pr: PullRequest,
     reviewers: Vec<String>,
+    links: Links,
     unread: Option<Unread>,
 }
 
@@ -322,6 +395,7 @@ impl Opening<'_> {
         let args = self.args;
         // `@me` is looked up before anything is sent too.
         let reviewers = resolve_users(self.api, &args.reviewer).await?;
+        let links = Links::find(self.api, self.slug, None, args.links.links()?).await?;
         let route = match self.head {
             None => self.agit_route(remote)?,
             Some(head) => self.branch_route(head).await?,
@@ -348,7 +422,7 @@ impl Opening<'_> {
             Route::Agit { remote, to, topic } => self.agit(&draft, &remote, to, &topic).await?,
         };
         support::interact::delivered();
-        Ok(Opened { pr, reviewers, unread })
+        Ok(Opened { pr, reviewers, links, unread })
     }
 }
 
@@ -546,6 +620,7 @@ fn replay(args: &Args, head: Option<&str>) -> String {
         }
     }
     let users = |users: &[UserArg]| users.iter().map(ToString::to_string).collect::<Vec<_>>();
+    let numbers = |ns: &[IssueIndex]| ns.iter().map(ToString::to_string).collect::<Vec<_>>();
     let one = |value: &Option<String>| value.iter().cloned().collect::<Vec<_>>();
     for (flag, values) in [
         ("--base", one(&args.base)),
@@ -553,6 +628,10 @@ fn replay(args: &Args, head: Option<&str>) -> String {
         ("--topic", one(&args.topic)),
         ("--remote", one(&args.remote)),
         ("--milestone", one(&args.milestone)),
+        ("--deadline", args.deadline.iter().map(DueDay::to_string).collect()),
+        ("--blocked-by", numbers(&args.links.blocked_by)),
+        ("--blocks", numbers(&args.links.blocks)),
+        ("--project", one(&args.project)),
         ("--label", args.label.clone()),
         ("--assignee", users(&args.assignee)),
         ("--reviewer", users(&args.reviewer)),
@@ -673,6 +752,7 @@ impl Opening<'_> {
         let mut body = CreatePullRequestOption {
             base: Some(self.base.to_owned()),
             head: Some(head.to_owned()),
+            due_date: args.deadline.map(DueDay::instant),
             ..CreatePullRequestOption::default()
         };
         // Three read-only lookups that depend on nothing but the command line, so they run at the
@@ -786,14 +866,18 @@ impl Opening<'_> {
             .with_body(&draft.body)
             .forced(args.force_push);
 
-        if !args.assignee.is_empty() || !args.label.is_empty() || args.milestone.is_some() {
+        if !args.assignee.is_empty()
+            || !args.label.is_empty()
+            || args.milestone.is_some()
+            || args.deadline.is_some()
+        {
             // Said once, plainly, rather than silently dropping the flags: AGit carries only the title
             // and description, and the rest have to be applied afterwards.
             support::note(
                 rt.term(),
                 &format!(
-                    "AGit push options carry only the title and description; apply assignees, labels \
-                 and the milestone with `{}` once the pull request exists",
+                    "AGit push options carry only the title and description; apply assignees, labels, \
+                 the milestone and the due date with `{}` once the pull request exists",
                     support::Reach::of(globals).in_repo("pr edit", slug).operand("NUMBER")
                 ),
             );

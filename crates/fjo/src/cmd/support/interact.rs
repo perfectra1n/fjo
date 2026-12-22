@@ -756,6 +756,8 @@ impl Interact {
 pub enum Holds {
     /// A body, whole: what `--body-file` reads.
     Body,
+    /// The description of a milestone: what `--description-file` reads.
+    Description,
     /// The notes of a release: what `--notes-file` reads.
     Notes,
     /// A title on the first line, for `--title`, then a body.
@@ -835,7 +837,7 @@ impl Written {
                 let path = shell_word(&save_body(&self.text, self.ext)?);
                 return Some(format!("`--comments-file {path}{flags}` in place of --in-editor"));
             }
-            Holds::Body | Holds::Notes => self.text,
+            Holds::Body | Holds::Description | Holds::Notes => self.text,
             Holds::TitleAndBody => {
                 let split = super::split_editor_text(&self.text);
                 if let Some(title) = split.title {
@@ -855,7 +857,11 @@ impl Written {
                 page.to_owned()
             }
         };
-        let file = if self.holds == Holds::Notes { "--notes-file" } else { "--body-file" };
+        let file = match self.holds {
+            Holds::Description => "--description-file",
+            Holds::Notes => "--notes-file",
+            _ => "--body-file",
+        };
         let path = shell_word(&save_body(&body, self.ext)?);
         Some(format!("`{flags}{file} {path}` in place of -e{end}"))
     }
@@ -1606,6 +1612,7 @@ mod tests {
             "cmd/auth/login.rs",
             "cmd/deploy_key.rs",
             "cmd/git_hook.rs",
+            "cmd/issue/comment.rs",
             "cmd/issue/ops.rs",
             "cmd/release.rs",
             "cmd/support/editor.rs",

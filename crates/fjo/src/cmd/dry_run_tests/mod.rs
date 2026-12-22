@@ -209,10 +209,16 @@ fn a_write_without_a_document_refuses_the_output_flags_and_keeps_its_dry_run_rep
 #[test]
 fn a_write_with_fields_prints_its_document() {
     // What a canned server cannot give them: a password, a timer that has started running, a
-    // key that is verified (whose document `user/keys.rs` tests), and a rule with the settings it
-    // was sent (`branch/tests.rs`).
-    const NOT_HERE: &[&str] =
-        &["user token create", "stopwatch start", "user gpg-key verify", "branch protect"];
+    // key that is verified (whose document `user/keys.rs` tests), a rule with the settings it was
+    // sent (`branch/tests.rs`), and an issue that has changed its milestone (`milestone.rs`).
+    const NOT_HERE: &[&str] = &[
+        "branch protect",
+        "milestone issue add",
+        "milestone issue remove",
+        "stopwatch start",
+        "user gpg-key verify",
+        "user token create",
+    ];
     // Their file is not there, which only a dry run never finds out; each of their commands has a
     // case without one.
     const SECRET_FILES: &[&str] =
@@ -246,6 +252,11 @@ fn is_web_write(w: &Withheld) -> bool {
 const WEB_WRITES: &[&[&str]] =
     &[&["project"], &["pr", "resolve"], &["workflow", "enable"], &["workflow", "disable"]];
 
+/// Whether `case` ends in a write to a web route.
+fn writes_to_the_web(case: &Case) -> bool {
+    WEB_WRITES.iter().any(|w| case.argv.starts_with(w)) || case.argv.contains(&"--remove-project")
+}
+
 /// Writes that go through the signed-in web session, which is a different client from the API's
 /// with a transport of its own, are withheld too: every `project` write, `pr
 /// resolve`, and `workflow enable` and `disable`.
@@ -255,13 +266,10 @@ const WEB_WRITES: &[&[&str]] =
 /// because the fake never sees web traffic.
 #[test]
 fn every_web_session_write_is_withheld_and_is_really_sent_without_the_flag() {
-    let web: Vec<&Case> = all_cases()
-        .into_iter()
-        .filter(|c| WEB_WRITES.iter().any(|w| c.argv.starts_with(w)))
-        .collect();
+    let web: Vec<&Case> = all_cases().into_iter().filter(|c| writes_to_the_web(c)).collect();
     let leaves: std::collections::BTreeSet<String> =
         web.iter().map(|c| parse(c.argv).leaf_path()).collect();
-    assert_eq!(leaves.len(), 15, "twelve project writes and three others: {leaves:?}");
+    assert_eq!(leaves.len(), 17, "twelve project writes and five others: {leaves:?}");
     for case in web {
         let line = case.argv.join(" ");
         let dry = run(case);
@@ -303,7 +311,7 @@ fn a_web_write_is_done_only_when_the_route_says_so() {
     };
     let web = all_cases()
         .into_iter()
-        .filter(|c| WEB_WRITES.iter().any(|w| c.argv.starts_with(w)) || c.argv[1] == "unresolve")
+        .filter(|c| writes_to_the_web(c) || c.argv[1] == "unresolve")
         .chain([&reply]);
     let mut wrong = Vec::new();
     for case in web {
@@ -575,6 +583,23 @@ fn rerunning_the_failed_jobs_previews_each_request() {
     }
 }
 
+/// No dependency waits for the answer to another, so a preview of an edit lists each.
+#[test]
+fn editing_the_dependencies_previews_each_request() {
+    let is_edit = |c: &&Case| c.argv.contains(&"--add-blocked-by");
+    let case = all_cases().into_iter().find(is_edit).expect("a case");
+    let urls: Vec<String> = run(case)
+        .withheld
+        .into_iter()
+        .filter_map(|w| match w {
+            Withheld::Request(r) => Some(r.url),
+            _ => None,
+        })
+        .collect();
+    let at = "https://forge.test/api/v1/repos/o/r/issues/4";
+    assert_eq!(urls, [format!("{at}/dependencies"), format!("{at}/blocks")]);
+}
+
 /// `webhook edit` sends back the stored Authorization header it read, because Forgejo's edit
 /// applies the field whatever it holds. The preview says the header is part of the request and
 /// keeps its value out of the report.
@@ -590,6 +615,59 @@ fn webhook_edit_previews_the_stored_header_without_showing_it() {
     let body = &report["requests"][0]["body"];
     assert_eq!(body["authorization_header"], forgejo_core::http::redact::MASK, "{report}");
     assert!(!report.to_string().contains("stored-header"), "{report}");
+}
+
+/// Bug this prevents: a preview of an upload that leaves out the old file it deletes, or the file
+/// after it.
+#[test]
+fn a_preview_of_a_replaced_attachment_shows_every_write() {
+    let argv = &[
+        "issue",
+        "attachment",
+        "upload",
+        "4",
+        "Cargo.toml",
+        "src/lib.rs",
+        "--clobber",
+        "-R",
+        "o/r",
+    ];
+    const THERE: &str = r#"[{"id":3,"name":"a.txt"},{"id":6,"name":"Cargo.toml"}]"#;
+    let reads = &[("/api/v1/repos/o/r/issues/4/assets", THERE)];
+    let o = run(&Case { argv, reads, git: checkout });
+    assert!(o.sent.is_empty() && o.result.as_ref().is_err_and(forgejo_core::dry_run::withheld));
+    let report = crate::dry_run::to_json(&o.withheld).to_string();
+    for part in ["assets?name=Cargo.toml", "assets/6", "assets?name=lib.rs"] {
+        assert!(report.contains(part), "{part}: {report}");
+    }
+}
+
+/// Bug this prevents: a preview of an edited comment that stops at its text, and leaves out the
+/// file that would be attached.
+#[test]
+fn a_preview_of_an_edited_comment_shows_its_attachment() {
+    const COMMENT: &str =
+        r#"{"id":1,"body":"x","issue_url":"https://forge.test/o/r/issues/4","assets":[]}"#;
+    let argv = &[
+        "issue",
+        "comment",
+        "4",
+        "--edit",
+        "1",
+        "-b",
+        "new",
+        "--attachment",
+        "Cargo.toml",
+        "-R",
+        "o/r",
+    ];
+    let reads = &[("/api/v1/repos/o/r/issues/comments/1", COMMENT)];
+    let o = run(&Case { argv, reads, git: checkout });
+    assert!(o.sent.is_empty() && o.result.as_ref().is_err_and(forgejo_core::dry_run::withheld));
+    let report = crate::dry_run::to_json(&o.withheld);
+    let requests = report["requests"].as_array().expect("requests");
+    assert_eq!(requests.len(), 2, "{report}");
+    assert!(requests[1].to_string().contains("comments/1/assets?name=Cargo.toml"), "{report}");
 }
 
 /// Bug this prevents: a preview that stops at the first of several writes that do not need one
@@ -886,8 +964,8 @@ fn every_exception_to_a_refusal_is_a_read_a_dry_run_takes() {
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
 
-/// A placeholder for every argument `leaf` requires, so clap accepts the line and the refusal
-/// is what answers it.
+/// A placeholder for every argument `leaf` requires, so clap accepts the line and the refusal is
+/// what answers it: a number, which is a name and a path too.
 fn required_args(leaf: &str) -> Vec<std::ffi::OsString> {
     let mut cmd = crate::cli::command();
     for word in leaf.split(' ') {
@@ -901,7 +979,7 @@ fn required_args(leaf: &str) -> Vec<std::ffi::OsString> {
         let value = arg
             .get_possible_values()
             .first()
-            .map_or_else(|| "x".to_owned(), |v| v.get_name().to_owned());
+            .map_or_else(|| "1".to_owned(), |v| v.get_name().to_owned());
         match arg.get_long() {
             Some(long) => out.extend([format!("--{long}").into(), value.into()]),
             None => out.push(value.into()),

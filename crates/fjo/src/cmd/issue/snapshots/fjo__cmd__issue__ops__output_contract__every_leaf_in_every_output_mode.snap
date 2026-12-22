@@ -142,7 +142,7 @@ closed
 -> ok
 
 $ fjo issue reopen 42
-Reopened issue #42 (It broke)
+Issue #42 (It broke) is already open
 https://forge.test/o/r/issues/42
 -> ok
 
