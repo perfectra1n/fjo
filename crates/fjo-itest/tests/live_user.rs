@@ -1349,6 +1349,100 @@ fn searching_finds_a_repository_by_owner_and_an_issue_by_title() {
     refused.assert_says("instance-wide");
 }
 
+/// Names that Forgejo treats in ways its answers do not show: a user who was renamed (whose lookup
+/// it sends on to the new name, and whose old name a search ignores), one whose profile is private
+/// (a 404, though a search finds what is theirs), and a label that a repository shares with its
+/// organization (an issue has to carry both).
+#[test]
+fn searching_by_a_name_that_is_not_what_it_seems() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["search issues"], hits: ["issueSearchIssues", "userGet", "orgListLabels"]);
+    let pid = std::process::id();
+    let repo = TestRepo::create_initialized(inst, "oddnames");
+    repo.api("PATCH", "", Some(r#"{"private":false}"#));
+    let slug = repo.slug();
+    let needle = format!("odd{pid}");
+    let make = |path: &str, body: String| {
+        let (code, answer) = inst.api("POST", path, Some(&body));
+        assert!((200..300).contains(&code), "POST {path}: HTTP {code}: {answer}");
+    };
+    let account = |name: &str, visibility: &str| {
+        make(
+            "admin/users",
+            format!(
+                r#"{{"username":"{name}","email":"{name}@example.invalid","password":"fjo-itest-odd-1","must_change_password":false,"visibility":"{visibility}"}}"#
+            ),
+        );
+    };
+    let (hidden, old, new) =
+        (format!("oddhidden{pid}"), format!("oddold{pid}"), format!("oddnew{pid}"));
+    account(&hidden, "private");
+    account(&old, "public");
+    make(&format!("repos/{slug}/issues"), format!(r#"{{"title":"{needle} mine"}}"#));
+    make(
+        &format!("repos/{slug}/issues?sudo={hidden}"),
+        format!(r#"{{"title":"{needle} theirs"}}"#),
+    );
+    make(&format!("admin/users/{old}/rename"), format!(r#"{{"new_username":"{new}"}}"#));
+
+    let looker = inst.scoped_user("oddlooker", &["all"]).expect("a second account");
+    let one = ["-R", slug.as_str()];
+    for place in [&[][..], &one[..]] {
+        let search = |words: &[&str]| {
+            let argv =
+                [&["search", "issues", &needle, "--json", "title"][..], words, place].concat();
+            inst.fjo_as(&looker.token, argv)
+        };
+        let theirs = || {
+            let run = search(&["-A", &hidden]);
+            run.ok() && run.stdout.contains("theirs") && !run.stdout.contains("mine")
+        };
+        assert!(wait_until(60, theirs), "{place:?}: {}", search(&["-A", &hidden]).stderr);
+        let run = search(&[&format!("review:{hidden}")]);
+        run.assert_code(5, &format!("review: of a private user, {place:?}"));
+        run.assert_says("or you cannot see it");
+
+        assert!(wait_until(60, || search(&[]).stdout.contains("mine")), "{place:?}");
+        for words in
+            [&["-A", old.as_str()][..], &[&format!("author:{old}")], &[&format!("mentions:{old}")]]
+        {
+            let run = search(words);
+            run.assert_code(2, &format!("{words:?} of a renamed user, {place:?}"));
+            run.assert_says(&format!("{old} is now called {new}"));
+        }
+    }
+
+    // One label exists and the other does not.
+    let label = format!("oddlabel{pid}");
+    inst.fjo(["label", "create", &label, "-R", &slug]).assert_ok("a label");
+    let labelled = format!(r#"{{"labels":["{label}"]}}"#);
+    make(&format!("repos/{slug}/issues/1/labels"), labelled.clone());
+    let run = inst.fjo(["search", "issues", "-l", &label, "--json", "number"]);
+    run.assert_ok("a label that exists");
+    assert_eq!(run.json().as_array().map(Vec::len), Some(1), "{}", run.stdout);
+    let run = inst.fjo(["search", "issues", "-l", &format!("{label},{label}-typo")]);
+    run.assert_code(2, "one label of two that does not exist");
+    run.assert_says(&format!("{label}-typo"));
+
+    let org = format!("oddorg{pid}");
+    make("orgs", format!(r#"{{"username":"{org}"}}"#));
+    make(&format!("orgs/{org}/repos"), r#"{"name":"r"}"#.to_owned());
+    for path in [format!("orgs/{org}/labels"), format!("repos/{org}/r/labels")] {
+        make(&path, format!(r##"{{"name":"{label}","color":"#ff0000"}}"##));
+    }
+    make(&format!("repos/{org}/r/issues"), format!(r#"{{"title":"{needle} shared"}}"#));
+    make(&format!("repos/{org}/r/issues/1/labels"), labelled);
+    let run = inst.fjo(["search", "issues", "-R", &format!("{org}/r"), "-l", &label]);
+    run.assert_code(2, "a label the repository and the organization both have");
+    run.assert_says("its organization");
+
+    inst.api("DELETE", &format!("repos/{org}/r"), None);
+    inst.api("DELETE", &format!("orgs/{org}"), None);
+    for name in [&new, &hidden] {
+        inst.api("DELETE", &format!("admin/users/{name}?purge=true"), None);
+    }
+}
+
 // --------------------------------------------------------------------------- actions surface
 
 /// Variables and secrets on the *account*, which are separate endpoints from the repository and
