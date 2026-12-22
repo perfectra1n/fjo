@@ -631,8 +631,10 @@ fn not_found_message(sb: &ServerBody) -> Option<String> {
 fn classify_404(sb: &ServerBody, path: &str, ctx: &ClassifyCtx) -> ErrorKind {
     // An HTML body means we hit the web router, not the API router: this instance has no such
     // endpoint. That is an *older Forgejo*, not a missing object, and the remedy is completely
-    // different — which is why it must not be reported as a missing resource.
-    if sb.is_html {
+    // different — which is why it must not be reported as a missing resource. The API router says
+    // the same of a route it does not have, an optional feature's among them, in Go's own words
+    // and in plain text; Forgejo's handlers answer in JSON, or with nothing.
+    if sb.is_html || sb.raw == "404 page not found" {
         return ErrorKind::RouteNotFound {
             method: ctx.method.clone(),
             path: redact::url(path).into_owned(),
@@ -1513,6 +1515,61 @@ mod tests {
             panic!("expected RouteNotFound");
         };
         assert_eq!(instance.as_deref(), Some("forgejo 7.0.0"));
+    }
+
+    /// Bug this prevents: "that pull request does not exist" for a route a disabled feature left
+    /// out, which Go's router answers itself.
+    #[test]
+    fn a_404_from_the_router_is_a_missing_endpoint() {
+        let mut c = ctx();
+        c.repo_probe = RepoProbe::Exists;
+        let plain = headers(&[("content-type", "text/plain; charset=utf-8")]);
+        let kind = classify(404, &plain, b"404 page not found\n", &c);
+        assert!(matches!(kind, ErrorKind::RouteNotFound { .. }), "{kind:?}");
+    }
+
+    /// Bug this prevents: only `{"message":…}` read as Forgejo's 404. It also answers with the
+    /// reasons alone, `null`, an `error` where the message belongs, or nothing at all, and each
+    /// says as much that the object is not there.
+    #[test]
+    fn every_form_of_forgejos_own_404_is_about_the_object() {
+        use crate::error::{Error, NotFound};
+        for (body, said) in [
+            (
+                r#"{"message":"The target couldn't be found.","url":"/api/swagger","errors":[]}"#,
+                None,
+            ),
+            (r#"{"errors":["user is blocked by me"]}"#, Some("user is blocked by me")),
+            (
+                r#"{"message":"","url":"/api/swagger","errors":["no such pull"]}"#,
+                Some("no such pull"),
+            ),
+            (r#"{"error":"request owner `x` does not exist"}"#, Some("request owner `x`")),
+            ("null", None),
+            ("", None),
+        ] {
+            for (probe, path, means) in [
+                (RepoProbe::Exists, "/repos/o/r/pulls/5", NotFound::Object),
+                (RepoProbe::NotAttempted, "/repos/o/r/pulls/5", NotFound::Unprobed),
+                (RepoProbe::NotAttempted, "/users/ada", NotFound::Object),
+            ] {
+                let mut c = ctx();
+                (c.repo_probe, c.path) = (probe, path.into());
+                let kind = classify(404, &json(), body.as_bytes(), &c);
+                let (ErrorKind::ResourceNotFound { server_message, .. }
+                | ErrorKind::RepoNotFound { server_message, .. }) = &kind
+                else {
+                    panic!("{body} on {path}: {kind:?}")
+                };
+                match said {
+                    Some(said) => {
+                        assert!(server_message.as_ref().unwrap().contains(said), "{body}")
+                    }
+                    None => assert_eq!(*server_message, None, "{body}"),
+                }
+                assert_eq!(Error::new(kind).not_found(), Some(means), "{body} on {path}");
+            }
+        }
     }
 
     #[test]
