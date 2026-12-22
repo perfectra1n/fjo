@@ -16,7 +16,6 @@
 //!   would race every other test in the file. Injecting the environment makes the
 //!   `FJO_FORCE_TTY` / `NO_COLOR` / `CLICOLOR_FORCE` matrix testable in parallel.
 
-use std::collections::BTreeMap;
 use std::io::IsTerminal;
 
 /// Fallback terminal width. 80 is what `gh`, `git`, and `less` assume, and matching them
@@ -24,45 +23,10 @@ use std::io::IsTerminal;
 /// window size.
 pub const DEFAULT_WIDTH: usize = 80;
 
-/// Read-only view of the process environment.
-///
-/// Exists purely so the detection rules can be unit tested without mutating global state.
-pub trait Env {
-    fn var(&self, key: &str) -> Option<String>;
-}
-
-/// The real process environment.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct SysEnv;
-
-impl Env for SysEnv {
-    fn var(&self, key: &str) -> Option<String> {
-        std::env::var(key).ok()
-    }
-}
-
-/// A fake environment for tests.
-#[derive(Debug, Clone, Default)]
-pub struct MapEnv(BTreeMap<String, String>);
-
-impl MapEnv {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Builder-style setter so a test reads as one expression.
-    #[must_use]
-    pub fn with(mut self, key: &str, value: &str) -> Self {
-        self.0.insert(key.to_string(), value.to_string());
-        self
-    }
-}
-
-impl Env for MapEnv {
-    fn var(&self, key: &str) -> Option<String> {
-        self.0.get(key).cloned()
-    }
-}
+/// The environment the detection rules read: [`forgejo_core::config::Env`], the same trait every
+/// other part of fjo reads through, so `FJO_FORCE_TTY` gets the same fallbacks and the same
+/// empty-is-unset rule as every other variable (see [`crate::env`]). Tests pass a `MapEnv`.
+pub use forgejo_core::config::{Env, MapEnv};
 
 /// Everything the renderers need to know about where output is going.
 ///
@@ -94,12 +58,24 @@ impl Default for Term {
     }
 }
 
+/// Whether stdout really is a terminal, ignoring `FJO_FORCE_TTY` — for a decision about where a
+/// secret may be written, where a request for terminal *rendering* must not count.
+pub fn stdout_is_terminal() -> bool {
+    super::raw_stdout().is_terminal()
+}
+
+/// Whether stderr really is a terminal.
+pub fn stderr_is_terminal() -> bool {
+    super::raw_stderr().is_terminal()
+}
+
 impl Term {
     /// Detect from the real process: stdout's TTY-ness, the real window size, and the real
-    /// environment.
+    /// environment, with the session's say on colour ([`crate::session::color`]) on top.
     pub fn detect() -> Self {
-        let real_tty = std::io::stdout().is_terminal();
-        Self::detect_with(&SysEnv, real_tty, real_width())
+        let real_tty = stdout_is_terminal();
+        let term = Self::detect_with(&crate::env::PROCESS, real_tty, real_width());
+        Self { color: crate::session::color().unwrap_or(term.color), ..term }
     }
 
     /// The testable core of [`Term::detect`].
@@ -155,7 +131,7 @@ enum ForceTty {
 }
 
 fn force_tty(env: &dyn Env) -> Option<ForceTty> {
-    let raw = env.var("FJO_FORCE_TTY")?;
+    let raw = env.get("FJO_FORCE_TTY")?;
     let v = raw.trim();
     if v.is_empty() {
         // An empty value is treated as unset, so `FJO_FORCE_TTY=` in a wrapper script does
@@ -181,13 +157,13 @@ fn percent_of(width: usize, pct: u32) -> usize {
 
 /// `NO_COLOR` (any non-empty value, per no-color.org) or `CLICOLOR=0`.
 fn color_disabled(env: &dyn Env) -> bool {
-    env.var("NO_COLOR").is_some_and(|v| !v.is_empty())
-        || env.var("CLICOLOR").as_deref() == Some("0")
+    env.get("NO_COLOR").is_some_and(|v| !v.is_empty())
+        || env.get("CLICOLOR").as_deref() == Some("0")
 }
 
 /// `CLICOLOR_FORCE` set to anything other than `0`.
 fn color_forced(env: &dyn Env) -> bool {
-    env.var("CLICOLOR_FORCE").is_some_and(|v| !v.is_empty() && v != "0")
+    env.get("CLICOLOR_FORCE").is_some_and(|v| !v.is_empty() && v != "0")
 }
 
 /// Terminals known to implement OSC 8. This is an allowlist rather than a feature probe
@@ -195,27 +171,27 @@ fn color_forced(env: &dyn Env) -> bool {
 /// reading a reply, which would corrupt piped output and hang on terminals that do not
 /// answer.
 fn hyperlink_capable(env: &dyn Env) -> bool {
-    if env.var("FORCE_HYPERLINK").as_deref() == Some("1") {
+    if env.get("FORCE_HYPERLINK").as_deref() == Some("1") {
         return true;
     }
-    if env.var("WT_SESSION").is_some_and(|v| !v.is_empty()) {
+    if env.get("WT_SESSION").is_some_and(|v| !v.is_empty()) {
         return true;
     }
     // VTE gained OSC 8 in 0.50 (VTE_VERSION 5000). Older GNOME Terminals print the escape
     // as literal text, so the comparison must be a real numeric one.
-    if env.var("VTE_VERSION").and_then(|v| v.trim().parse::<u32>().ok()).is_some_and(|v| v >= 5000)
+    if env.get("VTE_VERSION").and_then(|v| v.trim().parse::<u32>().ok()).is_some_and(|v| v >= 5000)
     {
         return true;
     }
     matches!(
-        env.var("TERM_PROGRAM").as_deref(),
+        env.get("TERM_PROGRAM").as_deref(),
         Some("iTerm.app" | "WezTerm" | "kitty" | "vscode" | "Hyper")
     )
 }
 
 /// `COLUMNS`, which is what `stty`-less environments and some CI runners set.
 fn columns_env(env: &dyn Env) -> Option<usize> {
-    env.var("COLUMNS")?.trim().parse().ok().filter(|w| *w > 0)
+    env.get("COLUMNS")?.trim().parse().ok().filter(|w| *w > 0)
 }
 
 fn real_width() -> Option<usize> {

@@ -22,14 +22,14 @@ use std::path::PathBuf;
 
 use clap::ArgMatches;
 use forgejo_client::meta_types::{CtxFill, OpMeta, ParamMeta, PathEncoding, ValueTy};
+use forgejo_core::dry_run::{Withheld, WithheldBody, WithheldRequest};
 use forgejo_core::error::{Result, usage};
-use forgejo_core::http::encode;
+use forgejo_core::http::{Method, encode, redact};
 use forgejo_core::types::RepoSlug;
 use serde_json::{Map, Value};
 
 use crate::build::{
-    ID_BODY_FILE, ID_DRY_RUN, ID_LIMIT, ID_PAGINATE, body_id, form_id, path_flag_id, path_pos_id,
-    query_id,
+    ID_BODY_FILE, ID_LIMIT, ID_PAGINATE, body_id, form_id, path_flag_id, path_pos_id, query_id,
 };
 
 /// A request, fully described and not yet sent.
@@ -55,7 +55,6 @@ pub struct PlannedRequest {
     pub paginate: bool,
     /// `--limit`: a cap on total items across pages, never a per-page size.
     pub limit: Option<u64>,
-    pub dry_run: bool,
 }
 
 impl PlannedRequest {
@@ -75,23 +74,67 @@ impl PlannedRequest {
         format!("{}?{}", self.path, encode::query_string(self.query.iter().map(|(k, v)| (k, v))))
     }
 
-    /// What `--dry-run` prints: the assembled method, URL, and body.
-    pub fn describe(&self) -> String {
-        let mut s = format!("{} {}\n", self.method(), self.path_and_query());
-        for (name, path) in &self.uploads {
-            s.push_str(&format!("upload: {name}={}\n", path.display()));
+    /// The request as `--dry-run` records it: method, URL under `api_base`, and the body, with
+    /// secrets masked exactly as a withheld request from any other command is. A dry run of one
+    /// operation sends nothing at all, so this is the whole of its output.
+    pub fn withheld(&self, api_base: &str) -> Withheld {
+        let url = format!("{}{}", api_base.trim_end_matches('/'), self.path_and_query());
+        Withheld::Request(WithheldRequest {
+            method: Method::from_bytes(self.method().as_bytes()).unwrap_or(Method::POST),
+            url: redact::url(&url).into_owned(),
+            body: self.withheld_body(redact::BodyContext::for_request(&url)),
+        })
+    }
+
+    fn withheld_body(&self, cx: redact::BodyContext<'_>) -> WithheldBody {
+        if !self.uploads.is_empty() || !self.form.is_empty() {
+            let uploads = self.uploads.iter().map(|(n, p)| format!("{n} = {}", p.display()));
+            let masked = redact::body_pairs(cx, self.form.iter().map(|(n, v)| (*n, v.as_str())));
+            let fields = masked.into_iter().map(|(n, v)| format!("{n}={v}"));
+            return WithheldBody::Described(format!(
+                "multipart form: {}",
+                uploads.chain(fields).collect::<Vec<_>>().join(", ")
+            ));
         }
-        for (name, value) in &self.form {
-            s.push_str(&format!("form: {name}={value}\n"));
+        let Some(v) = self.body.clone() else { return WithheldBody::None };
+        labelled_body(self.content_type(), v, cx)
+    }
+}
+
+/// A body as a dry run shows it, by what it would be sent as: JSON as JSON, a URL-encoded form
+/// as its fields, anything else described with its content type. Masked the same way whatever
+/// the type: the body is built as a JSON value either way, and a secret is no less a secret for
+/// being sent as text. (Multipart forms, the upload operations, are described by the caller.)
+fn labelled_body(
+    content_type: Option<&str>,
+    mut v: Value,
+    cx: redact::BodyContext<'_>,
+) -> WithheldBody {
+    let essence = content_type.map(|ct| ct.split(';').next().unwrap_or(ct).trim());
+    match essence {
+        Some("application/x-www-form-urlencoded") => {
+            let pairs: Vec<(String, String)> = match &v {
+                Value::Object(map) => map
+                    .iter()
+                    .map(|(k, x)| {
+                        (k.clone(), x.as_str().map_or_else(|| x.to_string(), str::to_owned))
+                    })
+                    .collect(),
+                other => vec![(String::new(), other.to_string())],
+            };
+            WithheldBody::Form(redact::body_pairs(
+                cx,
+                pairs.iter().map(|(k, x)| (k.as_str(), x.as_str())),
+            ))
         }
-        if let Some(b) = &self.body {
-            if let Some(ct) = self.content_type() {
-                s.push_str(&format!("content-type: {ct}\n"));
-            }
-            s.push_str(&serde_json::to_string_pretty(b).unwrap_or_else(|_| b.to_string()));
-            s.push('\n');
+        Some(ct) if !ct.contains("json") => {
+            redact::json_body(cx, &mut v);
+            WithheldBody::Described(format!("{ct} body: {v}"))
         }
-        s
+        Some(_) | None => {
+            redact::json_body(cx, &mut v);
+            WithheldBody::Json(v)
+        }
     }
 }
 
@@ -141,7 +184,6 @@ pub fn bind(
         uploads,
         paginate: matched_one::<bool>(m, ID_PAGINATE).unwrap_or(false),
         limit: matched_one::<u64>(m, ID_LIMIT),
-        dry_run: matched_one::<bool>(m, ID_DRY_RUN).unwrap_or(false),
     })
 }
 
@@ -312,6 +354,35 @@ fn matched_json(m: &ArgMatches, id: &str, ty: ValueTy, flag: &str) -> Result<Opt
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: every body that was not JSON described the same way, so a URL-encoded
+    /// form read as an opaque string instead of the fields it sends.
+    #[test]
+    fn a_withheld_body_is_labelled_by_its_content_type() {
+        let cx = redact::BodyContext::for_request("https://h/api/v1/x");
+        let v = serde_json::json!({"name": "bug", "password": "hunter2"});
+        let form =
+            labelled_body(Some("application/x-www-form-urlencoded; charset=utf-8"), v.clone(), cx);
+        assert_eq!(
+            form,
+            WithheldBody::Form(vec![
+                ("name".into(), "bug".into()),
+                ("password".into(), redact::MASK.into())
+            ])
+        );
+        let WithheldBody::Json(json) = labelled_body(Some("application/json"), v.clone(), cx)
+        else {
+            panic!("JSON stays JSON")
+        };
+        assert_eq!(json["password"], redact::MASK);
+        assert!(matches!(labelled_body(None, v.clone(), cx), WithheldBody::Json(_)));
+        let WithheldBody::Described(text) =
+            labelled_body(Some("text/plain"), serde_json::json!("hi"), cx)
+        else {
+            panic!("described")
+        };
+        assert!(text.starts_with("text/plain body:"), "{text}");
+    }
     use crate::fixtures::{self, op};
     use std::io::Cursor;
 
@@ -547,15 +618,34 @@ mod tests {
         assert!(e.contains("--title"), "{e}");
     }
 
+    /// Bug this prevents: a form field or a non-JSON body reaching the dry-run report unmasked.
     #[test]
-    fn dry_run_describes_the_whole_request() {
-        let r =
-            plan("repo", "create-pull-request", &["o", "r", "--title", "hi", "--dry-run"]).unwrap();
-        assert!(r.dry_run);
-        let d = r.describe();
-        assert!(d.starts_with("POST /repos/o/r/pulls\n"), "{d}");
-        assert!(d.contains("\"title\": \"hi\""), "{d}");
-        assert!(d.contains("content-type: application/json"), "{d}");
+    fn a_non_json_body_and_form_fields_are_masked_too() {
+        let r = PlannedRequest {
+            op: plan("repo", "create-pull-request", &["o", "r", "--title", "hi"]).unwrap().op,
+            path: "/x".into(),
+            query: Vec::new(),
+            body: None,
+            form: vec![
+                ("password", "hunter2".into()),
+                ("url", "https://h/?token=s3cretvalue".into()),
+            ],
+            uploads: Vec::new(),
+            paginate: false,
+            limit: None,
+        };
+        let Withheld::Request(w) = r.withheld("") else { panic!("a request") };
+        let WithheldBody::Described(text) = w.body else { panic!("described") };
+        assert!(!text.contains("hunter2") && !text.contains("s3cretvalue"), "{text}");
+    }
+
+    #[test]
+    fn a_dry_run_records_the_whole_request_with_secrets_masked() {
+        let r = plan("repo", "create-pull-request", &["o", "r", "--title", "hi"]).unwrap();
+        let Withheld::Request(w) = r.withheld("https://h/api/v1") else { panic!("a request") };
+        assert_eq!(w.method, Method::POST);
+        assert_eq!(w.url, "https://h/api/v1/repos/o/r/pulls");
+        assert_eq!(w.body, WithheldBody::Json(serde_json::json!({"title": "hi"})));
     }
 
     // ------------------------------------------------------------------ uploads

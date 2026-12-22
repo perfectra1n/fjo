@@ -34,7 +34,7 @@ The corollary `fjo milestone` established holds here too: an **ambiguous** title
 
 Inherited from `GlobalOpts`; **do not redeclare them**:
 
-`-R/--repo`, `--host`, `--login`, `--json`, `--jq`, `--template`, `--color`, `--sudo`, `--otp`, `--debug`, `--paginate`, `--limit`, `--output`, `--force`, `--no-retry`, `--max-retries`, `--insecure-skip-tls-verify`.
+`-R/--repo`, `--host`, `--login`, `--json`, `--csv`, `--jq`, `--template`, `--color`, `--sudo`, `--otp`, `--debug`, `--paginate`, `--limit`, `--page`, `--output`, `--force`, `--no-retry`, `--max-retries`, `--insecure-skip-tls-verify`, `--dry-run`, `--no-input`, `--cwd`.
 
 This is not a style rule. **clap answers a duplicate long name with a panic, not an error**, so a command redeclaring one of these crashes on an ordinary command line instead of printing usage. Pick a different name: `repo edit --as-template`, `repo create --from-template` and `quota rules create --bytes` all exist for exactly this reason, and [gh-differences.md](gh-differences.md) records why. Do not reach for clap's `global` suppression instead — it is tree-wide, so one command suppressing `--limit` deletes the global `--limit` everywhere else in the tool. `crates/fjo/tests/porcelain_cli.rs` walks the whole tree through clap's own consistency checks and is what catches this.
 
@@ -46,7 +46,7 @@ Copy these exactly. A flag that means something different here than in `gh` is w
 | --- | --- |
 | `-b/--body <text>` | Body text inline |
 | `-F/--body-file <path>` | Body from a file; **`-` means stdin** |
-| `-e/--editor` | Open `$EDITOR`; **first line is the title, the rest is the body** |
+| `-e/--editor` | Open the editor (`FJO_EDITOR` → config → `GIT_EDITOR` → `core.editor` → `VISUAL` → `EDITOR` → `vi`, resolved only by `support::editor`); **first line is the title, the rest is the body** |
 | `-w/--web` | Open in a browser instead of acting |
 | `--title` | Title. **There is no `-t`** — `-t` is the global `--template` |
 | `-l/--label` | Repeatable |
@@ -54,7 +54,7 @@ Copy these exactly. A flag that means something different here than in `gh` is w
 | `-m/--milestone` | By title, not id — resolve it for the user |
 | `-s/--state` | `open` \| `closed` \| `all`, default `open` for list commands |
 | `--owner <ORG>` | Organisation or user board instead of the repository board |
-| `-L <n>` | Maximum items, default 30. **Short only** — the long form is the global `--limit`, which means the same thing |
+| `-L <n>` | Maximum items, default 30. The short form of the global `--limit`; **do not declare it** |
 | `--yes` | Skip a destructive confirmation |
 | `--add-X` / `--remove-X` | Edit commands mutate; they never replace a whole set |
 
@@ -62,10 +62,35 @@ Copy these exactly. A flag that means something different here than in `gh` is w
 
 `--add-label`/`--remove-label` rather than `--label` on `edit` is `gh`'s convention and it matters: replace-semantics on an edit silently discards labels someone else added.
 
+## Global behaviours every command inherits
+
+Five global flags change what a command does without the command asking for them. Each has **one typed entry point**, and a command uses that entry point or nothing at all; reaching around it is how a flag ends up honoured by forty commands and silently ignored by the forty-first.
+
+| Behaviour | What a new command does | Enforced by |
+| --- | --- | --- |
+| `--dry-run` | **Nothing**, if every change it makes is an API request through `Runtime` (or `runtime::client_builder`), a web-route request through `crate::web::request`, or a `git` command through `rt.git()` / `rt.git_in(dir)`. All three seams withhold writes and the command stops at its first one. | `cmd/dry_run_tests`: every porcelain leaf must be a write with a `Case`, listed in `cmd::policy::READ_ONLY`, or refused |
+| `--csv` | **Nothing**, if its JSON output goes through the shared triad (`support::machine::Triad`, `Emit`, `listing`). CSV is an encoding of the `--json` pipeline over the same field table. | `tests/globals.rs`, `output::csv` |
+| `--page` | A list drains through `support::page::Window` (`Window::whole` when the server answers the whole list at once) and is added to `cmd::policy::PAGED`. The same window is what makes `--limit` and `--paginate` right: never send `--limit` as a page size and take one response for the answer. | `cmd::policy::check` refuses `--page` on every other leaf; `cmd/dry_run_tests/lists.rs` runs every list against a server that answers two items at a time, and fails for a read that is in neither `PAGED` nor its `NOT_LISTS` |
+| `--no-input` | Ask whether it may prompt through `support::can_prompt(rt)` / `support::may_prompt()` (both go through `interact::prompting`, which returns a typed `Prompting` with the reason). Never test a TTY yourself. | `interact::prompting`; an explicit `--editor` is refused by `cmd::policy` |
+| `FJO_ERROR_FORMAT` | **Nothing**: return a `forgejo_core::Error`. `exit::report` writes it as text or as one JSON line. | `exit::ErrorFormat` |
+
+`fjo schema` must list a command that takes `--json`: add a row to `cmd::schema::SCHEMA` naming the same field table it resolves `--json` against. `tests/schema.rs` runs every command's bare `--json` and fails on a missing or disagreeing row.
+
+### Writing a command that honours `--dry-run`
+
+- **API writes and `git` writes need no code.** Build clients only with `Runtime::new` or `runtime::client_builder`, and run `git` only through `rt.git()` or `rt.git_in(dir)`. A client built with `Client::builder` directly bypasses the dry run. The one exception is the OAuth refresh, which builds with `runtime::upkeep_client_builder`: renewing a token is credential upkeep a read-only command performs too. Nothing that changes what a command acts on may use it.
+- **Do not write local state before the first API write** (a draft file, a config entry), or skip it when `crate::session::dry_run()` is `Some` — `pr create`'s recovery draft is the example.
+- **An error handler around a write must let a withheld write through untouched**: match `forgejo_core::dry_run::withheld(&err)` first and return it, rather than treating it as a failure to report or recover from (`issue create`'s draft rescue is the example).
+- **A loop over independent targets may carry on past a withheld write** — check `withheld(&err)`, print nothing for that target, and continue — so the report lists every write the run would have made.
+- **A side effect that is neither HTTP nor `git`** (`config.toml`, the keyring, a file download, a browser) cannot be withheld: add the leaf to `cmd::policy::DRY_RUN_REFUSED` with the reason, and list in its `unless` any flag under which it only reads (`browse -n`, `upgrade --check`). A flag with that kind of effect (`--web`, `--editor`) is refused for every leaf there too, in `cmd::policy::DRY_RUN_REFUSED_FLAGS`; a test requires each entry to name an argument some command really has.
+- Add a `Case` for the leaf in `crates/fjo/src/cmd/dry_run_tests/`, or, if it reads, list it in `cmd::policy::READ_ONLY` — which is also what keeps its `--json` its own under `--dry-run`. A read that a flag turns into a write (`notification list --mark-read`) names that flag's id in its entry's `writes_with`, and has a `Case` giving the flag (or refuses a dry run with it). `cmd::policy::Effect::of` is the one classification, `fjo api`/`fjo web` by method included.
+- Under `--dry-run --json` (or `--jq`) on a write, stdout is the JSON report alone: `main` points stdout at stderr while the command runs. Do not work around it; print as usual.
+
 ## Interaction rules
 
-- **Prompt only when stdin *and* stdout are both terminals** and prompting is not disabled (`FJO_PROMPT_DISABLED`, or `prompt = "disabled"` in config).
-- When a required value is missing and prompting is unavailable, **error naming the flag** — never hang, never guess.
+- **Prompt only when stdin *and* stdout are both terminals** and prompting is not disabled (`--no-input`, `--dry-run`, `FJO_PROMPT_DISABLED`, or `prompt = "disabled"` in config). `support::interact::prompting` is the one place that decides.
+- An editor (`-e`, and every editor fallback) is opened only through `support::interact::edit_text`, which applies one rule. If stdin and stdout are both terminals, the editor inherits them. Otherwise, on Unix, it runs on `/dev/tty` when that opens, so `-e --json | jq` works. Otherwise, if stdin is a terminal or the editor was chosen for fjo or git (`FJO_EDITOR`, `editor` in config.toml, `GIT_EDITOR` or `core.editor`; `editor::EditorSource` records which), it inherits fjo's streams and runs, because a chosen editor may be a GUI one (`code --wait`) that needs no terminal. With no terminal at all and only `VISUAL`, `EDITOR` or the platform default (`vi`, or `notepad`) to run, it is a usage error naming `-b/--body` and `-F/--body-file`: CI images export `VISUAL` and `EDITOR` without meaning anything by them. Apart from that, it is refused for exactly what refuses a prompt: a dry run of a write, `--no-input`, `FJO_PROMPT_DISABLED`, or the host's `prompt = "disabled"` (`interact::refusal` decides both). The editor value runs as git runs `core.editor`: through `sh -c '<editor> "$@"'` on Unix, and on Windows split on whitespace with double quotes honoured and backslashes left alone.
+- When a required value is missing and prompting is unavailable, **error naming the flag** — never hang, never guess. Every `support::interact` question takes a `Needed` (`Needed::Flag("--host")`, or `Needed::Value("the redirect URL")` where no flag exists), and both the refusal and a failed prompt name that, not the prompt's wording.
 - Destructive actions confirm on a terminal and require `--yes` otherwise.
 - `@me` is resolved for any user-valued flag.
 

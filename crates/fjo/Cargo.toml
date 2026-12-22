@@ -47,6 +47,11 @@ jaq-std.workspace = true
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+# `main` points stdout at stderr for a JSON dry-run report; already in the lock through other
+# crates, so this names an existing dependency rather than adding one.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console"] }
+
 [dev-dependencies]
 insta.workspace = true
 assert_cmd.workspace = true

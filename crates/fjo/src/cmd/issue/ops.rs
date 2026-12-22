@@ -26,7 +26,7 @@ use forgejo_model::{Comment, Issue};
 use futures::StreamExt;
 
 use crate::global::GlobalOpts;
-use crate::output::Table;
+use crate::output::{Table, escape};
 use crate::runtime::Runtime;
 
 use super::shared::{self, BodyFlags, Cx, IssuePatch, Out, label_chip, markdown, timeago};
@@ -60,7 +60,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             Cmd::Delete(a) => delete(&cx, a).await,
             Cmd::Pin(a) => pin(&cx, a).await,
             Cmd::Unpin(a) => unpin(&cx, a).await,
-            Cmd::Depends(DependsCmd::List(a)) => depends_list(&cx, a).await,
+            Cmd::Depends(DependsCmd::List(a)) => depends_list(&cx, globals, a).await,
             Cmd::Depends(DependsCmd::Add(a)) => depends_write(&cx, a, true).await,
             Cmd::Depends(DependsCmd::Remove(a)) => depends_write(&cx, a, false).await,
         }
@@ -169,7 +169,7 @@ async fn create(cx: &Cx, a: &CreateArgs) -> Result<()> {
                  line is the title)",
             ));
         }
-        draft.title = cx.ask("Title")?;
+        draft.title = cx.ask("--title", "Title")?;
         if draft.title.trim().is_empty() {
             return Err(support::usage("an issue needs a title"));
         }
@@ -208,34 +208,19 @@ async fn create(cx: &Cx, a: &CreateArgs) -> Result<()> {
         body.milestone = Some(m.id.get());
     }
 
-    if a.dry_run {
-        // Reads happened (labels and the milestone were validated); nothing was written.
-        let mut text = format!("Would create in {}:\n", cx.repo()?);
-        text.push_str(&format!("  title      {}\n", body.title));
-        text.push_str(&format!("  labels     {}\n", or_dash(&draft.labels.join(", "))));
-        text.push_str(&format!("  assignees  {}\n", or_dash(&assignees.join(", "))));
-        text.push_str(&format!(
-            "  milestone  {}\n",
-            or_dash(milestone.as_ref().map(|m| m.title.as_str()).unwrap_or(""))
-        ));
-        text.push_str(&format!(
-            "  body       {} byte(s)\n",
-            body.body.as_deref().unwrap_or_default().len()
-        ));
-        return cx.out.text(&text);
-    }
-
     let issue = match cx.api.issue().create_issue(cx.owner()?, cx.name()?, &body).await {
         Ok(i) => i,
+        // A dry run's withheld request is not a failure: there is no draft to rescue.
+        Err(e) if forgejo_core::dry_run::withheld(&e) => return Err(e),
         Err(e) => {
             // Never swallow the server's reason; add the draft path and re-raise.
             if let Some(path) = save_draft(&draft) {
-                eprintln!(
+                support::warn(&format!(
                     "the issue was not created; your draft is at {} — retry with `fjo issue \
                      create --recover {}`",
                     path.display(),
                     path.display()
-                );
+                ));
             }
             return Err(e);
         }
@@ -243,19 +228,14 @@ async fn create(cx: &Cx, a: &CreateArgs) -> Result<()> {
     emit_issue(cx, &issue, "Created")
 }
 
-fn or_dash(s: &str) -> &str {
-    if s.is_empty() { "—" } else { s }
-}
-
-/// Save a draft next to the temporary directory, returning where.
+/// Save a draft as a new private file in the temporary directory, returning where.
 ///
 /// Best effort: a failure to save is reported by *not* mentioning a path, never by replacing
 /// the server's error with a filesystem one.
 fn save_draft(draft: &Draft) -> Option<std::path::PathBuf> {
-    let path = std::env::temp_dir().join(format!("fjo-issue-draft-{}.json", std::process::id()));
     let json = serde_json::to_vec_pretty(draft).ok()?;
-    std::fs::write(&path, json).ok()?;
-    Some(path)
+    let target = support::fs::Target::Fresh { prefix: "fjo-issue-draft", ext: "json" };
+    support::fs::write_private(target, &json).ok()
 }
 
 async fn pick_template(cx: &Cx, name: &str) -> Result<forgejo_model::IssueTemplate> {
@@ -307,19 +287,18 @@ async fn list(cx: &Cx, globals: &GlobalOpts, a: &ListArgs) -> Result<()> {
         query = query.with_q(q);
     }
 
-    // `--paginate` with no explicit cap means "all of them"; otherwise 30, or `-L`/`--limit`.
-    let cap = if globals.paginate && a.limit.is_none() && globals.limit.is_none() {
-        usize::MAX
-    } else {
-        support::limit(a.limit, globals)
-    };
+    // `--paginate` with no explicit cap means "all of them"; otherwise 30, or `-L`/`--limit`,
+    // starting `--page`'s worth in.
+    let window = support::Window::new(globals);
+    let cap = window.cap();
 
     // The typed stream, capped with `take`. `ItemStream` follows the collection properly —
     // terminating on the `Link` header rather than on a short page — which matters because
     // Forgejo silently clamps `limit` to `max_response_items`, so `-L 100` on an instance whose
     // page size is 50 would otherwise stop at 50 and exit 0. See
     // `forgejo_core::http::paginate`.
-    let mut stream = cx.api.issue().list_issues(cx.owner()?, cx.name()?, &query).take(cap);
+    let mut stream =
+        std::pin::pin!(window.apply(cx.api.issue().list_issues(cx.owner()?, cx.name()?, &query)));
 
     let mut issues: Vec<Issue> = Vec::new();
     while let Some(item) = stream.next().await {
@@ -330,23 +309,23 @@ async fn list(cx: &Cx, globals: &GlobalOpts, a: &ListArgs) -> Result<()> {
     if cx.out.is_machine() {
         return cx.out.machine(support::to_value(&issues)?, &cx.term);
     }
-    if issues.is_empty() {
-        support::note(&cx.term, &format!("no {} issues in {}", a.state.as_str(), cx.repo()?));
-        // Still exit 0 with an empty table: emptiness is not an error.
-        return cx.out.table(&Table::new(&cx.term));
-    }
-
     // The banner's one job is to admit what it withheld, and a capped `ItemStream` cannot say:
     // it stopped at `cap` and never reported how many were behind it. Scoped so the borrow of
     // `cx.api` ends before the table is written.
     let total = {
         let (owner, name) = (cx.owner()?, cx.name()?);
         let ops = cx.api.issue();
-        support::total_if_truncated(issues.len(), cap, |p| {
+        support::total_if_truncated(issues.len(), window, |p| {
             ops.list_issues_page(owner, name, &query, p)
         })
         .await
     };
+    if issues.is_empty() {
+        let otherwise = format!("no {} issues in {}", a.state.as_str(), cx.repo()?);
+        support::note(&cx.term, &window.empty_note(total, otherwise));
+        // Still exit 0 with an empty table: emptiness is not an error.
+        return cx.out.table(&Table::new(&cx.term));
+    }
 
     let mut table = Table::new(&cx.term);
     table.headers(["NUMBER", "STATE", "TITLE", "LABELS", "UPDATED"]);
@@ -395,6 +374,8 @@ async fn view(cx: &Cx, a: &ViewArgs) -> Result<()> {
     if cx.out.is_machine() {
         return cx.out.machine(support::to_value(&issue)?, &cx.term);
     }
+    let issue = escape::shown(&cx.term, issue)?;
+    let comments = escape::shown(&cx.term, comments)?;
 
     let mut text = String::new();
     text.push_str(&format!("{} #{}\n", issue.title, issue.number));
@@ -520,7 +501,7 @@ async fn comment(cx: &Cx, a: &CommentArgs) -> Result<()> {
                 "a comment needs a body; pass -b/--body, -F/--body-file, or -e/--editor",
             ));
         }
-        body = cx.ask("Comment")?;
+        body = cx.ask("--body", "Comment")?;
         if body.trim().is_empty() {
             return Err(support::usage("a comment needs a body"));
         }
@@ -767,7 +748,7 @@ async fn depends_write(cx: &Cx, a: &DependsArgs, add: bool) -> Result<()> {
     })
 }
 
-async fn depends_list(cx: &Cx, a: &TargetArgs) -> Result<()> {
+async fn depends_list(cx: &Cx, globals: &GlobalOpts, a: &TargetArgs) -> Result<()> {
     let index = a.number.get();
     // `/dependencies` and `/blocks` are two independent collections, both keyed by an index that
     // is known before either starts, so they are walked at the same time rather than one after
@@ -794,46 +775,72 @@ async fn depends_list(cx: &Cx, a: &TargetArgs) -> Result<()> {
     // `try_join!` reports whichever request lost the race, so the message would change between
     // runs. This reports the blockers' error — the one the serial version always reported.
     let (blockers, blocked) = futures::join!(walk_blockers, walk_blocked);
-    let blockers = blockers?;
-    let blocked = blocked?;
+    // One list, blockers first, so that `--limit` and `--page` count the same rows in the table
+    // and in the JSON.
+    let mut rows: Vec<(Dependency, Issue)> = blockers?
+        .into_iter()
+        .map(|i| (Dependency::BlockedBy, i))
+        .chain(blocked?.into_iter().map(|i| (Dependency::Blocks, i)))
+        .collect();
+    let total = rows.len() as u64;
+    let window = support::Window::whole(globals);
+    window.apply_vec(&mut rows);
 
     if cx.out.is_machine() {
         // One array, each item tagged with its direction, so `--jq` can split them. Two
         // separate documents would make `--json` on this command mean something different
         // from `--json` on every other list.
         let mut items: Vec<serde_json::Value> = Vec::new();
-        for (direction, list) in [("blocked_by", &blockers), ("blocks", &blocked)] {
-            for issue in list {
-                let mut value = support::to_value(issue)?;
-                if let Some(obj) = value.as_object_mut() {
-                    obj.insert("dependency".to_owned(), serde_json::Value::from(direction));
-                }
-                items.push(value);
+        for (direction, issue) in &rows {
+            let mut value = support::to_value(issue)?;
+            if let Some(obj) = value.as_object_mut() {
+                obj.insert("dependency".to_owned(), serde_json::Value::from(direction.key()));
             }
+            items.push(value);
         }
         return cx.out.machine(serde_json::Value::Array(items), &cx.term);
     }
 
-    if blockers.is_empty() && blocked.is_empty() {
-        support::note(&cx.term, &format!("#{} has no dependencies", a.number));
+    if rows.is_empty() {
+        let otherwise = format!("#{} has no dependencies", a.number);
+        support::note(&cx.term, &window.empty_note(Some(total), otherwise));
         return cx.out.table(&Table::new(&cx.term));
     }
     let mut table = Table::new(&cx.term);
     table.headers(["DIRECTION", "NUMBER", "STATE", "TITLE"]);
-    push_dependencies(&mut table, "blocked by", &blockers);
-    push_dependencies(&mut table, "blocks", &blocked);
-    table.banner(format!("Dependencies of #{}", a.number));
-    cx.out.table(&table)
-}
-
-fn push_dependencies(table: &mut Table, direction: &str, issues: &[Issue]) {
-    for issue in issues {
+    for (direction, issue) in &rows {
         table.row([
-            direction.to_owned(),
+            direction.words().to_owned(),
             format!("#{}", issue.number),
             issue.state.to_string(),
             issue.title.clone(),
         ]);
+    }
+    table.banner(format!("Dependencies of #{}", a.number));
+    cx.out.table(&table)
+}
+
+/// Which way a dependency points from the issue asked about.
+#[derive(Debug, Clone, Copy)]
+enum Dependency {
+    BlockedBy,
+    Blocks,
+}
+
+impl Dependency {
+    /// Its value in the JSON's `dependency` field.
+    fn key(self) -> &'static str {
+        match self {
+            Self::BlockedBy => "blocked_by",
+            Self::Blocks => "blocks",
+        }
+    }
+
+    fn words(self) -> &'static str {
+        match self {
+            Self::BlockedBy => "blocked by",
+            Self::Blocks => "blocks",
+        }
     }
 }
 
@@ -860,7 +867,7 @@ fn not_an_issue(index: IssueIndex) -> Error {
 /// Write a line to stderr. Used for progress, never for results.
 #[allow(dead_code, reason = "kept beside `note` so both spellings live in one place")]
 fn progress(message: &str) {
-    let mut err = std::io::stderr().lock();
+    let mut err = crate::output::stderr();
     let _ = writeln!(err, "{message}");
 }
 
@@ -1080,7 +1087,6 @@ mod tests {
             author: None,
             label: Vec::from(["bug".to_owned()]),
             milestone: Some("1.0".to_owned()),
-            limit: None,
             search: None,
             web: false,
         };
@@ -1129,7 +1135,7 @@ mod tests {
                 ),
         );
         let buf = Arc::new(Mutex::new(Vec::new()));
-        let globals = GlobalOpts::default();
+        let globals = GlobalOpts { limit: Some(1), ..GlobalOpts::default() };
         let cx = cx(fake.clone(), &buf, &globals, crate::output::Term::tty(100));
         let args = ListArgs {
             state: State::Open,
@@ -1137,7 +1143,6 @@ mod tests {
             author: None,
             label: Vec::new(),
             milestone: None,
-            limit: Some(1),
             search: None,
             web: false,
         };
@@ -1196,7 +1201,6 @@ mod tests {
             author: None,
             label: Vec::new(),
             milestone: None,
-            limit: None,
             search: None,
             web: false,
         };
@@ -1267,7 +1271,7 @@ mod tests {
         let globals = GlobalOpts::default();
         let cx = cx(fake.clone(), &buf, &globals, crate::output::Term::tty(100));
 
-        depends_list(&cx, &TargetArgs { number: IssueIndex::new(42) }).await.unwrap();
+        depends_list(&cx, &globals, &TargetArgs { number: IssueIndex::new(42) }).await.unwrap();
 
         for direction in ["dependencies", "blocks"] {
             let path = format!("/api/v1/repos/perf3ct/fjo/issues/42/{direction}");
@@ -1467,7 +1471,6 @@ mod tests {
             author: None,
             label: Vec::new(),
             milestone: None,
-            limit: None,
             search: None,
             web: false,
         };

@@ -10,33 +10,42 @@
 //! matches it: control characters are rendered as caret notation (`^[`), and only
 //! `--allow-escape-sequences` turns that off.
 //!
-//! Tabs, newlines and carriage returns are left alone — a diff of a file containing tabs must still
-//! be a diff of a file containing tabs, and those three cannot reprogram a terminal.
+//! That is for a diff somebody looks at: on a terminal, or coloured (`--color always | less -R`
+//! is a terminal all the same). A diff in a pipe or a file is for `git apply`, which needs the
+//! bytes git wrote, a lone carriage return and text that is not UTF-8 included; there it is
+//! copied, not even decoded.
+//!
+//! Tabs and line ends, Windows ones included, are left alone — a diff of a file containing tabs
+//! must still be a diff of a file containing tabs, and none of them can reprogram a terminal.
 //!
 //! Note that `--color` is the **global** flag: it already means "when to colourise", it is
 //! propagated into every command, and declaring a second `--color` here would be a duplicate long
 //! name, which clap answers with a panic. So `fjo pr diff --color never` works, and there is no
 //! per-command flag to keep in step with it.
 
+use std::borrow::Cow;
 use std::io::Write;
 
 use clap::Args as ClapArgs;
 use forgejo_core::Result;
+use forgejo_core::http::{Accept, Request, encode};
 use futures::StreamExt;
 
 use super::common;
 use crate::cmd::support;
 use crate::global::GlobalOpts;
-use crate::output::Term;
 use crate::output::color::{paint, style_by_name};
+use crate::output::escape;
+use crate::output::{Dest, Term};
 use crate::runtime::Runtime;
 
 #[derive(Debug, ClapArgs)]
 #[command(long_about = "\
 Show a pull request diff.
 
-Terminal escape sequences are displayed as caret notation.
+On a terminal, and in colour, escape sequences are displayed as caret notation.
 --allow-escape-sequences disables this protection; use it only for trusted content.
+A pipe or an --output file gets the exact bytes of the diff.
 Color is controlled by the global --color option.
 
   fjo pr diff
@@ -66,10 +75,14 @@ pub struct Args {
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
+    if args.allow_escape_sequences {
+        crate::session::allow_escapes();
+    }
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
         let api = support::api(&rt);
         let found = common::find(&rt, globals, &api, args.pr.as_deref()).await?;
+        let look = Look::new(rt.term(), args.allow_escape_sequences);
 
         if args.name_only {
             let query = forgejo_client::query::RepoGetPullRequestFilesQuery::default();
@@ -79,12 +92,12 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 found.index(),
                 &query,
             );
-            let mut out = std::io::stdout().lock();
+            let mut out = support::Sink::new(globals);
             while let Some(item) = stream.next().await {
                 let file = item?;
                 // Sanitised as well: a *filename* can carry an escape sequence just as a hunk can,
                 // and this is the path that would otherwise print it raw.
-                writeln!(out, "{}", sanitize(&file.filename, args.allow_escape_sequences))?;
+                writeln!(out, "{}", look.text(&file.filename))?;
             }
             out.flush()?;
             return Ok(());
@@ -95,32 +108,69 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             query = query.with_binary(true);
         }
         let kind = if args.patch { "patch" } else { "diff" };
-        let text = api
-            .repo()
-            .download_pull_diff_or_patch(
-                &found.slug.owner,
-                &found.slug.name,
-                found.index(),
-                kind,
-                &query,
-            )
-            .await?;
+        // Not the generated method, which answers with a `String`: a diff is bytes.
+        let path = format!(
+            "/repos/{}/{}/pulls/{}.{kind}",
+            encode::seg(&found.slug.owner),
+            encode::seg(&found.slug.name),
+            found.index(),
+        );
+        let request = Request::get(path).scope("read:repository").accept(Accept::Text);
+        let (_, mut body) = rt.client().bytes(query.apply(request)).await?;
 
-        let mut out = std::io::stdout().lock();
-        out.write_all(render(&text, rt.term(), args.allow_escape_sequences).as_bytes())?;
-        out.flush()?;
-        Ok(())
+        let mut out = support::Sink::new(globals);
+        if look.is_exact() {
+            while let Some(chunk) = body.next().await {
+                out.write_all(&chunk?)?;
+            }
+        } else {
+            let mut diff = Vec::new();
+            while let Some(chunk) = body.next().await {
+                diff.extend_from_slice(&chunk?);
+            }
+            out.write_all(render(&String::from_utf8_lossy(&diff), look).as_bytes())?;
+        }
+        Ok(out.flush()?)
     })
+}
+
+/// How text from a pull request is written: for eyes, or as it is.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Look {
+    /// Control characters are made visible.
+    visible: bool,
+    term: Term,
+}
+
+impl Look {
+    /// For a terminal or in colour, control characters are made visible unless the user allowed
+    /// them. `--output`'s file is coloured only when colour was asked for, not because the command
+    /// was typed at a terminal.
+    pub(crate) fn new(term: &Term, allow_escapes: bool) -> Self {
+        let to_file = crate::session::dest() != Dest::Stdout;
+        let color = if to_file { crate::session::color() == Some(true) } else { term.color };
+        let term = Term { color, ..*term };
+        Self { visible: !allow_escapes && (color || escape::guarded(&term)), term }
+    }
+
+    /// Whether what is written is what was received, byte for byte.
+    fn is_exact(self) -> bool {
+        !self.visible && !self.term.color
+    }
+
+    pub(crate) fn text(self, text: &str) -> Cow<'_, str> {
+        if self.visible { escape::visible(text) } else { Cow::Borrowed(text) }
+    }
 }
 
 /// Sanitise, then colourise if colour is on.
 ///
 /// In that order, deliberately: colourising first and sanitising afterwards would mangle the SGR
 /// codes we had just added.
-pub(crate) fn render(diff: &str, term: &Term, allow_escapes: bool) -> String {
-    let safe = sanitize(diff, allow_escapes);
+fn render(diff: &str, look: Look) -> String {
+    let (safe, term) = (look.text(diff), &look.term);
     if !term.color {
-        return safe;
+        return safe.into_owned();
     }
     let add = style_by_name("green").unwrap_or_default();
     let remove = style_by_name("red").unwrap_or_default();
@@ -158,45 +208,14 @@ pub(crate) fn render(diff: &str, term: &Term, allow_escapes: bool) -> String {
     out
 }
 
-/// Replace control characters with caret notation.
-///
-/// `\t`, `\n` and `\r` survive: a diff of a file containing tabs has to remain one, and none of the
-/// three can reprogram a terminal. Everything else in C0, plus DEL and the C1 range, becomes `^X` —
-/// visible, harmless, and reversible by eye.
-pub(crate) fn sanitize(text: &str, allow: bool) -> String {
-    if allow || !text.chars().any(is_dangerous) {
-        return text.to_owned();
-    }
-    let mut out = String::with_capacity(text.len() + 8);
-    for c in text.chars() {
-        if !is_dangerous(c) {
-            out.push(c);
-            continue;
-        }
-        match u32::from(c) {
-            // C0 and DEL have the classic caret spelling: ESC is `^[`, DEL is `^?`.
-            n @ 0..=0x1f => {
-                out.push('^');
-                out.push(char::from(b'@' + u8::try_from(n).unwrap_or(0)));
-            }
-            0x7f => out.push_str("^?"),
-            // C1 has no caret spelling; `\u{…}` is unambiguous and still obviously not text.
-            n => out.push_str(&format!("\\u{{{n:x}}}")),
-        }
-    }
-    out
-}
-
-fn is_dangerous(c: char) -> bool {
-    match c {
-        '\t' | '\n' | '\r' => false,
-        c => c.is_control(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A diff as a colourless terminal shows it.
+    fn sanitize(text: &str, allow: bool) -> String {
+        render(text, Look::new(&Term::tty(80), allow))
+    }
 
     /// **The security test.** A pull request's diff is text an untrusted contributor chose, and a
     /// terminal executes escape sequences written to it — window title, character set, hidden
@@ -223,7 +242,7 @@ mod tests {
     /// Bug this prevents: sanitising tabs, which turns every indented line of a diff into `^I` and
     /// makes the output useless for the ordinary case in order to defend against the rare one.
     #[test]
-    fn tabs_newlines_and_carriage_returns_survive() {
+    fn tabs_and_line_ends_survive() {
         let ordinary = "+\tindented\r\n-\tremoved\n";
         assert_eq!(sanitize(ordinary, false), ordinary);
     }
@@ -239,12 +258,12 @@ mod tests {
     #[test]
     fn colour_is_applied_after_sanitising_not_before() {
         let term = Term { tty: true, width: 80, color: true, hyperlinks: false };
-        let out = render("+added\n-removed\n", &term, false);
+        let out = render("+added\n-removed\n", Look::new(&term, false));
         assert!(out.contains("\x1b["), "colour was requested: {out:?}");
         assert!(!out.contains("^["), "our own escapes must not be caret-escaped: {out:?}");
 
         // ...and with colour off there are no escapes at all.
-        let plain = render("+added\n", &Term::tty(80), false);
+        let plain = render("+added\n", Look::new(&Term::tty(80), false));
         assert_eq!(plain, "+added\n");
     }
 

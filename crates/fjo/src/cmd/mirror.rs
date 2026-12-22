@@ -38,6 +38,7 @@ use forgejo_core::types::RepoSlug;
 use forgejo_model::{PushMirror, Repository};
 use futures::StreamExt;
 
+use crate::cmd::support::Window;
 use crate::cmd::times::duration;
 use crate::cmd::times::porcelain::{self, Fields, Machine};
 use crate::global::GlobalOpts;
@@ -192,15 +193,17 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 // -------------------------------------------------------------------------------------- list
 
 async fn list(rt: &Runtime, api: &Api, globals: &GlobalOpts, slug: &RepoSlug) -> Result<()> {
-    let mirrors = fetch(api, globals, slug).await?;
+    let window = Window::new(globals);
+    let mirrors = fetch(api, window, slug).await?;
     let machine = Machine::compile(globals, MIRROR_FIELDS)?;
     if mirrors.is_empty() {
         return porcelain::empty(
             globals,
             rt.term(),
             machine.as_ref(),
-            &format!(
-                "{slug} has no push mirrors. Add one with `fjo mirror add <address>`. For a new pull mirror, use `fjo repo create --mirror-from`."
+            &window.empty_note(
+                None,
+                format!("{slug} has no push mirrors. Add one with `fjo mirror add <address>`. For a new pull mirror, use `fjo repo create --mirror-from`."),
             ),
         );
     }
@@ -320,7 +323,7 @@ fn credentials_in_address(address: &str) -> Option<String> {
     let authority = after_scheme.split('/').next().unwrap_or("");
     // `git@host:owner/name` is SSH's own syntax and carries no secret; a colon before the `@` is
     // what makes it a password.
-    let (userinfo, _) = authority.split_once('@')?;
+    let (userinfo, _) = authority.rsplit_once('@')?;
     if !userinfo.contains(':') {
         return None;
     }
@@ -409,7 +412,7 @@ async fn sync(rt: &Runtime, api: &Api, slug: &RepoSlug, args: &SyncArgs) -> Resu
 // ------------------------------------------------------------------------------------ status
 
 async fn status(rt: &Runtime, api: &Api, globals: &GlobalOpts, slug: &RepoSlug) -> Result<()> {
-    let (repo, mirrors) = status_state(api, globals, slug).await?;
+    let (repo, mirrors) = status_state(api, slug).await?;
 
     if let Some(m) = Machine::compile(globals, MIRROR_FIELDS)? {
         return m.write(globals, rt.term(), porcelain::json_of(&mirrors)?);
@@ -524,29 +527,20 @@ async fn sync_state(api: &Api, slug: &RepoSlug) -> Result<(Repository, bool)> {
 ///
 /// Split out from [`status`] so a `FakeTransport` test can assert both requests without a
 /// [`Runtime`].
-async fn status_state(
-    api: &Api,
-    globals: &GlobalOpts,
-    slug: &RepoSlug,
-) -> Result<(Repository, Vec<PushMirror>)> {
+async fn status_state(api: &Api, slug: &RepoSlug) -> Result<(Repository, Vec<PushMirror>)> {
     // Bound rather than called inline: `api.repo()` returns a borrow of `api`, and a temporary of
     // it does not outlive the `join!` that awaits both futures.
     let repos = api.repo();
     let (repo, mirrors) =
-        futures::join!(repos.get(&slug.owner, &slug.name), fetch(api, globals, slug));
+        futures::join!(repos.get(&slug.owner, &slug.name), fetch(api, Window::ALL, slug));
     let repo: Repository = repo.map_err(explain)?;
     Ok((repo, mirrors?))
 }
 
-async fn fetch(api: &Api, globals: &GlobalOpts, slug: &RepoSlug) -> Result<Vec<PushMirror>> {
+async fn fetch(api: &Api, window: Window, slug: &RepoSlug) -> Result<Vec<PushMirror>> {
     let query = forgejo_client::query::RepoListPushMirrorsQuery::default();
-    let take = porcelain::item_limit(globals).unwrap_or(usize::MAX);
-    let mut stream = api.repo().list_push_mirrors(&slug.owner, &slug.name, &query).take(take);
-    let mut out = Vec::new();
-    while let Some(item) = stream.next().await {
-        out.push(item.map_err(explain)?);
-    }
-    Ok(out)
+    let mirrors = api.repo().list_push_mirrors(&slug.owner, &slug.name, &query);
+    window.drain(mirrors).await.map_err(explain)
 }
 
 fn first_line(s: &str) -> String {
@@ -673,10 +667,9 @@ mod tests {
                     testing::one_page(MIRRORS),
                 ),
         );
-        let globals = GlobalOpts::default();
         let slug = RepoSlug::new("them", "proj");
         let (repo, mirrors) =
-            status_state(&testing::api(fake.clone()), &globals, &slug).await.expect("status");
+            status_state(&testing::api(fake.clone()), &slug).await.expect("status");
         assert_eq!(repo.full_name, "them/proj");
         assert_eq!(mirrors.len(), 2);
         assert_eq!(requests(&fake), (1, 1), "{:?}", fake.calls());
@@ -691,7 +684,7 @@ mod tests {
                 )
                 .fallback(Canned::json(403, r#"{"message":"token does not have scope"}"#)),
         );
-        let e = status_state(&testing::api(broken), &globals, &slug).await.unwrap_err();
+        let e = status_state(&testing::api(broken), &slug).await.unwrap_err();
         assert!(matches!(e.kind(), ErrorKind::ServerError { .. }), "{e:?}");
     }
 

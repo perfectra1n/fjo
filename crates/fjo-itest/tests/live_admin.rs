@@ -1047,6 +1047,11 @@ fn a_quota_rule_round_trips_and_an_edit_touches_only_what_it_names() {
         .find(|r| r["name"].as_str() == Some(rule.name.as_str()))
         .unwrap_or_else(|| panic!("{} is missing from the rule listing: {listed}", rule.name));
     assert_eq!(mine["limit"].as_i64(), Some(GENEROUS_LIMIT), "the listing reports a wrong limit");
+    let past = inst.fjo([
+        "admin", "quota", "rule", "list", "--limit", "1000", "--page", "2", "--json", "name",
+    ]);
+    past.assert_ok("fjo admin quota rule list --page 2");
+    assert_eq!(past.json(), serde_json::json!([]), "a page past the end is empty");
 
     // Edit one half. The other must survive — a limit silently reset to 0 here would mean
     // "nothing may be stored" for every account the rule reaches.

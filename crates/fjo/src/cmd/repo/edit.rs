@@ -200,8 +200,7 @@ pub fn run_rename(globals: &GlobalOpts, args: &RenameArgs) -> Result<()> {
                 updated.full_name
             ),
         );
-        println!("{}", updated.html_url);
-        Ok(())
+        support::say(&updated.html_url)
     })
 }
 

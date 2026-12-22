@@ -50,7 +50,7 @@ use crate::output::{Table, Term, project::FieldKind, project::FieldSpec};
 /// `--json review_requests --jq '.review_requests[].html_url'` is the intended shape; a section is
 /// an array of the API's own issue and notification objects, unmodified, so every field name inside
 /// one is Forgejo's (see `docs/output.md`).
-const FIELDS: &[FieldSpec] = &[
+pub(crate) const FIELDS: &[FieldSpec] = &[
     FieldSpec {
         name: "assigned_issues",
         kind: FieldKind::Array(&FieldKind::Json),

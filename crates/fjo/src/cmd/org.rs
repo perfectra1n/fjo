@@ -27,7 +27,6 @@ use clap::{Args as ClapArgs, Subcommand};
 use forgejo_client::{Api, query};
 use forgejo_core::error::{Error, ErrorKind, Result};
 use forgejo_model::{CreateOrgOption, EditOrgOption, Organization, User, VisibilityMode};
-use futures::{StreamExt, TryStreamExt};
 
 use crate::cmd::support;
 use crate::cmd::support::listing::{self as emit, Fields, Listing};
@@ -212,17 +211,17 @@ fn fields_for(cmd: &Cmd) -> Fields {
 // ------------------------------------------------------------------------------------- list
 
 async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) -> Result<()> {
-    let limit = support::limit(None, globals);
+    let window = support::Window::new(globals);
     let orgs: Vec<Organization> = if args.all {
         let q = query::OrgGetAllQuery::default();
-        api.org().get_all(&q).take(limit).try_collect().await?
+        window.drain(api.org().get_all(&q)).await?
     } else if let Some(user) = &args.user {
         let q = query::OrgListUserOrgsQuery::default();
-        api.org().list_user_orgs(user, &q).take(limit).try_collect().await?
+        window.drain(api.org().list_user_orgs(user, &q)).await?
     } else {
         // `/user/orgs`: the ones *you* are in, which is what `gh org list` shows.
         let q = query::OrgListCurrentUserOrgsQuery::default();
-        api.org().list_current_user_orgs(&q).take(limit).try_collect().await?
+        window.drain(api.org().list_current_user_orgs(&q)).await?
     };
 
     let listing = Listing {
@@ -230,6 +229,7 @@ async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) ->
         value: serde_json::to_value(&orgs).map_err(encode_failed)?,
         count: orgs.len(),
         total: None,
+        window,
         noun: "organizations",
     };
     emit::list(rt, globals, listing, |t| {
@@ -335,13 +335,13 @@ async fn member_list(
     api: &Api,
     args: &MemberListArgs,
 ) -> Result<()> {
-    let limit = support::limit(None, globals);
+    let window = support::Window::new(globals);
     let members: Vec<User> = if args.public {
         let q = query::OrgListPublicMembersQuery::default();
-        api.org().list_public_members(&args.org, &q).take(limit).try_collect().await?
+        window.drain(api.org().list_public_members(&args.org, &q)).await?
     } else {
         let q = query::OrgListMembersQuery::default();
-        api.org().list_members(&args.org, &q).take(limit).try_collect().await?
+        window.drain(api.org().list_members(&args.org, &q)).await?
     };
 
     let listing = Listing {
@@ -349,6 +349,7 @@ async fn member_list(
         value: serde_json::to_value(&members).map_err(encode_failed)?,
         count: members.len(),
         total: None,
+        window,
         noun: "members",
     };
     emit::list(rt, globals, listing, |t| {
@@ -403,6 +404,8 @@ fn encode_failed(e: serde_json::Error) -> Error {
 
 #[cfg(test)]
 mod tests {
+    use futures::TryStreamExt;
+
     use super::*;
     use crate::output::Term;
     use forgejo_core::http::transport::Canned;
@@ -559,6 +562,7 @@ mod tests {
                 value: serde_json::to_value(&orgs).unwrap(),
                 count: orgs.len(),
                 total: None,
+                window: support::Window::ALL,
                 noun: "organizations",
             };
             let mut buf = Vec::new();

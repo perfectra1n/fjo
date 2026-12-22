@@ -32,7 +32,7 @@ use forgejo_core::error::Result;
 use forgejo_core::http::{Request, encode};
 use serde_json::{Map, Value};
 
-use crate::cmd::support::{self, Emit};
+use crate::cmd::support::{self, Emit, Window};
 use crate::global::GlobalOpts;
 use crate::output::Table;
 
@@ -184,22 +184,35 @@ pub fn writes(cmd: &Cmd) -> bool {
     !matches!(cmd, Cmd::Rule(Rule::List) | Cmd::Group(Group::List | Group::Users(_)))
 }
 
-pub async fn run(api: &Api, _globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Cmd) -> Result<()> {
+pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Cmd) -> Result<()> {
     match cmd {
-        Cmd::Rule(r) => rule(api, emit, r).await,
-        Cmd::Group(g) => group(api, emit, g).await,
+        Cmd::Rule(r) => rule(api, globals, emit, r).await,
+        Cmd::Group(g) => group(api, globals, emit, g).await,
     }
 }
 
 // ----------------------------------------------------------------------------------- rules
 
-async fn rule(api: &Api, emit: &mut Emit<'_>, cmd: &Rule) -> Result<()> {
+/// Emit a listing the API answers whole, narrowed to `--limit` and `--page`.
+fn emit_whole<T: serde::Serialize>(
+    globals: &GlobalOpts,
+    emit: &mut Emit<'_>,
+    mut items: Vec<T>,
+    noun: &str,
+    human: impl FnOnce(&mut Table, &[T]),
+) -> Result<()> {
+    let window = Window::whole(globals);
+    let total = items.len() as u64;
+    window.apply_vec(&mut items);
+    emit.many(&items, Some(total), window, noun, human)
+}
+
+async fn rule(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Rule) -> Result<()> {
     match cmd {
         Rule::List => {
             // Not paginated by the API: one request returns every rule.
             let rules = api.admin().list_quota_rules().await?;
-            let n = rules.len() as u64;
-            emit.many(&rules, Some(n), "quota rules", |table, rules| {
+            emit_whole(globals, emit, rules, "quota rules", |table, rules| {
                 table.headers(["RULE", "LIMIT", "SUBJECTS"]);
                 for r in rules {
                     table.row([r.name.clone(), limit_of(r.limit), r.subjects.join(",")]);
@@ -265,12 +278,11 @@ async fn rule(api: &Api, emit: &mut Emit<'_>, cmd: &Rule) -> Result<()> {
 
 // ---------------------------------------------------------------------------------- groups
 
-async fn group(api: &Api, emit: &mut Emit<'_>, cmd: &Group) -> Result<()> {
+async fn group(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Group) -> Result<()> {
     match cmd {
         Group::List => {
             let groups = api.admin().list_quota_groups().await?;
-            let n = groups.len() as u64;
-            emit.many(&groups, Some(n), "quota groups", |table, groups| {
+            emit_whole(globals, emit, groups, "quota groups", |table, groups| {
                 table.headers(["GROUP", "RULES", "LIMITS"]);
                 for g in groups {
                     table.row([
@@ -326,8 +338,7 @@ async fn group(api: &Api, emit: &mut Emit<'_>, cmd: &Group) -> Result<()> {
 
         Group::Users(a) => {
             let users = api.admin().list_users_in_quota_group(&a.name).await?;
-            let n = users.len() as u64;
-            emit.many(&users, Some(n), "accounts in that group", |table, users| {
+            emit_whole(globals, emit, users, "accounts in that group", |table, users| {
                 table.headers(["LOGIN", "EMAIL"]);
                 for u in users {
                     table.row([u.login.clone(), u.email.clone()]);
@@ -439,7 +450,7 @@ mod tests {
                 limit: None,
                 subject: vec!["size:git:lfs".into()],
             };
-            rule(&api, &mut emit, &Rule::Edit(args)).await.unwrap();
+            rule(&api, &globals, &mut emit, &Rule::Edit(args)).await.unwrap();
         }
         let sent: Value = serde_json::from_str(&fake.calls()[0].body_str()).unwrap();
         assert_eq!(sent, serde_json::json!({"subjects": ["size:git:lfs"]}));
@@ -479,7 +490,7 @@ mod tests {
         let mut buf: Vec<u8> = Vec::new();
         let mut emit = emit_to(&mut buf, &globals);
         let args = RuleEdit { name: "tight".into(), limit: None, subject: Vec::new() };
-        let e = rule(&api, &mut emit, &Rule::Edit(args)).await.unwrap_err();
+        let e = rule(&api, &globals, &mut emit, &Rule::Edit(args)).await.unwrap_err();
         assert_eq!(e.exit_code(), 2);
         assert!(e.to_string().contains("--bytes"), "{e}");
     }
@@ -530,10 +541,10 @@ mod tests {
 
         let gr = || GroupRule { group: "small".into(), rule: "tight".into() };
         let gu = || GroupUser { group: "small".into(), username: "ada".into() };
-        group(&api, &mut emit, &Group::AddRule(gr())).await.unwrap();
-        group(&api, &mut emit, &Group::RemoveRule(gr())).await.unwrap();
-        group(&api, &mut emit, &Group::AddUser(gu())).await.unwrap();
-        group(&api, &mut emit, &Group::RemoveUser(gu())).await.unwrap();
+        group(&api, &globals, &mut emit, &Group::AddRule(gr())).await.unwrap();
+        group(&api, &globals, &mut emit, &Group::RemoveRule(gr())).await.unwrap();
+        group(&api, &globals, &mut emit, &Group::AddUser(gu())).await.unwrap();
+        group(&api, &globals, &mut emit, &Group::RemoveUser(gu())).await.unwrap();
 
         let seen: Vec<String> =
             fake.calls().into_iter().map(|c| format!("{} {}", c.method.as_str(), c.path)).collect();
@@ -560,7 +571,7 @@ mod tests {
         {
             let mut emit =
                 Emit::new(&globals, None, &crate::output::Term::tty(80), &mut buf).unwrap();
-            group(&api, &mut emit, &Group::List).await.unwrap();
+            group(&api, &globals, &mut emit, &Group::List).await.unwrap();
         }
         insta::assert_snapshot!(String::from_utf8(buf).unwrap());
     }

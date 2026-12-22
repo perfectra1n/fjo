@@ -13,7 +13,7 @@ use clap::{Args as ClapArgs, Subcommand};
 use forgejo_client::Api;
 use forgejo_client::forgejo_model::ActionRunner;
 use forgejo_core::error::Result;
-use forgejo_core::http::Paging;
+use futures::TryStreamExt;
 
 use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
@@ -72,26 +72,26 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Cmd
             // which reads backwards on the wire and is why the flag is spelled the other way here.
             let q = forgejo_client::query::GetAdminRunnersQuery::default()
                 .with_visible(!a.instance_only);
-            let cap = support::item_cap(globals);
-            let (runners, total) = if globals.paginate {
-                let runners = support::drain(api.admin().get_admin_runners(&q), cap).await?;
-                let n = runners.len() as u64;
-                (runners, Some(n))
-            } else {
-                let (runners, info) = api
-                    .admin()
-                    .get_admin_runners_page(&q, Paging { limit: cap, per_page: None })
-                    .await?;
-                (runners, info.total_count)
+            let window = support::Window::new(globals);
+            let ops = api.admin();
+            let (runners, total) = match &a.status {
+                // Filtered before the window, which counts the runners shown. How many there are
+                // with that status is known only when the walk reached the end.
+                Some(want) => {
+                    let wanted = ops.get_admin_runners(&q).try_filter(|r| {
+                        std::future::ready(r.status.as_str().eq_ignore_ascii_case(want))
+                    });
+                    (window.drain(wanted).await?, None)
+                }
+                None => {
+                    window
+                        .counted(ops.get_admin_runners(&q), emit.machine(), |p| {
+                            ops.get_admin_runners_page(&q, p)
+                        })
+                        .await?
+                }
             };
-            let runners: Vec<ActionRunner> = match &a.status {
-                Some(want) => runners
-                    .into_iter()
-                    .filter(|r| r.status.as_str().eq_ignore_ascii_case(want))
-                    .collect(),
-                None => runners,
-            };
-            emit.many(&runners, total, "runners", |table, runners| {
+            emit.many(&runners, total, window, "runners", |table, runners| {
                 table.headers(["ID", "NAME", "STATUS", "OWNERSHIP", "LABELS", "VERSION"]);
                 for r in runners {
                     table.row([
@@ -166,7 +166,7 @@ mod tests {
             FakeTransport::new(),
             "GET",
             "/api/v1/admin/actions/runners",
-            Canned::json(200, RUNNERS),
+            testing::one_page(RUNNERS),
         ));
         let api = testing::api(fake.clone());
         let globals = GlobalOpts::default();
@@ -177,7 +177,10 @@ mod tests {
                 Emit::new(&globals, None, &crate::output::Term::tty(100), &mut buf).unwrap();
             run(&api, &globals, &mut emit, &Cmd::List(args)).await.unwrap();
         }
-        assert_eq!(fake.calls()[0].query_param("visible"), Some("true"));
+        assert_eq!(
+            testing::calls(&fake, "GET", "/api/v1/admin/actions/runners")[0].query_param("visible"),
+            Some("true")
+        );
         insta::assert_snapshot!(String::from_utf8(buf).unwrap());
     }
 
@@ -200,7 +203,10 @@ mod tests {
                 Emit::new(&globals, None, &crate::output::Term::piped(), &mut buf).unwrap();
             run(&api, &globals, &mut emit, &Cmd::List(args)).await.unwrap();
         }
-        assert_eq!(fake.calls()[0].query_param("visible"), Some("false"));
+        assert_eq!(
+            testing::calls(&fake, "GET", "/api/v1/admin/actions/runners")[0].query_param("visible"),
+            Some("false")
+        );
     }
 
     #[tokio::test]
@@ -209,7 +215,7 @@ mod tests {
             FakeTransport::new(),
             "GET",
             "/api/v1/admin/actions/runners",
-            Canned::json(200, RUNNERS),
+            testing::one_page(RUNNERS),
         ));
         let api = testing::api(fake);
         let globals = GlobalOpts::default();

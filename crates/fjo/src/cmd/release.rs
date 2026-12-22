@@ -27,15 +27,15 @@ use std::path::{Path, PathBuf};
 use clap::{Args as ClapArgs, Subcommand};
 use forgejo_client::query::RepoCompareDiffQuery;
 use forgejo_core::error::{Error, ErrorKind, Result};
-use forgejo_core::http::{Accept, Part, Progress, Request};
+use forgejo_core::http::{Part, Progress};
 use forgejo_core::types::ids::ReleaseId;
-use forgejo_model::{Attachment, Release};
+use forgejo_model::{Attachment, AttachmentType, Release};
 use futures::StreamExt;
 
 use crate::cmd::issue::shared::{self, BodyFlags, Cx, Out, ReleasePatch};
 use crate::cmd::support;
 use crate::global::GlobalOpts;
-use crate::output::{self, Dest, Table, Term};
+use crate::output::{self, Dest, Table, Term, escape};
 use crate::runtime::Runtime;
 
 #[derive(Debug, ClapArgs)]
@@ -86,10 +86,6 @@ pub struct TagArgs {
 
 #[derive(Debug, ClapArgs)]
 pub struct ListArgs {
-    /// Maximum number of releases (also settable as --limit)
-    #[arg(short = 'L', value_name = "N")]
-    pub limit: Option<usize>,
-
     /// Only drafts, or only published releases
     #[arg(long, value_name = "BOOL")]
     pub draft: Option<bool>,
@@ -312,8 +308,9 @@ async fn list(cx: &Cx, globals: &GlobalOpts, a: &ListArgs) -> Result<()> {
     if let Some(v) = a.prerelease {
         query = query.with_pre_release(v);
     }
-    let cap = support::limit(a.limit, globals);
-    let mut stream = cx.api.repo().list_releases(cx.owner()?, cx.name()?, &query).take(cap);
+    let window = support::Window::new(globals);
+    let mut stream =
+        std::pin::pin!(window.apply(cx.api.repo().list_releases(cx.owner()?, cx.name()?, &query)));
 
     let mut releases: Vec<Release> = Vec::new();
     while let Some(item) = stream.next().await {
@@ -323,20 +320,20 @@ async fn list(cx: &Cx, globals: &GlobalOpts, a: &ListArgs) -> Result<()> {
     if cx.out.is_machine() {
         return cx.out.machine(support::to_value(&releases)?, &cx.term);
     }
-    if releases.is_empty() {
-        support::note(&cx.term, &format!("no releases in {}", cx.repo()?));
-        return cx.out.table(&Table::new(&cx.term));
-    }
-
     // What the capped stream could not say — see `support::total_if_truncated`.
     let total = {
         let (owner, name) = (cx.owner()?, cx.name()?);
         let ops = cx.api.repo();
-        support::total_if_truncated(releases.len(), cap, |p| {
+        support::total_if_truncated(releases.len(), window, |p| {
             ops.list_releases_page(owner, name, &query, p)
         })
         .await
     };
+    if releases.is_empty() {
+        let otherwise = format!("no releases in {}", cx.repo()?);
+        support::note(&cx.term, &window.empty_note(total, otherwise));
+        return cx.out.table(&Table::new(&cx.term));
+    }
 
     let mut table = Table::new(&cx.term);
     table.headers(["TAG", "TITLE", "KIND", "ASSETS", "PUBLISHED"]);
@@ -503,6 +500,7 @@ async fn view(cx: &Cx, a: &ViewArgs) -> Result<()> {
     if cx.out.is_machine() {
         return cx.out.machine(support::to_value(&release)?, &cx.term);
     }
+    let release = escape::shown(&cx.term, release)?;
 
     let mut text = String::new();
     text.push_str(&format!("{} — {}\n", release.tag_name, release.name));
@@ -828,15 +826,7 @@ async fn download(cx: &Cx, globals: &GlobalOpts, a: &DownloadArgs) -> Result<()>
                 )));
             }
         }
-        stream_to(
-            cx,
-            &asset.browser_download_url,
-            &dest,
-            &asset.name,
-            Some(asset.size as u64),
-            globals,
-        )
-        .await?;
+        stream_to(cx, asset, &dest, globals).await?;
     }
     Ok(())
 }
@@ -895,15 +885,11 @@ fn existing_path(dest: &Dest) -> Option<PathBuf> {
     }
 }
 
-async fn stream_to(
-    cx: &Cx,
-    url: &str,
-    dest: &Dest,
-    name: &str,
-    size: Option<u64>,
-    globals: &GlobalOpts,
-) -> Result<()> {
-    let (mime, mut body) = web_get(cx, url).await?;
+async fn stream_to(cx: &Cx, asset: &Attachment, dest: &Dest, globals: &GlobalOpts) -> Result<()> {
+    let name = &asset.name;
+    // The server does not know how large a file on another host is.
+    let size = u64::try_from(asset.size).ok().filter(|_| asset.r#type != AttachmentType::External);
+    let (mime, mut body) = web_get(cx, asset).await?;
     let bar = ProgressBar::for_upload(&cx.term, name, size);
     let written = write_stream(&mime, &mut body, dest, cx, globals, &bar).await?;
     bar.finish();
@@ -923,8 +909,7 @@ async fn write_stream(
     globals: &GlobalOpts,
     bar: &ProgressBar,
 ) -> Result<u64> {
-    output::guard_binary(mime, &cx.term, dest, globals.force)?;
-    let mut sink = output::open_dest(dest)?;
+    let mut sink = output::open_body(mime, dest, &cx.term, globals.force)?;
     let mut total = 0u64;
     while let Some(chunk) = body.next().await {
         let chunk = chunk?;
@@ -956,35 +941,42 @@ fn report_written(cx: &Cx, dest: &Dest, name: &str, bytes: u64) -> Result<()> {
     }
 }
 
-/// GET an absolute URL under the instance's **web** root rather than its API root.
-///
-/// Release assets have no API route that returns bytes — `GET /releases/{id}/assets/{id}` answers
-/// with JSON — so the only way to fetch one is `Attachment.browser_download_url`. `Client` builds
-/// every URL as `api_base + path`, and `api_base` is exactly `web_base + "/api/v1"`, so the path
-/// is prefixed with `/../..` to climb back out: URL parsing removes dot segments (RFC 3986
-/// §5.2.4), and `https://host/api/v1/../../owner/repo/releases/download/v1/x.tgz` is sent as
-/// `https://host/owner/repo/releases/download/v1/x.tgz` — with the same credentials, retry policy
-/// and error classification as every other request, which is the reason not to reach for a bare
-/// HTTP client here.
-///
-/// **This is a workaround.** `forgejo-core` should grow a `Client::web_bytes(&str)`; it is
-/// reported alongside this change.
-///
-/// A URL that is not under the web root is refused rather than followed. Forgejo supports
-/// *external* attachments whose URL points anywhere, and following one would make the server able
-/// to aim an authenticated client at a host of its choosing.
-async fn web_get(cx: &Cx, url: &str) -> Result<(String, forgejo_core::http::ByteStream)> {
-    let base = cx.api.client().web_base();
-    let rest = url.strip_prefix(base).ok_or_else(|| {
-        support::usage(format!(
-            "{url} is outside {base}. Download this external attachment separately; fjo will not send your token to another host."
-        ))
-    })?;
-    let rest = if rest.starts_with('/') { rest.to_owned() } else { format!("/{rest}") };
-    let req = Request::get(format!("/../..{rest}")).accept(Accept::Any);
-    cx.trace(&format!("GET {base}{rest}"));
-    let (mime, body) = cx.api.client().bytes(req).await?;
+/// GET a release asset. No API route returns its bytes — `GET /releases/{id}/assets/{id}` answers
+/// with JSON — so the only way to fetch one is `Attachment.browser_download_url`. The instance's
+/// own is asked for at the configured address with the token; an external one, a link the release's
+/// author gave, at its own without.
+async fn web_get(cx: &Cx, asset: &Attachment) -> Result<(String, forgejo_core::http::ByteStream)> {
+    let client = cx.api.client();
+    let given = &asset.browser_download_url;
+    let trace = |url: &str| cx.trace(&format!("GET {}", forgejo_core::http::redact::url(url)));
+    let (mime, body) = if asset.r#type == AttachmentType::External {
+        trace(given);
+        client.external_bytes(given).await?
+    } else {
+        let url = own_asset_path(given, &asset.uuid)
+            .map_or_else(|| given.clone(), |path| format!("{}/{path}", client.web_base()));
+        trace(&url);
+        client.web_bytes(&url).await?
+    };
     Ok((mime.as_str().to_owned(), body))
+}
+
+/// The path of one of the instance's own assets below its root, from the URL the server gives for
+/// it: `attachments/UUID`, or `OWNER/REPO/releases/download/TAG/NAME`.
+///
+/// That URL starts with the server's `ROOT_URL`, which need not be the address fjo reaches it at
+/// — in a job that is often an internal `http://forgejo:3000` — so only its end is of use. What
+/// comes before is `ROOT_URL`'s own path prefix. `None` for anything else.
+fn own_asset_path(url: &str, uuid: &str) -> Option<String> {
+    let (_, rest) = url.split_once("://")?;
+    let (_, path) = rest.split(['?', '#']).next()?.split_once('/')?;
+    let segments: Vec<&str> = path.split('/').collect();
+    let last = |n: usize| segments.len().checked_sub(n).and_then(|at| segments.get(at..));
+    let own = match last(2) {
+        Some(["attachments", id]) if !id.is_empty() && *id == uuid => last(2),
+        _ => last(6).filter(|s| matches!(s, [_, _, "releases", "download", _, _])),
+    };
+    own.map(|segments| segments.join("/"))
 }
 
 // ------------------------------------------------------------------------------- helpers
@@ -1187,13 +1179,9 @@ mod tests {
     /// The asset download goes to the **web** root, because no API route serves the bytes.
     #[tokio::test]
     async fn an_asset_is_fetched_from_the_web_root_not_the_api() {
-        // Registered at the *unresolved* path, because `FakeTransport` matches the URL string
-        // it is handed and does no URL parsing. A real transport parses first, and dot-segment
-        // removal turns this into `/perf3ct/fjo/releases/download/v1.0.0/checksums.txt` — which
-        // the itest against a real Forgejo is what actually proves. See `web_get`.
         let fake = Arc::new(by_tag().on_fn(
             method!("GET"),
-            "/api/v1/../../perf3ct/fjo/releases/download/v1.0.0/checksums.txt",
+            "/perf3ct/fjo/releases/download/v1.0.0/checksums.txt",
             |_| Canned::new(200).with_header("content-type", "text/plain").with_body("deadbeef"),
         ));
         let buf = Arc::new(Mutex::new(Vec::new()));
@@ -1211,36 +1199,88 @@ mod tests {
         };
         download(&cx, &globals, &args).await.unwrap();
 
-        let get = fake
-            .calls()
-            .into_iter()
-            .find(|c| c.path.ends_with("checksums.txt"))
-            .expect("the asset request");
-        // It climbs out of `/api/v1` rather than asking the API for bytes it does not serve.
-        assert_eq!(
-            get.path, "/api/v1/../../perf3ct/fjo/releases/download/v1.0.0/checksums.txt",
-            "{}",
-            get.url
-        );
         assert_eq!(std::fs::read(dir.path().join("checksums.txt")).unwrap(), b"deadbeef");
     }
 
     /// Bug this prevents: following an *external* attachment URL with the user's token attached.
     /// Forgejo lets a release point an asset at any host, so the URL is server-controlled data.
     #[tokio::test]
-    async fn an_external_attachment_url_is_refused() {
-        let fake = Arc::new(FakeTransport::new());
+    async fn an_external_asset_is_downloaded_without_a_credential() {
+        let fake = Arc::new(FakeTransport::new().fallback(Canned::new(200).with_body("bytes")));
         let buf = Arc::new(Mutex::new(Vec::new()));
         let globals = GlobalOpts::default();
         let cx = cx(fake.clone(), &buf, &globals, Term::piped());
+        // The second is on the instance: the author of a release chose it all the same.
+        for url in ["https://me:pw@files.example.net/x.tar.gz", "https://git.example.org/x"] {
+            let asset = asset(url, AttachmentType::External);
+            assert!(web_get(&cx, &asset).await.is_ok(), "{url}");
+            let call = fake.calls().pop().expect("one request");
+            assert_eq!(call.url, url.replace("me:pw@", ""));
+            assert!(call.header("authorization").is_none(), "{url}");
+        }
+        // One the server calls its own and whose address says otherwise is not asked for.
+        let odd = asset("https://evil.example.net/x.tar.gz", AttachmentType::Attachment);
+        let sent = fake.call_count();
         // `unwrap_err` would need `Debug` on a `ByteStream`, which is a trait object.
-        let e = match web_get(&cx, "https://evil.example.net/x.tar.gz").await {
-            Err(e) => e,
-            Ok(_) => panic!("an off-instance URL must be refused"),
-        };
+        let Err(e) = web_get(&cx, &odd).await else { panic!("refused") };
         assert_eq!(e.exit_code(), 2);
-        assert!(e.to_string().contains("external attachment"), "{e}");
-        assert_eq!(fake.call_count(), 0, "not one byte is sent anywhere");
+        assert!(e.to_string().contains("will not send your token"), "{e}");
+        assert_eq!(fake.call_count(), sent, "not one byte is sent anywhere");
+    }
+
+    fn asset(url: &str, r#type: AttachmentType) -> Attachment {
+        Attachment {
+            browser_download_url: url.to_owned(),
+            r#type,
+            uuid: "6f1c".to_owned(),
+            ..Attachment::default()
+        }
+    }
+
+    /// Bug this prevents: `release download` failing wherever the instance is reached by another
+    /// address than its `ROOT_URL`, as in most jobs.
+    #[tokio::test]
+    async fn an_asset_is_fetched_at_the_address_the_instance_is_configured_with() {
+        let fake = Arc::new(FakeTransport::new().fallback(Canned::new(200).with_body("bytes")));
+        for (base, given, asked) in [
+            (
+                "http://forgejo:3000",
+                "https://git.example.org/attachments/6f1c",
+                "/attachments/6f1c",
+            ),
+            (
+                "http://forgejo:3000",
+                "https://example.org/git/attachments/6f1c",
+                "/attachments/6f1c",
+            ),
+            (
+                "https://example.org/in",
+                "http://example.org:3000/a/b/o/r/releases/download/v1%2F0/x%20y.tgz",
+                "/o/r/releases/download/v1%2F0/x%20y.tgz",
+            ),
+            (
+                "http://forgejo:3000",
+                "https://git.example.org/attachments/attachments/releases/download/attachments/x",
+                "/attachments/attachments/releases/download/attachments/x",
+            ),
+        ] {
+            let client = Client::builder(base, Auth::token("t"))
+                .transport(fake.clone())
+                .build()
+                .expect("a well-formed base URL");
+            let buf = Arc::new(Mutex::new(Vec::new()));
+            let out = Out::to_buffer(
+                &GlobalOpts::default(),
+                forgejo_client::fields::FIELDS_RELEASE,
+                &buf,
+            );
+            let slug = Some(RepoSlug::new("o", "r"));
+            let cx = Cx::for_test(forgejo_client::Api::new(client), slug, Term::piped(), out);
+            assert!(web_get(&cx, &asset(given, AttachmentType::Attachment)).await.is_ok());
+            let call = fake.calls().pop().expect("one request");
+            assert_eq!(call.url, format!("{base}{asked}"));
+            assert_eq!(call.header("authorization"), Some("token t"));
+        }
     }
 
     /// Bug this prevents: wrapping an upload failure in a local message. Forgejo answers 413
@@ -1292,6 +1332,37 @@ mod tests {
         };
         let e = download(&cx, &globals, &args).await.unwrap_err();
         assert!(e.to_string().contains("checksums.txt"), "{e}");
+    }
+
+    /// Bug this prevents: every file opened after the first in one invocation being appended to
+    /// instead of replaced, so `-D dir --clobber` left the second asset as the old bytes with
+    /// the new ones tacked on.
+    #[tokio::test]
+    async fn clobbering_two_assets_replaces_both() {
+        let fake =
+            Arc::new(by_tag().fallback(Canned::bytes(200, "application/octet-stream", "NEW")));
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let globals = GlobalOpts::default();
+        crate::session::begin(&globals);
+        let cx = cx(fake, &buf, &globals, Term::piped());
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["fjo-x86_64.tar.gz", "checksums.txt"] {
+            std::fs::write(dir.path().join(name), "OLD CONTENTS").unwrap();
+        }
+        let args = DownloadArgs {
+            target: TagArgs { tag: "v1.0.0".to_owned() },
+            pattern: Vec::new(),
+            archive: None,
+            dir: Some(dir.path().to_path_buf()),
+            output: None,
+            clobber: true,
+            skip_existing: false,
+        };
+        download(&cx, &globals, &args).await.unwrap();
+        for name in ["fjo-x86_64.tar.gz", "checksums.txt"] {
+            let got = std::fs::read_to_string(dir.path().join(name)).unwrap();
+            assert_eq!(got, "NEW", "{name}");
+        }
     }
 
     /// Bug this prevents: a server-chosen asset name escaping `-D/--dir`. `browser_download_url`

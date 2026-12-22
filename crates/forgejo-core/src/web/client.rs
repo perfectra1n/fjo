@@ -36,8 +36,10 @@ use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use secrecy::{ExposeSecret, SecretString};
 
+use crate::config::hosts::is_dot_segment;
 use crate::error::{Error, ErrorKind, Result};
 use crate::http::transport::{HttpRequest, OutBody, ReqwestTransport, TlsPolicy, Transport};
+use crate::http::{InstanceRoot, redact};
 
 /// One cookie to present. The value is secret: a session cookie is a bearer credential.
 #[derive(Clone)]
@@ -168,6 +170,7 @@ pub struct WebClient {
     transport: Arc<dyn Transport>,
     /// `https://host[/subpath]`, no trailing slash. Never ends in `/api/v1`.
     web_base: String,
+    neighbours: Vec<String>,
     headers: HeaderMap,
 }
 
@@ -215,9 +218,33 @@ impl WebClient {
         );
         Self {
             transport: Arc::new(transport),
-            web_base: web_base.trim_end_matches('/').trim_end_matches("/api/v1").to_owned(),
+            web_base: redact::without_userinfo(web_base)
+                .trim_end_matches('/')
+                .trim_end_matches("/api/v1")
+                .to_owned(),
+            neighbours: Vec::new(),
             headers,
         }
+    }
+
+    /// As [`crate::http::ClientBuilder::neighbours`]: a session cookie goes to none of these.
+    #[must_use]
+    pub fn neighbours<'a>(mut self, urls: impl IntoIterator<Item = &'a str>) -> Self {
+        self.neighbours = urls.into_iter().map(str::to_owned).collect();
+        self
+    }
+
+    fn root(&self) -> Result<InstanceRoot> {
+        let neighbours = self.neighbours.iter().map(String::as_str);
+        Ok(InstanceRoot::parse(&self.web_base)?.with_neighbours(neighbours))
+    }
+
+    /// Send reads, and withhold every write into `log` instead of sending it: the web-route half
+    /// of [`crate::http::ClientBuilder::dry_run`], over whichever transport this client has.
+    #[must_use]
+    pub fn dry_run(mut self, log: Arc<crate::dry_run::DryRunLog>) -> Self {
+        self.transport = Arc::new(crate::dry_run::DryRunTransport::new(self.transport, log));
+        self
     }
 
     pub fn web_base(&self) -> &str {
@@ -233,17 +260,27 @@ impl WebClient {
     /// after.
     pub fn url_for(&self, path: &str) -> Result<String> {
         let trimmed = path.trim_start_matches('/');
+        let shown = redact::url(path);
         if trimmed.contains("://") || path.starts_with("//") {
             return Err(Error::new(ErrorKind::Usage(format!(
-                "a web path must be relative to the instance, but {path} names a host"
+                "a web path must be relative to the instance, but {shown} names a host"
             ))));
         }
-        if trimmed.split('/').any(|seg| seg == "..") {
+        // As the URL parser reads it: `%2e%2e` is `..`, and `\` separates like `/`.
+        let only_path = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+        let url = format!("{}/{trimmed}", self.web_base);
+        if only_path.split(['/', '\\']).any(is_dot_segment) {
             return Err(Error::new(ErrorKind::Usage(format!(
-                "a web path may not climb out of the instance with `..`: {path}"
+                "a web path may not climb out of the instance with `..`: {shown}"
             ))));
         }
-        Ok(format!("{}/{trimmed}", self.web_base))
+        if self.root()?.admit(&url).is_none() {
+            return Err(Error::new(ErrorKind::Usage(format!(
+                "{shown} is not on {}, and its session goes nowhere else",
+                self.web_base
+            ))));
+        }
+        Ok(url)
     }
 
     /// Send one request. No redirect is followed and no retry is made here; both are decisions
@@ -306,11 +343,59 @@ impl WebClient {
             }
         };
 
-        let req = HttpRequest { method, url: url.to_owned(), headers, body: out, timeout: None };
+        let req = HttpRequest {
+            method,
+            url: url.to_owned(),
+            headers,
+            body: out,
+            timeout: None,
+            instance: Some(self.root()?),
+        };
         let resp = self.transport.execute(req).await?;
         let status = resp.status;
         let headers = resp.headers.clone();
         let body = resp.bytes().await?;
         Ok(WebResponse { status, headers, body })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::http::FakeTransport;
+
+    /// Bug this prevents: a path that climbs out of the instance in a spelling only the URL
+    /// parser recognises, taking the session cookie to another instance on the host.
+    #[test]
+    fn a_path_cannot_climb_out_of_the_instance_however_it_is_spelled() {
+        let client = WebClient::with_transport("https://h.example/f1", FakeTransport::new());
+        for climbs in [
+            "../f2/x",
+            "/a/../../f2/x",
+            "/%2e%2e/f2/x",
+            "/.%2E/f2/x",
+            r"/..\f2/x",
+            r"\..\f2/x",
+            "/..%2ff2/x",
+            "/.\t./f2/x",
+            "//evil.example/x",
+            "https://evil.example/x",
+        ] {
+            assert!(client.url_for(climbs).is_err(), "{climbs}");
+            let e = client.url_for(&format!("{climbs}?token=s3cret")).unwrap_err();
+            assert!(!e.to_string().contains("s3cret"), "{e}");
+        }
+        for (path, url) in [
+            ("/o/r/projects?q=a/../b", "https://h.example/f1/o/r/projects?q=a/../b"),
+            ("o/r/src/v1..v2", "https://h.example/f1/o/r/src/v1..v2"),
+        ] {
+            assert_eq!(client.url_for(path).unwrap(), url);
+        }
+        // A session of the instance at the root stays off the ones fjo knows below it.
+        let root = WebClient::with_transport("https://h.example", FakeTransport::new());
+        assert!(root.url_for("/f1/x").is_ok());
+        let root = root.neighbours(["https://h.example", "https://h.example/f1"]);
+        assert!(root.url_for("/f1/x").is_err());
+        assert!(root.url_for("/f10/x").is_ok());
     }
 }

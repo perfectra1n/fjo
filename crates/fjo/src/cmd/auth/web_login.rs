@@ -23,7 +23,7 @@ use std::io::Write;
 use std::time::Duration;
 
 use forgejo_core::ErrorKind;
-use forgejo_core::config::{HostEntry, HostKey, SystemEnv};
+use forgejo_core::config::{EnvSecrets, HostEntry, HostKey, Hosts};
 use forgejo_core::error::{Error, Result, TokenSource};
 use forgejo_core::http::{Auth, Client, Credentials as HttpCredentials, TlsPolicy};
 use forgejo_core::oauth::{self, AuthorizeParams, Endpoints, Pkce, StoredOauth};
@@ -51,7 +51,7 @@ pub fn run(mut setup: Setup, ctx: Ctx<'_>) -> Result<()> {
     let client_id = client_id_for(&setup, &ctx);
     let entry = HostEntry::from_input(&ctx.url)?;
     let tls = crate::runtime::tls_policy(ctx.globals);
-    let client = anonymous_client(&entry, tls)?;
+    let client = anonymous_client(&setup.hosts, &entry, tls)?;
 
     // 1. Bind first: the port is part of the redirect URI, which is part of the authorize URL.
     let callback = Callback::bind(ctx.key.as_str())?;
@@ -121,6 +121,7 @@ pub fn run(mut setup: Setup, ctx: Ctx<'_>) -> Result<()> {
         // The same invariant the token login has: the session is filed under the account the
         // *server* says it belongs to, never under one the user asserted.
         let authed = crate::runtime::client_builder(
+            &setup.hosts,
             &entry.url,
             HttpCredentials::new(Auth::Bearer(stored.access_token.clone())),
             tls,
@@ -129,7 +130,9 @@ pub fn run(mut setup: Setup, ctx: Ctx<'_>) -> Result<()> {
         .build()?;
         let me = common::whoami(&authed).await?;
 
-        let mut creds = setup.credentials(Some(&ctx.key)).insecure_storage(ctx.insecure_storage);
+        let mut creds = setup
+            .credentials(&ctx.key, EnvSecrets::default())
+            .insecure_storage(ctx.insecure_storage);
         // No scopes recorded: Forgejo does not enforce scopes on an OAuth token, so a list here
         // would make `InsufficientScope` print a restriction that was never applied.
         let source = creds.store(
@@ -172,19 +175,19 @@ fn client_id_for(setup: &Setup, ctx: &Ctx<'_>) -> String {
 /// The exchange authenticates by the `client_id` in its body. Presenting a credential as well —
 /// and during `auth login` it would be the one being replaced — invites the server to
 /// authenticate the wrong one of the two.
-fn anonymous_client(entry: &HostEntry, tls: TlsPolicy) -> Result<Client> {
-    crate::runtime::client_builder(&entry.url, HttpCredentials::default(), tls).build()
+fn anonymous_client(hosts: &Hosts, entry: &HostEntry, tls: TlsPolicy) -> Result<Client> {
+    crate::runtime::client_builder(hosts, &entry.url, HttpCredentials::default(), tls).build()
 }
 
 /// Open a browser and wait for it to come back to the loopback port.
 fn open_and_wait(setup: &Setup, ctx: &Ctx<'_>, callback: &Callback, url: &str) -> Result<Params> {
     // The URL goes out first, and to stderr, whatever happens next. It is the one thing that
     // unblocks a user in every failure mode this function has.
-    let mut err = std::io::stderr().lock();
+    let mut err = crate::output::stderr();
     let _ = writeln!(err, "Open this URL to authorize fjo:\n\n  {url}\n");
     drop(err);
 
-    let browser = setup.config.resolved_browser(Some(ctx.key.as_str()), &SystemEnv);
+    let browser = setup.config.resolved_browser(Some(ctx.key.as_str()), &crate::env::PROCESS);
     if let Err(e) = support::open_url(&ctx.term, browser, url) {
         // Not fatal: the URL is already on screen, so a browser that will not start costs the
         // user a copy and paste rather than the login.
@@ -207,7 +210,7 @@ fn paste_back(ctx: &Ctx<'_>, url: &str) -> Result<Params> {
         ));
     }
 
-    let mut err = std::io::stderr().lock();
+    let mut err = crate::output::stderr();
     let _ = writeln!(err, "Open this URL to authorize fjo:\n\n  {url}\n");
     let _ = writeln!(
         err,
@@ -216,11 +219,11 @@ fn paste_back(ctx: &Ctx<'_>, url: &str) -> Result<Params> {
     );
     drop(err);
 
-    let pasted = support::interact::prompted(
-        "the redirect URL",
-        inquire::Text::new("Redirect URL:")
-            .with_help_message("the whole URL, starting http://127.0.0.1:")
-            .prompt(),
+    let pasted = support::interact::ask_with_help(
+        support::interact::Needed::Value("the redirect URL"),
+        "Redirect URL:",
+        None,
+        Some("the whole URL, starting http://127.0.0.1:"),
     )?;
 
     // Same parser as the listener, so a pasted URL and a real request cannot disagree.

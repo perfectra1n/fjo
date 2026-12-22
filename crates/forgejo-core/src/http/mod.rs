@@ -25,6 +25,7 @@
 pub mod auth;
 pub mod base64;
 pub mod encode;
+pub mod instance;
 pub mod multipart;
 pub mod paginate;
 pub mod redact;
@@ -64,6 +65,7 @@ use crate::error::{CredentialKind, Error, ErrorKind, RequestCtx, Result, TokenSo
 pub use http::Method;
 
 pub use auth::{Auth, Credentials, SudoStyle};
+pub use instance::InstanceRoot;
 pub use multipart::{Part, Progress};
 pub use paginate::{PageInfo, Paginator, StopReason};
 pub use retry::{RetryPolicy, WaitNotice};
@@ -390,6 +392,8 @@ struct Inner {
     api_base: String,
     /// `https://host[/subpath]`, no trailing slash. Used for the human-facing settings URL.
     web_base: String,
+    /// `web_base`, as the thing every URL a credential goes to has to be on.
+    root: InstanceRoot,
     /// Authority only, for messages.
     host: String,
     login: Option<String>,
@@ -405,6 +409,9 @@ struct Inner {
     /// See [`Client::capabilities`] for the deadlock that conflating the two would cause.
     caps_gate: tokio::sync::Mutex<()>,
     on_wait: Option<WaitSink>,
+    /// The user agent for a client of another host, when `transport` must not be used for one:
+    /// it does not verify certificates, which was asked for this instance alone.
+    verify_elsewhere: Option<String>,
 }
 
 /// The API client. Cheap to clone (one `Arc`), which the paginated streams rely on.
@@ -426,6 +433,7 @@ impl fmt::Debug for Client {
 /// Builder for [`Client`].
 pub struct ClientBuilder {
     base: String,
+    neighbours: Vec<String>,
     creds: Credentials,
     transport: Option<Arc<dyn Transport>>,
     retry: RetryPolicy,
@@ -435,6 +443,7 @@ pub struct ClientBuilder {
     probe_404: bool,
     on_wait: Option<WaitSink>,
     tls: TlsPolicy,
+    dry_run: Option<Arc<crate::dry_run::DryRunLog>>,
 }
 
 impl Client {
@@ -450,6 +459,7 @@ impl Client {
     pub fn builder(base_url: &str, auth: impl Into<Credentials>) -> ClientBuilder {
         ClientBuilder {
             base: base_url.to_owned(),
+            neighbours: Vec::new(),
             creds: auth.into(),
             transport: None,
             retry: RetryPolicy::default(),
@@ -459,6 +469,7 @@ impl Client {
             probe_404: true,
             on_wait: None,
             tls: TlsPolicy::Verify,
+            dry_run: None,
         }
     }
 
@@ -562,12 +573,10 @@ impl Client {
     ///
     /// # The host check is the point
     ///
-    /// `url` must be under [`Client::web_base`], and is refused otherwise. Forgejo supports
-    /// *external* attachments whose URL points anywhere the uploader likes, so following one
-    /// blindly would let a server aim an `Authorization`-bearing client at a host of its
-    /// choosing and harvest the token. A prefix match is not enough on its own — `https://host`
-    /// prefixes `https://host.evil.example` — so the character after the prefix must be a `/`,
-    /// a `?`, a `#`, or nothing at all.
+    /// `url` must be on this instance ([`InstanceRoot`]), and is refused otherwise. Forgejo
+    /// supports *external* attachments whose URL points anywhere the uploader likes, so following
+    /// one blindly would let a server aim an `Authorization`-bearing client at a host of its
+    /// choosing and harvest the token.
     ///
     /// Without this, callers reached the same place by asking for `/../..` and relying on RFC
     /// 3986 dot-segment removal to climb out of `/api/v1`. That works, and it is not something a
@@ -577,6 +586,41 @@ impl Client {
         let resp = self.web_send(&req, url).await?;
         let mime = Mime::new(resp.content_type().unwrap_or("application/octet-stream"));
         Ok((mime, resp.body))
+    }
+
+    /// GET a URL that is not the instance's, with none of its credentials: a release asset that
+    /// is a link to somewhere else.
+    ///
+    /// Certificates are verified even where they are not for the instance, and a user name or
+    /// password in `url` is not sent.
+    pub async fn external_bytes(&self, url: &str) -> Result<(Mime, ByteStream)> {
+        let shown = redact::url(url);
+        let mut at = reqwest::Url::parse(url)
+            .ok()
+            .filter(|u| matches!(u.scheme(), "http" | "https") && u.has_host())
+            .ok_or_else(|| {
+                Error::new(ErrorKind::Usage(format!("{shown} is not an address to download from")))
+            })?;
+        // These fail only for a URL without a host.
+        let _ = at.set_username("");
+        let _ = at.set_password(None);
+        let builder = Client::builder(&at.origin().ascii_serialization(), Auth::None)
+            .retry(self.inner.retry)
+            .probe_404(false);
+        let builder = match &self.inner.verify_elsewhere {
+            Some(user_agent) => builder.user_agent(user_agent.clone()),
+            None => builder.transport(Arc::clone(&self.inner.transport)),
+        };
+        builder.build()?.web_bytes(at.as_str()).await.map_err(|e| match e.kind() {
+            // Not a host to log in to.
+            ErrorKind::NotAuthenticated { .. } | ErrorKind::Forbidden { .. } => {
+                Error::new(ErrorKind::Usage(format!(
+                    "{shown} is not on this instance and asks for a login there; fjo sends no \
+                     credential to it. Download it with a browser."
+                )))
+            }
+            _ => e,
+        })
     }
 
     /// GET a JSON document from the instance's web root.
@@ -672,6 +716,7 @@ impl Client {
             inner: Arc::new(Inner {
                 api_base: self.inner.api_base.clone(),
                 web_base: self.inner.web_base.clone(),
+                root: self.inner.root.clone(),
                 host: self.inner.host.clone(),
                 login: self.inner.login.clone(),
                 creds: Credentials::default(),
@@ -682,6 +727,7 @@ impl Client {
                 caps: Mutex::new(None),
                 caps_gate: tokio::sync::Mutex::new(()),
                 on_wait: self.inner.on_wait.clone(),
+                verify_elsewhere: self.inner.verify_elsewhere.clone(),
             }),
         }
     }
@@ -693,20 +739,43 @@ impl Client {
     /// and `--debug` trace show. The request is dispatched with `url` as an override, so the
     /// path is never used to build the URL and cannot reintroduce the `/api/v1` prefix.
     fn web_request(&self, method: Method, url: &str) -> Result<Request> {
-        let base = &self.inner.web_base;
-        let rest = url.strip_prefix(base.as_str()).filter(|rest| {
-            // `https://forge.test` must not be treated as a prefix of
-            // `https://forge.test.evil.example/...`.
-            rest.is_empty() || rest.starts_with(['/', '?', '#'])
-        });
-        let Some(rest) = rest else {
-            return Err(Error::new(ErrorKind::Usage(format!(
-                "{url} is outside {base}. fjo will not send your token to this external URL. Download it separately with curl or a browser."
-            ))));
+        let Some(on) = self.inner.root.admit(url) else {
+            return Err(self.outside(url));
         };
-        let mut req = Request::new(method, if rest.is_empty() { "/" } else { rest });
+        let root = path_of(&self.inner.web_base);
+        let mut rest = on.path().get(root.len()..).unwrap_or_default().to_owned();
+        if let Some(query) = on.query() {
+            rest = format!("{rest}?{query}");
+        }
+        let mut req = Request::new(method, if rest.is_empty() { "/".to_owned() } else { rest });
         req.accept = Accept::Any;
         Ok(req)
+    }
+
+    fn outside(&self, url: &str) -> Error {
+        let base = &self.inner.web_base;
+        let url = redact::url(url);
+        Error::new(ErrorKind::Usage(format!(
+            "{url} is outside {base}. fjo will not send your token to this external URL. Download it separately with curl or a browser."
+        )))
+    }
+
+    /// The page a `Link: rel="next"` names, at an address the token may be sent to.
+    ///
+    /// Verbatim when it is on this instance. An instance reached by an address other than its own
+    /// `ROOT_URL` (an internal name, a tunnel) writes the other one in its links; the token goes
+    /// only where the user said, so the same page is asked for there, by the link's query.
+    fn next_page_url(&self, req: &Request, link: &str) -> String {
+        if self.is_on_instance(link) {
+            return link.to_owned();
+        }
+        let query = link.split_once('?').map_or("", |(_, q)| q.split('#').next().unwrap_or(q));
+        format!("{}{}?{query}", self.inner.api_base, req.path)
+    }
+
+    /// Whether `url` is on this instance, and so may be sent its credentials.
+    pub fn is_on_instance(&self, url: &str) -> bool {
+        self.inner.root.admit(url).is_some()
     }
 
     /// Every item of a paginated collection, as a stream.
@@ -900,6 +969,11 @@ impl Client {
             Some(u) => u.to_owned(),
             None => self.url_for(req, &extra_query),
         };
+        // Whoever made the URL, a user's `..` included: nothing goes out for an address that is
+        // not on the instance the headers above are for.
+        if self.inner.root.admit(&url).is_none() {
+            return Err(self.outside(&url));
+        }
 
         let body = match &req.body {
             Body::None => OutBody::Empty,
@@ -927,7 +1001,14 @@ impl Client {
             }
         };
 
-        Ok(HttpRequest { method: req.method.clone(), url, headers, body, timeout: req.timeout })
+        Ok(HttpRequest {
+            method: req.method.clone(),
+            url,
+            headers,
+            body,
+            timeout: req.timeout,
+            instance: Some(self.inner.root.clone()),
+        })
     }
 
     fn url_for(&self, req: &Request, extra_query: &[(&'static str, String)]) -> String {
@@ -1105,6 +1186,16 @@ impl ClientBuilder {
         self
     }
 
+    /// The addresses of every instance the caller knows, this one among them or not.
+    ///
+    /// Instances can share a host and differ in the path prefix alone, and then the one at the
+    /// root cannot tell another's URL from its own. Those of the others are never sent this one's
+    /// credentials; see [`InstanceRoot`].
+    pub fn neighbours<'a>(mut self, urls: impl IntoIterator<Item = &'a str>) -> Self {
+        self.neighbours = urls.into_iter().map(str::to_owned).collect();
+        self
+    }
+
     pub fn retry(mut self, policy: RetryPolicy) -> Self {
         self.retry = policy;
         self
@@ -1157,17 +1248,37 @@ impl ClientBuilder {
         self
     }
 
+    /// Send reads, and withhold every write into `log` instead of sending it.
+    ///
+    /// Wraps whichever transport [`ClientBuilder::build`] ends up with — the default one or one
+    /// supplied with [`ClientBuilder::transport`] — so the TLS policy and a test's fake both
+    /// stay as they were underneath. See [`crate::dry_run`].
+    pub fn dry_run(mut self, log: Arc<crate::dry_run::DryRunLog>) -> Self {
+        self.dry_run = Some(log);
+        self
+    }
+
     pub fn build(self) -> Result<Client> {
         let (api_base, web_base) = normalize_base(&self.base)?;
         let host = authority_of(&web_base);
+        let root = InstanceRoot::parse(&web_base)?
+            .with_neighbours(self.neighbours.iter().map(String::as_str));
+        let verify_elsewhere = (self.transport.is_none()
+            && self.tls == TlsPolicy::AcceptInvalidCerts)
+            .then(|| self.user_agent.clone());
         let transport: Arc<dyn Transport> = match self.transport {
             Some(t) => t,
             None => Arc::new(ReqwestTransport::with_tls(&self.user_agent, self.tls)?),
+        };
+        let transport: Arc<dyn Transport> = match self.dry_run {
+            Some(log) => Arc::new(crate::dry_run::DryRunTransport::new(transport, log)),
+            None => transport,
         };
         Ok(Client {
             inner: Arc::new(Inner {
                 api_base,
                 web_base,
+                root,
                 host,
                 login: self.login,
                 creds: self.creds,
@@ -1178,6 +1289,7 @@ impl ClientBuilder {
                 caps: Mutex::new(None),
                 caps_gate: tokio::sync::Mutex::new(()),
                 on_wait: self.on_wait,
+                verify_elsewhere,
             }),
         })
     }
@@ -1203,9 +1315,12 @@ fn normalize_base(base: &str) -> Result<(String, String)> {
     let with_scheme =
         if trimmed.contains("://") { trimmed.to_owned() } else { format!("https://{trimmed}") };
     if authority_of(&with_scheme).is_empty() {
-        return Err(Error::new(ErrorKind::Usage(format!("{base:?} has no host"))));
+        return Err(Error::new(ErrorKind::Usage(format!(
+            "{:?} has no host",
+            redact::url(&with_scheme)
+        ))));
     }
-    let web = with_scheme
+    let web = redact::without_userinfo(&with_scheme)
         .trim_end_matches('/')
         .trim_end_matches("/api/v1")
         .trim_end_matches('/')
@@ -1213,10 +1328,16 @@ fn normalize_base(base: &str) -> Result<(String, String)> {
     Ok((format!("{web}/api/v1"), web))
 }
 
+/// The path of `web_base`, empty for an instance at the root of its host.
+fn path_of(web_base: &str) -> &str {
+    let rest = web_base.split_once("://").map_or(web_base, |(_, r)| r);
+    rest.find('/').and_then(|i| rest.get(i..)).unwrap_or_default()
+}
+
 fn authority_of(url: &str) -> String {
     let rest = url.split_once("://").map_or(url, |(_, r)| r);
-    let rest = rest.split_once('@').map_or(rest, |(_, r)| r);
-    rest.split(['/', '?', '#']).next().unwrap_or("").to_owned()
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    authority.rsplit_once('@').map_or(authority, |(_, host)| host).to_owned()
 }
 
 /// Both ends, because the caller compares the result against a whole literal (`null`) as well
@@ -1364,12 +1485,12 @@ impl<T: DeserializeOwned> PageWalk<T> {
             return Ok(());
         }
 
+        let mut req = self.req.clone();
         let url = match &self.next {
-            Some(paginate::Next::Url(u)) => Some(u.clone()),
+            Some(paginate::Next::Url(u)) => Some(self.client.next_page_url(&req, u)),
             _ => None,
         };
 
-        let mut req = self.req.clone();
         if url.is_none() {
             if !self.per_page_resolved {
                 // One capabilities probe per stream, and only when we are constructing the URL
@@ -1845,6 +1966,33 @@ mod tests {
         assert_eq!(t.call_count(), 0, "a refused URL must never reach the network");
     }
 
+    /// Bug this prevents: the refusal of a URL printing the password or token in it, or the one in
+    /// the configured address; and that password making the instance's own URLs look foreign.
+    #[tokio::test]
+    async fn a_refused_url_is_shown_without_its_secrets() {
+        let t = Arc::new(FakeTransport::new().fallback(Canned::new(200)));
+        let c = Client::builder("https://me:s3cr@et@git.example.org", Auth::token("tok"))
+            .transport(t.clone())
+            .build()
+            .unwrap();
+        let Err(e) = c.web_bytes("https://you:s3cret@evil.example/a?token=s3cret").await else {
+            panic!("a URL elsewhere was fetched");
+        };
+        assert!(e.to_string().contains("evil.example/a"), "{e}");
+        assert!(!e.to_string().contains("s3cr"), "{e}");
+        assert_eq!(t.call_count(), 0);
+        assert!(c.web_bytes("https://git.example.org/a").await.is_ok());
+
+        assert_eq!(authority_of("https://me:p@ss@h:3000/x@y"), "h:3000");
+        assert_eq!(authority_of("https://h/x@y"), "h");
+        for base in ["https://me:s3cret@", "me:s3cret@"] {
+            let Err(e) = Client::builder(base, Auth::token("tok")).build() else {
+                panic!("an address without a host was taken");
+            };
+            assert!(!e.to_string().contains("s3cret"), "{e}");
+        }
+    }
+
     /// The `request:` line must name what was actually fetched. `wire_path` prefixes the API
     /// subpath, which would otherwise report a `/api/v1/…` path that does not exist.
     #[tokio::test]
@@ -2008,6 +2156,40 @@ mod tests {
             ReqwestTransport::with_tls("forgejo-core/test", tls)
                 .unwrap_or_else(|e| panic!("{tls:?} did not build: {e}"));
         }
+    }
+
+    /// Bug this prevents: a dry run's withheld write being retried, or a write slipping past the
+    /// wrapper because a test supplied its own transport. The fake underneath must see the read
+    /// and nothing else, and the error must name the request as the API sees it.
+    #[tokio::test]
+    async fn a_dry_run_client_reads_and_withholds_writes_without_retrying() {
+        let fake = Arc::new(FakeTransport::new().on(
+            Method::GET,
+            "/api/v1/user",
+            Canned::json(200, r#"{"id":1}"#),
+        ));
+        let log = crate::dry_run::DryRunLog::new();
+        let client = Client::builder("https://git.example.org", Auth::token("t"))
+            .transport(fake.clone())
+            .dry_run(log.clone())
+            .build()
+            .unwrap();
+
+        let user: serde_json::Value = client.json(Request::get("/user")).await.unwrap();
+        assert_eq!(user["id"], 1);
+
+        let e = client
+            .empty(Request::new(Method::DELETE, "/repos/o/r"))
+            .await
+            .expect_err("a write is withheld");
+        assert!(crate::dry_run::withheld(&e), "{e:?}");
+        assert_eq!(e.ctx.method.as_deref(), Some("DELETE"));
+        assert_eq!(
+            fake.call_count(),
+            1,
+            "the DELETE never reached the transport, and was not retried"
+        );
+        assert_eq!(log.entries().len(), 1);
     }
 
     // ------------------------------------------------------------------ the scope on a request

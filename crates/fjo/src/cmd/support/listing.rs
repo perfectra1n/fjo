@@ -11,7 +11,7 @@ use forgejo_core::error::Result;
 use serde_json::Value;
 
 use super::machine::Triad;
-use super::{fields, note, truncation_banner, usage};
+use super::{Window, fields, note, truncation_banner, usage};
 use crate::global::GlobalOpts;
 use crate::output::{self, Selection, Table, Term, project};
 use crate::runtime::Runtime;
@@ -26,16 +26,21 @@ pub enum Fields {
     /// is assembled from the contents API, and `fjo search topics` unwraps a response
     /// envelope. Names are still copied from the model, never invented.
     Custom(&'static [project::FieldSpec]),
+    /// A generated resource table, e.g. `forgejo_client::fields::FIELDS_ISSUE`, for output that is
+    /// a resource but not the whole response of any one operation.
+    Table(&'static [forgejo_client::meta_types::FieldSpec]),
     /// The command produces no JSON document at all (log text, a browser URL). `--json` on one
     /// of these is a usage error rather than an empty listing.
     None,
 }
 
 impl Fields {
-    fn specs(self) -> Vec<project::FieldSpec> {
+    /// The selectable fields, as `--json` lists them.
+    pub fn specs(self) -> Vec<project::FieldSpec> {
         match self {
             Self::Op(op_id) => fields::for_op(op_id),
             Self::Custom(specs) => specs.to_vec(),
+            Self::Table(table) => fields::for_table(table),
             Self::None => Vec::new(),
         }
     }
@@ -49,14 +54,12 @@ pub fn discover(globals: &GlobalOpts, fields: Fields) -> Result<bool> {
     let Some(raw) = globals.json.as_deref() else { return Ok(false) };
     let specs = fields.specs();
     if specs.is_empty() {
-        return Err(usage("this command has no selectable --json fields. Remove --json."));
+        let flag = globals.fields_flag();
+        return Err(usage(format!("this command has no selectable {flag} fields. Remove {flag}.")));
     }
     match project::resolve(raw, &specs)? {
         Selection::Discover => {
-            let term = Term::detect();
-            let mut out = std::io::stdout().lock();
-            project::write_field_list(&specs, &term, &mut out)?;
-            out.flush()?;
+            fields::print_list(&specs)?;
             Ok(true)
         }
         // Validated here so an unknown field is reported before the request rather than after
@@ -74,6 +77,9 @@ pub struct Listing<'a> {
     pub count: usize,
     /// The collection's total size when the server told us (`total_count`), for the banner.
     pub total: Option<i64>,
+    /// The part of the collection this is. Required, so that a list cannot be written that
+    /// ignores `--limit`, `--page` and `--paginate`.
+    pub window: Window,
     /// Plural noun for the banner and the empty note: `"runs"`, `"organizations"`.
     pub noun: &'a str,
 }
@@ -115,7 +121,8 @@ pub fn list_to(
     }
     table.render(out)?;
     if listing.count == 0 {
-        note(term, &format!("no {} found", listing.noun));
+        let total = listing.total.and_then(|t| u64::try_from(t).ok());
+        note(term, &listing.window.empty_note(total, format!("no {} found", listing.noun)));
     }
     Ok(())
 }
@@ -164,9 +171,10 @@ pub fn detail_to(
 /// uses: a filter that silently does nothing is worse than one that says it cannot apply.
 pub fn text(rt: &Runtime, globals: &GlobalOpts, body: &str) -> Result<()> {
     if globals.wants_machine_output() {
-        return Err(usage(
-            "this command returns plain text; --json, --jq, and --template are not supported",
-        ));
+        return Err(usage(format!(
+            "this command returns plain text, so {} has nothing to work on; drop it",
+            globals.machine_flag()
+        )));
     }
     let dest = output::dest_for(globals.output.as_deref());
     let mut out = output::open_dest(&dest)?;
@@ -208,6 +216,7 @@ mod tests {
             value: json!([{"username": "acme", "visibility": "public"}]),
             count: 1,
             total: Some(4),
+            window: Window::ALL,
             noun: "organizations",
         };
         let mut buf = Vec::new();
@@ -288,6 +297,7 @@ mod tests {
             value: json!([]),
             count: 0,
             total: None,
+            window: Window::ALL,
             noun: "organizations",
         };
         list_to(&mut buf, &Term::piped(), &globals(Some("username")), listing, |_| {}).unwrap();

@@ -22,8 +22,11 @@
 //! Persisting *before* the retry is the rule [`crate::oauth_refresh`] records for the same
 //! reason: a session used but not written down is one the next invocation has to mint again.
 
+use std::io::Write;
+
 use clap::{ArgMatches, Args as ClapArgs};
 use forgejo_core::ErrorKind;
+use forgejo_core::dry_run::{Withheld, WithheldRequest};
 use forgejo_core::error::{Error, Result};
 use forgejo_core::http::Method;
 use forgejo_core::web::session;
@@ -31,7 +34,6 @@ use forgejo_core::web::{Cookie, SESSION_COOKIE, WebBody, WebClient, WebCredentia
 
 use crate::api::fields::{self, Typing};
 use crate::global::GlobalOpts;
-use crate::output::{Filter, Pipeline, Template};
 use crate::runtime::Runtime;
 
 const ID_RAW_FIELD: &str = "web-raw-field";
@@ -167,10 +169,12 @@ async fn execute(
     args: &WebArgs,
     parsed: Vec<fields::Field>,
 ) -> Result<()> {
-    let (positional, raw_path) = args.split()?;
-    let method = method_for(args, positional, !parsed.is_empty())?;
+    let (method, raw_path) = method_and_path(args)?;
     let body = body_for(args, &parsed, &method)?;
     let path = substitute(&raw_path, rt, globals)?;
+    // Every output flag is checked before anything is sent — a bare `--csv`, a `--jq` that does
+    // not compile — so a usage error never follows a write that already happened.
+    let triad = crate::cmd::support::machine::Triad::untabled(globals)?;
 
     let m: Method = method.parse().map_err(|_| usage(format!("{method} is not an HTTP method")))?;
     let resp = request(rt, m, &path, body).await?;
@@ -178,7 +182,7 @@ async fn execute(
     // the server said rather than only that it said no.
     let shown = args.include || resp.status.is_success() || resp.status.is_redirection();
     if shown {
-        write_response(rt, globals, args, &resp)?;
+        write_response(rt, globals, args, &triad, &resp)?;
     }
     classify(&resp, &path)
 }
@@ -195,6 +199,19 @@ pub(crate) async fn request(
     body: WebBody,
 ) -> Result<WebResponse> {
     let client = rt.web_client()?;
+    // Withheld before the session is touched, so a dry run of a board move neither moves the
+    // card nor spends a sign-in on finding out it would have. A read still goes through, and
+    // still signs in if it has to: credential upkeep is what any read-only command does.
+    if let Some(dry_run) = crate::session::dry_run()
+        && !forgejo_core::dry_run::is_read(&method, path)
+    {
+        let url = client.url_for(path)?;
+        return Err(dry_run.log().withhold(Withheld::Request(WithheldRequest {
+            method,
+            url: forgejo_core::http::redact::url(&url).into_owned(),
+            body: forgejo_core::dry_run::describe_web_body(&url, &body),
+        })));
+    }
     let mut cred = rt
         .load_web_credential()?
         .ok_or_else(|| Error::new(ErrorKind::WebSessionMissing { host: rt.host().to_string() }))?;
@@ -259,13 +276,21 @@ async fn send(
 /// One line, once, when the only unrecoverable failure is approaching.
 fn warn_if_expiring(cred: &WebCredential) {
     if cred.is_expiring(EXPIRY_WARNING, jiff::Timestamp::now()) {
-        eprintln!(
+        crate::cmd::support::warn(&format!(
             "warning: the web session for {} lapses on {}; renew it with `fjo auth login \
              --with-password`",
             cred.user,
             cred.remember_expires_at.strftime("%Y-%m-%d")
-        );
+        ));
     }
+}
+
+/// The method and path this invocation sends, the path as it was typed: what the request is built with, and what decides whether a
+/// dry run treats it as a read ([`crate::cmd::policy::Effect::of`]).
+pub fn method_and_path(args: &WebArgs) -> Result<(String, String)> {
+    let (positional, path) = args.split()?;
+    let any_field = !args.raw_field.is_empty() || !args.field.is_empty();
+    Ok((method_for(args, positional, any_field)?, path))
 }
 
 fn method_for(args: &WebArgs, positional: Option<String>, any_field: bool) -> Result<String> {
@@ -317,14 +342,12 @@ fn write_response(
     rt: &Runtime,
     globals: &GlobalOpts,
     args: &WebArgs,
+    triad: &crate::cmd::support::machine::Triad,
     resp: &WebResponse,
 ) -> Result<()> {
+    let mut out = crate::cmd::support::Sink::new(globals);
     if args.include {
-        println!("HTTP/1.1 {}", resp.status);
-        for (name, value) in &resp.headers {
-            println!("{name}: {}", value.to_str().unwrap_or("<binary>"));
-        }
-        println!();
+        write_head(resp, &mut out)?;
     }
 
     let looks_json = resp
@@ -333,38 +356,36 @@ fn write_response(
         .and_then(|v| v.to_str().ok())
         .is_some_and(|t| t.contains("json"));
 
-    let wants_pipeline =
-        globals.json.is_some() || globals.jq.is_some() || globals.template.is_some();
-
-    if wants_pipeline && !looks_json {
-        return Err(usage(
-            "this route answered HTML, which --json, --jq and --template cannot filter. Drop \
-             them, or use -i to see the response as it came.",
-        ));
+    // Whether the answer is HTML is known only once it has come back; the request has been
+    // sent by then, and the message says so rather than reading as a refusal to send it.
+    if globals.wants_machine_output() && !looks_json {
+        return Err(usage(format!(
+            "the request was sent ({}), but this route answered HTML, which {} cannot \
+             work on. Drop it, or use -i to see the response as it came.",
+            resp.status,
+            globals.machine_flag()
+        )));
     }
 
     if looks_json {
         let value: serde_json::Value = serde_json::from_slice(&resp.body)
             .map_err(|e| usage(format!("the response is not valid JSON: {e}")))?;
-        let fields = globals.json.as_deref().map(|list| {
-            list.split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .collect::<Vec<_>>()
-        });
-        let filter = globals.jq.as_deref().map(Filter::compile).transpose()?;
-        let template = globals.template.as_deref().map(Template::parse).transpose()?;
-        let pipeline = Pipeline::new()
-            .fields(fields.as_deref())
-            .jq(filter.as_ref())
-            .template(template.as_ref());
-        let mut out = std::io::stdout();
-        return pipeline.render(value, rt.term(), &mut out);
+        triad.render(value, rt.term(), &mut out)?;
+    } else {
+        // As it came: a page need not be UTF-8.
+        crate::output::server_text(Box::new(&mut out), rt.term()).write_all(&resp.body)?;
     }
+    Ok(out.flush()?)
+}
 
-    print!("{}", resp.text());
-    Ok(())
+/// The status line and headers for `-i`, with a session the server just issued masked as
+/// `fjo api -i` masks it: the output is made to be pasted into a bug report.
+fn write_head(resp: &WebResponse, out: &mut impl Write) -> Result<()> {
+    writeln!(out, "HTTP/1.1 {}", resp.status)?;
+    for (name, value) in forgejo_core::http::redact::header_map(&resp.headers) {
+        writeln!(out, "{name}: {value}")?;
+    }
+    Ok(writeln!(out)?)
 }
 
 /// Turn a non-success status into a failure, the way `fjo api` does.
@@ -393,6 +414,27 @@ fn usage(msg: impl Into<String>) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: `fjo web -i` printing the session cookie a page just issued into a
+    /// terminal, a log or a bug report.
+    #[test]
+    fn a_session_in_the_response_head_is_masked() {
+        let mut resp = WebResponse {
+            status: "200".parse().unwrap(),
+            headers: Default::default(),
+            body: Default::default(),
+        };
+        for cookie in ["session=s3cret; Path=/; HttpOnly", "persistent=s3cret"] {
+            resp.headers.append("set-cookie", cookie.parse().unwrap());
+        }
+        resp.headers.insert("content-type", "text/html".parse().unwrap());
+        let mut out = Vec::new();
+        write_head(&resp, &mut out).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(!out.contains("s3cret"), "{out}");
+        assert_eq!(out.matches("set-cookie: ").count(), 2, "{out}");
+        assert!(out.contains("content-type: text/html\n"), "{out}");
+    }
 
     fn args(target: &[&str]) -> WebArgs {
         WebArgs {

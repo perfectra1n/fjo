@@ -18,20 +18,18 @@
 //! no local binding for a `grep` to find or a `Debug` to print.
 
 use forgejo_core::config::secrets::{CredentialStore, Token};
-use forgejo_core::config::{Config, Credentials, Env, HostEntry, HostKey, Hosts, SystemEnv};
+use forgejo_core::config::{Config, Credentials, Env, EnvSecrets, HostEntry, HostKey, Hosts};
 use forgejo_core::error::{ErrorKind, Result, TokenSource};
 use forgejo_core::http::{Auth, Client, Credentials as HttpCredentials, TlsPolicy};
 use forgejo_core::oauth::StoredOauth;
 
-/// The process environment as a `'static`, so [`Credentials`] can borrow it for the life of the
-/// command.
-///
-/// Mirrors [`crate::runtime`]'s own static rather than sharing it: that one is private, and
-/// `SystemEnv` is a zero-sized type, so a second one costs nothing.
-static SYS_ENV: SystemEnv = SystemEnv;
+use crate::global::GlobalOpts;
+use crate::runtime::{Chosen, resolve_host};
 
+/// The process environment as a `'static`, so [`Credentials`] can borrow it for the life of the
+/// command. The same one [`crate::runtime`] reads, fallbacks included.
 pub fn env() -> &'static dyn Env {
-    &SYS_ENV
+    &crate::env::PROCESS
 }
 
 /// `config.toml` plus `hosts.toml`, with `hosts.toml`'s load-time warnings already reported.
@@ -45,6 +43,11 @@ pub struct Setup {
 
 impl Setup {
     pub fn load() -> Result<Self> {
+        #[cfg(test)]
+        if crate::runtime::testing::active() {
+            let (config, hosts) = crate::runtime::testing::config()?;
+            return Ok(Self { config, hosts });
+        }
         let config = Config::load(env())?;
         let mut hosts = Hosts::load_at(&config.hosts_path())?;
         for kind in hosts.take_warnings() {
@@ -53,11 +56,51 @@ impl Setup {
         Ok(Self { config, hosts })
     }
 
-    /// A fresh [`Credentials`] honouring the stored `credential_store` preference for `host`.
-    pub fn credentials(&self, host: Option<&HostKey>) -> Credentials<'static> {
-        Credentials::new(env())
-            .with_preference(self.config.credential_store(host.map(HostKey::as_str)))
+    /// The login to act as on `host`, or `None` when none is recorded there: a host adopted from
+    /// the environment has only a token, which carries its own identity. A login asked for by
+    /// name has to exist.
+    pub fn login(&self, host: &HostKey, asked: Option<&str>) -> Result<Option<String>> {
+        match asked {
+            Some(_) => self.hosts.resolve_login(host, asked).map(Some),
+            None => Ok(self.hosts.resolve_login(host, None).ok()),
+        }
     }
+
+    /// The host this command is about: the one a command that reads no checkout would use.
+    ///
+    /// `-R` and `$FJO_REPO` name repositories, and these commands are about an instance, so one
+    /// that names another instance is refused. Going on would answer for a host the command line
+    /// does not say, which for `auth token` prints the wrong server's token.
+    pub fn choose(&mut self, globals: &GlobalOpts) -> Result<Chosen> {
+        let chosen = resolve_host(globals.host.as_deref(), &mut self.hosts, env())?;
+        same_host(globals, &self.hosts, &chosen.host)?;
+        Ok(chosen)
+    }
+
+    /// A fresh [`Credentials`] for `host`, honouring its stored `credential_store` preference.
+    /// The environment's token is in it only when it is said to be for a host.
+    pub fn credentials(&self, host: &HostKey, env_secrets_for: EnvSecrets) -> Credentials<'static> {
+        Credentials::new(env())
+            .with_preference(self.config.credential_store(Some(host.as_str())))
+            .with_env_secrets_for(env_secrets_for)
+    }
+}
+
+/// Refuses a `-R` or `$FJO_REPO` that names an instance other than `host`, the one an `auth`
+/// command is about.
+///
+/// Which instance it names is asked of `hosts`, like everywhere else: two can share an address and
+/// differ in the path prefix alone.
+pub fn same_host(globals: &GlobalOpts, hosts: &Hosts, host: &HostKey) -> Result<()> {
+    let Some((label, repo)) = crate::runtime::repo_with_host(globals, env()) else { return Ok(()) };
+    if hosts.resolve_repo(&repo).is_ok_and(|on| on.as_ref() == Some(host)) {
+        return Ok(());
+    }
+    let named = repo.host.map(|h| h.to_string()).unwrap_or_default();
+    Err(crate::cmd::support::usage(format!(
+        "{label} names a repository on {named}, but this command is about {host}; pass --host \
+         {named} to act on that instance, or drop {label}"
+    )))
 }
 
 /// Report a survivable problem on stderr, keeping the remedy the renderer attaches to it.
@@ -73,12 +116,13 @@ pub fn warn(kind: &ErrorKind) {
 /// whole difference between "your token was rejected" and "the token in your keyring under
 /// `fjo:me@git.example.org` was rejected".
 pub fn client_for(
+    hosts: &Hosts,
     entry: &HostEntry,
     token: &str,
     source: TokenSource,
     tls: TlsPolicy,
 ) -> Result<Client> {
-    crate::runtime::client_builder(&entry.url, HttpCredentials::new(Auth::token(token)), tls)
+    crate::runtime::client_builder(hosts, &entry.url, HttpCredentials::new(Auth::token(token)), tls)
         .token_source(source)
         .build()
 }
@@ -89,6 +133,7 @@ pub fn client_for(
 /// happens to accept that today because its parser tries a JWT parse first, so the mistake would
 /// not show up until the day it stopped being true.
 pub fn client_for_kind(
+    hosts: &Hosts,
     entry: &HostEntry,
     credential: &Credential,
     source: TokenSource,
@@ -98,7 +143,7 @@ pub fn client_for_kind(
         Credential::Pat(_) => Auth::token(credential.expose()),
         Credential::Oauth(_) => Auth::bearer(credential.expose()),
     };
-    crate::runtime::client_builder(&entry.url, HttpCredentials::new(auth), tls)
+    crate::runtime::client_builder(hosts, &entry.url, HttpCredentials::new(auth), tls)
         .token_source(source)
         .build()
 }

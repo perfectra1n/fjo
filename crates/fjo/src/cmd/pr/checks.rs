@@ -50,6 +50,7 @@ use crate::cmd::support;
 use crate::global::GlobalOpts;
 use crate::output::Term;
 use crate::output::color::autocolor;
+use crate::output::escape;
 use crate::output::table::Table;
 use crate::output::template::funcs::timeago;
 use crate::runtime::Runtime;
@@ -135,8 +136,8 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 rt.term(),
                 &found,
                 scoped,
-                &mut std::io::stdout().lock(),
-                &mut std::io::stderr().lock(),
+                &mut support::Sink::new(globals),
+                &mut crate::output::stderr(),
             )?;
             if status.statuses.is_empty() {
                 support::empty_note(rt.term(), "checks");
@@ -160,8 +161,9 @@ pub fn run_status(globals: &GlobalOpts, args: &StatusArgs) -> Result<()> {
             status_for(&api, &found, !matches!(wanted, support::machine::Wanted::Machine(_))).await;
 
         common::emit_or(&rt, globals, &wanted, &found.pr, || {
-            let mut out = std::io::stdout().lock();
-            out.write_all(common::detail(&found.pr, rt.term(), false).as_bytes())?;
+            let mut out = support::Sink::new(globals);
+            let pr = escape::shown(rt.term(), found.pr.clone())?;
+            out.write_all(common::detail(&pr, rt.term(), false).as_bytes())?;
             let mut table = Table::new(rt.term());
             table.row([
                 "mergeable".to_owned(),

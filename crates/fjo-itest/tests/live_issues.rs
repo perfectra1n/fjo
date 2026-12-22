@@ -2149,3 +2149,96 @@ fn the_issue_porcelain_drives_a_whole_issue_from_body_file_to_deletion() {
     let (code, body) = repo.api("GET", &format!("issues/{index}"), None);
     assert_eq!(code, 404, "the issue survived `fjo issue delete`: HTTP {code}: {body}");
 }
+
+// ------------------------------------------------------------------------ global behaviours
+
+/// `--dry-run` against a real server: the reads happen (the issue is found, the label resolved),
+/// the write is printed instead of sent, and the server is unchanged afterwards. The out-of-band
+/// reads are the proof — a dry run that exited 0 having sent the write would pass every other
+/// assertion here.
+#[test]
+fn a_dry_run_changes_nothing_on_the_server_and_says_what_it_would_have_sent() {
+    let inst = instance_or_skip!();
+    let repo = TestRepo::create_initialized(inst, "dryrun");
+    let n = seed_issue(&repo, "stays open");
+    let slug = repo.slug();
+
+    let close = inst.fjo(["issue", "close", &n.to_string(), "-R", &slug, "--dry-run"]);
+    close.assert_ok("fjo issue close --dry-run");
+    close
+        .assert_says(&format!("Dry run: would send PATCH {}", inst.base_url.trim_end_matches('/')));
+    close.assert_says("\"closed\"");
+    let (_, body) = repo.api("GET", &format!("issues/{n}"), None);
+    assert!(body.contains(r#""state":"open""#), "the issue was closed by a dry run: {body}");
+
+    let create = inst.fjo([
+        "issue",
+        "create",
+        "-R",
+        &slug,
+        "--title",
+        "never created",
+        "--body",
+        "b",
+        "--dry-run",
+        "--jq",
+        ".requests[0].body.title",
+    ]);
+    create.assert_ok("fjo issue create --dry-run --jq");
+    assert_eq!(create.stdout.trim(), "never created");
+    let (_, list) = repo.api("GET", "issues?state=all", None);
+    assert!(!list.contains("never created"), "a dry run created an issue: {list}");
+
+    let delete = inst.fjo(["repo", "delete", &slug, "--yes", "--dry-run"]);
+    delete.assert_ok("fjo repo delete --dry-run");
+    delete.assert_says("Dry run: would send DELETE");
+    let (code, _) = repo.api("GET", "", None);
+    assert_eq!(code, 200, "the repository is still there");
+}
+
+/// `--csv` over the same fields as `--json`, and `--page` counting items rather than the
+/// server's pages, both against what the server really holds.
+#[test]
+fn csv_and_page_read_the_same_list_the_server_holds() {
+    let inst = instance_or_skip!();
+    let repo = TestRepo::create_initialized(inst, "csvpage");
+    for title in ["first, with a comma", "second", "third"] {
+        seed_issue(&repo, title);
+    }
+    let slug = repo.slug();
+
+    let csv = inst.fjo(["issue", "list", "-R", &slug, "--csv", "number,title"]);
+    csv.assert_ok("fjo issue list --csv");
+    let lines: Vec<&str> = csv.stdout.lines().collect();
+    assert_eq!(lines.first(), Some(&"number,title"), "{}", csv.stdout);
+    assert_eq!(lines.len(), 4, "a header and three rows: {}", csv.stdout);
+    assert!(csv.stdout.contains("\"first, with a comma\""), "{}", csv.stdout);
+
+    // Newest first, so page 2 of one is the middle issue.
+    let page =
+        inst.fjo(["issue", "list", "-R", &slug, "-L", "1", "--page", "2", "--json", "title"]);
+    page.assert_ok("fjo issue list --page 2");
+    assert_eq!(page.json(), serde_json::json!([{"title": "second"}]));
+    let past =
+        inst.fjo(["issue", "list", "-R", &slug, "-L", "2", "--page", "3", "--json", "title"]);
+    past.assert_ok("a page past the end");
+    assert_eq!(past.json(), serde_json::json!([]));
+}
+
+/// A real 404, reported as one JSON line a program can branch on.
+#[test]
+fn a_server_failure_is_one_json_line_with_fjo_error_format() {
+    let inst = instance_or_skip!();
+    let repo = TestRepo::create_initialized(inst, "errjson");
+    let run = inst.fjo_env(
+        Path::new("."),
+        &[("FJO_ERROR_FORMAT", "json")],
+        ["issue", "view", "4242", "-R", &repo.slug()],
+    );
+    run.assert_code(5, "viewing an issue that does not exist");
+    assert!(run.stdout.is_empty());
+    let v: serde_json::Value = serde_json::from_str(run.stderr.trim()).expect("one JSON line");
+    assert_eq!(v["error"]["code"], 5);
+    assert_eq!(v["error"]["kind"], "not_found");
+    assert_eq!(v["error"]["status"], 404);
+}

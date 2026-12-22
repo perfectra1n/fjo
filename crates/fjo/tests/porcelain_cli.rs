@@ -30,7 +30,7 @@ use clap::{CommandFactory, Parser};
 /// porcelain groups. Only the porcelain half is under test, and it is the half where a collision
 /// with a global is possible, so this reconstructs it from the public `fjo::cmd::Porcelain`.
 #[derive(Parser)]
-#[command(name = "fjo")]
+#[command(name = "fjo", disable_help_subcommand = true)]
 struct Root {
     #[command(subcommand)]
     _command: fjo::cmd::Porcelain,
@@ -57,7 +57,7 @@ fn no_group_redeclares_a_global_flag() {
     // The globals a group must never take for itself, from `docs/porcelain-conventions.md`.
     const RESERVED: &[&str] = &[
         "repo", "host", "login", "json", "jq", "template", "color", "sudo", "otp", "debug",
-        "paginate", "limit", "output", "force",
+        "paginate", "limit", "output", "force", "dry-run", "csv", "page", "no-input", "cwd",
     ];
 
     let root = tree();

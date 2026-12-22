@@ -58,7 +58,7 @@ use forgejo_model::{CreatePullReviewComment, PullReviewComment, ReviewStateType,
 use futures::StreamExt;
 
 use super::common;
-use super::diff::sanitize;
+use super::diff::Look;
 use crate::cmd::support::{self, BodyOpts};
 use crate::global::GlobalOpts;
 use crate::output::Term;
@@ -120,7 +120,7 @@ pub fn run_threads(globals: &GlobalOpts, args: &ThreadsArgs) -> Result<()> {
                 if threads.is_empty() {
                     support::empty_note(rt.term(), "review threads");
                 }
-                let mut out = std::io::stdout().lock();
+                let mut out = support::Sink::new(globals);
                 out.write_all(render(&threads, rt.term()).as_bytes())?;
                 out.flush()?;
                 Ok(())
@@ -186,7 +186,9 @@ pub fn run_reply(globals: &GlobalOpts, args: &ReplyArgs) -> Result<()> {
         let supplied = args.body.resolve(&rt, "")?;
         let body = match supplied.into_text() {
             Some(b) if !b.trim().is_empty() => b,
-            _ if support::can_prompt(&rt) => support::interact::ask("Reply", None)?,
+            _ if support::can_prompt(&rt) => {
+                support::interact::ask(support::interact::Needed::Flag("--body"), "Reply", None)?
+            }
             _ => return Err(support::missing("-b/--body or -F/--body-file", "a reply body")),
         };
         if body.trim().is_empty() {
@@ -213,10 +215,7 @@ pub fn run_reply(globals: &GlobalOpts, args: &ReplyArgs) -> Result<()> {
             support::machine::Wanted::Machine(m) => {
                 support::machine::emit(&rt, globals, m, support::to_value(&reply)?)
             }
-            _ => {
-                println!("{}", reply.html_url);
-                Ok(())
-            }
+            _ => support::say(&reply.html_url),
         }
     })
 }
@@ -281,10 +280,15 @@ fn resolve_all(globals: &GlobalOpts, args: &ResolveArgs, resolve: bool) -> Resul
                 chosen.push(thread);
             }
         }
+        // The threads are independent, so a dry run previews every one of them.
+        let mut withheld = None;
         for thread in chosen {
-            set_resolved(&mut rt, &found.slug, thread, resolve).await?;
+            match set_resolved(&mut rt, &found.slug, thread, resolve).await {
+                Err(e) if forgejo_core::dry_run::withheld(&e) => withheld = withheld.or(Some(e)),
+                other => other?,
+            }
         }
-        Ok(())
+        withheld.map_or(Ok(()), Err)
     })
 }
 
@@ -420,9 +424,9 @@ pub(crate) fn thread_of(threads: &[Thread], id: CommentId) -> Option<&Thread> {
 
 /// `src/lib.rs:12`, or `src/lib.rs:7 (old)` for a comment on a removed line.
 pub(crate) fn location(comment: &PullReviewComment) -> String {
-    let path = sanitize(&comment.path, false);
+    let path = &comment.path;
     match (comment.position, comment.original_position) {
-        (0, 0) => path,
+        (0, 0) => path.clone(),
         (0, old) => format!("{path}:{old} (old)"),
         (new, _) => format!("{path}:{new}"),
     }
@@ -518,21 +522,22 @@ pub(crate) fn render(threads: &[Thread], term: &Term) -> String {
     let bold = style_by_name("bold").unwrap_or_default();
     let green = style_by_name("green").unwrap_or_default();
     let yellow = style_by_name("yellow").unwrap_or_default();
+    let look = Look::new(term, false);
     let mut out = String::new();
     for (n, thread) in threads.iter().enumerate() {
         if n > 0 {
             out.push('\n');
         }
         let root = thread.root();
-        out.push_str(&paint(term, bold, &location(root)));
+        out.push_str(&paint(term, bold, &look.text(&location(root))));
         out.push_str(&paint(term, dim, &format!(" · comment {} · ", root.id)));
         out.push_str(&match thread.resolver() {
-            Some(who) => paint(term, green, &format!("resolved by {}", who.login)),
+            Some(who) => paint(term, green, &look.text(&format!("resolved by {}", who.login))),
             None => paint(term, yellow, "unresolved"),
         });
         out.push('\n');
         for line in hunk_tail(&root.diff_hunk) {
-            out.push_str(&paint(term, dim, &format!("  │ {}\n", sanitize(line, false))));
+            out.push_str(&paint(term, dim, &format!("  │ {}\n", look.text(line))));
         }
         for comment in &thread.comments {
             let who = comment.user.as_ref().map(|u| u.login.as_str()).unwrap_or_default();
@@ -545,9 +550,9 @@ pub(crate) fn render(threads: &[Thread], term: &Term) -> String {
             } else {
                 format!(" • {when} • comment {}\n", comment.id)
             };
-            out.push_str(&format!("  {}", paint(term, bold, who)));
+            out.push_str(&format!("  {}", paint(term, bold, &look.text(who))));
             out.push_str(&paint(term, dim, &meta));
-            for line in sanitize(&comment.body, false).lines() {
+            for line in look.text(&comment.body).lines() {
                 out.push_str(&format!("    {line}\n"));
             }
         }

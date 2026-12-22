@@ -21,6 +21,8 @@ Projection happens **before** jq, matching `gh`. So `--json state --jq '.[].numb
 | Colour | on unless disabled | off unless forced |
 | Pager | used | never |
 
+Control characters in the data are made visible on a terminal: an issue title holding an escape sequence prints as `^[[2J` instead of clearing the screen. This holds for everything fjo prints on a terminal, whether a table, a view, a body from `fjo api` or an error message; `--json` spells them `\u001b`, which is the same string. Colour codes pass while colour is on, so a title can still colour itself. A pipe and an `--output` file get the bytes unchanged. To write your own colours, use the template functions `color` and `autocolor`, or pipe the `--jq` output.
+
 The piped form is a stable interface. `fjo pr list | cut -f2` works, and empty cells stay empty rather than collapsing, so column positions never shift.
 
 Environment:
@@ -28,7 +30,7 @@ Environment:
 - `NO_COLOR` (any non-empty value) or `CLICOLOR=0` disables colour.
 - `CLICOLOR_FORCE` (set and not `0`) forces it even when piped.
 - `FJO_FORCE_TTY`: an integer is an absolute width; a value ending in `%` is a percentage of the real width; any other non-empty value forces terminal behaviour with no width override.
-- `FJO_PAGER` → `PAGER` → `fjo config get pager`. Skipped when not a terminal, when empty, or when the command is literally `cat`. `LESS=FRX` is injected if unset.
+- `FJO_PAGER` → `PAGER` → `fjo config get pager`. Skipped when not a terminal, when the variable that answers is set but empty (`PAGER=` turns paging off rather than falling through to the config), or when the command is literally `cat`. `LESS=FRX` is injected only if `LESS` is unset; an empty `LESS=` is kept.
 - `FJO_NO_COMPAT_NOTES=1` silences the "your server sent a value this build does not know" note.
 
 ## Divergence 1: field names are snake_case
@@ -128,7 +130,7 @@ Two of those are subtle enough to be worth stating, because each was a real bug:
 
 | code | meaning |
 | --- | --- |
-| 0 | success — **including an empty result set** |
+| 0 | success — **including an empty result set**, and a `--dry-run` that stopped at a withheld write |
 | 1 | generic failure, including a failed check (`pr checks`) or failed CI (`ci`) |
 | 2 | usage error |
 | 3 | a newer release is available (`upgrade --check`) — nothing failed |
@@ -150,3 +152,16 @@ fjo upgrade --check; case $? in 0) ;; 3) fjo upgrade ;; *) echo "could not check
 A check that fails keeps the ordinary codes — 6 when github.com could not be reached, 8 when GitHub rate-limited the request, 1 otherwise — and is never reported as "up to date".
 
 `SIGPIPE` is restored to its default disposition at startup, so `fjo pr list | head -1` exits 0 silently instead of panicking with "failed printing to stdout".
+
+## `--csv`
+
+`--csv FIELDS` selects fields exactly as `--json FIELDS` does, against the same field table, and writes them as CSV: a header row of the names in the order given, one row per item, RFC 4180 quoting, `\n` line endings, and a leading `'` on any text cell a spreadsheet would run as a formula: one starting with `=`, `@`, a tab or a line break, or with `+` or `-` followed somewhere by `(`, `=`, `!`, `|` or `@` (`+SUM(A1)`, `-cmd|' /C calc'!A0`). A reaction (`+1`, `-1`), a negative number or a branch called `-fix-branch` is written as it is. A string cell is written as is, a number or boolean as its literal, `null` as an empty cell, and an array or object as compact JSON. A row whose only cell is empty is written as `""`, not as a blank line. Bare `--csv` lists the fields, like bare `--json`. It is an encoding of the one pipeline (`output::Encoding`), so every command with `--json` has it. It cannot be combined with `--json`, `--jq` or `--template`, or with `--dry-run` on a command that can write.
+
+## `--dry-run`
+
+The report of a dry run goes to stdout (or into the `--output` file, like any other output), after the command stops: one `Dry run: would send METHOD URL` block per withheld request with its body indented, and `Dry run: would run git …` per withheld `git` command. When the command stopped at a write rather than finishing, the last line says so (`Dry run: stopped at the first write; any later steps are not shown`): what follows a write usually depends on its answer. With `--json` or `--jq` on a command that can write, it is `{"dry_run":true,"requests":[…],"stopped_at_write":true|false}` instead (each request `{method,url,body}` or `{command}`), filtered by `--jq` when given, and that is then the whole of stdout: it is printed even when nothing was withheld (`"requests":[]`), the `--jq` always runs (so a broken one always fails), and whatever the command itself prints goes to stderr. Whether a command can write is decided per invocation: `notification list` reads, `notification list --mark-read` writes, and `fjo api`/`fjo web` go by the method they would send and its path, since Forgejo creates or replaces a runner registration token when `…/runners/registration-token` (API) or `…/runners/reset_registration_token` (web) is fetched, and confirms an address or an account when `/user/activate_email` or `/user/activate` is. Fetching a page is otherwise a read, and is sent, although it counts as a visit: opening an issue, a pull request or a repository with `fjo web` marks its notifications read, in a dry run too. Secret values are masked in bodies and in the query (the same names in both), as is any `user@`/`user:pass@` in a URL, and a URL in a body under a key ending in `url` or `urls` or containing `webhook` that points anywhere but the instance shows only its scheme and host — a webhook receiver's secret is its path. A `{"name": …, "value": …}` pair is judged by its name. Free text is not scanned for anything but URLs (credentials before a host count without a scheme too, as in `bob:pw@host/x.git`): a password written in an issue body is shown as typed. `git` reads still run, without optional locks (`GIT_OPTIONAL_LOCKS=0`, as every fjo git call has) and with automatic `gc` and `maintenance` turned off; a `fetch` of named refs (not `tag NAME`, and never `src:dst`) adds objects but moves no ref, tag or `FETCH_HEAD`. On git older than 2.29, which lacks `--no-write-fetch-head`, `FETCH_HEAD` is the one thing such a fetch still writes; on git older than 2.1, which lacks `--refmap`, the fetch is withheld instead, and on git older than 2.15, which cannot be stopped from refreshing the index, so is `status`. A dry run that fails before any write (a read that 404s) prints no JSON report: stdout stays empty and the error decides the exit code. One that fails after withholding writes prints them, with `"partial": true`, and the error still decides the exit code. A dry run of a command that only reads is just that command: it prompts, and opens an editor, as it would without the flag. The one difference is `git`: in every dry run, of a read as well, it may not ask for a password or a passphrase (`GIT_TERMINAL_PROMPT=0`), so a fetch that needs one fails instead of waiting. A command that never writes keeps its ordinary output, and its ordinary `--json`. See `fjo help formatting`.
+
+## `FJO_ERROR_FORMAT=json`
+
+With `FJO_ERROR_FORMAT=json`, a failure is one line of JSON on stderr: `{"error":{"code":…,"kind":…,"message":…,"status":…,"request":…,"detail":…}}`. The exit code is unchanged; `kind` names its class (`usage`, `authentication`, `not_found`, …); `status` and `request` appear when the failure was the server's answer; `detail` is the full text report. Success output is never affected. See `fjo help environment`.
+

@@ -9,6 +9,7 @@
 pub mod capabilities;
 pub mod config;
 pub mod context;
+pub mod dry_run;
 pub mod error;
 pub mod http;
 pub mod oauth;

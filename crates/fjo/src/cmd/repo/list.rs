@@ -5,17 +5,16 @@
 //! only what a stranger could see, and a `repo list` that silently omitted your private work would
 //! be worse than no command.
 //!
-//! Filtering is client-side, deliberately. `GET /repos/search` has server-side `archived`,
-//! `is_private` and `mode=fork|source` parameters, but it is a **single page** whose size the
-//! instance clamps to `max_response_items` — so `-L 200` against it would silently return 50.
-//! Walking `ItemStream` and filtering here means `-L` is honoured exactly, at the cost of fetching
-//! rows we then discard.
+//! Filtering is client-side. `GET /repos/search` has server-side `archived`, `is_private` and
+//! `mode=fork|source` parameters, but answers a different question: what matches among everything
+//! you can see, not what is yours. The filters run before `--limit` is counted, so `-L 20
+//! --archived` is twenty archived repositories, at the cost of fetching rows we then discard.
 
 use clap::Args as ClapArgs;
 use forgejo_client::Api;
 use forgejo_core::{ErrorKind, Result};
 use forgejo_model::Repository;
-use futures::StreamExt;
+use futures::TryStreamExt;
 
 use crate::cmd::support;
 use crate::global::GlobalOpts;
@@ -69,10 +68,6 @@ pub struct Args {
     #[arg(long, value_name = "TOPIC")]
     pub topic: Option<String>,
 
-    /// Maximum number of repositories. The long form is the global `--limit`
-    #[arg(short = 'L', value_name = "N")]
-    pub limit: Option<usize>,
-
     /// Open the owner's repository list in a browser
     #[arg(short = 'w', long)]
     pub web: bool,
@@ -98,8 +93,8 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             return support::open_web(&rt, &url);
         }
 
-        let limit = support::limit(args.limit, globals);
-        let repos = fetch(&api, owner.as_deref(), args, limit).await?;
+        let window = support::Window::new(globals);
+        let repos = fetch(&api, owner.as_deref(), args, window).await?;
 
         match &wanted {
             support::machine::Wanted::Machine(m) => {
@@ -107,71 +102,47 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             }
             _ => {
                 if repos.is_empty() {
-                    support::empty_note(rt.term(), "repositories");
+                    let note = window.empty_note(None, "no repositories".to_owned());
+                    support::note(rt.term(), &note);
                 }
-                print!("{}", table(&repos, rt.term()));
-                Ok(())
+                let mut out = support::writer(globals)?;
+                out.write_all(table(&repos, rt.term()).as_bytes())?;
+                Ok(out.flush()?)
             }
         }
     })
 }
 
-/// Walk the right collection, filtering as we go, until `limit` rows are in hand.
+/// Walk the right collection, filtering as we go, until the window is full.
 async fn fetch(
     api: &Api,
     owner: Option<&str>,
     args: &Args,
-    limit: usize,
+    window: support::Window,
 ) -> Result<Vec<Repository>> {
-    let mut out = Vec::new();
-    match owner {
-        None => {
-            let query = forgejo_client::query::UserCurrentListReposQuery::default();
-            let mut stream = api.user().current_list_repos(&query);
-            collect(&mut stream, args, limit, &mut out).await?;
+    let wanted = |repos: forgejo_core::http::ItemStream<Repository>| {
+        window.drain(repos.try_filter(|repo| std::future::ready(keep(repo, args))))
+    };
+    let Some(owner) = owner else {
+        let query = forgejo_client::query::UserCurrentListReposQuery::default();
+        return wanted(api.user().current_list_repos(&query)).await;
+    };
+    // `/users/{name}/repos` answers for organizations too on most instances, because an
+    // organization *is* a user row. Where it does not, the fallback is the org endpoint —
+    // tried only after a 404, so the ordinary case still costs one request.
+    let query = forgejo_client::query::UserListReposQuery::default();
+    match wanted(api.user().list_repos(owner, &query)).await {
+        Err(e)
+            if matches!(
+                e.kind(),
+                ErrorKind::ResourceNotFound { .. } | ErrorKind::RepoNotFound { .. }
+            ) =>
+        {
+            let query = forgejo_client::query::OrgListReposQuery::default();
+            wanted(api.org().list_repos(owner, &query)).await
         }
-        Some(owner) => {
-            // `/users/{name}/repos` answers for organizations too on most instances, because an
-            // organization *is* a user row. Where it does not, the fallback is the org endpoint —
-            // tried only after a 404, so the ordinary case still costs one request.
-            let query = forgejo_client::query::UserListReposQuery::default();
-            let mut stream = api.user().list_repos(owner, &query);
-            match collect(&mut stream, args, limit, &mut out).await {
-                Ok(()) => {}
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        ErrorKind::ResourceNotFound { .. } | ErrorKind::RepoNotFound { .. }
-                    ) =>
-                {
-                    out.clear();
-                    let query = forgejo_client::query::OrgListReposQuery::default();
-                    let mut stream = api.org().list_repos(owner, &query);
-                    collect(&mut stream, args, limit, &mut out).await?;
-                }
-                Err(e) => return Err(e),
-            }
-        }
+        done => done,
     }
-    Ok(out)
-}
-
-async fn collect(
-    stream: &mut forgejo_core::http::ItemStream<Repository>,
-    args: &Args,
-    limit: usize,
-    out: &mut Vec<Repository>,
-) -> Result<()> {
-    while let Some(item) = stream.next().await {
-        let repo = item?;
-        if keep(&repo, args) {
-            out.push(repo);
-        }
-        if out.len() >= limit {
-            break;
-        }
-    }
-    Ok(())
 }
 
 /// The filter predicate, pure so the flag combinations can be tested without a server.

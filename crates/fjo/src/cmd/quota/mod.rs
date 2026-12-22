@@ -31,6 +31,7 @@ use forgejo_client::Api;
 use forgejo_core::error::{Error, ErrorKind, Result};
 use forgejo_model::{QuotaGroup, QuotaInfo, QuotaRuleInfo};
 
+use crate::cmd::support::Window;
 use crate::cmd::times::porcelain::{self, Fields, Machine};
 use crate::global::GlobalOpts;
 use crate::output::Term;
@@ -451,7 +452,7 @@ fn indent(text: &str, prefix: &str) -> String {
 async fn rules(rt: &Runtime, api: &Api, globals: &GlobalOpts, cmd: &RulesCmd) -> Result<()> {
     match cmd {
         RulesCmd::List(a) => {
-            let rules = if a.all {
+            let mut rules = if a.all {
                 api.admin().list_quota_rules().await.map_err(explain_admin)?
             } else {
                 // Without admin there is no endpoint that lists rules — but a user's own quota
@@ -461,11 +462,17 @@ async fn rules(rt: &Runtime, api: &Api, globals: &GlobalOpts, cmd: &RulesCmd) ->
                 let info = api.user().get_quota().await.map_err(explain)?;
                 own_rules(&info)
             };
-            write_rules(rt, globals, &rules, a.all).await
+            let empty = if a.all {
+                "No quota rules on this instance. Quotas are off unless [quota] ENABLED = true."
+            } else {
+                "No quota rules apply to this account. Quotas may be disabled. Admins can list all rules with `fjo quota rules list --all`."
+            };
+            let shown = Shown::cut(&mut rules, globals, empty);
+            write_rules(rt, globals, &rules, &shown)
         }
         RulesCmd::View(a) => {
             let rule = api.admin().get_quota_rule(&a.name).await.map_err(explain_admin)?;
-            write_rules(rt, globals, std::slice::from_ref(&rule), true).await
+            write_rules(rt, globals, std::slice::from_ref(&rule), &Shown::one())
         }
         RulesCmd::Create(a) => {
             let limit = size::parse(&a.limit)?;
@@ -548,42 +555,57 @@ fn own_rules(info: &QuotaInfo) -> Vec<QuotaRuleInfo> {
     out
 }
 
-async fn write_rules(
+/// What a listing that arrived whole says about the part it does not show.
+struct Shown {
+    /// The collection's size before `--limit` and `--page` narrowed it.
+    total: u64,
+    /// What to say when no row is left.
+    empty: String,
+}
+
+impl Shown {
+    /// Narrow `items` to what `--limit` and `--page` ask for. The quota endpoints are not
+    /// paginated, so every item is already here.
+    fn cut<T>(items: &mut Vec<T>, globals: &GlobalOpts, empty: &str) -> Self {
+        let window = Window::whole(globals);
+        let total = items.len() as u64;
+        window.apply_vec(items);
+        Self { total, empty: window.empty_note(Some(total), empty.to_owned()) }
+    }
+
+    /// A single item, asked for by name.
+    fn one() -> Self {
+        Self { total: 1, empty: String::new() }
+    }
+}
+
+fn write_rules(
     rt: &Runtime,
     globals: &GlobalOpts,
     rules: &[QuotaRuleInfo],
-    instance_wide: bool,
+    shown: &Shown,
 ) -> Result<()> {
     let machine = Machine::compile(globals, RULE_FIELDS)?;
     if rules.is_empty() {
-        return porcelain::empty(
-            globals,
-            rt.term(),
-            machine.as_ref(),
-            if instance_wide {
-                "No quota rules on this instance. Quotas are off unless [quota] ENABLED = true."
-            } else {
-                "No quota rules apply to this account. Quotas may be disabled. Admins can list all rules with `fjo quota rules list --all`."
-            },
-        );
+        return porcelain::empty(globals, rt.term(), machine.as_ref(), &shown.empty);
     }
     if let Some(m) = machine {
         return m.write(globals, rt.term(), porcelain::json_of(rules)?);
     }
-    porcelain::print(globals, &render_rules(rt.term(), rules))
+    porcelain::print(globals, &render_rules(rt.term(), rules, shown.total))
 }
 
 /// The `rules list` table.
 ///
 /// A rule's `name` is admin-only in the API, so a non-admin sees `-` in that column. Said in the
 /// column rather than in a footnote: an empty cell reads as a bug.
-pub(crate) fn render_rules(term: &Term, rules: &[QuotaRuleInfo]) -> String {
+pub(crate) fn render_rules(term: &Term, rules: &[QuotaRuleInfo], total: u64) -> String {
     let mut t = porcelain::table(term);
     t.headers(["NAME", "LIMIT", "SUBJECTS"]);
     for r in rules {
         t.row([porcelain::dash(&r.name), size::human(r.limit), r.subjects.join(", ")]);
     }
-    porcelain::rendered_table(term, t, "rules", None)
+    porcelain::rendered_table(term, t, "rules", Some(total))
 }
 
 fn report_rule(rt: &Runtime, globals: &GlobalOpts, rule: &QuotaRuleInfo) -> Result<()> {
@@ -617,16 +639,22 @@ fn warn_unknown_subjects(rt: &Runtime, subjects: &[String]) {
 async fn groups(rt: &Runtime, api: &Api, globals: &GlobalOpts, cmd: &GroupsCmd) -> Result<()> {
     match cmd {
         GroupsCmd::List(a) => {
-            let groups = if a.all {
+            let mut groups = if a.all {
                 api.admin().list_quota_groups().await.map_err(explain_admin)?
             } else {
                 api.user().get_quota().await.map_err(explain)?.groups
             };
-            write_groups(rt, globals, &groups, a.all)
+            let empty = if a.all {
+                "No quota groups on this instance. Quotas are off unless [quota] ENABLED = true."
+            } else {
+                "This account has no quota groups. Admins can list all groups with `fjo quota groups list --all`."
+            };
+            let shown = Shown::cut(&mut groups, globals, empty);
+            write_groups(rt, globals, &groups, &shown)
         }
         GroupsCmd::View(a) => {
             let group = api.admin().get_quota_group(&a.name).await.map_err(explain_admin)?;
-            write_groups(rt, globals, std::slice::from_ref(&group), true)
+            write_groups(rt, globals, std::slice::from_ref(&group), &Shown::one())
         }
         GroupsCmd::Create(a) => {
             let body = forgejo_model::CreateQuotaGroupOptions {
@@ -691,16 +719,12 @@ async fn groups(rt: &Runtime, api: &Api, globals: &GlobalOpts, cmd: &GroupsCmd) 
             Ok(())
         }
         GroupsCmd::Users(a) => {
-            let users =
+            let mut users =
                 api.admin().list_users_in_quota_group(&a.name).await.map_err(explain_admin)?;
+            let shown = Shown::cut(&mut users, globals, &format!("Nobody is in group {}", a.name));
             let machine = Machine::compile(globals, USER_FIELDS)?;
             if users.is_empty() {
-                return porcelain::empty(
-                    globals,
-                    rt.term(),
-                    machine.as_ref(),
-                    &format!("Nobody is in group {}", a.name),
-                );
+                return porcelain::empty(globals, rt.term(), machine.as_ref(), &shown.empty);
             }
             if let Some(m) = machine {
                 return m.write(globals, rt.term(), porcelain::json_of(&users)?);
@@ -710,7 +734,7 @@ async fn groups(rt: &Runtime, api: &Api, globals: &GlobalOpts, cmd: &GroupsCmd) 
             for u in &users {
                 t.row([u.login.clone(), porcelain::dash(&u.full_name), porcelain::dash(&u.email)]);
             }
-            porcelain::write_table(globals, rt.term(), t, "users", None)
+            porcelain::write_table(globals, rt.term(), t, "users", Some(shown.total))
         }
     }
 }
@@ -719,25 +743,16 @@ fn write_groups(
     rt: &Runtime,
     globals: &GlobalOpts,
     groups: &[QuotaGroup],
-    instance_wide: bool,
+    shown: &Shown,
 ) -> Result<()> {
     let machine = Machine::compile(globals, GROUP_FIELDS)?;
     if groups.is_empty() {
-        return porcelain::empty(
-            globals,
-            rt.term(),
-            machine.as_ref(),
-            if instance_wide {
-                "No quota groups on this instance. Quotas are off unless [quota] ENABLED = true."
-            } else {
-                "This account has no quota groups. Admins can list all groups with `fjo quota groups list --all`."
-            },
-        );
+        return porcelain::empty(globals, rt.term(), machine.as_ref(), &shown.empty);
     }
     if let Some(m) = machine {
         return m.write(globals, rt.term(), porcelain::json_of(groups)?);
     }
-    porcelain::print(globals, &render_groups(rt.term(), groups))
+    porcelain::print(globals, &render_groups(rt.term(), groups, shown.total))
 }
 
 /// The `groups list` table.
@@ -745,7 +760,7 @@ fn write_groups(
 /// Both a count and the limits themselves: the count is what you scan, the limits are what you
 /// needed to know, and a group of three `unlimited` rules is a materially different thing from a
 /// group of three real ones.
-pub(crate) fn render_groups(term: &Term, groups: &[QuotaGroup]) -> String {
+pub(crate) fn render_groups(term: &Term, groups: &[QuotaGroup], total: u64) -> String {
     let mut t = porcelain::table(term);
     t.headers(["NAME", "RULES", "LIMITS"]);
     for g in groups {
@@ -759,7 +774,7 @@ pub(crate) fn render_groups(term: &Term, groups: &[QuotaGroup]) -> String {
                 .join("; "),
         ]);
     }
-    porcelain::rendered_table(term, t, "groups", None)
+    porcelain::rendered_table(term, t, "groups", Some(total))
 }
 
 // ------------------------------------------------------------------------------------ errors
@@ -962,11 +977,11 @@ mod tests {
         let info = quota();
         insta::assert_snapshot!(
             "quota_rules_human",
-            render_rules(&testing::term(), &own_rules(&info))
+            render_rules(&testing::term(), &own_rules(&info), own_rules(&info).len() as u64)
         );
         insta::assert_snapshot!(
             "quota_groups_human",
-            render_groups(&testing::term(), &info.groups)
+            render_groups(&testing::term(), &info.groups, info.groups.len() as u64)
         );
     }
 

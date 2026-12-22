@@ -358,6 +358,7 @@ fn listing<'a>(selected: &[&ActionRun]) -> Result<Listing<'a>> {
         value: support::to_value(selected)?,
         count: selected.len(),
         total: None,
+        window: support::Window::ALL,
         noun: "runs",
     })
 }
@@ -426,7 +427,10 @@ pub(crate) async fn rerun_failed(
             summary.runs += 1;
         }
         if let Some(e) = error {
-            say(&format!("could not rerun {} (run {}): {e}", run.workflow_id, run.id));
+            // A dry run's withheld request was not refused; the report shows it.
+            if !forgejo_core::dry_run::withheld(&e) {
+                say(&format!("could not rerun {} (run {}): {e}", run.workflow_id, run.id));
+            }
             summary.refused.get_or_insert(e);
         }
     }

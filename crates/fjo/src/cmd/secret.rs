@@ -30,7 +30,6 @@ use forgejo_client::{Api, query};
 use forgejo_core::error::{Error, ErrorKind, Result};
 use forgejo_core::types::RepoSlug;
 use forgejo_model::CreateOrUpdateSecretOption;
-use futures::{StreamExt, TryStreamExt};
 
 use crate::cmd::support;
 use crate::cmd::support::listing::{self as emit, Fields, Listing};
@@ -191,19 +190,15 @@ fn user_list_unsupported() -> Error {
 
 async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) -> Result<()> {
     let scope = args.scope.resolve(rt, globals)?;
-    let limit = support::limit(None, globals);
+    let window = support::Window::new(globals);
     let secrets: Vec<forgejo_model::Secret> = match &scope {
         Scope::Repo(slug) => {
             let q = query::RepoListActionsSecretsQuery::default();
-            api.repo()
-                .list_actions_secrets(&slug.owner, &slug.name, &q)
-                .take(limit)
-                .try_collect()
-                .await?
+            window.drain(api.repo().list_actions_secrets(&slug.owner, &slug.name, &q)).await?
         }
         Scope::Org(org) => {
             let q = query::OrgListActionsSecretsQuery::default();
-            api.org().list_actions_secrets(org, &q).take(limit).try_collect().await?
+            window.drain(api.org().list_actions_secrets(org, &q)).await?
         }
         // Not an empty list: an empty list would read as "you have no user secrets", which is a
         // claim this API cannot support either way.
@@ -215,6 +210,7 @@ async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) ->
         value: serde_json::to_value(&secrets).map_err(encode_failed)?,
         count: secrets.len(),
         total: None,
+        window,
         noun: "secrets",
     };
     emit::list(rt, globals, listing, |t| {
@@ -298,28 +294,25 @@ fn read_value(term: &Term, may_prompt: bool, args: &SetArgs) -> Result<String> {
             ))
         });
     }
-    if may_prompt {
-        return support::interact::secret(&format!("Value for {}", args.name));
+    // The value a dry run would send is withheld with the request, so it is not asked for — as
+    // with `admin user create`'s password. The report shows the field masked either way.
+    if crate::session::previews_writes() {
+        return Ok(forgejo_core::http::redact::MASK.to_owned());
     }
-    let mut buf = String::new();
-    std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf)
-        .map_err(|e| support::usage(format!("could not read the value from stdin: {e}")))?;
-    if buf.is_empty() {
-        return Err(support::usage(format!(
+    support::interact::secret_or_stdin(
+        may_prompt,
+        support::interact::Needed::Flag("-b/--body"),
+        &format!("Value for {}", args.name),
+        &format!(
             "no value for {}: pass -b <value>, --body-file <path> (or -), or pipe it in",
             args.name
-        )));
-    }
-    Ok(strip_one_newline(&buf))
+        ),
+        support::interact::Piped::Whole,
+    )
 }
 
-/// Remove exactly one trailing newline (and its `\r`), never more.
-///
 /// Shared with [`crate::cmd::variable`] so the two commands treat a piped value identically.
-pub(crate) fn strip_one_newline(s: &str) -> String {
-    let s = s.strip_suffix('\n').unwrap_or(s);
-    s.strip_suffix('\r').unwrap_or(s).to_owned()
-}
+pub(crate) use crate::cmd::support::interact::strip_one_newline;
 
 fn encode_failed(e: serde_json::Error) -> Error {
     Error::new(ErrorKind::Usage(format!("could not serialise the response: {e}")))

@@ -77,10 +77,6 @@ pub struct ListArgs {
     #[command(flatten)]
     pub scope: ScopeArgs,
 
-    /// Maximum number of labels (also settable as --limit)
-    #[arg(short = 'L', value_name = "N")]
-    pub limit: Option<usize>,
-
     /// Also show the organization's labels alongside the repository's
     #[arg(long, conflicts_with = "org")]
     pub include_org: bool,
@@ -196,7 +192,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             Cmd::Create(a) => create(&cx, &scope, a).await,
             Cmd::Edit(a) => edit(&cx, &scope, a).await,
             Cmd::Delete(a) => delete(&cx, &scope, a).await,
-            Cmd::Clone(a) => clone_from(&cx, &scope, a).await,
+            Cmd::Clone(a) => clone_from(&cx, &scope, &rt.slug_here(&a.source)?, a.overwrite).await,
         }
     })
 }
@@ -247,15 +243,15 @@ async fn list(cx: &Cx, globals: &GlobalOpts, scope: &LabelScope, a: &ListArgs) -
     // Counted before the cap is applied: `all_labels` walks the whole collection, so the total
     // the banner needs is already here and costs no second request.
     let total = rows.len() as u64;
-    let cap = support::limit(a.limit, globals);
-    rows.truncate(cap);
+    let window = support::Window::new(globals);
+    window.apply_vec(&mut rows);
 
     if cx.out.is_machine() {
         let labels: Vec<&Label> = rows.iter().map(|(_, l)| l).collect();
         return cx.out.machine(support::to_value(&labels)?, &cx.term);
     }
     if rows.is_empty() {
-        support::note(&cx.term, &format!("no labels in {scope}"));
+        support::note(&cx.term, &window.empty_note(Some(total), format!("no labels in {scope}")));
         return cx.out.table(&Table::new(&cx.term));
     }
 
@@ -377,8 +373,7 @@ async fn delete(cx: &Cx, scope: &LabelScope, a: &DeleteArgs) -> Result<()> {
 
 // --------------------------------------------------------------------------------- clone
 
-async fn clone_from(cx: &Cx, scope: &LabelScope, a: &CloneArgs) -> Result<()> {
-    let source = RepoSlug::new(a.source.slug.owner.clone(), a.source.slug.name.clone());
+async fn clone_from(cx: &Cx, scope: &LabelScope, source: &RepoSlug, overwrite: bool) -> Result<()> {
     let from = shared::all_labels(&cx.api, &LabelScope::Repo(source.clone())).await?;
     if from.is_empty() {
         support::note(&cx.term, &format!("{source} has no labels to copy"));
@@ -391,7 +386,7 @@ async fn clone_from(cx: &Cx, scope: &LabelScope, a: &CloneArgs) -> Result<()> {
     let mut updated: Vec<Label> = Vec::new();
     for label in &from {
         let hit = existing.iter().find(|l| l.name.eq_ignore_ascii_case(&label.name));
-        match (hit, a.overwrite) {
+        match (hit, overwrite) {
             // Left alone by default: a label already in use carries meaning that the source
             // repository's colour and description should not silently replace.
             (Some(_), false) => skipped.push(label.name.clone()),
@@ -556,7 +551,7 @@ mod tests {
         let buf = Arc::new(Mutex::new(Vec::new()));
         let globals = GlobalOpts::default();
         let cx = cx(fake, &buf, &globals, Term::tty(80));
-        let args = ListArgs { scope: ScopeArgs { org: None }, limit: None, include_org: false };
+        let args = ListArgs { scope: ScopeArgs { org: None }, include_org: false };
         list(&cx, &globals, &LabelScope::Repo(slug()), &args).await.unwrap();
         insta::assert_snapshot!("list_human", text(&buf));
     }
@@ -569,9 +564,9 @@ mod tests {
     async fn a_truncated_list_says_how_many_it_withheld() {
         let fake = Arc::new(label_routes());
         let buf = Arc::new(Mutex::new(Vec::new()));
-        let globals = GlobalOpts::default();
+        let globals = GlobalOpts { limit: Some(1), ..GlobalOpts::default() };
         let cx = cx(fake, &buf, &globals, Term::tty(80));
-        let args = ListArgs { scope: ScopeArgs { org: None }, limit: Some(1), include_org: false };
+        let args = ListArgs { scope: ScopeArgs { org: None }, include_org: false };
         list(&cx, &globals, &LabelScope::Repo(slug()), &args).await.unwrap();
 
         let out = text(&buf);
@@ -590,10 +585,9 @@ mod tests {
         ] {
             let fake = Arc::new(label_routes());
             let buf = Arc::new(Mutex::new(Vec::new()));
-            let globals = GlobalOpts::default();
+            let globals = GlobalOpts { limit: Some(cap), ..GlobalOpts::default() };
             let cx = cx(fake, &buf, &globals, Term::tty(80));
-            let args =
-                ListArgs { scope: ScopeArgs { org: None }, limit: Some(cap), include_org: false };
+            let args = ListArgs { scope: ScopeArgs { org: None }, include_org: false };
             list(&cx, &globals, &LabelScope::Repo(slug()), &args).await.unwrap();
             assert!(text(&buf).starts_with(expected), "-L {cap}: {}", text(&buf));
         }
@@ -614,7 +608,7 @@ mod tests {
         let buf = Arc::new(Mutex::new(Vec::new()));
         let globals = GlobalOpts::default();
         let cx = cx(fake.clone(), &buf, &globals, Term::tty(80));
-        let args = ListArgs { scope: ScopeArgs { org: None }, limit: None, include_org: true };
+        let args = ListArgs { scope: ScopeArgs { org: None }, include_org: true };
 
         list(&cx, &globals, &LabelScope::Repo(slug()), &args).await.unwrap();
 
@@ -636,7 +630,7 @@ mod tests {
         let buf = Arc::new(Mutex::new(Vec::new()));
         let globals = GlobalOpts { json: Some("name,color".to_owned()), ..GlobalOpts::default() };
         let cx = cx(fake, &buf, &globals, Term::piped());
-        let args = ListArgs { scope: ScopeArgs { org: None }, limit: None, include_org: false };
+        let args = ListArgs { scope: ScopeArgs { org: None }, include_org: false };
         list(&cx, &globals, &LabelScope::Repo(slug()), &args).await.unwrap();
         insta::assert_snapshot!("list_json", text(&buf));
     }
@@ -724,12 +718,8 @@ mod tests {
         let buf = Arc::new(Mutex::new(Vec::new()));
         let globals = GlobalOpts::default();
         let cx = cx(fake.clone(), &buf, &globals, Term::piped());
-        let args = CloneArgs {
-            source: "forgejo/forgejo".parse().unwrap(),
-            scope: ScopeArgs { org: None },
-            overwrite: false,
-        };
-        clone_from(&cx, &LabelScope::Repo(slug()), &args).await.unwrap();
+        let source: RepoSlug = "forgejo/forgejo".parse().unwrap();
+        clone_from(&cx, &LabelScope::Repo(slug()), &source, false).await.unwrap();
 
         let posts = fake.calls_to(&method!("POST"), "/api/v1/repos/perf3ct/fjo/labels");
         assert_eq!(posts.len(), 1, "only the label that did not already exist");

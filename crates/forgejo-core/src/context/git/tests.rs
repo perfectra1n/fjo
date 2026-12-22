@@ -70,8 +70,8 @@ fn a_failed_clone_never_prints_an_embedded_credential() {
     // Both halves are covered: the argv we passed and the stderr git handed back.
     assert!(!command.contains(secret), "the token leaked into the command: {command}");
     assert!(!stderr.contains(secret), "the token leaked into the stderr: {stderr}");
-    assert!(command.contains("me:<redacted>@forge"), "{command}");
-    assert!(stderr.contains("me:<redacted>@forge"), "{stderr}");
+    assert!(command.contains("<redacted>@forge"), "{command}");
+    assert!(stderr.contains("<redacted>@forge"), "{stderr}");
 }
 
 // ------------------------------------------------------------------------------------- fetch

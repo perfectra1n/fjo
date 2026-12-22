@@ -51,6 +51,9 @@ pub struct FakeGit {
     config: RefCell<BTreeMap<String, String>>,
     branch: Option<String>,
     remote_heads: BTreeMap<String, String>,
+    /// What `git ls-remote <remote> <ref>` advertises, by ref: one id per call, in order, the
+    /// last repeated — so a test can stage a ref that moves between two calls.
+    advertised: RefCell<BTreeMap<String, VecDeque<String>>>,
 
     // ---- canned answers for the derived reads
     revs: BTreeSet<String>,
@@ -61,6 +64,9 @@ pub struct FakeGit {
 
     // ---- what an unrecognised invocation returns
     responses: RefCell<VecDeque<GitOutput>>,
+
+    /// What `git version` says; `None` is a current git.
+    version: Option<String>,
 
     actions: RefCell<Vec<GitAction>>,
 }
@@ -80,6 +86,14 @@ impl FakeGit {
             ff_only_succeeds: true,
             ..Self::default()
         }
+    }
+
+    /// What `git version` answers, e.g. `git version 2.28.0`, for code that adapts to an older
+    /// git. The answer is not recorded as an action: asking is not something a command does.
+    #[must_use]
+    pub fn with_version(mut self, line: &str) -> Self {
+        self.version = Some(line.to_owned());
+        self
     }
 
     /// Adds a remote whose fetch and push URLs are the same, which is the usual case.
@@ -127,6 +141,18 @@ impl FakeGit {
     #[must_use]
     pub fn with_rev(mut self, rev: &str) -> Self {
         self.revs.insert(rev.to_owned());
+        self
+    }
+
+    /// The remote advertises `refname` at `id` (`git ls-remote`). Called again for the same
+    /// ref, the next `ls-remote` answers with the next id: a ref force-pushed in between.
+    #[must_use]
+    pub fn with_advertised(self, refname: &str, id: &str) -> Self {
+        self.advertised
+            .borrow_mut()
+            .entry(refname.to_owned())
+            .or_default()
+            .push_back(id.to_owned());
         self
     }
 
@@ -202,13 +228,35 @@ fn full_message(c: &CommitMessage) -> String {
 impl GitCtx for FakeGit {
     fn exec(&self, argv: &[OsString], io: GitIo) -> Result<GitOutput> {
         let args: Vec<String> = argv.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+        if args == ["version"] {
+            let line = self.version.clone().unwrap_or_else(|| "git version 2.99.0".to_owned());
+            return Ok(GitOutput::success().with_stdout(line));
+        }
         self.actions.borrow_mut().push(GitAction { argv: args.clone(), io });
-        let as_str: Vec<&str> = args.iter().map(String::as_str).collect();
+        // A dry run prefixes every read with `--no-optional-locks` and `-c key=value` pairs; the
+        // reads below are recognised the same with or without them.
+        let mut start = 0;
+        while let Some(word) = args.get(start) {
+            match word.as_str() {
+                "--no-optional-locks" => start += 1,
+                "-c" => start += 2,
+                _ => break,
+            }
+        }
+        let as_str: Vec<&str> = args.iter().skip(start).map(String::as_str).collect();
 
         // The derived reads, recognised by the exact argv their provided method builds.
         match as_str.as_slice() {
             ["rev-parse", "--verify", "--quiet", rev] => {
                 return Ok(ok_or_no(self.revs.contains(*rev)));
+            }
+            ["ls-remote", _remote, refname] => {
+                let mut advertised = self.advertised.borrow_mut();
+                let id = advertised.get_mut(*refname).and_then(|ids| {
+                    if ids.len() > 1 { ids.pop_front() } else { ids.front().cloned() }
+                });
+                let line = id.map(|id| format!("{id}\t{refname}\n")).unwrap_or_default();
+                return Ok(GitOutput::success().with_stdout(line));
             }
             ["merge-base", "--is-ancestor", a, b] => {
                 let pair = ((*a).to_owned(), (*b).to_owned());

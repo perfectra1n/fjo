@@ -54,9 +54,8 @@ impl Endpoints {
             return fixed;
         };
         Self {
-            authorize: Self::vet(doc.authorization_endpoint, client.web_base())
-                .unwrap_or(fixed.authorize),
-            token: Self::vet(doc.token_endpoint, client.web_base()).unwrap_or(fixed.token),
+            authorize: Self::vet(doc.authorization_endpoint, client).unwrap_or(fixed.authorize),
+            token: Self::vet(doc.token_endpoint, client).unwrap_or(fixed.token),
         }
     }
 
@@ -67,13 +66,8 @@ impl Endpoints {
     /// there. `Client::web_form` would refuse such a URL anyway, but refusing it here means the
     /// failure is "we ignored a bad discovery document and used the normal path", not "your
     /// login broke".
-    fn vet(candidate: Option<String>, web_base: &str) -> Option<String> {
-        let c = candidate?;
-        let on_instance = c.strip_prefix(web_base).is_some_and(|rest| {
-            // `https://host` must not be treated as a prefix of `https://host.evil.example`.
-            rest.is_empty() || rest.starts_with(['/', '?', '#'])
-        });
-        on_instance.then_some(c)
+    fn vet(candidate: Option<String>, client: &Client) -> Option<String> {
+        candidate.filter(|url| client.is_on_instance(url))
     }
 }
 

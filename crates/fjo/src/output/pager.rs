@@ -13,6 +13,8 @@
 use std::io::{self, Write};
 use std::process::{Child, Command, Stdio};
 
+use forgejo_core::config::Presence;
+
 use super::tty::{Env, Term};
 
 /// Resolve the pager command, or `None` when output should not be paged.
@@ -25,14 +27,33 @@ pub fn resolve(env: &dyn Env, term: &Term, config: Option<&str>) -> Option<Vec<S
         // inject terminal control sequences into machine-read output.
         return None;
     }
-    let raw =
-        env.var("FJO_PAGER").or_else(|| env.var("PAGER")).or_else(|| config.map(str::to_string))?;
+    // Set-but-empty is an answer here, not an absence: `PAGER=` (or `FJO_PAGER=`) turns paging
+    // off rather than falling through to the next source.
+    let raw = match (env.presence("FJO_PAGER"), env.presence("PAGER")) {
+        (Presence::Value(v), _) | (Presence::Unset, Presence::Value(v)) => v,
+        // A pager command is split into words and run; one that is not text cannot be.
+        (Presence::NotUnicode(_), _) | (Presence::Unset, Presence::NotUnicode(_)) => return None,
+        (Presence::Empty, _) | (Presence::Unset, Presence::Empty) => return None,
+        (Presence::Unset, Presence::Unset) => config?.to_owned(),
+    };
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed == "cat" {
         return None;
     }
     let argv = split_command(trimmed);
     argv.first().is_some_and(|p| !p.is_empty()).then_some(argv)
+}
+
+/// The pager options fjo sets for the child, each only where the user has not set its variable.
+///
+/// `F` quits if the content fits on one screen, `R` passes our SGR escapes through instead of
+/// showing `ESC[32m`, and `X` suppresses the alt-screen switch so short output stays visible
+/// after exit. "Not set" means unset: `LESS=` is a user choosing no options, and is kept.
+fn injected_env(env: &dyn Env) -> Vec<(&'static str, &'static str)> {
+    [("LESS", "FRX"), ("LV", "-c")]
+        .into_iter()
+        .filter(|(name, _)| env.presence(name).is_unset())
+        .collect()
 }
 
 /// Split a command string into argv, honouring single and double quotes and backslash
@@ -96,6 +117,11 @@ impl Pager {
     /// A pager that fails to spawn is **not** an error: the user asked to see output, not to
     /// see `less`. We fall back to stdout, which is the outcome they wanted anyway.
     pub fn start(env: &dyn Env, term: &Term, config: Option<&str>) -> Self {
+        // The JSON dry-run report owns stdout; what the command prints is going to stderr, and a
+        // pager there would sit waiting for a key in front of a script.
+        if crate::session::report_owns_stdout() {
+            return Self { child: None };
+        }
         let Some(argv) = resolve(env, term, config) else {
             return Self { child: None };
         };
@@ -106,16 +132,7 @@ impl Pager {
         // `delta`, `bat`) does not recursively re-page and hang on a second nested pager.
         cmd.env_remove("PAGER");
 
-        // `F` quits if the content fits on one screen, `R` passes our SGR escapes through
-        // instead of showing `ESC[32m`, and `X` suppresses the alt-screen switch so short
-        // output stays visible after exit. Only injected when unset: a user who configured
-        // LESS deliberately gets to keep it.
-        if env.var("LESS").is_none() {
-            cmd.env("LESS", "FRX");
-        }
-        if env.var("LV").is_none() {
-            cmd.env("LV", "-c");
-        }
+        cmd.envs(injected_env(env));
 
         Self { child: cmd.spawn().ok() }
     }
@@ -140,15 +157,16 @@ impl Pager {
     {
         let result = match self.child.as_mut() {
             Some(child) => {
-                let mut stdin = child.stdin.take().expect("stdin was piped");
+                let stdin = child.stdin.take().expect("stdin was piped");
+                // Told to pass colours through, a pager passes everything else through as well.
+                let mut stdin = super::escape::Guard::new(stdin);
                 let r = write(&mut stdin).and_then(|()| stdin.flush());
                 drop(stdin);
                 r
             }
             None => {
-                let stdout = io::stdout();
-                let mut lock = stdout.lock();
-                write(&mut lock).and_then(|()| lock.flush())
+                let mut out = super::stdout();
+                write(&mut out).and_then(|()| out.flush())
             }
         };
         if let Some(mut child) = self.child.take() {
@@ -215,6 +233,27 @@ mod tests {
         // ...but `cat -v` is a real request for a real program.
         let env = MapEnv::new().with("PAGER", "cat -v");
         assert_eq!(resolve(&env, &tty(), None), Some(vec!["cat".into(), "-v".into()]));
+    }
+
+    /// Bug this prevents: an empty `PAGER=` or `FJO_PAGER=` counted as unset, so paging fell
+    /// through to the next source (`PAGER`, then the config file) instead of turning off.
+    #[test]
+    fn set_but_empty_turns_paging_off_rather_than_falling_through() {
+        let env = MapEnv::new().with("PAGER", "");
+        assert_eq!(resolve(&env, &tty(), Some("bat")), None, "PAGER= beats the config");
+        let env = MapEnv::new().with("FJO_PAGER", "").with("PAGER", "less");
+        assert_eq!(resolve(&env, &tty(), Some("bat")), None, "FJO_PAGER= beats PAGER");
+    }
+
+    /// Bug this prevents: `LESS=` (a deliberate empty option set) read as unset, and `FRX`
+    /// injected over it.
+    #[test]
+    fn less_and_lv_are_injected_only_when_unset() {
+        assert_eq!(injected_env(&MapEnv::new()), vec![("LESS", "FRX"), ("LV", "-c")]);
+        let env = MapEnv::new().with("LESS", "").with("LV", "");
+        assert_eq!(injected_env(&env), vec![]);
+        let env = MapEnv::new().with("LESS", "-R");
+        assert_eq!(injected_env(&env), vec![("LV", "-c")]);
     }
 
     /// Bug this prevents: `split_whitespace`, which turns `/opt/my pager/p` into two

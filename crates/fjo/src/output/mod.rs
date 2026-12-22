@@ -22,6 +22,7 @@
 //! | [`table`] | the one `Table`, shared by the human view and `tablerender` |
 //! | [`tty`] | TTY / width / color / hyperlink detection |
 //! | [`color`] | styling, and the ANSI-aware width primitives |
+//! | [`escape`] | control characters in server data, made visible on a terminal |
 //! | [`pager`] | `FJO_PAGER` → `PAGER` → config |
 //!
 //! The **Table / TSV** branch is driven by the command layer rather than by [`Pipeline`]:
@@ -30,6 +31,8 @@
 //! algorithm.
 
 pub mod color;
+pub mod csv;
+pub mod escape;
 pub mod jq;
 pub mod pager;
 pub mod project;
@@ -48,7 +51,7 @@ pub use jq::Filter;
 pub use project::{FieldKind, FieldSpec, Selection};
 pub use table::Table;
 pub use template::Template;
-pub use tty::{Env, MapEnv, SysEnv, Term};
+pub use tty::{Env, MapEnv, Term};
 
 /// What a command produced.
 ///
@@ -87,6 +90,18 @@ impl std::fmt::Debug for Payload {
     }
 }
 
+/// How a machine-readable document is written once `--json`'s field selection has been applied.
+///
+/// `--json` and `--csv` select fields from the same table and differ only here, which is why CSV
+/// is an encoding of the one pipeline rather than a second output path: a command that supports
+/// `--json` supports `--csv` without knowing it exists.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Encoding {
+    #[default]
+    Json,
+    Csv,
+}
+
 /// Where a payload goes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Dest {
@@ -102,6 +117,7 @@ pub enum Dest {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Pipeline<'a> {
     pub fields: Option<&'a [String]>,
+    pub encoding: Encoding,
     pub jq: Option<&'a Filter>,
     pub template: Option<&'a Template>,
 }
@@ -114,6 +130,12 @@ impl<'a> Pipeline<'a> {
     #[must_use]
     pub fn fields(mut self, fields: Option<&'a [String]>) -> Self {
         self.fields = fields;
+        self
+    }
+
+    #[must_use]
+    pub fn encoding(mut self, encoding: Encoding) -> Self {
+        self.encoding = encoding;
         self
     }
 
@@ -150,17 +172,28 @@ impl<'a> Pipeline<'a> {
     }
 
     /// Transform and render one JSON document.
+    ///
+    /// On a terminal, control characters in the data are made visible (see [`escape`]); a pipe
+    /// and a file get them as they are.
     pub fn render(&self, value: Value, term: &Term, out: &mut impl Write) -> Result<(), Error> {
         let results = self.transform(value)?;
         if let Some(template) = self.template {
             for value in &results {
+                let shown = escape::guarded(term).then(|| escape::visible_value(value));
+                let value = shown.as_ref().unwrap_or(value);
                 out.write_all(template.render(value, term)?.as_bytes())?;
             }
             return Ok(());
         }
         if self.jq.is_some() {
             // jq's own output rules: strings raw, everything else compact JSON, one per line.
-            jq::write_results(&results, out)?;
+            jq::write_results(&results, term, out)?;
+            return Ok(());
+        }
+        if let (Encoding::Csv, Some(fields)) = (self.encoding, self.fields) {
+            for value in &results {
+                csv::write(value, fields, term, out)?;
+            }
             return Ok(());
         }
         for value in &results {
@@ -177,7 +210,8 @@ impl<'a> Pipeline<'a> {
 /// benefit. `gh` makes the same split, and scripts rely on it.
 pub fn write_json(value: &Value, term: &Term, out: &mut impl Write) -> io::Result<()> {
     if term.tty {
-        serde_json::to_writer_pretty(&mut *out, value).map_err(io::Error::other)?;
+        let pretty = serde_json::to_string_pretty(value).map_err(io::Error::other)?;
+        out.write_all(escape::visible_json(&pretty).as_bytes())?;
     } else {
         serde_json::to_writer(&mut *out, value).map_err(io::Error::other)?;
     }
@@ -226,29 +260,99 @@ pub fn write_bytes(
     term: &Term,
     force: bool,
 ) -> Result<u64, Error> {
+    let mut out = open_body(mime, dest, term, force)?;
+    let n = io::copy(body, &mut out)?;
+    out.flush()?;
+    Ok(n)
+}
+
+/// The destination for a body the server sent as it is, once it is known that it may go there:
+/// binary data is refused on a terminal ([`guard_binary`]), and text is shown on one without any
+/// of its escapes.
+///
+/// `--force` is for binary data, which then goes out untouched.
+pub fn open_body(
+    mime: &str,
+    dest: &Dest,
+    term: &Term,
+    force: bool,
+) -> Result<Box<dyn Write>, Error> {
     guard_binary(mime, term, dest, force)?;
-    match dest {
-        Dest::File(path) => {
-            let mut file = std::fs::File::create(path)?;
-            let n = io::copy(body, &mut file)?;
-            file.flush()?;
-            Ok(n)
-        }
-        Dest::Stdout => {
-            let stdout = io::stdout();
-            let mut lock = stdout.lock();
-            let n = io::copy(body, &mut lock)?;
-            lock.flush()?;
-            Ok(n)
-        }
+    Ok(match dest {
+        Dest::Stdout if !is_text_mime(mime) => Box::new(raw_stdout()),
+        Dest::Stdout => server_text(open_dest(dest)?, term),
+        Dest::File(_) => open_dest(dest)?,
+    })
+}
+
+/// `out`, for text the server sent and fjo prints as it is: on a terminal none of its escapes
+/// pass, not even a colour, because none of them is fjo's.
+pub fn server_text<'a>(out: Box<dyn Write + 'a>, term: &Term) -> Box<dyn Write + 'a> {
+    if escape::guarded(term) { Box::new(escape::Guard::text_only(out)) } else { out }
+}
+
+/// This process's standard output, for whatever a command prints. On a terminal it shows control
+/// characters rather than sending them; see [`escape`].
+///
+/// The one place it is taken: anywhere else, `std::io::stdout` and `println!` are compile errors
+/// (`clippy.toml`, and the lint in `lib.rs`), because output written past this one is output that
+/// `--output` does not catch and that a terminal would act on.
+pub fn stdout() -> Box<dyn Write> {
+    if Term::detect().tty {
+        Box::new(escape::Guard::new(raw_stdout()))
+    } else {
+        Box::new(raw_stdout())
     }
+}
+
+/// Standard error, likewise: the one place it is taken, and guarded on a terminal.
+///
+/// `FJO_FORCE_TTY` counts as a terminal here too: someone reads what it is set for.
+pub fn stderr() -> Box<dyn Write> {
+    if tty::stderr_is_terminal() || Term::detect().tty {
+        Box::new(escape::Guard::diagnostics(raw_stderr()))
+    } else {
+        Box::new(raw_stderr())
+    }
+}
+
+#[expect(clippy::disallowed_methods, reason = "this is the one place")]
+fn raw_stdout() -> io::Stdout {
+    io::stdout()
+}
+
+#[expect(clippy::disallowed_methods, reason = "this is the one place")]
+fn raw_stderr() -> io::Stderr {
+    io::stderr()
 }
 
 /// The `--output <file>` destination for a text or JSON payload.
 pub fn open_dest(dest: &Dest) -> io::Result<Box<dyn Write>> {
     match dest {
-        Dest::Stdout => Ok(Box::new(io::stdout())),
-        Dest::File(path) => Ok(Box::new(std::fs::File::create(path)?)),
+        Dest::Stdout => Ok(Box::new(stdout())),
+        // `--output` under a JSON dry-run report is the report's: the command's own output goes
+        // to stderr, as it does from stdout (see `crate::session::report_owns_stdout`).
+        Dest::File(path) if crate::session::report_owns_output(path) => Ok(stderr()),
+        Dest::File(path) => Ok(Box::new(create_file(path)?)),
+    }
+}
+
+/// A destination file, created or truncated — every time, whatever was opened before. The
+/// opening is noted for the session, which remembers it only if it is `--output`'s file (see
+/// [`crate::session::note_opened`]).
+fn create_file(path: &Path) -> io::Result<std::fs::File> {
+    let file = std::fs::File::create(path)?;
+    crate::session::note_opened(path);
+    Ok(file)
+}
+
+/// `--output`'s file for the dry-run report, which comes after the command: appended to when the
+/// command already wrote there, so neither overwrites the other, and created otherwise.
+pub fn open_report_file(path: &Path) -> io::Result<std::fs::File> {
+    if crate::session::output_written() {
+        std::fs::OpenOptions::new().create(true).append(true).open(path)
+    } else {
+        std::fs::File::create(path)
     }
 }
 
@@ -310,6 +414,45 @@ mod tests {
         let a: Value = serde_json::from_str(&piped).unwrap();
         let b: Value = serde_json::from_str(&tty).unwrap();
         assert_eq!(a, b);
+    }
+
+    /// Bug this prevents: an issue title that retitles the reader's window, or hides the rows
+    /// around it, because `--json` was the only output that escaped it. A pipe still gets the
+    /// bytes the server sent.
+    #[test]
+    fn control_characters_reach_a_pipe_and_never_a_terminal() {
+        let hostile = "a\x1b]0;x\x07\u{9b}2Jb";
+        let doc = json!([{ "title": hostile, "number": 1 }]);
+        let fields = vec!["title".to_owned()];
+        let (jq, nested) =
+            (Filter::compile(".[].title").unwrap(), Filter::compile("map(.title)").unwrap());
+        let template = Template::parse("{{range .}}{{.title}}{{tablerow .title}}{{end}}").unwrap();
+        let pipelines = [
+            Pipeline::new().fields(Some(&fields)),
+            Pipeline::new().fields(Some(&fields)).encoding(Encoding::Csv),
+            Pipeline::new().jq(Some(&jq)),
+            Pipeline::new().jq(Some(&nested)),
+            Pipeline::new().template(Some(&template)),
+        ];
+        let mut term = Term::tty(80);
+        for color in [false, true] {
+            term.color = color;
+            for p in &pipelines {
+                let mut buf = Vec::new();
+                p.render(doc.clone(), &term, &mut buf).unwrap();
+                let shown = String::from_utf8(buf).unwrap();
+                assert!(!shown.chars().any(|c| c.is_control() && c != '\n'), "{shown:?}");
+                assert!(shown.contains("]0;x"), "still legible: {shown:?}");
+            }
+            let mut table = Table::new(&term);
+            table.headers(["TITLE"]).row([hostile]);
+            assert!(!strip_ansi(&table.render_to_string()).contains(['\x07', '\u{9b}']));
+        }
+        for p in &pipelines[1..3] {
+            let mut buf = Vec::new();
+            p.render(doc.clone(), &Term::piped(), &mut buf).unwrap();
+            assert!(String::from_utf8(buf).unwrap().contains(hostile));
+        }
     }
 
     /// The full triad on one document, both output modes. This is the golden that would catch a

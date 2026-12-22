@@ -50,6 +50,9 @@ use std::process::Command;
 
 use fjo_itest::{Instance, TestRepo, cover, fjo_bin, instance_or_skip};
 
+/// Every field of `project view`, which a bare `--json` would only list.
+const BOARD: &str = "id,title,columns";
+
 /// A configuration directory of its own, so a stored session cannot leak between tests.
 struct Scratch {
     dir: PathBuf,
@@ -270,7 +273,7 @@ fn a_board_round_trips_through_the_porcelain() {
     // Read the board back through the parser, and assert on the structure rather than on a
     // substring: a parser that found nothing would still "contain" very little and pass a
     // laxer check.
-    let json = run(&["project", "view", "Roadmap", "--json"]);
+    let json = run(&["project", "view", "Roadmap", "--json", BOARD]);
     let board: serde_json::Value = serde_json::from_str(&json)
         .unwrap_or_else(|e| panic!("view --json is not JSON: {e}\n{json}"));
 
@@ -398,7 +401,8 @@ fn a_raw_json_move_is_accepted_without_any_csrf_token() {
         s.run(&["project", "card", "add", "1", "--project", "Raw", r[0].as_str(), r[1].as_str()]);
     assert_eq!(code, Some(0), "putting the issue on the board failed: {err}");
 
-    let (_, ids, _) = s.run(&["project", "view", "Raw", "--json", r[0].as_str(), r[1].as_str()]);
+    let (_, ids, _) =
+        s.run(&["project", "view", "Raw", "--json", BOARD, r[0].as_str(), r[1].as_str()]);
     let board: serde_json::Value = serde_json::from_str(&ids).unwrap_or_default();
     let project_id = board["id"].as_i64().unwrap_or(1);
     let column_id =
@@ -448,7 +452,7 @@ fn a_boards_state_and_its_columns_can_be_changed_and_removed() {
 
     // Columns: rename, recolour, reorder, remove.
     run(&["project", "column", "edit", "Ops", "Backlog", "--title", "Icebox", "--hex", "#c320f6"]);
-    let json = run(&["project", "view", "Ops", "--json"]);
+    let json = run(&["project", "view", "Ops", "--json", BOARD]);
     let board: serde_json::Value = serde_json::from_str(&json).expect("a board");
     let icebox = board["columns"]
         .as_array()
@@ -459,7 +463,7 @@ fn a_boards_state_and_its_columns_can_be_changed_and_removed() {
     assert_eq!(icebox["color"], "#c320f6", "the colour should have taken too:\n{json}");
 
     run(&["project", "column", "move", "Ops", "Icebox", "--last"]);
-    let json = run(&["project", "view", "Ops", "--json"]);
+    let json = run(&["project", "view", "Ops", "--json", BOARD]);
     let board: serde_json::Value = serde_json::from_str(&json).expect("a board");
     let titles: Vec<&str> = board["columns"]
         .as_array()
@@ -489,7 +493,7 @@ fn a_boards_state_and_its_columns_can_be_changed_and_removed() {
 
     // A non-default column deletes normally.
     run(&["project", "column", "delete", "Ops", "Done", "--yes"]);
-    let json = run(&["project", "view", "Ops", "--json"]);
+    let json = run(&["project", "view", "Ops", "--json", BOARD]);
     assert!(!json.contains("\"Done\""), "the column should be gone:\n{json}");
 
     // Closing must not make a board unreachable -- the rule `fjo milestone` set.
@@ -502,6 +506,83 @@ fn a_boards_state_and_its_columns_can_be_changed_and_removed() {
     run(&["project", "reopen", "Ops"]);
     let open = run(&["project", "list"]);
     assert!(open.contains("Ops"), "reopening should bring it back:\n{open}");
+}
+
+/// `--dry-run` covers the web session as well as the API: board writes are printed, not sent, and
+/// the boards are what they were. Read back without the flag, because a dry run that sent the
+/// write and exited 0 would pass everything else here.
+#[test]
+fn a_dry_run_withholds_the_writes_of_the_web_session() {
+    let inst = instance_or_skip!();
+    let Some(pass) = password_or_skip(inst) else { return };
+    let repo = TestRepo::create_initialized(inst, "webdry");
+    enable_projects(&repo);
+    let s = Session::login(inst, "webdry", pass);
+    let slug = repo.slug();
+    let run = |args: &[&str]| {
+        let mut full = args.to_vec();
+        full.extend_from_slice(&["-R", &slug]);
+        let (code, out, err) = s.run(&full);
+        assert_eq!(code, Some(0), "`fjo {}` failed\nstdout: {out}\nstderr: {err}", args.join(" "));
+        out
+    };
+    run(&["project", "create", "Kept", "--from-template", "basic-kanban"]);
+    let view = ["project", "view", "Kept", "--json", BOARD];
+    let before = run(&view);
+
+    let sent = run(&["project", "create", "Never", "--dry-run"]);
+    assert!(sent.contains("Dry run: would send POST") && sent.contains("title=Never"), "{sent}");
+    for args in [
+        &["project", "delete", "Kept", "--yes", "--dry-run"][..],
+        &["project", "close", "Kept", "--dry-run"],
+        &["project", "column", "add", "Kept", "Extra", "--dry-run"],
+        &["project", "column", "edit", "Kept", "Done", "--title", "Finished", "--dry-run"],
+        &["project", "column", "delete", "Kept", "Done", "--yes", "--dry-run"],
+    ] {
+        let out = run(args);
+        assert!(out.starts_with("Dry run: would send "), "{args:?}: {out}");
+    }
+
+    assert_eq!(run(&view), before, "a dry run changed the board");
+    let boards = run(&["project", "list", "-s", "all", "--json", "title,closed"]);
+    let boards: serde_json::Value = serde_json::from_str(&boards).expect("JSON");
+    assert_eq!(boards, serde_json::json!([{"title": "Kept", "closed": false}]));
+}
+
+/// The index shows 20 boards a page and draws no pager for the rest, because Forgejo builds the
+/// pager from the length of the page it is showing. A twenty-first board must still be listed,
+/// found by title, and reachable with `--page`.
+#[test]
+fn boards_past_the_first_page_of_the_index_are_listed_and_found() {
+    let inst = instance_or_skip!();
+    let Some(pass) = password_or_skip(inst) else { return };
+    let repo = TestRepo::create_initialized(inst, "manyboards");
+    enable_projects(&repo);
+    let s = Session::login(inst, "manyboards", pass);
+    let slug = repo.slug();
+    let run = |args: &[&str]| {
+        let mut full = args.to_vec();
+        full.extend_from_slice(&["-R", &slug]);
+        let (code, out, err) = s.run(&full);
+        assert_eq!(code, Some(0), "`fjo {}` failed\nstdout: {out}\nstderr: {err}", args.join(" "));
+        out
+    };
+    let titles = |args: &[&str]| -> Vec<String> {
+        let mut full = vec!["project", "list"];
+        full.extend_from_slice(args);
+        full.extend_from_slice(&["--jq", ".[].title"]);
+        run(&full).lines().map(str::to_owned).collect()
+    };
+    for n in 1..=21 {
+        run(&["project", "create", &format!("Board {n}")]);
+    }
+
+    let all = titles(&[]);
+    let distinct: std::collections::BTreeSet<&String> = all.iter().collect();
+    assert_eq!((all.len(), distinct.len()), (21, 21), "{all:?}");
+    assert_eq!(titles(&["--limit", "20", "--page", "2"]), all[20..], "page 2 is what is left");
+    // The one the first page of the index leaves out.
+    run(&["project", "view", &all[20]]);
 }
 
 /// A session survives a round trip through `export` and `import`, which is the CI story.

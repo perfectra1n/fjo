@@ -32,9 +32,9 @@ use forgejo_core::error::{Error, ErrorKind, Result};
 use forgejo_core::types::Timestamp;
 use forgejo_core::types::ids::{IssueIndex, TrackedTimeId};
 use forgejo_model::TrackedTime;
-use futures::StreamExt;
 use serde_json::{Value, json};
 
+use crate::cmd::support::Window;
 use crate::global::GlobalOpts;
 use crate::output::{FieldKind, Term};
 use crate::runtime::Runtime;
@@ -258,8 +258,7 @@ async fn list(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &ListArgs) ->
     // `--total` has to sum every entry in scope, not the first page of them: a total that
     // silently covers 30 of 400 entries is worse than no total at all. So the default limit of
     // 30 is dropped, and only a `--limit` the user asked for out loud survives.
-    let take = if args.total { globals.limit } else { porcelain::item_limit(globals) }
-        .unwrap_or(usize::MAX);
+    let window = if args.total { Window::whole(globals) } else { Window::new(globals) };
 
     let times = if args.all {
         // `--all` reaches `/user/times`, which needs no repository — so repository resolution is
@@ -275,19 +274,25 @@ async fn list(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &ListArgs) ->
         // whichever error happened to occur first, so a host that failed both reads would report a
         // different message run to run. Resolving the login is what a sequential `list` attempted
         // first, so its error stays first.
+        //
+        // That filter runs here, so the window has to come after it when there is one.
+        let scan = if args.user.is_some() || args.mine { Window::ALL } else { window };
         let (user, times) =
-            futures::join!(wanted_user(rt, args), collect(api, &scope, None, since, before, take));
+            futures::join!(wanted_user(rt, args), collect(api, &scope, None, since, before, scan));
         let user = user?;
         let mut times = times?;
         // Applied here rather than passed into `collect`, because the filter is the whole reason
         // the login was needed and `collect` no longer learns it in time.
         retain_user(&mut times, user.as_deref());
+        if scan != window {
+            window.apply_vec(&mut times);
+        }
         times
     } else {
         let user = wanted_user(rt, args).await?;
         let scope =
             Scope { all: false, slug: Some(rt.repo(globals)?.slug.clone()), issue: args.issue };
-        collect(api, &scope, user.as_deref(), since, before, take).await?
+        collect(api, &scope, user.as_deref(), since, before, window).await?
     };
 
     if args.total {
@@ -297,7 +302,12 @@ async fn list(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &ListArgs) ->
     let machine =
         Machine::compile(globals, Fields::Generated(forgejo_client::fields::FIELDS_TRACKED_TIME))?;
     if times.is_empty() {
-        return porcelain::empty(globals, rt.term(), machine.as_ref(), &no_results(args));
+        return porcelain::empty(
+            globals,
+            rt.term(),
+            machine.as_ref(),
+            &window.empty_note(None, no_results(args)),
+        );
     }
     if let Some(m) = machine {
         return m.write(globals, rt.term(), porcelain::json_of(&times)?);
@@ -353,7 +363,7 @@ pub(crate) async fn collect(
     user: Option<&str>,
     since: Option<Timestamp>,
     before: Option<Timestamp>,
-    take: usize,
+    window: Window,
 ) -> Result<Vec<TrackedTime>> {
     if scope.all {
         let query = forgejo_client::query::UserCurrentTrackedTimesQuery {
@@ -361,11 +371,7 @@ pub(crate) async fn collect(
             before,
             ..Default::default()
         };
-        let mut stream = api.user().current_tracked_times(&query).take(take);
-        let mut out = Vec::new();
-        while let Some(item) = stream.next().await {
-            out.push(item?);
-        }
+        let mut out = window.drain(api.user().current_tracked_times(&query)).await?;
         // `/user/times` has no `user` parameter — it is inherently yours — so `--user` there can
         // only be a filter applied after the fact.
         retain_user(&mut out, user);
@@ -375,8 +381,7 @@ pub(crate) async fn collect(
     let slug = scope.slug.clone().ok_or_else(|| {
         porcelain::usage("tracked time in one repository needs a repository; pass -R owner/name")
     })?;
-    let mut out = Vec::new();
-    match scope.issue {
+    let found = match scope.issue {
         Some(index) => {
             let query = forgejo_client::query::IssueTrackedTimesQuery {
                 since,
@@ -384,11 +389,8 @@ pub(crate) async fn collect(
                 user: user.map(str::to_owned),
                 ..Default::default()
             };
-            let mut stream =
-                api.issue().tracked_times(&slug.owner, &slug.name, index.get(), &query).take(take);
-            while let Some(item) = stream.next().await {
-                out.push(item.map_err(|e| explain_not_found(e, &slug.to_string()))?);
-            }
+            let ops = api.issue();
+            window.drain(ops.tracked_times(&slug.owner, &slug.name, index.get(), &query)).await
         }
         None => {
             let query = forgejo_client::query::RepoTrackedTimesQuery {
@@ -397,13 +399,10 @@ pub(crate) async fn collect(
                 user: user.map(str::to_owned),
                 ..Default::default()
             };
-            let mut stream = api.repo().tracked_times(&slug.owner, &slug.name, &query).take(take);
-            while let Some(item) = stream.next().await {
-                out.push(item.map_err(|e| explain_not_found(e, &slug.to_string()))?);
-            }
+            window.drain(api.repo().tracked_times(&slug.owner, &slug.name, &query)).await
         }
-    }
-    Ok(out)
+    };
+    found.map_err(|e| explain_not_found(e, &slug.to_string()))
 }
 
 /// The `--total` document: `{duration, entries, seconds}`.
@@ -620,7 +619,8 @@ mod tests {
 
         // One issue.
         let scope = Scope { all: false, slug: Some(slug()), issue: Some(IssueIndex::new(42)) };
-        let out = collect(&api, &scope, Some("alice"), Some(since), None, 30).await.unwrap();
+        let out =
+            collect(&api, &scope, Some("alice"), Some(since), None, Window::ALL).await.unwrap();
         assert_eq!(out.len(), 2);
         let call =
             &fake.calls_to(&testing::method("GET"), "/api/v1/repos/them/proj/issues/42/times")[0];
@@ -633,7 +633,7 @@ mod tests {
 
         // The whole repository.
         let scope = Scope { all: false, slug: Some(slug()), issue: None };
-        collect(&api, &scope, None, None, None, 30).await.unwrap();
+        collect(&api, &scope, None, None, None, Window::ALL).await.unwrap();
         assert_eq!(
             fake.calls_to(&testing::method("GET"), "/api/v1/repos/them/proj/times").len(),
             1
@@ -641,7 +641,7 @@ mod tests {
 
         // Every repository — and no repository context is used, which is why `slug` is None here.
         let scope = Scope { all: true, slug: None, issue: None };
-        collect(&api, &scope, None, None, None, 30).await.unwrap();
+        collect(&api, &scope, None, None, None, Window::ALL).await.unwrap();
         assert_eq!(fake.calls_to(&testing::method("GET"), "/api/v1/user/times").len(), 1);
     }
 
@@ -657,7 +657,7 @@ mod tests {
         ));
         let api = testing::api(fake.clone());
         let scope = Scope { all: true, slug: None, issue: None };
-        let out = collect(&api, &scope, Some("bob"), None, None, 30).await.unwrap();
+        let out = collect(&api, &scope, Some("bob"), None, None, Window::ALL).await.unwrap();
         assert_eq!(out.len(), 1, "only bob's entry should survive");
         assert_eq!(out[0].user_name, "bob");
         let call = &fake.calls_to(&testing::method("GET"), "/api/v1/user/times")[0];
@@ -685,7 +685,7 @@ mod tests {
         let scope = Scope { all: true, slug: None, issue: None };
 
         // Exactly what the joined call site does: walk with no user, then filter.
-        let mut out = collect(&api, &scope, None, None, None, 30).await.unwrap();
+        let mut out = collect(&api, &scope, None, None, None, Window::ALL).await.unwrap();
         assert!(out.len() > 1, "the fixture has to contain somebody else's entry to be a test");
         retain_user(&mut out, Some("bob"));
         assert_eq!(out.len(), 1);

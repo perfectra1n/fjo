@@ -28,11 +28,11 @@ use forgejo_client::Api;
 use forgejo_core::error::{Error, ErrorKind, Result};
 use forgejo_core::types::RepoSlug;
 use forgejo_model::{CreateWikiPageOptions, WikiPage, WikiPageMetaData};
-use futures::StreamExt;
 
+use crate::cmd::support::Window;
 use crate::cmd::times::porcelain::{self, BodyOpts, Fields, Machine};
 use crate::global::GlobalOpts;
-use crate::output::Term;
+use crate::output::{Term, escape};
 use crate::runtime::Runtime;
 
 const PAGE_FIELDS: Fields = Fields::Generated(forgejo_client::fields::FIELDS_WIKI_PAGE);
@@ -106,7 +106,7 @@ pub struct ViewArgs {
 #[command(long_about = "\
 Create a wiki page.
 
-Supply the body with -b, -F (file or - for stdin), or -e ($EDITOR).
+Supply the body with -b, -F (file or - for stdin), or -e (the editor).
 With -e and no title argument, the editor's first line becomes the title.
 
   fjo wiki create Home -b 'Welcome.'
@@ -220,12 +220,11 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 
 async fn list(rt: &Runtime, api: &Api, globals: &GlobalOpts, slug: &RepoSlug) -> Result<()> {
     let query = forgejo_client::query::RepoGetWikiPagesQuery::default();
-    let take = porcelain::item_limit(globals).unwrap_or(usize::MAX);
-    let mut stream = api.repo().get_wiki_pages(&slug.owner, &slug.name, &query).take(take);
-    let mut pages: Vec<WikiPageMetaData> = Vec::new();
-    while let Some(item) = stream.next().await {
-        pages.push(item.map_err(|e| explain(e, slug, None))?);
-    }
+    let window = Window::new(globals);
+    let pages: Vec<WikiPageMetaData> = window
+        .drain(api.repo().get_wiki_pages(&slug.owner, &slug.name, &query))
+        .await
+        .map_err(|e| explain(e, slug, None))?;
 
     let machine = Machine::compile(globals, META_FIELDS)?;
     if pages.is_empty() {
@@ -233,9 +232,12 @@ async fn list(rt: &Runtime, api: &Api, globals: &GlobalOpts, slug: &RepoSlug) ->
             globals,
             rt.term(),
             machine.as_ref(),
-            &format!(
-                "{slug} has no wiki pages. `fjo wiki create <title> -b <text>` makes the first \
+            &window.empty_note(
+                None,
+                format!(
+                    "{slug} has no wiki pages. `fjo wiki create <title> -b <text>` makes the first \
                  one; if the wiki is switched off entirely, enable it in Settings ▸ Units."
+                ),
             ),
         );
     }
@@ -313,15 +315,15 @@ async fn view(
 
     let body = render_page(
         rt.term(),
-        &page.title,
-        &content,
+        &escape::visible(&page.title),
+        &escape::visible(&content),
         page.commit_count,
         !args.sidebar && !args.footer,
     );
 
     // A wiki page is the one thing in this wave long enough to want a pager.
     let pager = crate::output::pager::Pager::start(
-        &crate::output::SysEnv,
+        &crate::env::PROCESS,
         rt.term(),
         rt.config().pager(Some(rt.host().as_str())).as_deref(),
     );
@@ -491,33 +493,39 @@ async fn revisions(
     slug: &RepoSlug,
     args: &RevisionsArgs,
 ) -> Result<()> {
-    let query =
-        forgejo_client::query::RepoGetWikiPageRevisionsQuery::default().with_page(args.page_number);
-    let list = api
-        .repo()
-        .get_wiki_page_revisions(&slug.owner, &slug.name, &wire_name(&args.page), &query)
-        .await
-        .map_err(|e| explain(e, slug, Some(&args.page)))?;
-
-    let take = porcelain::item_limit(globals).unwrap_or(usize::MAX);
-    let commits: Vec<_> = list.commits.iter().take(take).cloned().collect();
+    // The server's pages are of its own size here, with no way to ask for another.
+    let window = Window::new(globals);
+    let name = wire_name(&args.page);
+    let (commits, total) = window
+        .pages(api.client(), async |page, _| {
+            let page = args.page_number.saturating_add(page - 1);
+            let query =
+                forgejo_client::query::RepoGetWikiPageRevisionsQuery::default().with_page(page);
+            let list = api
+                .repo()
+                .get_wiki_page_revisions(&slug.owner, &slug.name, &name, &query)
+                .await
+                .map_err(|e| explain(e, slug, Some(&args.page)))?;
+            Ok((list.commits, u64::try_from(list.count).ok()))
+        })
+        .await?;
     let machine = Machine::compile(globals, COMMIT_FIELDS)?;
     if commits.is_empty() {
         return porcelain::empty(
             globals,
             rt.term(),
             machine.as_ref(),
-            &format!("No revisions on page {} of {}'s history", args.page_number, args.page),
+            &window.empty_note(
+                total,
+                format!("No revisions on page {} of {}'s history", args.page_number, args.page),
+            ),
         );
     }
     if let Some(m) = machine {
         return m.write(globals, rt.term(), porcelain::json_of(&commits)?);
     }
 
-    porcelain::print(
-        globals,
-        &render_revisions(rt.term(), &commits, u64::try_from(list.count).ok()),
-    )
+    porcelain::print(globals, &render_revisions(rt.term(), &commits, total))
 }
 
 /// The `revisions` table.

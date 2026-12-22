@@ -12,7 +12,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use super::machine::Triad;
-use super::{banner, fields, note, usage};
+use super::{Window, banner, fields, note, usage};
 use crate::global::GlobalOpts;
 use crate::output::{self, Selection, Table, project};
 
@@ -37,15 +37,13 @@ impl Json {
         let fields = fields::for_op(op_id);
         if fields.is_empty() {
             return Err(usage(format!(
-                "no selectable --json fields for `{op_id}`. Use --jq to filter the response."
+                "no selectable {} fields for `{op_id}`. Use --jq to filter the response.",
+                globals.fields_flag()
             )));
         }
         match project::resolve(raw, &fields)? {
             Selection::Discover => {
-                let term = output::Term::detect();
-                let mut out = std::io::stdout().lock();
-                project::write_field_list(&fields, &term, &mut out)?;
-                out.flush()?;
+                fields::print_list(&fields)?;
                 Ok(Self::Listed)
             }
             Selection::Fields(f) => Ok(Self::Fields(Some(f))),
@@ -101,7 +99,7 @@ impl<'a> Emit<'a> {
         Ok(())
     }
 
-    /// Emit a collection, with the `Showing N of M` banner and the empty-set contract.
+    /// Emit the part of a collection `window` selected, with the `Showing N of M` banner and the empty-set contract.
     ///
     /// An empty list is **exit 0**: an empty JSON array, or an empty table plus a one-line note
     /// on stderr for a terminal. `if fjo webhook list` must test reachability, not emptiness.
@@ -109,6 +107,7 @@ impl<'a> Emit<'a> {
         &mut self,
         items: &[T],
         total: Option<u64>,
+        window: Window,
         noun: &str,
         human: impl FnOnce(&mut Table, &[T]),
     ) -> Result<()> {
@@ -116,7 +115,9 @@ impl<'a> Emit<'a> {
             return self.json(&items);
         }
         if items.is_empty() {
-            note(&self.term, &format!("no {noun}"));
+            note(&self.term, &window.empty_note(total, format!("no {noun}")));
+            // So that `--output` names an empty file rather than last week's list.
+            self.out.flush()?;
             return Ok(());
         }
         let mut table = self.table();
@@ -203,7 +204,7 @@ mod tests {
         let mut buf: Vec<u8> = Vec::new();
         let mut e =
             Emit::new(&GlobalOpts::default(), None, &output::Term::piped(), &mut buf).unwrap();
-        e.many::<Value>(&[], Some(0), "webhooks", |_, _| unreachable!()).unwrap();
+        e.many::<Value>(&[], Some(0), Window::ALL, "webhooks", |_, _| unreachable!()).unwrap();
         assert!(buf.is_empty(), "{buf:?}");
 
         // ...and `[]` under `--json`, which is what a script tests.
@@ -211,7 +212,7 @@ mod tests {
         let mut buf: Vec<u8> = Vec::new();
         let mut e =
             Emit::new(&g, Some(vec!["id".into()]), &output::Term::piped(), &mut buf).unwrap();
-        e.many::<Value>(&[], None, "webhooks", |_, _| unreachable!()).unwrap();
+        e.many::<Value>(&[], None, Window::ALL, "webhooks", |_, _| unreachable!()).unwrap();
         assert_eq!(String::from_utf8(buf).unwrap(), "[]\n");
     }
 }

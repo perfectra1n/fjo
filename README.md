@@ -133,13 +133,12 @@ Use `--dry-run` to inspect a request without sending it:
 ```console
 $ fjo raw repo create-pull-request myorg myrepo \
     --title "Fix typo" --head fix --base main --dry-run
-POST /repos/myorg/myrepo/pulls
-content-type: application/json
-{
-  "base": "main",
-  "head": "fix",
-  "title": "Fix typo"
-}
+Dry run: would send POST https://forgejo.example.com/api/v1/repos/myorg/myrepo/pulls
+  {
+    "base": "main",
+    "head": "fix",
+    "title": "Fix typo"
+  }
 ```
 
 `--body-file -` reads a JSON body from stdin. Individual field flags override values in that body. If an operation has its own `--repo` parameter, use `-R` for the global repository option.
@@ -174,7 +173,9 @@ fjo pr list --json number,title,updated_at \
 
 JSON field names match the API, usually in `snake_case`. `--jq` runs in-process; no separate `jq` installation is needed. `--template` supports Go-style templates and table helpers.
 
-Use `--paginate` to fetch all pages or `--limit N` to cap the total number of items. See [Output](docs/output.md) for formatting rules, pagination, and exit codes.
+Use `--paginate` to fetch all pages, `--limit N` to cap the total number of items, or `--page N` for the Nth slice of a list. `--csv number,title` writes the same fields as CSV, and `fjo schema` lists the fields of every command except the `fjo raw` operations as JSON. See [Output](docs/output.md) for formatting rules, pagination, and exit codes.
+
+Any command that changes something can be previewed with `--dry-run`: it reads what it needs, stops at its first write, and prints that request (or `git` command) instead of sending it. `--no-input` turns every prompt into an error naming the flag to pass instead, and `FJO_ERROR_FORMAT=json` reports failures as one line of JSON. `fjo help environment`, `fjo help exit-codes` and `fjo help formatting` cover the rest, and `fjo man` prints man pages.
 
 ## Differences from `gh`
 
@@ -186,7 +187,7 @@ Use `--paginate` to fetch all pages or `--limit N` to cap the total number of it
 | `--template` | Formats output; use `repo edit --as-template` or `repo create --from-template` for template repositories |
 | `--limit` | Caps result counts; use `quota rules create --bytes` for storage limits |
 
-`-t` is reserved for output templates, so titles use `--title`. The local limit option on `pr list` is `-L`; `repo sync` uses `-f` to force a sync. See [Differences from gh](docs/gh-differences.md) for details.
+`-t` is reserved for output templates, so titles use `--title`. `-L` is short for `--limit`, on every list; `repo sync` uses `-f` to force a sync. See [Differences from gh](docs/gh-differences.md) for details.
 
 ## Accounts and authentication
 

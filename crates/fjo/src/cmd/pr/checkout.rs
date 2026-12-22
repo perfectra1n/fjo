@@ -97,10 +97,11 @@ fn checkout(
     let pull_ref = format!("refs/pull/{index}/head");
 
     if args.detach {
-        // No local ref at all: fetch into FETCH_HEAD and detach onto it. `--detach` is for reading
-        // and testing, and leaving a branch behind after it would be litter.
-        git.fetch(&FetchSpec::new(remote).with_refspec(&pull_ref).forced(args.force))?;
-        git.checkout(&Checkout::Detach("FETCH_HEAD".to_owned()))?;
+        // No local ref at all: fetch the pull request's head and detach onto its commit, named by
+        // id rather than through `FETCH_HEAD`, which a dry run's fetch does not write. `--detach`
+        // is for reading and testing, and leaving a branch behind after it would be litter.
+        let head = fetch_head_commit(git, remote, &pull_ref, pr)?;
+        git.checkout(&Checkout::Detach(head))?;
         support::note(rt.term(), &format!("checked out #{index} at a detached HEAD"));
         return post(rt, git, args);
     }
@@ -109,16 +110,8 @@ fn checkout(
     let refspec = format!("{pull_ref}:{branch}");
     let exists = git.rev_exists(&format!("refs/heads/{branch}"))?;
     if exists && !args.force {
-        // Fetching over an existing branch that has diverged loses commits. So the tip is fetched
-        // into FETCH_HEAD first and compared; refusing and naming the two ways out beats either
-        // silently discarding work or silently doing nothing.
-        git.fetch(&FetchSpec::new(remote).with_refspec(&pull_ref))?;
-        if !git.is_ancestor(&branch, "FETCH_HEAD")? {
-            return Err(Error::new(ErrorKind::Usage(format!(
-                "local branch {branch} already exists and has commits #{index} does not; pass -f to \
-                 reset it to the pull request's tip, or -b <name> to check out under another name"
-            ))));
-        }
+        let head = fetch_head_commit(git, remote, &pull_ref, pr)?;
+        guard_existing_branch(git, &branch, &head, index)?;
     }
     git.fetch(&FetchSpec::new(remote).with_refspec(refspec).forced(args.force || exists))?;
     git.checkout(&Checkout::Rev(branch.clone()))?;
@@ -147,11 +140,79 @@ fn checkout(
         // why the branch is left where it is and the worktree gets a detached copy of its tip.
         git.worktree_add(Path::new(path), &branch, true)?;
         support::note(rt.term(), &format!("worktree for #{index} at {path}"));
-        return post(rt, &rt.git_in(path), args);
+        return post(rt, rt.git_in(path).as_ref(), args);
     }
 
     support::note(rt.term(), &format!("checked out #{index} as {branch}"));
     post(rt, git, args)
+}
+
+/// Fetch the pull request's head into no ref, and name its commit, as `<id>^{commit}`.
+///
+/// The commit is whatever `refs/pull/N/head` points at on the remote — `git ls-remote`, asked
+/// before the fetch — not the API's `head.sha`, which can lag a push by a moment and, for a
+/// fork, name a commit the fetch does not bring. Named by id rather than through `FETCH_HEAD`,
+/// which a dry run's fetch does not write.
+///
+/// The advertised commit must be present after the fetch. If it is not, the ref moved between
+/// the two (a force-push raced the fetch): it is asked once more and fetched again, and if it
+/// still cannot be had the command says so — never a divergence claim about a commit it does not
+/// have. A server that advertises no such ref (AGit, an odd proxy) falls back to the API's id,
+/// but only once the fetch has made that commit present.
+fn fetch_head_commit(
+    git: &dyn GitCtx,
+    remote: &str,
+    pull_ref: &str,
+    pr: &PullRequest,
+) -> Result<String> {
+    let fetch = || git.fetch(&FetchSpec::new(remote).with_refspec(pull_ref));
+    let present = |id: &str| {
+        let commit = format!("{id}^{{commit}}");
+        git.rev_exists(&commit).map(|ok| ok.then_some(commit))
+    };
+    let advertised = git.ls_remote_ref(remote, pull_ref)?;
+    fetch()?;
+    if let Some(id) = advertised {
+        if let Some(commit) = present(&id)? {
+            return Ok(commit);
+        }
+        if let Some(id) = git.ls_remote_ref(remote, pull_ref)? {
+            fetch()?;
+            if let Some(commit) = present(&id)? {
+                return Ok(commit);
+            }
+        }
+        return Err(Error::new(ErrorKind::Usage(format!(
+            "could not resolve the pull request's head commit (it may have just been \
+             force-pushed); retry `fjo pr checkout {}`",
+            pr.number.get()
+        ))));
+    }
+    let from_api = pr.head.as_ref().map(|h| h.sha.as_str()).filter(|sha| !sha.is_empty());
+    if let Some(sha) = from_api {
+        let commit = format!("{sha}^{{commit}}");
+        if git.rev_exists(&commit)? {
+            return Ok(commit);
+        }
+    }
+    Err(Error::new(ErrorKind::Usage(format!(
+        "could not resolve the pull request's head commit: {remote} advertises no {pull_ref}, and \
+         the commit the server reports for #{} is not in this checkout after fetching",
+        pr.number.get()
+    ))))
+}
+
+/// Fetching over an existing branch that has diverged loses commits. So the head is fetched
+/// first (objects only, into no ref) and the branch compared with it by commit id; refusing and
+/// naming the two ways out beats either silently discarding work or silently doing nothing.
+fn guard_existing_branch(git: &dyn GitCtx, branch: &str, head: &str, index: i64) -> Result<()> {
+    if git.is_ancestor(branch, head)? {
+        return Ok(());
+    }
+    Err(Error::new(ErrorKind::Usage(format!(
+        "local branch {branch} already exists and has commits #{index} does not; pass -f to reset \
+         it to the pull request's tip, or -b <name> to check out under another name"
+    ))))
 }
 
 fn post(rt: &Runtime, git: &dyn GitCtx, args: &Args) -> Result<()> {
@@ -255,6 +316,84 @@ mod tests {
         assert_eq!(origin_of(&pr("", None, 1)), "an AGit push (no branch)");
         assert_eq!(origin_of(&pr("tabs", Some("alice/proj"), 0)), "alice/proj");
         assert!(origin_of(&pr("tabs", None, 0)).contains("no longer exists"));
+    }
+
+    fn with_sha(sha: &str) -> PullRequest {
+        let mut p = pr("feature", None, 0);
+        if let Some(h) = p.head.as_mut() {
+            h.sha = sha.to_owned();
+        }
+        p
+    }
+
+    /// Bug this prevents: trusting the API's `head.sha`, which lags a push and, for a fork, may
+    /// name a commit the fetch never brings — so the existing-branch check compared with the
+    /// wrong commit and reported divergence that was not there. The ref the fetch takes is what
+    /// names the commit; nothing names `FETCH_HEAD`.
+    #[test]
+    fn the_head_commit_is_the_one_the_pull_ref_advertises() {
+        use forgejo_core::context::git::FakeGit;
+        let pull = "refs/pull/5/head";
+        let git = FakeGit::repo()
+            .with_advertised(pull, "fresh")
+            .with_rev("fresh^{commit}")
+            .with_ancestor("feature", "fresh^{commit}");
+        let head = fetch_head_commit(&git, "origin", pull, &with_sha("stale")).unwrap();
+        assert_eq!(head, "fresh^{commit}", "the advertised commit, not the API's");
+        guard_existing_branch(&git, "feature", &head, 5).expect("behind the real head: fine");
+        let lines = git.command_lines().join("\n");
+        assert!(lines.contains("ls-remote origin refs/pull/5/head"), "{lines}");
+        assert!(!lines.contains("FETCH_HEAD") && !lines.contains("stale"), "{lines}");
+
+        let diverged = FakeGit::repo().with_advertised(pull, "fresh");
+        let e = guard_existing_branch(&diverged, "feature", "fresh^{commit}", 5).unwrap_err();
+        assert!(e.to_string().contains("-b <name>"), "{e}");
+    }
+
+    /// Bug this prevents: a force-push between `ls-remote` and the fetch leaving fjo holding an
+    /// id it never fetched, and reporting the existing branch as diverged from a commit it does
+    /// not have. The ref is asked once more and fetched again; failing that, a clear refusal.
+    #[test]
+    fn a_head_that_moves_under_the_fetch_is_asked_for_once_more() {
+        use forgejo_core::context::git::FakeGit;
+        let pull = "refs/pull/5/head";
+        let raced = FakeGit::repo()
+            .with_advertised(pull, "gone")
+            .with_advertised(pull, "new")
+            .with_rev("new^{commit}");
+        let head = fetch_head_commit(&raced, "origin", pull, &with_sha("api")).unwrap();
+        assert_eq!(head, "new^{commit}");
+        let lines = raced.command_lines();
+        assert_eq!(lines.iter().filter(|l| l.starts_with("ls-remote")).count(), 2, "{lines:?}");
+
+        let lost = FakeGit::repo().with_advertised(pull, "gone").with_advertised(pull, "also-gone");
+        let e = fetch_head_commit(&lost, "origin", pull, &with_sha("api")).unwrap_err();
+        assert_eq!(e.exit_code(), 2);
+        assert!(e.to_string().contains("may have just been force-pushed"), "{e}");
+        assert!(
+            !e.to_string().contains("diverged") && !e.to_string().contains("has commits"),
+            "{e}"
+        );
+    }
+
+    /// No advertised ref (AGit): the API's commit, but only if the fetch made it present; if not,
+    /// a clear refusal rather than a divergence claim based on a commit that is not there.
+    #[test]
+    fn an_unadvertised_head_falls_back_to_the_api_commit_only_when_present() {
+        use forgejo_core::context::git::FakeGit;
+        let pull = "refs/pull/5/head";
+        let present = FakeGit::repo().with_rev("apisha^{commit}");
+        let head = fetch_head_commit(&present, "origin", pull, &with_sha("apisha")).unwrap();
+        assert_eq!(head, "apisha^{commit}");
+
+        for p in [with_sha("apisha"), with_sha("")] {
+            let e = fetch_head_commit(&FakeGit::repo(), "origin", pull, &p).unwrap_err();
+            assert_eq!(e.exit_code(), 2);
+            assert!(
+                e.to_string().contains("could not resolve the pull request's head commit"),
+                "{e}"
+            );
+        }
     }
 
     /// `--detach` creates no branch, so `-b` and `--worktree` have nothing to name.

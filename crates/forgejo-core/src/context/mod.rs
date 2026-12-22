@@ -46,7 +46,7 @@
 pub mod git;
 pub mod remote_url;
 
-use crate::config::{Env, HostKey, Hosts};
+use crate::config::{Env, HostKey, Hosts, NamedHost};
 use crate::error::{Attempt, Error, ErrorKind, RemoteCandidate, Result};
 use crate::types::{RepoRef, RepoSlug};
 
@@ -138,9 +138,7 @@ pub fn host_from_remotes(hosts: &Hosts, git: &dyn GitCtx) -> Result<Option<HostK
             // is also what keeps this function from recursing back into `host_from_pref`.
             other => {
                 if let Ok(r) = other.parse::<RepoRef>()
-                    && let Some(h) = &r.host
-                    && let Ok(key) = HostKey::parse(h)
-                    && hosts.contains(&key)
+                    && let Ok(Some(key)) = hosts.resolve_repo(&r)
                 {
                     return Ok(Some(key));
                 }
@@ -205,6 +203,9 @@ pub struct ResolveOptions<'a> {
     pub repo: Option<&'a RepoRef>,
     pub host: Option<&'a str>,
     pub login: Option<&'a str>,
+    /// The host for a repository whose host nothing names, ahead of `hosts.toml`'s `active`:
+    /// inside a Forgejo Actions job, the instance the job runs on.
+    pub default_host: Option<&'a HostKey>,
 }
 
 /// Requires a git work tree, for commands that genuinely cannot work without one
@@ -244,22 +245,21 @@ pub fn resolve_repo(
     if let Some(r) = opts.repo {
         let host = match (&r.host, &host_pref) {
             (Some(from_flag), Some((from_host, label))) => {
-                let a = HostKey::parse(from_flag)?;
-                let b = HostKey::parse(from_host)?;
-                if a != b {
+                let asked = hosts.resolve(&NamedHost::parse(from_host)?)?;
+                match hosts.resolve_repo(r) {
+                    Ok(Some(on)) if on == asked => on,
                     // Silently preferring one would send the request to a host the user did
                     // not name, which for a destructive command is unacceptable.
-                    return Err(Error::new(ErrorKind::Usage(format!(
-                        "-R names host {a}, but {label} says {b}; they must agree, so drop \
-                         one of them"
-                    ))));
+                    Ok(_) => return Err(disagree(from_flag, label, from_host)),
+                    Err(e) if matches!(e.kind(), ErrorKind::UnknownHost { .. }) => {
+                        return Err(disagree(from_flag, label, from_host));
+                    }
+                    Err(e) => return Err(e),
                 }
-                a
             }
-            (Some(from_flag), None) => HostKey::parse(from_flag)?,
-            // Both arms go through `host_from_pref`, so `-R owner/name` inside a checkout picks
-            // up that checkout's host instead of `active`.
-            (None, _) => host_from_pref(hosts, &host_pref, git, env)?,
+            // Without a host, `-R owner/name` inside a checkout picks up that checkout's host
+            // instead of `active`.
+            _ => repo_host(hosts, r, &host_pref, opts.default_host, git, env)?,
         };
         return finish(hosts, host, login_pref.as_deref(), r.slug.clone(), RepoSource::Flag);
     }
@@ -274,10 +274,7 @@ pub fn resolve_repo(
         let r: RepoRef = value.parse().map_err(|e| {
             Error::new(ErrorKind::Usage(format!("${var} is not a repository: {e}")))
         })?;
-        let host = match &r.host {
-            Some(h) => HostKey::parse(h)?,
-            None => host_from_pref(hosts, &host_pref, git, env)?,
-        };
+        let host = repo_host(hosts, &r, &host_pref, opts.default_host, git, env)?;
         let var: &'static str = if var == "FJO_REPO" { "FJO_REPO" } else { "FORGEJO_REPO" };
         return finish(hosts, host, login_pref.as_deref(), r.slug, RepoSource::Env { var });
     }
@@ -370,10 +367,7 @@ pub fn resolve_repo(
                  `{RESOLVED_NONE}`, `owner/name`, or `host/owner/name`: {e}"
             )))
         })?;
-        let host = match &r.host {
-            Some(h) => HostKey::parse(h)?,
-            None => host_from_pref(hosts, &host_pref, git, env)?,
-        };
+        let host = repo_host(hosts, &r, &host_pref, opts.default_host, git, env)?;
         return finish(
             hosts,
             host,
@@ -457,6 +451,28 @@ pub fn resolve_repo(
     )
 }
 
+/// The host `repo` is on: the one it names, or [`host_from_pref`]'s answer.
+fn repo_host(
+    hosts: &Hosts,
+    repo: &RepoRef,
+    pref: &Option<(String, &'static str)>,
+    default_host: Option<&HostKey>,
+    git: &dyn GitCtx,
+    env: &dyn Env,
+) -> Result<HostKey> {
+    match hosts.resolve_repo(repo)? {
+        Some(named) => Ok(named),
+        None => host_from_pref(hosts, pref, default_host, git, env),
+    }
+}
+
+fn disagree(from_flag: &NamedHost, label: &str, from_host: &str) -> Error {
+    Error::new(ErrorKind::Usage(format!(
+        "-R names host {from_flag}, but {label} says {from_host}; they must agree, so drop one of \
+         them"
+    )))
+}
+
 /// An explicit `--host`/env preference if there is one, otherwise the host a remote's URL named.
 ///
 /// Without this, `fjo pr list --host other.example` inside a clone of `code.example/them/proj`
@@ -469,20 +485,13 @@ fn explicit_or(
     matched: &HostKey,
 ) -> Result<HostKey> {
     match pref {
-        Some((h, _)) => {
-            let key = HostKey::parse(h)?;
-            if hosts.contains(&key) {
-                Ok(key)
-            } else {
-                Err(Error::new(ErrorKind::UnknownHost { given: h.clone(), known: hosts.known() }))
-            }
-        }
+        Some((h, _)) => hosts.resolve(&NamedHost::parse(h)?),
         None => Ok(matched.clone()),
     }
 }
 
 /// The host to use when the repository itself did not name one: the `--host`/env preference if
-/// given, then the checkout's own remotes, and only then `active`.
+/// given, then the checkout's own remotes, then the caller's default, and only then `active`.
 ///
 /// The middle step is the one that is easy to leave out, and leaving it out is the bug this
 /// module's docs describe: `fjo pr list -R them/sibling` typed inside a clone of
@@ -491,21 +500,18 @@ fn explicit_or(
 fn host_from_pref(
     hosts: &Hosts,
     pref: &Option<(String, &'static str)>,
+    default_host: Option<&HostKey>,
     git: &dyn GitCtx,
     env: &dyn Env,
 ) -> Result<HostKey> {
     match pref {
-        Some((h, _)) => {
-            let key = HostKey::parse(h)?;
-            if hosts.contains(&key) {
-                Ok(key)
-            } else {
-                Err(Error::new(ErrorKind::UnknownHost { given: h.clone(), known: hosts.known() }))
-            }
-        }
+        Some((h, _)) => hosts.resolve(&NamedHost::parse(h)?),
         None => match host_from_remotes(hosts, git)? {
             Some(key) => Ok(key),
-            None => hosts.resolve_host(None, env),
+            None => match default_host {
+                Some(key) => Ok(key.clone()),
+                None => hosts.resolve_host(None, env),
+            },
         },
     }
 }
@@ -888,7 +894,12 @@ mod tests {
 
         for (opts, env, why) in [
             (
-                ResolveOptions { repo: Some(&r), host: Some("other.example"), login: None },
+                ResolveOptions {
+                    repo: Some(&r),
+                    host: Some("other.example"),
+                    login: None,
+                    ..Default::default()
+                },
                 MapEnv::new(),
                 "--host",
             ),

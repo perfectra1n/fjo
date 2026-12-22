@@ -15,6 +15,7 @@ use super::common::{self, Setup};
 use crate::cmd::support;
 use crate::global::GlobalOpts;
 use crate::output::Term;
+use crate::runtime::Chosen;
 
 #[derive(Debug, ClapArgs)]
 #[command(after_long_help = LONG_HELP)]
@@ -23,6 +24,9 @@ pub struct Args {}
 const LONG_HELP: &str = "\
 Print the token for a host. Treat this output as a secret.
 
+Prints the token a command would use: the stored one, or the one in FJO_TOKEN or
+FORGEJO_TOKEN when nothing is stored for the host.
+
 On a terminal, a warning is printed first because the token may remain in scrollback
 or recordings. Piped output has no trailing newline.
 
@@ -30,20 +34,20 @@ or recordings. Piped output has no trailing newline.
 
 pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
     let mut setup = Setup::load()?;
-    let key = setup.hosts.resolve_host(globals.host.as_deref(), common::env())?;
-    let login = setup.hosts.resolve_login(&key, globals.login.as_deref())?;
+    let Chosen { host: key, env_secrets_for } = setup.choose(globals)?;
+    let login = setup.login(&key, globals.login.as_deref())?;
 
-    let mut creds = setup.credentials(Some(&key));
-    let token = creds.token(&mut setup.hosts, &key, &login)?;
+    let mut creds = setup.credentials(&key, env_secrets_for);
+    let token = crate::runtime::read_token(&mut creds, &mut setup.hosts, &key, login.as_deref())?;
     for kind in creds.take_warnings() {
         common::warn(&kind);
     }
-    if let Err(e) = setup.hosts.save_if_dirty() {
-        common::warn(&e.kind);
-    }
+    crate::runtime::remember_store(&mut setup.hosts);
 
     let Some(token) = token else {
-        return Err(Error::new(ErrorKind::NotAuthenticated { host: key.to_string() }));
+        let none = || Error::new(ErrorKind::NotAuthenticated { host: key.to_string() });
+        return Err(crate::runtime::job_token_elsewhere(&key, &setup.hosts, common::env())
+            .unwrap_or_else(none));
     };
 
     // The bug this prevents: printing the stored value verbatim. For an OAuth session that

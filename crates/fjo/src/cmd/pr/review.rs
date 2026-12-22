@@ -120,7 +120,11 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         let body = match supplied.body {
             Some(b) => b,
             None if !needs_body => String::new(),
-            None if support::can_prompt(&rt) => support::interact::ask("Review body", None)?,
+            None if support::can_prompt(&rt) => support::interact::ask(
+                support::interact::Needed::Flag("--body"),
+                "Review body",
+                None,
+            )?,
             None => {
                 return Err(Error::new(ErrorKind::Usage(format!(
                     "Forgejo requires a body for a {} review; pass -b/--body, -F/--body-file, or \

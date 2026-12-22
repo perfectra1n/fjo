@@ -36,7 +36,7 @@ pub struct Ctx<'a> {
 
 impl<'a> Ctx<'a> {
     pub fn new(root: Value, term: &'a Term) -> Self {
-        Self { term, root, vars: Vec::new(), table: Table::new(term) }
+        Self { term, root, vars: Vec::new(), table: buffer(term) }
     }
 
     /// Render the buffered rows and clear the buffer.
@@ -45,9 +45,18 @@ impl<'a> Ctx<'a> {
             return String::new();
         }
         let rendered = self.table.render_to_string();
-        self.table = Table::new(self.term);
+        self.table = buffer(self.term);
         rendered
     }
+}
+
+/// The `tablerow` buffer. Its cells are written as they are: the data was made safe for a
+/// terminal before the template saw it, and any escape left is one the template's own `color` or
+/// `hyperlink` wrote.
+fn buffer(term: &Term) -> Table {
+    let mut table = Table::new(term);
+    table.verbatim();
+    table
 }
 
 /// Render a parsed template.

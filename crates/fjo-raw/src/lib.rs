@@ -40,7 +40,7 @@ pub mod build;
 pub mod search;
 
 pub use bind::{PlannedRequest, bind};
-pub use build::{Peeked, build, peek, raw_command};
+pub use build::{GLOBAL_SWITCH_LONGS, GLOBAL_VALUE_FLAGS, Peeked, build, peek, raw_command};
 
 /// Hand-written metadata standing in for the generated `OPS`/`GROUPS` tables.
 ///

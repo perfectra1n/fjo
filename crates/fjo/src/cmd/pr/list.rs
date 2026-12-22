@@ -17,7 +17,7 @@ use forgejo_client::Api;
 use forgejo_core::Result;
 use forgejo_core::types::RepoSlug;
 use forgejo_model::PullRequest;
-use futures::StreamExt;
+use futures::{StreamExt, TryStreamExt};
 
 use super::common;
 use crate::cmd::support;
@@ -30,7 +30,7 @@ use crate::runtime::Runtime;
 ///
 /// Without a bound, `-a nobody -L 30` on a busy repository would walk every pull request ever
 /// opened looking for a thirtieth match. Ten pages' worth of slack is generous for a real filter and
-/// finite for an empty one.
+/// finite for an empty one. `--paginate` without a limit has no bound: it was asked for everything.
 const SCAN_FACTOR: usize = 10;
 
 #[derive(Debug, ClapArgs)]
@@ -74,10 +74,6 @@ pub struct Args {
     #[arg(short = 'S', long, value_name = "TEXT")]
     pub search: Option<String>,
 
-    /// Maximum number of pull requests. The long form is the global `--limit`
-    #[arg(short = 'L', value_name = "N")]
-    pub limit: Option<usize>,
-
     /// Open the pull request list in a browser
     #[arg(short = 'w', long)]
     pub web: bool,
@@ -103,8 +99,8 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             return support::open_web(&rt, &url);
         }
 
-        let limit = support::limit(args.limit, globals);
-        let prs = fetch(&api, &slug, args, limit).await?;
+        let window = support::Window::new(globals);
+        let prs = fetch(&api, &slug, args, window).await?;
 
         match &wanted {
             support::machine::Wanted::Machine(m) => {
@@ -112,16 +108,23 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             }
             _ => {
                 if prs.is_empty() {
-                    support::empty_note(rt.term(), &format!("{} pull requests", args.state));
+                    let otherwise = format!("no {} pull requests", args.state);
+                    support::note(rt.term(), &window.empty_note(None, otherwise));
                 }
-                print!("{}", table(&prs, rt.term()));
-                Ok(())
+                let mut out = support::writer(globals)?;
+                out.write_all(table(&prs, rt.term()).as_bytes())?;
+                Ok(out.flush()?)
             }
         }
     })
 }
 
-async fn fetch(api: &Api, slug: &RepoSlug, args: &Args, limit: usize) -> Result<Vec<PullRequest>> {
+async fn fetch(
+    api: &Api,
+    slug: &RepoSlug,
+    args: &Args,
+    window: support::Window,
+) -> Result<Vec<PullRequest>> {
     let mut query = forgejo_client::query::RepoListPullRequestsQuery::default()
         .with_state(server_state(&args.state));
     if let Some(base) = &args.base {
@@ -172,20 +175,14 @@ async fn fetch(api: &Api, slug: &RepoSlug, args: &Args, limit: usize) -> Result<
         || args.search.is_some()
         || args.state == "merged"
         || args.state == "closed";
-    let scan = if client_side { limit.saturating_mul(SCAN_FACTOR) } else { limit };
+    let scan = if client_side { window.end().saturating_mul(SCAN_FACTOR) } else { usize::MAX };
 
-    let mut out = Vec::new();
-    let mut stream = api.repo().list_pull_requests(&slug.owner, &slug.name, &query).take(scan);
-    while let Some(item) = stream.next().await {
-        let pr = item?;
-        if keep(&pr, args, assignee.as_deref()) {
-            out.push(pr);
-        }
-        if out.len() >= limit {
-            break;
-        }
-    }
-    Ok(out)
+    let found = api
+        .repo()
+        .list_pull_requests(&slug.owner, &slug.name, &query)
+        .take(scan)
+        .try_filter(|pr| std::future::ready(keep(pr, args, assignee.as_deref())));
+    window.drain(found).await
 }
 
 /// The `state` value the API understands.

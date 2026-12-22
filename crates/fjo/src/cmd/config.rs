@@ -21,7 +21,7 @@ use crate::global::GlobalOpts;
 use crate::output::{Table, Term, project::FieldKind, project::FieldSpec};
 
 /// `--json` selectable fields for `config list`.
-const FIELDS: &[FieldSpec] = &[
+pub(crate) const FIELDS: &[FieldSpec] = &[
     FieldSpec { name: "key", kind: FieldKind::Str, doc: "preference name" },
     FieldSpec { name: "value", kind: FieldKind::Str, doc: "effective value, default included" },
     FieldSpec {
@@ -190,7 +190,8 @@ fn list(globals: &GlobalOpts, _args: &ListArgs) -> Result<()> {
         )));
     }
 
-    let rows = rows(&config, host.as_deref());
+    let mut rows = rows(&config, host.as_deref());
+    support::Window::whole(globals).apply_vec(&mut rows);
     let mut out = support::writer(globals)?;
     if machine.is_explicit() {
         let payload = Value::Array(

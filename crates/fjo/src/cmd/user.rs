@@ -37,9 +37,8 @@ use forgejo_core::http::{Auth, Credentials, RetryPolicy};
 use forgejo_core::types::{RepoRef, RepoSlug};
 use forgejo_model::{
     AccessToken, CreateAccessTokenOption, CreateGpgKeyOption, CreateKeyOption, GpgKey, PublicKey,
-    Repository, User,
+    Repository,
 };
-use futures::{StreamExt, TryStreamExt};
 
 use crate::cmd::support;
 use crate::cmd::support::listing::{self as emit, Fields, Listing};
@@ -317,19 +316,25 @@ async fn view(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ViewArgs) ->
 }
 
 async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) -> Result<()> {
-    let limit = support::limit(None, globals);
-    let q = query::UserSearchQuery {
-        q: args.query.clone(),
-        limit: Some(i32::try_from(limit).unwrap_or(i32::MAX)),
-        ..Default::default()
-    };
-    let users: Vec<User> = api.user().search(&q).await?.data;
+    let window = support::Window::new(globals);
+    let (users, _) = window
+        .pages(api.client(), async |page, limit| {
+            let q = query::UserSearchQuery {
+                q: args.query.clone(),
+                page: Some(page),
+                limit,
+                ..Default::default()
+            };
+            Ok((api.user().search(&q).await?.data, None))
+        })
+        .await?;
 
     let listing = Listing {
         fields: Fields::Op("userGet"),
         value: serde_json::to_value(&users).map_err(encode_failed)?,
         count: users.len(),
         total: None,
+        window,
         noun: "users",
     };
     emit::list(rt, globals, listing, |t| {
@@ -349,17 +354,17 @@ async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) ->
 // -------------------------------------------------------------------------------- ssh keys
 
 async fn ssh_list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &KeyListArgs) -> Result<()> {
-    let limit = support::limit(None, globals);
+    let window = support::Window::new(globals);
     let keys: Vec<PublicKey> = match args.user.as_deref() {
         // Another user's keys are public information and need no token; your own come from
         // `/user/keys`, which also reports keys you have not made public.
         Some(u) if u != ME => {
             let q = query::UserListKeysQuery::default();
-            api.user().list_keys(u, &q).take(limit).try_collect().await?
+            window.drain(api.user().list_keys(u, &q)).await?
         }
         _ => {
             let q = query::UserCurrentListKeysQuery::default();
-            api.user().current_list_keys(&q).take(limit).try_collect().await?
+            window.drain(api.user().current_list_keys(&q)).await?
         }
     };
 
@@ -368,6 +373,7 @@ async fn ssh_list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &KeyListA
         value: serde_json::to_value(&keys).map_err(encode_failed)?,
         count: keys.len(),
         total: None,
+        window,
         noun: "SSH keys",
     };
     emit::list(rt, globals, listing, |t| {
@@ -400,7 +406,7 @@ async fn ssh_add(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &KeyAddArg
                      and pipe the password in"
                 )));
             }
-            basic_api(rt, globals, &username)?.user().current_post_key(&key).await?
+            basic_api(rt, globals, &username, Then::Write)?.user().current_post_key(&key).await?
         }
         other => other?,
     };
@@ -478,15 +484,15 @@ async fn ssh_delete(rt: &Runtime, api: &Api, args: &KeyDeleteArgs) -> Result<()>
 // -------------------------------------------------------------------------------- gpg keys
 
 async fn gpg_list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &KeyListArgs) -> Result<()> {
-    let limit = support::limit(None, globals);
+    let window = support::Window::new(globals);
     let keys: Vec<GpgKey> = match args.user.as_deref() {
         Some(u) if u != ME => {
             let q = query::UserListGpgKeysQuery::default();
-            api.user().list_gpg_keys(u, &q).take(limit).try_collect().await?
+            window.drain(api.user().list_gpg_keys(u, &q)).await?
         }
         _ => {
             let q = query::UserCurrentListGpgKeysQuery::default();
-            api.user().current_list_gpg_keys(&q).take(limit).try_collect().await?
+            window.drain(api.user().current_list_gpg_keys(&q)).await?
         }
     };
 
@@ -495,6 +501,7 @@ async fn gpg_list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &KeyListA
         value: serde_json::to_value(&keys).map_err(encode_failed)?,
         count: keys.len(),
         total: None,
+        window,
         noun: "GPG keys",
     };
     emit::list(rt, globals, listing, |t| {
@@ -562,12 +569,12 @@ async fn token_list(
     args: &TokenListArgs,
 ) -> Result<()> {
     let username = whom(api, args.username.as_deref()).await?;
-    let limit = support::limit(None, globals);
+    let window = support::Window::new(globals);
     let q = query::UserGetTokensQuery::default();
 
     // The token first: if this instance allows it, nobody is asked for a password.
     let attempt: Result<Vec<AccessToken>> =
-        api.user().get_tokens(&username, &q).take(limit).try_collect().await;
+        window.drain(api.user().get_tokens(&username, &q)).await;
     let tokens = match attempt {
         Ok(t) => t,
         Err(e) if needs_basic_auth(&e) => {
@@ -576,8 +583,8 @@ async fn token_list(
                 "this instance requires a password for the token routes (a token is not accepted \
                  there, by design)",
             );
-            let basic = basic_api(rt, globals, &username)?;
-            basic.user().get_tokens(&username, &q).take(limit).try_collect().await?
+            let basic = basic_api(rt, globals, &username, Then::Read)?;
+            window.drain(basic.user().get_tokens(&username, &q)).await?
         }
         Err(e) => return Err(e),
     };
@@ -587,6 +594,7 @@ async fn token_list(
         value: serde_json::to_value(&tokens).map_err(encode_failed)?,
         count: tokens.len(),
         total: None,
+        window,
         noun: "tokens",
     };
     emit::list(rt, globals, listing, |t| {
@@ -627,7 +635,7 @@ async fn token_create(
         })?,
     };
 
-    let basic = basic_api(rt, globals, &username)?;
+    let basic = basic_api(rt, globals, &username, Then::Write)?;
     let body = CreateAccessTokenOption {
         name: args.name.clone(),
         scopes: Some(args.scopes.clone()),
@@ -676,7 +684,7 @@ async fn token_delete(
     match api.user().delete_access_token(&username, &args.token).await {
         Ok(()) => {}
         Err(e) if needs_basic_auth(&e) => {
-            basic_api(rt, globals, &username)?
+            basic_api(rt, globals, &username, Then::Write)?
                 .user()
                 .delete_access_token(&username, &args.token)
                 .await?;
@@ -710,41 +718,50 @@ fn needs_basic_auth(e: &Error) -> bool {
     )
 }
 
+/// What the password-authenticated client is about to do, which decides whether a dry run needs
+/// the password at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Then {
+    Read,
+    Write,
+}
+
 /// A second client, authenticated with a password, for the routes that refuse a token.
 ///
 /// Same base URL, same user agent, same retry policy — only the credential differs. The password
 /// is read here and dropped with the client: it is never stored, never logged, and never passed as
 /// an argument (so it cannot appear in `ps` or in shell history).
-fn basic_api(rt: &Runtime, globals: &GlobalOpts, username: &str) -> Result<Api> {
-    let password = read_password(rt, username)?;
+fn basic_api(rt: &Runtime, globals: &GlobalOpts, username: &str, then: Then) -> Result<Api> {
+    // A dry run withholds a write this password would authenticate, so it does not ask for one:
+    // the preview must not cost the user a secret it was never going to send. A read is really
+    // sent, so it is authenticated for real — an empty password would be a real request with a
+    // wrong credential.
+    let password = match (crate::session::dry_run(), then) {
+        (Some(_), Then::Write) => String::new(),
+        (Some(_) | None, Then::Read) | (None, Then::Write) => read_password(rt, username)?,
+    };
     let mut creds = Credentials::new(Auth::basic(username, password));
     if let Some(code) = &globals.otp {
         // An account with 2FA must send the code here too, or the server answers 401 with
         // "two-factor authentication required".
         creds = creds.with_otp(code);
     }
-    let client = crate::runtime::client_builder(rt.client().web_base(), creds, rt.tls())
-        .retry(RetryPolicy::none())
-        .build()?;
+    let client = rt.client_with(creds).retry(RetryPolicy::none()).build()?;
     Ok(Api::new(client))
 }
 
 /// The password: a hidden prompt, or stdin when there is no terminal.
 fn read_password(rt: &Runtime, username: &str) -> Result<String> {
-    if support::can_prompt(rt) {
-        return support::interact::secret(&format!("Password for {username}"));
-    }
-    let mut buf = String::new();
-    std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf)
-        .map_err(|e| support::usage(format!("could not read a password from stdin: {e}")))?;
-    let password = crate::cmd::secret::strip_one_newline(&buf);
-    if password.is_empty() {
-        return Err(support::usage(format!(
+    support::interact::secret_or_stdin(
+        support::can_prompt(rt),
+        support::interact::Needed::Value("the password"),
+        &format!("Password for {username}"),
+        &format!(
             "this endpoint needs {username}'s password (a token is refused there by design), and \
-             there is no terminal to ask on; pipe it in: printf '%s' \"$PASS\" | fjo user …"
-        )));
-    }
-    Ok(password)
+             fjo cannot ask for it here; pipe it in: printf '%s' \"$PASS\" | fjo user …"
+        ),
+        support::interact::Piped::Line,
+    )
 }
 
 // ------------------------------------------------------------------- follow / star / watch
@@ -779,15 +796,15 @@ async fn star(
 }
 
 async fn stars(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &StarsArgs) -> Result<()> {
-    let limit = support::limit(None, globals);
+    let window = support::Window::new(globals);
     let repos: Vec<Repository> = match args.user.as_deref() {
         Some(u) if u != ME => {
             let q = query::UserListStarredQuery::default();
-            api.user().list_starred(u, &q).take(limit).try_collect().await?
+            window.drain(api.user().list_starred(u, &q)).await?
         }
         _ => {
             let q = query::UserCurrentListStarredQuery::default();
-            api.user().current_list_starred(&q).take(limit).try_collect().await?
+            window.drain(api.user().current_list_starred(&q)).await?
         }
     };
 
@@ -796,6 +813,7 @@ async fn stars(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &StarsArgs) 
         value: serde_json::to_value(&repos).map_err(encode_failed)?,
         count: repos.len(),
         total: None,
+        window,
         noun: "starred repositories",
     };
     emit::list(rt, globals, listing, |t| {
@@ -842,7 +860,7 @@ async fn watch(
 /// The repository a star/watch acts on: the argument, then `-R`, then the checkout.
 fn target_repo(rt: &Runtime, globals: &GlobalOpts, args: &RepoArgs) -> Result<RepoSlug> {
     match &args.repo {
-        Some(r) => Ok(r.slug.clone()),
+        Some(r) => rt.slug_here(r),
         None => Ok(rt.repo(globals)?.slug.clone()),
     }
 }
@@ -874,6 +892,32 @@ fn encode_failed(e: serde_json::Error) -> Error {
 mod tests {
     use super::*;
     use crate::output::Term;
+
+    /// Bug this prevents: `user token list --dry-run` on an instance that wants a password for
+    /// the token routes sending a real `GET` with an empty one. Only a write, which the dry run
+    /// withholds anyway, may skip the password; a read still needs it, and with no terminal and
+    /// nothing on stdin that is a usage error rather than a wrong request.
+    #[test]
+    fn a_dry_run_skips_the_password_only_for_a_write() {
+        use crate::runtime::testing;
+        let fake = Arc::new(FakeTransport::new().fallback(Canned::json(200, "[]")));
+        testing::install(testing::Seam {
+            transport: fake.clone(),
+            git: forgejo_core::context::git::FakeGit::repo,
+        });
+        let globals = GlobalOpts { dry_run: true, ..GlobalOpts::default() };
+        crate::session::begin(&globals);
+        let rt = Runtime::new(&globals).expect("a seam runtime");
+
+        assert!(basic_api(&rt, &globals, "tester", Then::Write).is_ok());
+        let e =
+            basic_api(&rt, &globals, "tester", Then::Read).expect_err("a read needs the password");
+        assert_eq!(e.exit_code(), 2, "{e}");
+        assert_eq!(fake.call_count(), 0);
+
+        testing::clear();
+        crate::session::begin(&GlobalOpts::default());
+    }
     use forgejo_core::http::transport::Canned;
     use forgejo_core::http::{Auth as HttpAuth, Client as HttpClient, FakeTransport};
     use forgejo_core::types::ids::KeyId;
@@ -1054,6 +1098,7 @@ mod tests {
                 value: serde_json::to_value(&keys).unwrap(),
                 count: keys.len(),
                 total: None,
+                window: support::Window::ALL,
                 noun: "SSH keys",
             };
             let mut buf = Vec::new();

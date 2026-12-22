@@ -362,10 +362,11 @@ fn check(op: &'static OpMeta, upload: &Path) -> Vec<String> {
 
     // `--dry-run` is the only window a user has onto the composed request, so its first line has
     // to be the request that would actually be sent rather than a separately assembled string.
-    let head = format!("{} {}\n", op.method, plan.path_and_query());
-    let described = plan.describe();
-    if !described.starts_with(&head) {
-        problems.push(format!("{}: describe() does not start with {head:?}", op.op_id));
+    let path = plan.path_and_query();
+    let head = format!("{} {}", op.method, forgejo_core::http::redact::url(&path));
+    let described = plan.withheld("").to_string();
+    if described != head {
+        problems.push(format!("{}: the dry-run record is {described:?}, not {head:?}", op.op_id));
     }
 
     problems
@@ -476,8 +477,13 @@ fn check_body(
             problems
                 .push(format!("{}: no body declared, yet {:?} was planned", op.op_id, plan.body));
         }
-        if plan.describe().contains("content-type:") {
-            problems.push(format!("{}: describe() announces a content type", op.op_id));
+        if !plan.uploads.is_empty() || !plan.form.is_empty() {
+            return;
+        }
+        if let forgejo_core::dry_run::Withheld::Request(w) = plan.withheld("")
+            && w.body != forgejo_core::dry_run::WithheldBody::None
+        {
+            problems.push(format!("{}: the dry-run record shows a body {:?}", op.op_id, w.body));
         }
         return;
     };
@@ -525,8 +531,11 @@ fn check_body(
             problems.push(format!("{}: required body field {} is absent", op.op_id, f.pointer));
         }
     }
-    if !plan.describe().contains(&format!("content-type: {}", b.content_type)) {
-        problems.push(format!("{}: describe() omits content-type {}", op.op_id, b.content_type));
+    if let forgejo_core::dry_run::Withheld::Request(w) = plan.withheld("")
+        && w.body == forgejo_core::dry_run::WithheldBody::None
+    {
+        problems
+            .push(format!("{}: the dry-run record drops the {} body", op.op_id, b.content_type));
     }
 }
 

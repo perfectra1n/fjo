@@ -59,10 +59,9 @@ impl RemoteUrl {
     /// The host identity: `host[:port]`, with the port kept only when it distinguishes one
     /// instance from another — that is, for HTTP(S) on a non-default port.
     pub fn authority(&self) -> String {
+        let default = self.scheme.as_deref().and_then(hosts::default_port);
         match self.port {
-            Some(p) if !self.is_ssh_like() && p != 80 && p != 443 => {
-                format!("{}:{p}", self.host)
-            }
+            Some(p) if !self.is_ssh_like() && default != Some(p) => format!("{}:{p}", self.host),
             _ => self.host.clone(),
         }
     }
@@ -167,7 +166,7 @@ pub fn resolve<'a>(input: &str, known: &'a [HostKey]) -> Resolution<'a> {
     // an SSH remote's port is not the API port, so `RemoteUrl::matches` compares hostnames
     // for SSH and `host:port` for HTTP(S). The prefix walk itself is shared, so the two
     // callers cannot drift apart.
-    let candidates = known.iter().filter(|k| url.matches(k));
+    let candidates = known.iter().filter(|k| url.matches(k)).map(|k| (k, k.subpath()));
 
     let Some((host, skip)) = hosts::longest_subpath_prefix(candidates, &segments) else {
         return Resolution::UnknownHost { host: url.authority() };

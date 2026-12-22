@@ -393,6 +393,12 @@ pub enum ErrorKind {
     NotAuthenticated {
         host: String,
     },
+    /// A Forgejo Actions job named another instance than the one it runs on, and has only the
+    /// token the runner made for the job, which is for that one.
+    JobTokenElsewhere {
+        host: String,
+        instance: Option<String>,
+    },
     /// No web session is filed for this host, and one is required: the route being asked for is
     /// not in the API, so an API token cannot substitute.
     WebSessionMissing {
@@ -450,6 +456,12 @@ pub enum ErrorKind {
     /// With certificate verification off, the server redirected to a different origin, and the
     /// redirect was not followed: the relaxation covers the instance, not wherever it points.
     InsecureRedirectRefused {
+        from: String,
+        to: String,
+    },
+    /// The server redirected a request that carries a body to somewhere outside the instance, and
+    /// asked for the body to be sent again: what the user wrote is for their instance only.
+    RedirectedBodyRefused {
         from: String,
         to: String,
     },
@@ -805,6 +817,15 @@ pub enum ErrorKind {
     Upgrade(UpgradeProblem),
     Io(std::io::Error),
     Cancelled,
+    /// `--dry-run` withheld a write instead of performing it; `what` is the one-line form,
+    /// `POST https://…` or `git push …`.
+    ///
+    /// Not a failure. It is an error only because stopping the command at its first write is
+    /// what keeps a dry run honest (see [`crate::dry_run`]), and an error is how a command is
+    /// stopped. Its exit code is 0.
+    DryRunWithheld {
+        what: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -889,6 +910,7 @@ impl ErrorKind {
             | PathNotFound { .. } => 2,
 
             NotAuthenticated { .. }
+            | JobTokenElsewhere { .. }
             | TokenRejected { .. }
             | InsufficientScope { .. }
             | TwoFactorRequired { .. }
@@ -922,6 +944,8 @@ impl ErrorKind {
             RateLimited { .. } | ChecksPending { .. } | CiPending { .. } => 8,
 
             Cancelled => 130,
+
+            DryRunWithheld { .. } => 0,
 
             // 1 is the honest answer for the rest: something the user asked for did not happen,
             // and no finer-grained code would tell a script anything it could act on.

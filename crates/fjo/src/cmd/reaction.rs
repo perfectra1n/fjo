@@ -26,11 +26,10 @@ use clap::{Args as ClapArgs, Subcommand};
 use forgejo_client::Api;
 use forgejo_client::forgejo_model::{EditReactionOption, Reaction};
 use forgejo_core::error::Result;
-use forgejo_core::http::Paging;
 use forgejo_core::types::RepoSlug;
 use forgejo_core::types::ids::{CommentId, IssueIndex};
 
-use crate::cmd::support::{self, Emit, Json};
+use crate::cmd::support::{self, Emit, Json, Window};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -133,13 +132,14 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         let rt = Runtime::new(globals)?;
         let api = Api::new(rt.client().clone());
         let slug = rt.repo(globals)?.slug.clone();
-        let mut stdout = std::io::stdout().lock();
-        let mut emit = Emit::new(globals, fields, rt.term(), &mut stdout)?;
+        let mut out = support::Sink::new(globals);
+        let mut emit = Emit::new(globals, fields, rt.term(), &mut out)?;
 
         match &args.command {
             Cmd::List(_) => {
-                let (items, total) = list(&api, &slug, on, globals).await?;
-                emit.many(&items, total, "reactions", |table, items| {
+                let window = Window::new(globals);
+                let (items, total) = list(&api, &slug, on, window, emit.machine()).await?;
+                emit.many(&items, total, window, "reactions", |table, items| {
                     table.headers(["REACTION", "USER", "WHEN"]);
                     for r in items {
                         table.row([
@@ -171,44 +171,32 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     })
 }
 
-/// `--paginate` only exists for the issue route: the comment route is not paginated in the API,
-/// which is why there is no `get_comment_reactions_page` to call.
+/// The comment route is not paginated in the API: it answers with every reaction, which the
+/// window then narrows here.
 async fn list(
     api: &Api,
     slug: &RepoSlug,
     on: On,
-    globals: &GlobalOpts,
+    window: Window,
+    machine: bool,
 ) -> Result<(Vec<Reaction>, Option<u64>)> {
+    let ops = api.issue();
     match on {
         On::Issue(index) => {
-            let cap = support::item_cap(globals);
             let q = forgejo_client::query::IssueGetIssueReactionsQuery::default();
-            if globals.paginate {
-                let items = support::drain(
-                    api.issue().get_issue_reactions(&slug.owner, &slug.name, index.get(), &q),
-                    cap,
+            let index = index.get();
+            window
+                .counted(
+                    ops.get_issue_reactions(&slug.owner, &slug.name, index, &q),
+                    machine,
+                    |p| ops.get_issue_reactions_page(&slug.owner, &slug.name, index, &q, p),
                 )
-                .await?;
-                let n = items.len() as u64;
-                Ok((items, Some(n)))
-            } else {
-                let (items, info) = api
-                    .issue()
-                    .get_issue_reactions_page(
-                        &slug.owner,
-                        &slug.name,
-                        index.get(),
-                        &q,
-                        Paging { limit: cap, per_page: None },
-                    )
-                    .await?;
-                Ok((items, info.total_count))
-            }
+                .await
         }
         On::Comment(id) => {
-            let items =
-                api.issue().get_comment_reactions(&slug.owner, &slug.name, id.get()).await?;
+            let mut items = ops.get_comment_reactions(&slug.owner, &slug.name, id.get()).await?;
             let n = items.len() as u64;
+            window.apply_vec(&mut items);
             Ok((items, Some(n)))
         }
     }
@@ -291,7 +279,7 @@ mod tests {
             FakeTransport::new(),
             "GET",
             "/api/v1/repos/acme/widget/issues/7/reactions",
-            Canned::json(200, "[]"),
+            testing::one_page("[]"),
         );
         let fake = testing::on(
             fake,
@@ -312,16 +300,24 @@ mod tests {
             testing::empty(),
         ));
         let api = testing::api(fake.clone());
-        let globals = GlobalOpts::default();
         let body = EditReactionOption { content: Some("rocket".to_owned()) };
 
-        list(&api, &slug(), On::Issue(IssueIndex::new(7)), &globals).await.unwrap();
-        list(&api, &slug(), On::Comment(CommentId::new(7)), &globals).await.unwrap();
+        list(&api, &slug(), On::Issue(IssueIndex::new(7)), crate::cmd::support::Window::ALL, true)
+            .await
+            .unwrap();
+        list(&api, &slug(), On::Comment(CommentId::new(7)), crate::cmd::support::Window::ALL, true)
+            .await
+            .unwrap();
         remove(&api, &slug(), On::Issue(IssueIndex::new(7)), &body).await.unwrap();
         remove(&api, &slug(), On::Comment(CommentId::new(7)), &body).await.unwrap();
 
-        let seen: Vec<String> =
-            fake.calls().into_iter().map(|c| format!("{} {}", c.method.as_str(), c.path)).collect();
+        let seen: Vec<String> = fake
+            .calls()
+            .into_iter()
+            // What the walk asks the instance about itself is not the subject.
+            .filter(|c| c.path.contains("/reactions"))
+            .map(|c| format!("{} {}", c.method.as_str(), c.path))
+            .collect();
         insta::assert_snapshot!(seen.join("\n"));
     }
 
@@ -363,16 +359,22 @@ mod tests {
         .unwrap();
         let out =
             testing::captured(&GlobalOpts::default(), None, &crate::output::Term::tty(60), |e| {
-                e.many(&items, Some(2), "reactions", |table, items| {
-                    table.headers(["REACTION", "USER", "WHEN"]);
-                    for r in items {
-                        table.row([
-                            r.content.clone(),
-                            r.user.as_ref().map(|u| u.login.clone()).unwrap_or_default(),
-                            r.created_at.as_ref().map(ToString::to_string).unwrap_or_default(),
-                        ]);
-                    }
-                })
+                e.many(
+                    &items,
+                    Some(2),
+                    crate::cmd::support::Window::ALL,
+                    "reactions",
+                    |table, items| {
+                        table.headers(["REACTION", "USER", "WHEN"]);
+                        for r in items {
+                            table.row([
+                                r.content.clone(),
+                                r.user.as_ref().map(|u| u.login.clone()).unwrap_or_default(),
+                                r.created_at.as_ref().map(ToString::to_string).unwrap_or_default(),
+                            ]);
+                        }
+                    },
+                )
             });
         insta::assert_snapshot!(out);
     }

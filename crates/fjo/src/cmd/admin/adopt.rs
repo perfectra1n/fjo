@@ -24,7 +24,6 @@
 use clap::{Args as ClapArgs, Subcommand};
 use forgejo_client::Api;
 use forgejo_core::error::Result;
-use forgejo_core::http::Paging;
 
 use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
@@ -80,19 +79,12 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Cmd
             if let Some(p) = &a.pattern {
                 q = q.with_pattern(p);
             }
-            let cap = support::item_cap(globals);
-            let (paths, total) = if globals.paginate {
-                let paths = support::drain(api.admin().unadopted_list(&q), cap).await?;
-                let n = paths.len() as u64;
-                (paths, Some(n))
-            } else {
-                let (paths, info) = api
-                    .admin()
-                    .unadopted_list_page(&q, Paging { limit: cap, per_page: None })
-                    .await?;
-                (paths, info.total_count)
-            };
-            emit.many(&paths, total, "unadopted directories", |table, paths| {
+            let window = support::Window::new(globals);
+            let ops = api.admin();
+            let (paths, total) = window
+                .counted(ops.unadopted_list(&q), emit.machine(), |p| ops.unadopted_list_page(&q, p))
+                .await?;
+            emit.many(&paths, total, window, "unadopted directories", |table, paths| {
                 for p in paths {
                     table.row([p.clone()]);
                 }
@@ -153,7 +145,6 @@ mod tests {
     use super::*;
     use crate::cmd::support::testing;
     use forgejo_core::http::FakeTransport;
-    use forgejo_core::http::transport::Canned;
     use std::sync::Arc;
 
     #[test]
@@ -172,7 +163,7 @@ mod tests {
             FakeTransport::new(),
             "GET",
             "/api/v1/admin/unadopted",
-            Canned::json(200, r#"["ada/restored","acme/leftover"]"#),
+            testing::one_page(r#"["ada/restored","acme/leftover"]"#),
         ));
         let api = testing::api(fake.clone());
         let globals = GlobalOpts::default();

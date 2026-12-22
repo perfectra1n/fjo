@@ -222,7 +222,9 @@ pub fn run_comment(globals: &GlobalOpts, args: &CommentArgs) -> Result<()> {
         let supplied = args.body.resolve(&rt, "")?;
         let body = match supplied.body {
             Some(b) if !b.trim().is_empty() => b,
-            _ if support::can_prompt(&rt) => support::interact::ask("Comment", None)?,
+            _ if support::can_prompt(&rt) => {
+                support::interact::ask(support::interact::Needed::Flag("--body"), "Comment", None)?
+            }
             _ => return Err(support::missing("-b/--body or -F/--body-file", "a comment body")),
         };
         if body.trim().is_empty() {
@@ -239,10 +241,7 @@ pub fn run_comment(globals: &GlobalOpts, args: &CommentArgs) -> Result<()> {
             support::machine::Wanted::Machine(m) => {
                 support::machine::emit(&rt, globals, m, support::to_value(&comment)?)
             }
-            _ => {
-                println!("{}", comment.html_url);
-                Ok(())
-            }
+            _ => support::say(&comment.html_url),
         }
     })
 }
@@ -388,8 +387,7 @@ pub fn run_edit(globals: &GlobalOpts, args: &EditArgs) -> Result<()> {
             }
             _ => {
                 support::note(rt.term(), &format!("Updated #{}", updated.number));
-                println!("{}", updated.html_url);
-                Ok(())
+                support::say(&updated.html_url)
             }
         }
     })

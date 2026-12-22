@@ -1,0 +1,521 @@
+//! The exit criterion for `--dry-run`: **every porcelain write honours it.**
+//!
+//! Each write leaf has a [`Case`]: a command line that would write, and the reads it needs
+//! answered to get there. [`every_porcelain_write_honours_dry_run`] runs every case in-process
+//! with `--dry-run` against a [`FakeTransport`] and asserts two things:
+//!
+//! 1. **no request other than a read reached the transport** — the promise the flag makes; and
+//! 2. **at least one write was withheld** — the command really did get as far as its write, so
+//!    (1) is not true merely because it failed early.
+//!
+//! [`every_porcelain_leaf_is_classified`] is what makes the first test exhaustive: every leaf of
+//! the real command tree must be a [`Case`], listed in `policy::READ_ONLY`, or refused by
+//! `policy::DRY_RUN_REFUSED`. A new command fails here until its author decides which.
+//!
+//! Cases live in one file per group so that groups can be worked on independently.
+
+use std::sync::Arc;
+
+use forgejo_core::context::git::FakeGit;
+use forgejo_core::dry_run::{Withheld, is_read};
+use forgejo_core::http::transport::Canned;
+use forgejo_core::http::{FakeTransport, Method};
+
+use crate::cli::{Cmd, Parsed};
+use crate::runtime::testing::{self, Seam};
+
+mod cases_actions;
+mod cases_issue_pr;
+mod cases_misc;
+mod cases_repo;
+mod lists;
+
+/// One write: `argv` after `fjo` (without `--dry-run`, which the harness adds), the reads that
+/// must be answered for it to reach its write, and the `git` it sees.
+pub struct Case {
+    pub argv: &'static [&'static str],
+    /// `(path, body)` answered for `GET path`. A body that is an array gets a terminating `Link`
+    /// header so a paginated read ends, and one that starts with `<` is a web page, answered as
+    /// HTML. A path may carry a query (`/o/r/projects?state=open&page=1`), which then has to
+    /// match exactly; any other query on that path is answered `{}`, like an unknown path.
+    pub reads: &'static [(&'static str, &'static str)],
+    pub git: fn() -> FakeGit,
+}
+
+/// A checkout of `o/r` on branch `feature`, whose `origin` is the test instance.
+pub fn checkout() -> FakeGit {
+    FakeGit::repo().with_branch("feature").with_remote("origin", "https://forge.test/o/r.git")
+}
+
+/// No checkout at all, for commands that never look.
+pub fn no_checkout() -> FakeGit {
+    FakeGit::not_a_repo()
+}
+
+fn all_cases() -> Vec<&'static Case> {
+    cases_issue_pr::CASES
+        .iter()
+        .chain(cases_repo::CASES)
+        .chain(cases_actions::CASES)
+        .chain(cases_misc::CASES)
+        .collect()
+}
+
+/// What a case did.
+struct Outcome {
+    leaf: String,
+    result: forgejo_core::Result<()>,
+    sent: Vec<String>,
+    withheld: Vec<Withheld>,
+}
+
+fn transport(reads: &'static [(&'static str, &'static str)]) -> FakeTransport {
+    let mut fake = FakeTransport::new().fallback(Canned::json(200, "{}"));
+    let mut routed: Vec<&str> = Vec::new();
+    for (key, _) in reads {
+        let path = split_query(key).0;
+        if routed.contains(&path) {
+            continue;
+        }
+        routed.push(path);
+        fake = fake.on_fn(Method::GET, path, move |call| {
+            let asked = split_query(&call.url).1;
+            let hit = reads.iter().find(|(key, _)| {
+                let (p, query) = split_query(key);
+                p == path && (query.is_none() || query == asked)
+            });
+            hit.map_or_else(|| Canned::json(200, "{}"), |(_, body)| reply(body))
+        });
+    }
+    fake
+}
+
+fn split_query(url: &str) -> (&str, Option<&str>) {
+    match url.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (url, None),
+    }
+}
+
+fn reply(body: &str) -> Canned {
+    match body.trim_start().chars().next() {
+        Some('<') => Canned::html(200, body),
+        Some('[') => Canned::json(200, body)
+            .with_header("link", "<https://forge.test/api/v1/x?page=1>; rel=\"first\""),
+        _ => Canned::json(200, body),
+    }
+}
+
+/// Run a case with `--dry-run`.
+fn run(case: &Case) -> Outcome {
+    run_with(case, true)
+}
+
+fn run_with(case: &Case, dry_run: bool) -> Outcome {
+    let fake = Arc::new(transport(case.reads));
+    testing::install(Seam { transport: fake.clone(), git: case.git });
+    let mut argv: Vec<std::ffi::OsString> = vec!["fjo".into()];
+    argv.extend(case.argv.iter().map(Into::into));
+    if dry_run {
+        argv.push("--dry-run".into());
+    }
+    let parsed = match Parsed::from_argv(&argv) {
+        Ok(p) => p,
+        Err(e) => panic!("`fjo {}` does not parse: {e:?}", case.argv.join(" ")),
+    };
+    let leaf = parsed.leaf_path();
+    let mut globals = parsed.globals();
+    let result = crate::cli::start(&mut globals, &leaf, parsed.leaf()).and_then(|()| match &parsed
+        .cli
+        .command
+    {
+        Cmd::Porcelain(p) => p.run(&globals),
+        Cmd::Api(_) | Cmd::Web(_) | Cmd::Raw { .. } => Ok(()),
+    });
+    let withheld = crate::session::dry_run().map(|d| d.log().entries()).unwrap_or_default();
+    testing::clear();
+    crate::session::begin(&crate::global::GlobalOpts::default());
+    let sent = fake
+        .calls()
+        .into_iter()
+        .filter(|c| !is_read(&c.method, &c.path))
+        .map(|c| format!("{} {}", c.method, c.path))
+        .collect();
+    Outcome { leaf, result, sent, withheld }
+}
+
+/// The exit criterion. See the module docs.
+#[test]
+fn every_porcelain_write_honours_dry_run() {
+    let mut failures = Vec::new();
+    for case in all_cases() {
+        let o = run(case);
+        let line = format!("fjo {}", case.argv.join(" "));
+        if !o.sent.is_empty() {
+            failures.push(format!("{line}: SENT {:?}", o.sent));
+        } else if o.withheld.is_empty() {
+            failures.push(format!("{line} ({}): reached no write; result {:?}", o.leaf, o.result));
+        } else if let Err(e) = &o.result
+            && !forgejo_core::dry_run::withheld(e)
+        {
+            failures.push(format!("{line}: withheld a write, then failed: {e:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{} case(s) failed:\n{}", failures.len(), failures.join("\n"));
+}
+
+/// Whether a withheld request was bound for a web route rather than the API.
+fn is_web_write(w: &Withheld) -> bool {
+    matches!(w, Withheld::Request(r) if !r.url.contains("/api/v1/"))
+}
+
+/// Writes that go through the signed-in web session, which is a different client from the API's
+/// with a transport of its own, are withheld too: every `project` write, and `pr resolve`.
+///
+/// The control matters as much as the claim. The same cases run again without `--dry-run`, and
+/// each must really send its write to the web route, so "nothing was sent" cannot be true merely
+/// because the fake never sees web traffic.
+#[test]
+fn every_web_session_write_is_withheld_and_is_really_sent_without_the_flag() {
+    let web: Vec<&Case> = all_cases()
+        .into_iter()
+        .filter(|c| c.argv[0] == "project" || c.argv.starts_with(&["pr", "resolve"]))
+        .collect();
+    let leaves: std::collections::BTreeSet<String> =
+        web.iter().map(|c| parse(c.argv).leaf_path()).collect();
+    assert_eq!(leaves.len(), 11, "ten project writes and pr resolve: {leaves:?}");
+    for case in web {
+        let line = case.argv.join(" ");
+        let dry = run(case);
+        assert!(dry.sent.is_empty(), "{line}: SENT {:?}", dry.sent);
+        assert!(dry.withheld.iter().any(is_web_write), "{line}: {:?}", dry.withheld);
+
+        let real = run_with(case, false);
+        assert!(real.withheld.is_empty(), "{line}: {:?}", real.withheld);
+        assert!(
+            real.sent.iter().any(|s| !s.contains("/api/v1/")),
+            "{line}: the control sent no web write: {:?} ({:?})",
+            real.sent,
+            real.result
+        );
+    }
+}
+
+/// `project card move` previews the request the board's own page would send: the route with the
+/// column's id, and the issue's internal id in a JSON body.
+#[test]
+fn a_withheld_web_write_reports_its_route_and_body() {
+    let o = run(&Case {
+        argv: &[
+            "project",
+            "card",
+            "move",
+            "4",
+            "--project",
+            cases_repo::BOARD_TITLE,
+            "--to",
+            "Done",
+            "-R",
+            "o/r",
+        ],
+        reads: cases_repo::BOARD,
+        git: checkout,
+    });
+    assert_eq!(
+        crate::dry_run::to_json(&o.withheld),
+        serde_json::json!({"dry_run": true, "requests": [{
+            "method": "POST",
+            "url": "https://forge.test/o/r/projects/1/4/move",
+            "body": {"issues": [{"issueID": 4, "sorting": 0}]},
+        }]})
+    );
+}
+
+/// `--failed` asks for one rerun per failed job, so a preview lists each of them, except a job
+/// that needs one already listed: Forgejo resets that one itself.
+#[test]
+fn rerunning_the_failed_jobs_previews_each_request() {
+    let cases: Vec<&Case> = all_cases()
+        .into_iter()
+        .filter(|c| c.argv.starts_with(&["ci", "rerun"]) || c.argv.contains(&"--failed"))
+        .collect();
+    assert_eq!(cases.len(), 2, "`run rerun --failed` and `ci rerun`");
+    for case in cases {
+        let o = run(case);
+        let urls: Vec<String> = o
+            .withheld
+            .iter()
+            .filter_map(|w| match w {
+                Withheld::Request(r) => Some(r.url.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            urls,
+            [
+                "https://forge.test/api/v1/repos/o/r/actions/jobs/901/rerun",
+                "https://forge.test/api/v1/repos/o/r/actions/jobs/902/rerun",
+            ],
+            "{:?}",
+            case.argv
+        );
+    }
+}
+
+/// `webhook edit` sends back the stored Authorization header it read, because Forgejo's edit
+/// applies the field whatever it holds. The preview says the header is part of the request and
+/// keeps its value out of the report.
+#[test]
+fn webhook_edit_previews_the_stored_header_without_showing_it() {
+    let o = run(&Case {
+        argv: &["webhook", "edit", "3", "--url", "https://hook.test", "-R", "o/r"],
+        reads: &[("/api/v1/repos/o/r/hooks/3", cases_repo::HOOK)],
+        git: checkout,
+    });
+    assert!(o.sent.is_empty(), "{:?}", o.sent);
+    let report = crate::dry_run::to_json(&o.withheld);
+    let body = &report["requests"][0]["body"];
+    assert_eq!(body["authorization_header"], forgejo_core::http::redact::MASK, "{report}");
+    assert!(!report.to_string().contains("stored-header"), "{report}");
+}
+
+/// The JSON report's contract, through whole commands: under `--json` a write that has nothing
+/// to do withholds nothing and succeeds (its report is the empty one, which `exit::report`
+/// always prints in this mode), and a read made a write by its flag reports every write.
+#[test]
+fn the_json_report_mode_through_whole_commands() {
+    const PINNED: &str = r#"{"number":4,"title":"t","state":"open","pin_order":3,"html_url":"https://forge.test/o/r/issues/4"}"#;
+    const READS: &[(&str, &str)] = &[("/api/v1/repos/o/r/issues/4", PINNED)];
+    let reads = READS;
+    let o =
+        run(&Case { argv: &["issue", "pin", "4", "-R", "o/r", "--json"], reads, git: checkout });
+    assert!(o.result.is_ok(), "already pinned: nothing to do: {:?}", o.result);
+    assert!(o.withheld.is_empty() && o.sent.is_empty());
+    assert_eq!(
+        crate::dry_run::to_json(&o.withheld),
+        serde_json::json!({"dry_run": true, "requests": []})
+    );
+
+    let o = run(&Case {
+        argv: &["notification", "list", "--mark-read", "--json"],
+        reads: &[(
+            "/api/v1/notifications",
+            r#"[{"id":1,"unread":true,"pinned":false},{"id":2,"unread":true,"pinned":false}]"#,
+        )],
+        git: no_checkout,
+    });
+    assert!(o.sent.is_empty(), "{:?}", o.sent);
+    let report = crate::dry_run::to_json(&o.withheld);
+    let text = serde_json::to_string(&report).unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&text).expect("parseable");
+    let patches: Vec<&str> = parsed["requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["url"].as_str().filter(|_| r["method"] == "PATCH"))
+        .collect();
+    assert_eq!(patches.len(), 2, "every listed thread's PATCH: {parsed}");
+    assert!(patches.iter().all(|u| u.contains("/notifications/threads/")), "{patches:?}");
+}
+
+/// Every leaf a user can type is a write with a case, a read, or refused under `--dry-run`.
+#[test]
+fn every_porcelain_leaf_is_classified() {
+    use crate::cmd::policy::{Effect, READ_ONLY};
+    let mut problems = Vec::new();
+    // Every case is a write by the one classification `--dry-run` uses, so a case can never
+    // describe a leaf (or a flag) that the policy table calls a read.
+    let mut cases: Vec<String> = Vec::new();
+    for c in all_cases() {
+        let parsed = parse(c.argv);
+        let leaf = parsed.leaf_path();
+        if Effect::of(&leaf, parsed.leaf(), &parsed.globals()) != Effect::MayWrite {
+            problems.push(format!("fjo {}: a Case, but classified as a read", c.argv.join(" ")));
+        }
+        cases.push(leaf);
+    }
+    let refused: Vec<&str> = crate::cmd::policy::DRY_RUN_REFUSED.iter().map(|r| r.leaf).collect();
+    for leaf in porcelain_leaves() {
+        let reads = READ_ONLY.iter().any(|r| r.leaf == leaf);
+        let n = usize::from(cases.contains(&leaf) && !reads)
+            + usize::from(reads)
+            + usize::from(refused.contains(&leaf.as_str()));
+        match n {
+            1 => {}
+            0 => problems.push(format!(
+                "{leaf}: not classified (add a Case, a policy::READ_ONLY entry, or a refusal)"
+            )),
+            _ => problems.push(format!("{leaf}: classified more than once")),
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+/// A read that a flag turns into a write (`notification list --mark-read`) honours `--dry-run`
+/// like any write: each such flag has a `Case` that gives it, or the leaf refuses a dry run with
+/// it (`man --dir`, which writes files).
+#[test]
+fn every_flag_that_makes_a_read_write_is_covered() {
+    let mut problems = Vec::new();
+    for reads in crate::cmd::policy::READ_ONLY {
+        for id in reads.writes_with {
+            let long = long_of(reads.leaf, id);
+            let covered = all_cases().iter().any(|c| {
+                parse(c.argv).leaf_path() == reads.leaf && c.argv.contains(&long.as_str())
+            });
+            if covered {
+                continue;
+            }
+            let mut argv: Vec<std::ffi::OsString> = vec!["fjo".into()];
+            argv.extend(reads.leaf.split(' ').map(Into::into));
+            argv.extend(required_args(reads.leaf));
+            argv.extend([long.clone().into(), "x".into(), "--dry-run".into()]);
+            let refused = match Parsed::from_argv(&argv) {
+                Ok(parsed) => {
+                    let mut globals = parsed.globals();
+                    let leaf = parsed.leaf_path();
+                    crate::cli::start(&mut globals, &leaf, parsed.leaf()).and_then(|()| {
+                        match &parsed.cli.command {
+                            Cmd::Porcelain(p) => p.run(&globals),
+                            Cmd::Api(_) | Cmd::Web(_) | Cmd::Raw { .. } => Ok(()),
+                        }
+                    })
+                }
+                Err(e) => panic!("{argv:?} does not parse: {e:?}"),
+            };
+            crate::session::begin(&crate::global::GlobalOpts::default());
+            if !refused.as_ref().is_err_and(|e| e.exit_code() == 2) {
+                problems.push(format!("{} {long}: no Case, and not refused", reads.leaf));
+            }
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+fn parse(words: &[&str]) -> Parsed {
+    let mut argv: Vec<std::ffi::OsString> = vec!["fjo".into()];
+    argv.extend(words.iter().map(Into::into));
+    match Parsed::from_argv(&argv) {
+        Ok(p) => p,
+        Err(e) => panic!("`fjo {}` does not parse: {e:?}", words.join(" ")),
+    }
+}
+
+/// `--long` for the argument `id` of `leaf`.
+fn long_of(leaf: &str, id: &str) -> String {
+    let mut cmd = crate::cli::command();
+    for word in leaf.split(' ') {
+        cmd = match cmd.find_subcommand(word) {
+            Some(sub) => sub.clone(),
+            None => panic!("{leaf} is not a command"),
+        };
+    }
+    let arg = cmd.get_arguments().find(|a| a.get_id() == id);
+    match arg.and_then(clap::Arg::get_long) {
+        Some(long) => format!("--{long}"),
+        None => panic!("`fjo {leaf}` has no flag with id {id:?}"),
+    }
+}
+
+/// Every refused leaf answers `--dry-run` with a usage error and touches nothing.
+#[test]
+fn every_refused_leaf_says_so_before_doing_anything() {
+    for &crate::cmd::policy::Refused { leaf, why, .. } in crate::cmd::policy::DRY_RUN_REFUSED {
+        let mut argv: Vec<std::ffi::OsString> = vec!["fjo".into()];
+        argv.extend(leaf.split(' ').map(Into::into));
+        argv.extend(required_args(leaf));
+        argv.push("--dry-run".into());
+        let parsed = match Parsed::from_argv(&argv) {
+            Ok(p) => p,
+            Err(e) => panic!("{argv:?} does not parse: {e:?}"),
+        };
+        let mut globals = parsed.globals();
+        let e = crate::cli::start(&mut globals, &parsed.leaf_path(), parsed.leaf())
+            .expect_err("refused");
+        assert_eq!(e.exit_code(), 2, "{leaf}");
+        assert!(e.to_string().contains(why), "{leaf}: {e}");
+    }
+}
+
+/// A refused leaf's exceptions (`browse -n`, `upgrade --check`) are reads: `--dry-run` takes
+/// them, and the one classification calls them reads.
+#[test]
+fn every_exception_to_a_refusal_is_a_read_a_dry_run_takes() {
+    use crate::cmd::policy::{DRY_RUN_REFUSED, Effect};
+    let mut problems = Vec::new();
+    for refused in DRY_RUN_REFUSED {
+        for id in refused.unless {
+            let mut argv: Vec<std::ffi::OsString> = vec!["fjo".into()];
+            argv.extend(refused.leaf.split(' ').map(Into::into));
+            argv.extend(required_args(refused.leaf));
+            argv.push(long_of(refused.leaf, id).into());
+            argv.push("--dry-run".into());
+            let parsed = match Parsed::from_argv(&argv) {
+                Ok(p) => p,
+                Err(e) => panic!("{argv:?} does not parse: {e:?}"),
+            };
+            let mut globals = parsed.globals();
+            let leaf = parsed.leaf_path();
+            if Effect::of(&leaf, parsed.leaf(), &globals) != Effect::ReadOnly {
+                problems.push(format!("{argv:?}: not classified as a read"));
+            }
+            if let Err(e) = crate::cli::start(&mut globals, &leaf, parsed.leaf()) {
+                problems.push(format!("{argv:?}: refused: {e}"));
+            }
+            crate::session::begin(&crate::global::GlobalOpts::default());
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+/// A placeholder for every argument `leaf` requires, so clap accepts the line and the refusal
+/// is what answers it.
+fn required_args(leaf: &str) -> Vec<std::ffi::OsString> {
+    let mut cmd = crate::cli::command();
+    for word in leaf.split(' ') {
+        cmd = match cmd.find_subcommand(word) {
+            Some(sub) => sub.clone(),
+            None => panic!("{leaf} is not a command"),
+        };
+    }
+    let mut out = Vec::new();
+    for arg in cmd.get_arguments().filter(|a| a.is_required_set()) {
+        let value = arg
+            .get_possible_values()
+            .first()
+            .map_or_else(|| "x".to_owned(), |v| v.get_name().to_owned());
+        match arg.get_long() {
+            Some(long) => out.extend([format!("--{long}").into(), value.into()]),
+            None => out.push(value.into()),
+        }
+    }
+    out
+}
+
+/// The porcelain leaves, as `porcelain_inventory.rs` counts them.
+fn porcelain_leaves() -> Vec<String> {
+    let root = crate::cli::command();
+    let mut out = Vec::new();
+    for group in root.get_subcommands() {
+        if matches!(group.get_name(), "api" | "web" | "raw") {
+            continue;
+        }
+        collect(group, group.get_name().to_owned(), &mut out);
+    }
+    out
+}
+
+fn collect(cmd: &clap::Command, path: String, out: &mut Vec<String>) {
+    let mut children = cmd.get_subcommands().filter(|c| c.get_name() != "help").peekable();
+    if children.peek().is_none() {
+        out.push(path);
+        return;
+    }
+    // A group that does something on its own is a command as well (`fjo ci`).
+    if !cmd.is_subcommand_required_set() {
+        out.push(path.clone());
+    }
+    for sub in children {
+        collect(sub, format!("{path} {}", sub.get_name()), out);
+    }
+}

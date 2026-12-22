@@ -31,6 +31,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use fjo::cmd::upgrade::{guard, release, target};
 use sha2::{Digest, Sha256};
@@ -224,7 +225,7 @@ impl Sandbox {
         for (k, v) in env {
             cmd.env(k, v);
         }
-        cmd.output().expect("the copied fjo runs")
+        run_a_fresh_copy(&mut cmd).expect("the copied fjo runs")
     }
 
     /// Everything in the binary's directory. After any run the only acceptable answer is the
@@ -242,6 +243,49 @@ impl Sandbox {
     fn is_untouched(&self) -> bool {
         same_bytes(&self.exe, Path::new(env!("CARGO_BIN_EXE_fjo")))
     }
+}
+
+/// `cmd.output()`, waiting out "Text file busy".
+///
+/// Linux refuses to run a file somebody has open for writing. Nobody means to: another test
+/// thread that starts a process while this one is still copying the binary hands its child the
+/// copy's open descriptor, for the instant between the child's `fork` and its `exec`. So that one
+/// error, and no other, is worth trying again, for a few seconds at most.
+fn run_a_fresh_copy(cmd: &mut Command) -> std::io::Result<Output> {
+    let mut attempts = 0;
+    loop {
+        match cmd.output() {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 100 => {
+                attempts += 1;
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            other => return other,
+        }
+    }
+}
+
+/// Bug this prevents: a test failing now and then with "Text file busy". Held open here on
+/// purpose, for as long as the first attempts take.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_binary_still_open_for_writing_is_waited_for() {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("a directory");
+    let program = dir.path().join("true");
+    std::fs::copy("/bin/sh", &program).expect("copy a small program");
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let writer = std::fs::OpenOptions::new().append(true).open(&program).expect("open for writing");
+    let busy = Command::new(&program).args(["-c", ":"]).output().expect_err("busy");
+    assert_eq!(busy.kind(), std::io::ErrorKind::ExecutableFileBusy);
+    let closing = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(100));
+        drop(writer);
+    });
+    let out = run_a_fresh_copy(Command::new(&program).args(["-c", ":"])).expect("runs in the end");
+    assert!(out.status.success());
+    closing.join().expect("closed");
+
+    let missing = run_a_fresh_copy(&mut Command::new(dir.path().join("missing")));
+    assert_eq!(missing.expect_err("no such file").kind(), std::io::ErrorKind::NotFound);
 }
 
 /// Streamed, because the two files are each a few hundred megabytes.
@@ -308,7 +352,8 @@ fn upgrade_replaces_the_running_binary_with_the_released_one() {
     assert!(text(&out.stderr).contains("release URLs are overridden"), "{}", text(&out.stderr));
 
     // And it is now the new version, for real: run what is at the path.
-    let version = Command::new(&sandbox.exe).arg("--version").output().expect("run the new binary");
+    let version = run_a_fresh_copy(Command::new(&sandbox.exe).arg("--version"));
+    let version = version.expect("run the new binary");
     assert_eq!(text(&version.stdout).trim(), format!("fjo {NEW} (Forgejo API 0.0.0)"));
 }
 

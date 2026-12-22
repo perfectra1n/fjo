@@ -3,7 +3,7 @@
 use std::io::{Read, Write};
 
 use clap::Args as ClapArgs;
-use forgejo_core::config::{HostEntry, HostKey};
+use forgejo_core::config::{EnvSecrets, HostEntry};
 use forgejo_core::error::{Result, TokenSource};
 use forgejo_core::types::Scope;
 
@@ -93,6 +93,14 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     // or an unusable host is a usage error rather than a confusing 401.
     let mut setup = Setup::load()?;
     let term = Term::detect();
+    // `FJO_PROMPT_DISABLED` alone does not refuse it: that switches off fjo's questions, and here
+    // the browser asks, within `--timeout`. `--no-input` promises that nobody is needed.
+    if args.web && crate::session::no_input() {
+        return Err(support::usage(
+            "--web needs you to authorize fjo in a browser, and --no-input was given; create a \
+             token in the web UI and pipe it in with `fjo auth login --with-token` instead",
+        ));
+    }
     let interactive = support::interact::may_prompt_for(&setup.config, globals.host.as_deref());
 
     let host_input = match globals.host.clone() {
@@ -105,14 +113,14 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             ));
         }
     };
-    let key = HostKey::parse(&host_input)?;
 
     // Registering the host now gives us its canonical URL for the token-creation hint. Nothing
     // reaches disk until the token verifies: `Hosts` is only ever saved on the success path.
-    let (url, settings_url) = {
+    let (key, url, settings_url) = {
         let entry = setup.hosts.add_host(&host_input)?;
-        (entry.url.clone(), entry.token_settings_url())
+        (entry.name.clone(), entry.url.clone(), entry.token_settings_url())
     };
+    common::same_host(globals, &setup.hosts, &key)?;
 
     if args.with_password {
         if !args.scopes.is_empty() {
@@ -166,6 +174,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     crate::runtime::block_on(async move {
         let entry = HostEntry::from_input(&url)?;
         let client = common::client_for(
+            &setup.hosts,
             &entry,
             &token,
             TokenSource::Flag,
@@ -186,7 +195,8 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             )));
         }
 
-        let mut creds = setup.credentials(Some(&key)).insecure_storage(args.insecure_storage);
+        let mut creds =
+            setup.credentials(&key, EnvSecrets::default()).insecure_storage(args.insecure_storage);
         let source = creds.store(
             &mut setup.hosts,
             &key,
@@ -219,12 +229,11 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 /// `codeberg.org` is offered as the default because it is the largest public Forgejo and the
 /// answer for anyone trying `fjo` out; a self-hosted user types over it.
 fn ask_host() -> Result<String> {
-    support::interact::prompted(
-        "--host",
-        inquire::Text::new("Forgejo instance:")
-            .with_default("codeberg.org")
-            .with_help_message("a hostname, host:port, or a URL for a subpath install")
-            .prompt(),
+    support::interact::ask_with_help(
+        support::interact::Needed::Flag("--host"),
+        "Forgejo instance:",
+        Some("codeberg.org"),
+        Some("a hostname, host:port, or a URL for a subpath install"),
     )
 }
 
@@ -248,15 +257,16 @@ fn read_token(args: &Args, settings_url: &str, interactive: bool, term: &Term) -
     }
 
     if !interactive {
-        return Err(support::usage(
+        return Err(support::usage(format!(
             "no token available: pipe one in with `--with-token` (or pass `--token`), because \
-             there is no terminal here to prompt on",
-        ));
+             fjo cannot prompt for one ({})",
+            support::interact::why_not_asked(None)
+        )));
     }
 
     // The hint is the whole reason this path is not just a bare prompt: Forgejo's scope names are
     // not GitHub's, and a user hunting for `repo` will not find it.
-    let mut err = std::io::stderr().lock();
+    let mut err = crate::output::stderr();
     let _ = writeln!(err, "Create a token at {settings_url}");
     let _ = writeln!(
         err,
@@ -265,13 +275,10 @@ fn read_token(args: &Args, settings_url: &str, interactive: bool, term: &Term) -
     );
     drop(err);
 
-    let t = support::interact::prompted(
-        "the token",
-        inquire::Password::new("Paste your token:")
-            .without_confirmation()
-            .with_display_mode(inquire::PasswordDisplayMode::Masked)
-            .with_help_message("input is masked")
-            .prompt(),
+    let t = support::interact::secret_with_help(
+        support::interact::Needed::Flag("--token"),
+        "Paste your token:",
+        Some("input is masked"),
     )?;
     let t = t.trim().to_owned();
     if t.is_empty() {

@@ -24,11 +24,19 @@
 //! meant, and `-R owner/name` still supplies context.
 
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::num::NonZeroU32;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
 
 use clap::{Arg, ArgAction, ArgMatches, Command, value_parser};
 use forgejo_core::config::ColorPref;
+use forgejo_core::error::{Result, usage};
 use forgejo_core::types::RepoRef;
+
+pub use crate::cmd::policy::Effect;
+pub use crate::session::Report;
+
+pub use crate::output::Encoding;
 
 // Argument ids are prefixed so they cannot collide with layer 2's (`path:`, `query:`,
 // `body:`, `form:`, `fjo:`) whatever the generated tables contain.
@@ -49,6 +57,11 @@ pub const PAGINATE: &str = "g:paginate";
 pub const LIMIT: &str = "g:limit";
 pub const OUTPUT: &str = "g:output";
 pub const FORCE: &str = "g:force";
+pub const DRY_RUN: &str = "g:dry-run";
+pub const CSV: &str = "g:csv";
+pub const PAGE: &str = "g:page";
+pub const NO_INPUT: &str = "g:no-input";
+pub const CWD: &str = "g:cwd";
 
 /// The heading global flags are grouped under in `--help`.
 const HEADING: &str = "Global options";
@@ -75,6 +88,92 @@ pub struct GlobalOpts {
     pub limit: Option<usize>,
     pub output: Option<PathBuf>,
     pub force: bool,
+    /// `--dry-run`. Read it through [`crate::session::dry_run`], which is where the log it
+    /// fills lives; this is only the flag.
+    pub dry_run: bool,
+    /// `--csv` as typed. [`GlobalOpts::validate`] moves it into [`GlobalOpts::json`] and sets
+    /// [`GlobalOpts::encoding`], so nothing downstream reads this.
+    pub csv: Option<String>,
+    /// How machine output is written once `--json`'s field selection has been applied.
+    pub encoding: Encoding,
+    /// `--page N`. Only list commands that opted in accept it; see `cmd::policy::PAGED`.
+    pub page: Option<Page>,
+    /// `--no-input`. Read it through `cmd::support::interact::prompting`, which folds in
+    /// every other reason not to ask.
+    pub no_input: bool,
+    /// `--cwd DIR`: where to look for the git repository.
+    pub cwd: Option<WorkDir>,
+    /// How a dry run's report is written, decided once by [`GlobalOpts::validate`].
+    pub report: Report,
+    /// What the leaf does, recorded by [`GlobalOpts::validate`]; what a dry run turns off (a
+    /// prompt, an editor) depends on it.
+    pub effect: Effect,
+}
+
+/// `--page N`: a 1-based page number, parsed at the command line so `0` and `-1` never get
+/// further than clap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Page(NonZeroU32);
+
+impl Page {
+    pub fn new(n: NonZeroU32) -> Self {
+        Self(n)
+    }
+
+    /// The 1-based number the user typed.
+    pub fn get(self) -> u32 {
+        self.0.get()
+    }
+
+    /// How many whole pages of `per_page` items come before this one.
+    pub fn items_before(self, per_page: usize) -> usize {
+        usize::try_from(self.get() - 1).unwrap_or(usize::MAX).saturating_mul(per_page)
+    }
+}
+
+impl FromStr for Page {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        s.parse::<NonZeroU32>().map(Self).map_err(|e| match e.kind() {
+            std::num::IntErrorKind::PosOverflow => {
+                format!("{s} is too large for a page number; the largest is {}", u32::MAX)
+            }
+            _ => format!("{s:?} is not a page number; pages start at 1"),
+        })
+    }
+}
+
+/// `--cwd DIR`: a directory that existed when the command line was parsed, held as an absolute
+/// path, so joining a relative path onto it can only ever happen once to any effect.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkDir(PathBuf);
+
+impl WorkDir {
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl FromStr for WorkDir {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        let path = PathBuf::from(s);
+        if !path.is_dir() {
+            return Err(format!("{s} is not a directory"));
+        }
+        // `std::path::absolute`, and nothing more. Not `canonicalize`: on Windows it answers
+        // with a `\\?\` verbatim path, which `git` and most programs given it as a working
+        // directory mishandle, and it resolves symlinks the user may have chosen deliberately.
+        // Nor a lexical `..` fold: through a symlink, `link/..` is the link target's parent, not
+        // the directory holding the link, so folding it would name a different directory from
+        // the one `is_dir` just checked. On Unix `absolute` keeps `..` for the operating system
+        // to resolve, exactly as `is_dir` did; on Windows it normalises, as Windows itself does.
+        // Absolute is all a working directory needs, for a relative path to be joined onto it
+        // only once.
+        std::path::absolute(&path).map(Self).map_err(|e| format!("{s}: {e}"))
+    }
 }
 
 impl GlobalOpts {
@@ -104,6 +203,14 @@ impl GlobalOpts {
             limit: one::<u64>(m, LIMIT).map(|n| n as usize),
             output: one::<PathBuf>(m, OUTPUT),
             force: flag(m, FORCE),
+            dry_run: flag(m, DRY_RUN),
+            csv: one::<String>(m, CSV),
+            encoding: Encoding::Json,
+            page: one::<Page>(m, PAGE),
+            no_input: flag(m, NO_INPUT),
+            cwd: one::<WorkDir>(m, CWD),
+            report: Report::Text,
+            effect: Effect::default(),
         }
     }
 
@@ -143,6 +250,87 @@ impl GlobalOpts {
             limit: self.limit.or(other.limit),
             output: self.output.or(other.output),
             force: self.force || other.force,
+            dry_run: self.dry_run || other.dry_run,
+            csv: self.csv.or(other.csv),
+            encoding: if self.encoding == Encoding::Csv { self.encoding } else { other.encoding },
+            page: self.page.or(other.page),
+            no_input: self.no_input || other.no_input,
+            cwd: self.cwd.or(other.cwd),
+            report: if self.report == Report::Text { other.report } else { self.report },
+            effect: self.effect,
+        }
+    }
+
+    /// Refuse the combinations that cannot mean anything, and settle `--csv` into the shared
+    /// field selection. Called once, before any command runs, with what the leaf about to run
+    /// does ([`Effect::of`]).
+    ///
+    /// Idempotent: `--csv` is consumed, so a second call finds nothing left to move.
+    pub fn validate(&mut self, effect: Effect) -> Result<()> {
+        self.effect = effect;
+        if let Some(fields) = self.csv.take() {
+            if self.json.is_some() || self.jq.is_some() || self.template.is_some() {
+                return Err(usage(
+                    "--csv cannot be combined with --json, --jq or --template; pick one output \
+                     format",
+                ));
+            }
+            if self.dry_run && effect == Effect::MayWrite {
+                return Err(usage(
+                    "--dry-run reports what it would send as text, or as JSON with --json; \
+                     --csv cannot describe it",
+                ));
+            }
+            self.json = Some(fields);
+            self.encoding = Encoding::Csv;
+        }
+        if self.page.is_some() && self.paginate {
+            return Err(usage(
+                "--page fetches one page and --paginate fetches them all; use one of them",
+            ));
+        }
+        if self.dry_run && effect == Effect::MayWrite && self.template.is_some() {
+            return Err(usage(
+                "--template cannot format a dry run's report; use --json or --jq to read it",
+            ));
+        }
+        // Under a dry run of a leaf that may write, `--json` or `--jq` asks for the report as
+        // JSON. A bare `--json` means only that — not "list the fields" — so it is consumed here,
+        // once, and no command sees it: field discovery and `fjo api`'s refusal of a bare
+        // `--json` never fire. A read-only leaf has no report to format; its `--json` keeps its
+        // usual meaning. `--jq` goes the same way: it filters the report, and the command never
+        // sees it.
+        if self.dry_run
+            && effect == Effect::MayWrite
+            && self.report == Report::Text
+            && (self.json.is_some() || self.jq.is_some())
+        {
+            // Stdout then carries the report and nothing else, so the command's own field
+            // selection goes too, bare or not: its human output is sent to stderr.
+            self.report = Report::Json { jq: self.jq.take() };
+            self.json = None;
+        }
+        Ok(())
+    }
+
+    /// The flag that selected fields, as a message to the user should name it: `--csv` when the
+    /// selection came from `--csv` (which [`GlobalOpts::validate`] moves into `json`).
+    pub fn fields_flag(&self) -> &'static str {
+        match self.encoding {
+            Encoding::Csv => "--csv",
+            Encoding::Json => "--json",
+        }
+    }
+
+    /// The flag that asked for machine output, for a refusal to name: `--jq` or `--template` when
+    /// given, else [`GlobalOpts::fields_flag`].
+    pub fn machine_flag(&self) -> &'static str {
+        if self.jq.is_some() {
+            "--jq"
+        } else if self.template.is_some() {
+            "--template"
+        } else {
+            self.fields_flag()
         }
     }
 
@@ -367,7 +555,7 @@ pub fn args(taken: &BTreeSet<String>) -> Vec<Arg> {
             .value_parser(value_parser!(u64).range(1..))
             .help("Stop after N items in total, across all pages"),
         "limit",
-        None,
+        Some('L'),
         taken,
     ));
 
@@ -388,6 +576,60 @@ pub fn args(taken: &BTreeSet<String>) -> Vec<Arg> {
             .action(ArgAction::SetTrue)
             .help("Allow writing binary output to a terminal"),
         "force",
+        None,
+        taken,
+    ));
+
+    push(named(
+        Arg::new(DRY_RUN)
+            .action(ArgAction::SetTrue)
+            .help("Show the writes the command would make, and make none of them"),
+        "dry-run",
+        None,
+        taken,
+    ));
+
+    push(named(
+        Arg::new(CSV)
+            .value_name("FIELDS")
+            .action(ArgAction::Set)
+            // Bare `--csv` lists the fields, exactly as bare `--json` does.
+            .num_args(0..=1)
+            .default_missing_value("")
+            .help("Comma-separated fields to output as CSV; bare --csv lists the fields"),
+        "csv",
+        None,
+        taken,
+    ));
+
+    push(named(
+        Arg::new(PAGE)
+            .value_name("N")
+            .action(ArgAction::Set)
+            .value_parser(value_parser!(Page))
+            .help("Show page N of a list, --limit items per page"),
+        "page",
+        None,
+        taken,
+    ));
+
+    push(named(
+        Arg::new(NO_INPUT)
+            .action(ArgAction::SetTrue)
+            .help("Never prompt or open an editor; fail with what to pass instead"),
+        "no-input",
+        None,
+        taken,
+    ));
+
+    push(named(
+        Arg::new(CWD)
+            .value_name("DIR")
+            .action(ArgAction::Set)
+            .value_parser(value_parser!(WorkDir))
+            .value_hint(clap::builder::ValueHint::DirPath)
+            .help("Run git in DIR: find the checkout there, and resolve checkout paths against it"),
+        "cwd",
         None,
         taken,
     ));
@@ -451,6 +693,254 @@ mod tests {
         assert_eq!(g.jq.as_deref(), Some(".[0]"));
         assert_eq!(g.template.as_deref(), Some("{{.}}"));
         assert_eq!(g.limit, Some(7));
+    }
+
+    #[test]
+    fn the_foundation_flags_round_trip() {
+        let dir = std::env::temp_dir();
+        let dir = dir.to_string_lossy();
+        let g =
+            parse(&["fjo", "--dry-run", "--page", "3", "--no-input", "--cwd", &dir, "--csv", "a"]);
+        assert!(g.dry_run && g.no_input);
+        assert_eq!(g.page.map(Page::get), Some(3));
+        let absolute = std::path::absolute(dir.as_ref()).unwrap();
+        assert_eq!(g.cwd.as_ref().map(WorkDir::path), Some(absolute.as_path()), "made absolute");
+        assert_eq!(g.csv.as_deref(), Some("a"));
+        assert_eq!(parse(&["fjo", "--csv"]).csv.as_deref(), Some(""), "bare --csv lists fields");
+    }
+
+    /// Bug this prevents: `--page 0` or `--cwd /nonexistent` getting past the command line and
+    /// failing somewhere deep inside a command, or not failing at all.
+    #[test]
+    fn a_bad_page_or_working_directory_is_refused_by_clap() {
+        for words in [
+            &["fjo", "--page", "0"][..],
+            &["fjo", "--page", "x"],
+            &["fjo", "--cwd", "/no/such/dir"],
+        ] {
+            let e = root(&BTreeSet::new()).try_get_matches_from(words).expect_err("refused");
+            assert_eq!(e.kind(), clap::error::ErrorKind::ValueValidation, "{words:?}");
+        }
+    }
+
+    #[test]
+    fn csv_moves_into_the_shared_field_selection() {
+        let mut g = parse(&["fjo", "--csv", "number,title"]);
+        g.validate(Effect::MayWrite).unwrap();
+        assert_eq!(g.json.as_deref(), Some("number,title"));
+        assert_eq!(g.encoding, Encoding::Csv);
+        g.validate(Effect::MayWrite).expect("validating twice is harmless");
+        assert_eq!(g.encoding, Encoding::Csv);
+    }
+
+    #[test]
+    fn combinations_that_mean_nothing_are_usage_errors() {
+        for words in [
+            &["fjo", "--csv", "a", "--json", "a"][..],
+            &["fjo", "--csv", "a", "--jq", "."],
+            &["fjo", "--csv", "a", "--dry-run"],
+            &["fjo", "--page", "2", "--paginate"],
+            &["fjo", "--dry-run", "--template", "{{.}}"],
+        ] {
+            let e = parse(words).validate(Effect::MayWrite).expect_err("refused");
+            assert_eq!(e.exit_code(), 2, "{words:?}");
+        }
+    }
+
+    /// Bug this prevents: `--dry-run --json` listing a command's fields, or `fjo api …
+    /// --dry-run --json` refusing a bare `--json`, instead of printing the JSON report.
+    #[test]
+    fn a_bare_json_under_a_dry_run_asks_for_the_json_report() {
+        let mut g = parse(&["fjo", "--dry-run", "--json"]);
+        g.validate(Effect::MayWrite).unwrap();
+        assert_eq!(g.report, Report::Json { jq: None });
+        assert_eq!(g.json, None, "no command sees a bare --json to answer");
+
+        let mut g = parse(&["fjo", "--dry-run", "--json", "number"]);
+        g.validate(Effect::MayWrite).unwrap();
+        // Stdout is the report's alone, so a field selection is taken from the command too.
+        assert_eq!((g.report, g.json.as_deref()), (Report::Json { jq: None }, None));
+
+        let mut g = parse(&["fjo", "--json"]);
+        g.validate(Effect::MayWrite).unwrap();
+        assert_eq!((g.report, g.json.as_deref()), (Report::Text, Some("")));
+    }
+
+    /// Bug this prevents: a write's `--jq` applied both to the dry-run report and, had the
+    /// command printed anything, to its own output. Under a dry run of a write it is the
+    /// report's alone; a read keeps it.
+    #[test]
+    fn jq_under_a_dry_run_belongs_to_the_report_of_a_write() {
+        let mut g = parse(&["fjo", "--dry-run", "--jq", ".requests"]);
+        g.validate(Effect::MayWrite).unwrap();
+        assert_eq!(g.report, Report::Json { jq: Some(".requests".into()) });
+        assert_eq!(g.jq, None, "taken from the command");
+        g.validate(Effect::MayWrite).expect("validating twice is harmless");
+        assert_eq!(g.report, Report::Json { jq: Some(".requests".into()) }, "and kept");
+
+        let mut g = parse(&["fjo", "--dry-run", "--jq", ".[0]"]);
+        g.validate(Effect::ReadOnly).unwrap();
+        assert_eq!((g.report, g.jq.as_deref()), (Report::Text, Some(".[0]")));
+    }
+
+    /// Bug this prevents: `fjo pr view 1 --dry-run --json` printing the human view, because the
+    /// bare `--json` was taken as a request for a report that a read never produces.
+    #[test]
+    fn a_read_only_leaf_keeps_its_json_under_a_dry_run() {
+        for words in [&["fjo", "--dry-run", "--json"][..], &["fjo", "--dry-run", "--jq", "."]] {
+            let mut g = parse(words);
+            g.validate(Effect::ReadOnly).unwrap();
+            assert_eq!(g.report, Report::Text, "{words:?}");
+        }
+        let mut g = parse(&["fjo", "--dry-run", "--json"]);
+        g.validate(Effect::ReadOnly).unwrap();
+        assert_eq!(g.json.as_deref(), Some(""), "field discovery still answers");
+        // Nor is any other output format refused: a read has no report for it to conflict with.
+        parse(&["fjo", "--dry-run", "--csv", "a"]).validate(Effect::ReadOnly).expect("--csv");
+        parse(&["fjo", "--dry-run", "-t", "{{.}}"]).validate(Effect::ReadOnly).expect("-t");
+    }
+
+    #[test]
+    fn a_working_directory_is_absolute_and_never_verbatim() {
+        let dotted = Path::new(".").join("..");
+        let here = WorkDir::from_str(&dotted.to_string_lossy()).expect("the parent of . exists");
+        let shown = here.path().to_string_lossy().into_owned();
+        assert!(here.path().is_absolute(), "{shown}");
+        assert!(!shown.starts_with(r"\\?\"), "a verbatim path leaks: {shown}");
+        let parent = std::env::current_dir().unwrap();
+        let expected = parent.parent().unwrap_or(&parent);
+        assert!(same_dir(here.path(), expected), "{shown} is not {}", expected.display());
+    }
+
+    fn same_dir(a: &Path, b: &Path) -> bool {
+        std::fs::canonicalize(a).unwrap() == std::fs::canonicalize(b).unwrap()
+    }
+
+    /// Bug this prevents: `--cwd link/..` folded lexically to the directory holding `link`, a
+    /// different directory from the one `is_dir` checked and the one the operating system would
+    /// enter — the link target's parent.
+    #[cfg(unix)]
+    #[test]
+    fn dot_dot_through_a_symlink_is_left_to_the_operating_system() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("real").join("inner");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(tmp.path().join("real").join("marker"), "").unwrap();
+        let elsewhere = tmp.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&target, elsewhere.join("link")).unwrap();
+
+        let arg = elsewhere.join("link").join("..");
+        let dir = WorkDir::from_str(&arg.to_string_lossy()).expect("a directory");
+        assert!(
+            dir.path().join("marker").exists(),
+            "{}: the target's parent",
+            dir.path().display()
+        );
+        assert!(same_dir(dir.path(), &tmp.path().join("real")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_working_directory_keeps_its_drive_and_drops_the_dots() {
+        let here = WorkDir::from_str(".").unwrap();
+        let shown = here.path().to_string_lossy().into_owned();
+        assert!(!shown.starts_with(r"\\?\"), "{shown}");
+        assert!(shown.as_bytes().get(1) == Some(&b':'), "a drive-letter path: {shown}");
+    }
+
+    /// A refusal of machine output names the flag the user typed, not all four.
+    #[test]
+    fn the_machine_flag_is_the_one_given() {
+        let mut csv = parse(&["fjo", "--csv", "a"]);
+        csv.validate(Effect::MayWrite).unwrap();
+        assert_eq!(csv.machine_flag(), "--csv");
+        assert_eq!(parse(&["fjo", "--json", "a"]).machine_flag(), "--json");
+        assert_eq!(parse(&["fjo", "--jq", "."]).machine_flag(), "--jq");
+        assert_eq!(parse(&["fjo", "-t", "x"]).machine_flag(), "--template");
+    }
+
+    #[test]
+    fn page_counts_the_items_before_it() {
+        let page = |n| Page::from_str(n).unwrap();
+        assert_eq!(page("1").items_before(30), 0);
+        assert_eq!(page("3").items_before(30), 60);
+        assert!(Page::from_str("0").is_err());
+        // "pages start at 1" is no answer to a number that is simply too big.
+        let e = Page::from_str("4294967296").unwrap_err();
+        assert!(e.contains("too large") && !e.contains("start at 1"), "{e}");
+    }
+
+    /// Every spelling of a global flag that takes a value — long, alias, short — on the real
+    /// command tree: what peeking and alias expansion must skip to find the command word.
+    fn value_flags_of(cmd: &Command) -> BTreeSet<String> {
+        // Built, so every argument's value count is settled rather than left to defaults.
+        let mut cmd = cmd.clone();
+        cmd.build();
+        let mut out = BTreeSet::new();
+        for arg in cmd.get_arguments().filter(|a| a.is_global_set()) {
+            let takes_value = arg.get_num_args().is_some_and(|n| n.max_values() > 0);
+            if !takes_value || !arg.get_action().takes_values() {
+                continue;
+            }
+            out.extend(arg.get_long().map(|l| format!("--{l}")));
+            out.extend(
+                arg.get_all_aliases().unwrap_or_default().into_iter().map(|a| format!("--{a}")),
+            );
+            out.extend(arg.get_short().map(|c| format!("-{c}")));
+        }
+        out
+    }
+
+    /// Bug this prevents: `fjo --cwd DIR <alias>` and `fjo --cwd DIR raw …` mistaking DIR for
+    /// the command word, because two hand-kept lists of value-taking flags had missed `--cwd` and
+    /// `--page`. There is one list now, in `fjo-raw`, and it is held to the real globals here.
+    #[test]
+    fn the_shared_value_flag_list_is_exactly_the_value_taking_globals() {
+        let derived = value_flags_of(&crate::cli::command());
+        let listed: BTreeSet<String> =
+            fjo_raw::GLOBAL_VALUE_FLAGS.iter().map(|s| (*s).to_owned()).collect();
+        assert_eq!(listed, derived, "update fjo_raw::GLOBAL_VALUE_FLAGS");
+    }
+
+    /// The no-value globals' long names, which every raw leaf reserves (see
+    /// `fjo_raw::GLOBAL_SWITCH_LONGS`), held to the real globals.
+    #[test]
+    fn the_reserved_switch_list_is_exactly_the_no_value_globals() {
+        let mut cmd = crate::cli::command();
+        cmd.build();
+        let derived: BTreeSet<String> = cmd
+            .get_arguments()
+            .filter(|a| a.is_global_set())
+            .filter(|a| !a.get_action().takes_values())
+            .filter_map(|a| a.get_long().map(str::to_owned))
+            .collect();
+        let listed: BTreeSet<String> =
+            fjo_raw::GLOBAL_SWITCH_LONGS.iter().map(|s| (*s).to_owned()).collect();
+        assert_eq!(listed, derived, "update fjo_raw::GLOBAL_SWITCH_LONGS");
+    }
+
+    /// Bug this prevents: a generated parameter named like a global switch taking its long name,
+    /// which removes the global from the whole raw tree. Every raw leaf has `--dry-run`.
+    #[test]
+    fn every_raw_leaf_exposes_dry_run() {
+        let mut missing = Vec::new();
+        for op in forgejo_client::meta::OPS {
+            let mut root = crate::raw::root(Some(op.group), Some(op.command));
+            root.build();
+            let leaf = root
+                .find_subcommand("raw")
+                .and_then(|r| r.find_subcommand(op.group))
+                .and_then(|g| g.find_subcommand(op.command));
+            // The global's own argument, not a parameter that took its name.
+            let has = leaf.is_some_and(|l| {
+                l.get_arguments().any(|a| a.get_id() == DRY_RUN && a.get_long() == Some("dry-run"))
+            });
+            if !has {
+                missing.push(format!("raw {} {}", op.group, op.command));
+            }
+        }
+        assert!(missing.is_empty(), "no --dry-run on: {missing:?}");
     }
 
     #[test]

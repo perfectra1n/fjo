@@ -57,11 +57,30 @@ pub async fn list(rt: &mut Runtime, scope: &Scope, state: &str) -> Result<Vec<Pr
     // `all` is two requests rather than a `state=all` guess: the template offers only open and
     // closed, and a query value Forgejo does not understand would silently return one of them.
     let states: &[&str] = if state == "all" { &["open", "closed"] } else { &[state] };
-    let mut out = Vec::new();
+    let mut out: Vec<ProjectRef> = Vec::new();
     for s in states {
-        let path = format!("{}?state={s}", scope.index());
-        let resp = crate::web::request(rt, Method::GET, &path, WebBody::None).await?;
-        out.extend(parse_index(&resp.text())?);
+        // The index is paged by the instance's `ISSUE_PAGING_NUM`, and says nothing usable about
+        // how many pages there are: Forgejo builds the pager from the length of the page it is
+        // showing (`routers/web/repo/projects.go`), so it never draws one. Pages are therefore
+        // read until one is empty, or is the page before it again: a server that ignores `page`.
+        // A page that merely brings no new board is not the end, since a board created during the
+        // walk pushes the ones already read onto the next page.
+        let mut previous: Vec<i64> = Vec::new();
+        for page in 1.. {
+            let path = format!("{}?state={s}&page={page}", scope.index());
+            let resp = crate::web::request(rt, Method::GET, &path, WebBody::None).await?;
+            let boards = parse_index(&resp.text())?;
+            let ids: Vec<i64> = boards.iter().map(|b| b.id).collect();
+            if ids.is_empty() || ids == previous {
+                break;
+            }
+            previous = ids;
+            for board in boards {
+                if !out.iter().any(|b| b.id == board.id) {
+                    out.push(board);
+                }
+            }
+        }
     }
     Ok(out)
 }
@@ -102,7 +121,7 @@ pub async fn find(
 /// A board's full contents.
 pub async fn view(rt: &mut Runtime, scope: &Scope, id: i64) -> Result<Board> {
     let resp = crate::web::request(rt, Method::GET, &scope.board(id), WebBody::None).await?;
-    parse_board(&resp.text())
+    parse_board(id, &resp.text())
 }
 
 /// A column on a board, by title.
@@ -276,7 +295,8 @@ pub async fn delete_column(
     // the `default` flag above is read from an absence in the template and may not survive every
     // layout -- say what it almost certainly means rather than relaying "500".
     sent.map_err(|e| {
-        if e.to_string().contains("500") {
+        // A dry run's withheld request quotes a URL, whose ids may well contain "500".
+        if !forgejo_core::dry_run::withheld(&e) && e.to_string().contains("500") {
             return Error::new(ErrorKind::Usage(format!(
                 "Forgejo refused to delete {:?} and gave no reason (it answers a 500 here). The \
                  usual cause is that this is the board's default column, which it will not \
@@ -437,5 +457,70 @@ mod tests {
         assert!(err.to_string().contains("not on this board"), "{err}");
         let err = reordered(&board(), 1, Move::Before("Nope")).expect_err("refuses");
         assert!(err.to_string().contains("Nope"), "{err}");
+    }
+
+    /// Bug this prevents: a board past the first page of the index being unlistable, and so
+    /// unreachable by title. The page itself never says there is another, so the walk goes on
+    /// until a page is empty, or repeats the one before it on a server that ignores `page`. A page
+    /// of boards already seen is not the end: new boards push old ones onto the next page.
+    #[test]
+    fn every_page_of_the_index_is_read() {
+        use crate::runtime::testing;
+        use forgejo_core::http::FakeTransport;
+        use forgejo_core::http::transport::Canned;
+
+        fn page_of(ids: &[i64]) -> Canned {
+            let cards: String = ids
+                .iter()
+                .map(|id| {
+                    format!(
+                        "<li class=\"milestone-card\"><a class=\"muted tw-break-anywhere\" \
+                         href=\"/o/r/projects/{id}\">B{id}</a></li>"
+                    )
+                })
+                .collect();
+            Canned::html(200, cards)
+        }
+        type Answer = fn(Option<&str>) -> Canned;
+        let paged: Answer = |page| match page {
+            Some("1") => page_of(&[1, 2]),
+            Some("2") => page_of(&[3]),
+            _ => page_of(&[]),
+        };
+        let ignores_page: Answer = |_| page_of(&[1, 2]);
+        // Two boards were created between the first request and the second.
+        let shifted: Answer = |page| match page {
+            Some("1") => page_of(&[5, 4, 3]),
+            Some("2") => page_of(&[4, 3]),
+            Some("3") => page_of(&[2, 1]),
+            _ => page_of(&[]),
+        };
+        for (answer, ids, requests) in [
+            (paged, vec![1, 2, 3], 3),
+            (ignores_page, vec![1, 2], 2),
+            (shifted, vec![5, 4, 3, 2, 1], 4),
+        ] {
+            let fake = std::sync::Arc::new(FakeTransport::new().on_fn(
+                Method::GET,
+                "/o/r/projects",
+                move |call| answer(call.query_param("page")),
+            ));
+            testing::install(testing::Seam {
+                transport: fake.clone(),
+                git: forgejo_core::context::git::FakeGit::repo,
+            });
+            let globals = GlobalOpts { repo: "o/r".parse().ok(), ..GlobalOpts::default() };
+            let mut listed: Vec<i64> = Vec::new();
+            let done = crate::runtime::block_on(async {
+                let mut rt = Runtime::new(&globals)?;
+                let scope = Scope::resolve(&rt, &globals, None)?;
+                listed = list(&mut rt, &scope, "open").await?.iter().map(|b| b.id).collect();
+                Ok(())
+            });
+            testing::clear();
+            done.expect("lists");
+            assert_eq!(listed, ids);
+            assert_eq!(fake.call_count(), requests);
+        }
     }
 }

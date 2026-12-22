@@ -50,11 +50,19 @@ pub fn refresh_blocking(
     let client_id = stored.client_id.clone();
     let refresh_token = stored.refresh_token.clone();
     let base_url = base_url.to_owned();
+    let known = &*hosts;
 
     let tokens = std::thread::scope(|s| {
         s.spawn(move || {
-            let client = crate::runtime::client_builder(&base_url, HttpCredentials::default(), tls)
-                .build()?;
+            // Credential upkeep, sent even under `--dry-run`: the dry run's own reads need a
+            // live token, and any read-only command would refresh it just the same.
+            let client = crate::runtime::upkeep_client_builder(
+                known,
+                &base_url,
+                HttpCredentials::default(),
+                tls,
+            )
+            .build()?;
             crate::runtime::block_on_value(oauth::refresh(
                 &client,
                 &token_endpoint,

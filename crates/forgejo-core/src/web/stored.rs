@@ -33,7 +33,7 @@ const VERSION: u8 = 1;
 const KIND: &str = "web-session";
 
 /// A web sign-in, as stored.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct WebCredential {
     v: u8,
     kind: String,

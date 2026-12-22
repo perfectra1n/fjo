@@ -22,7 +22,7 @@ use clap::{Args as ClapArgs, Subcommand};
 use forgejo_client::{Api, query};
 use forgejo_core::error::{Error, ErrorKind, Result};
 use forgejo_model::NotificationThread;
-use futures::{StreamExt, TryStreamExt};
+use futures::StreamExt;
 
 use crate::cmd::support;
 use crate::cmd::support::listing::{self as emit, Fields, Listing};
@@ -109,7 +109,7 @@ fn fields_for(cmd: &Cmd) -> Fields {
 }
 
 async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) -> Result<()> {
-    let limit = support::limit(None, globals);
+    let window = support::Window::new(globals);
     let states = status_types(args);
 
     // `globals.repo` is read directly rather than through `rt.repo()`: `Some` here means the user
@@ -122,11 +122,7 @@ async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) ->
                 status_types: states.clone(),
                 ..Default::default()
             };
-            api.notify()
-                .get_repo_list(&r.slug.owner, &r.slug.name, &q)
-                .take(limit)
-                .try_collect()
-                .await?
+            window.drain(api.notify().get_repo_list(&r.slug.owner, &r.slug.name, &q)).await?
         }
         None => {
             let q = query::NotifyGetListQuery {
@@ -134,7 +130,7 @@ async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) ->
                 status_types: states.clone(),
                 ..Default::default()
             };
-            api.notify().get_list(&q).take(limit).try_collect().await?
+            window.drain(api.notify().get_list(&q)).await?
         }
     };
 
@@ -143,6 +139,7 @@ async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) ->
         value: serde_json::to_value(&threads).map_err(encode_failed)?,
         count: threads.len(),
         total: None,
+        window,
         noun: "notifications",
     };
     emit::list(rt, globals, listing, |t| {
@@ -203,11 +200,20 @@ async fn mark_each(
     // per item would not outlive the future that reads it.
     let notify = api.notify();
     let q = to_status(status);
-    futures::stream::iter(ids)
-        .map(|id| notify.read_thread(id, &q))
-        .buffered(MARK_CONCURRENCY)
-        .try_collect()
-        .await
+    let mut marked =
+        futures::stream::iter(ids).map(|id| notify.read_thread(id, &q)).buffered(MARK_CONCURRENCY);
+    // A dry run withholds each PATCH; carrying on past them is what puts every one in the report.
+    // A real failure still stops at the first.
+    let mut out = Vec::new();
+    let mut withheld = None;
+    while let Some(result) = marked.next().await {
+        match result {
+            Ok(thread) => out.push(thread),
+            Err(e) if forgejo_core::dry_run::withheld(&e) => withheld = withheld.or(Some(e)),
+            Err(e) => return Err(e),
+        }
+    }
+    withheld.map_or(Ok(out), Err)
 }
 
 /// `-s/--state` wins over `-a/--all`, and `--all` means "every state".
@@ -285,6 +291,8 @@ fn encode_failed(e: serde_json::Error) -> Error {
 
 #[cfg(test)]
 mod tests {
+    use futures::TryStreamExt;
+
     use super::*;
     use crate::output::Term;
     use forgejo_core::http::transport::Canned;
@@ -515,6 +523,7 @@ mod tests {
                 value: serde_json::to_value(&threads).unwrap(),
                 count: threads.len(),
                 total: None,
+                window: support::Window::ALL,
                 noun: "notifications",
             };
             let mut buf = Vec::new();

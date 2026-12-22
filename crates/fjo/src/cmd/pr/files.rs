@@ -8,10 +8,9 @@
 use clap::Args as ClapArgs;
 use forgejo_core::Result;
 use forgejo_model::ChangedFile;
-use futures::StreamExt;
 
 use super::common;
-use super::diff::sanitize;
+use super::diff::Look;
 use crate::cmd::support;
 use crate::global::GlobalOpts;
 use crate::output::Term;
@@ -23,7 +22,7 @@ use crate::runtime::Runtime;
 #[command(long_about = "\
 List files changed by a pull request.
 
-Filenames are escaped for safe terminal display.
+On a terminal, escape sequences in filenames are displayed as caret notation.
 
   fjo pr files
   fjo pr files 42
@@ -34,16 +33,15 @@ pub struct Args {
     #[arg(value_name = "PR")]
     pub pr: Option<String>,
 
-    /// Maximum number of files. The long form is the global `--limit`
-    #[arg(short = 'L', value_name = "N")]
-    pub limit: Option<usize>,
-
     /// Print escape sequences in filenames verbatim
     #[arg(long)]
     pub allow_escape_sequences: bool,
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
+    if args.allow_escape_sequences {
+        crate::session::allow_escapes();
+    }
     let wanted = support::machine::plan(globals, forgejo_client::fields::FIELDS_CHANGED_FILE)?;
     if matches!(wanted, support::machine::Wanted::Listed) {
         return Ok(());
@@ -53,21 +51,17 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         let api = support::api(&rt);
         let found = common::find(&rt, globals, &api, args.pr.as_deref()).await?;
         // A file list is not a 30-row resource: a large pull request touching 400 files should show
-        // all of them, so the default cap is the pull request's own `changed_files` when we know it.
-        let limit = args
-            .limit
-            .or(globals.limit)
-            .unwrap_or_else(|| usize::try_from(found.pr.changed_files).unwrap_or(0).max(30));
-
+        // all of them unless asked not to.
+        let window = support::Window::whole(globals);
         let query = forgejo_client::query::RepoGetPullRequestFilesQuery::default();
-        let mut stream = api
-            .repo()
-            .get_pull_request_files(&found.slug.owner, &found.slug.name, found.index(), &query)
-            .take(limit);
-        let mut files = Vec::new();
-        while let Some(item) = stream.next().await {
-            files.push(item?);
-        }
+        let files = window
+            .drain(api.repo().get_pull_request_files(
+                &found.slug.owner,
+                &found.slug.name,
+                found.index(),
+                &query,
+            ))
+            .await?;
 
         match &wanted {
             support::machine::Wanted::Machine(m) => {
@@ -75,10 +69,12 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             }
             _ => {
                 if files.is_empty() {
-                    support::empty_note(rt.term(), "changed files");
+                    let note = window.empty_note(None, "no changed files".to_owned());
+                    support::note(rt.term(), &note);
                 }
-                print!("{}", table(&files, rt.term(), args.allow_escape_sequences));
-                Ok(())
+                let mut out = support::writer(globals)?;
+                out.write_all(table(&files, rt.term(), args.allow_escape_sequences).as_bytes())?;
+                Ok(out.flush()?)
             }
         }
     })
@@ -86,10 +82,14 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 
 pub(crate) fn table(files: &[ChangedFile], term: &Term, allow_escapes: bool) -> String {
     let mut t = Table::new(term);
+    let look = Look::new(term, allow_escapes);
+    if allow_escapes {
+        t.verbatim();
+    }
     t.headers(["FILE", "STATUS", "+", "-"]);
     for file in files {
         t.row([
-            sanitize(&display_path(file), allow_escapes),
+            look.text(&display_path(file)).into_owned(),
             autocolor(term, &file.status),
             format!("+{}", file.additions),
             format!("-{}", file.deletions),

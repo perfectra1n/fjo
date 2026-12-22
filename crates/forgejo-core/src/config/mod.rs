@@ -26,8 +26,8 @@ use std::path::{Path, PathBuf};
 
 use crate::error::{Error, ErrorKind, Result};
 
-pub use hosts::{HostEntry, HostKey, Hosts, Login};
-pub use secrets::{CredStore, CredentialStore, Credentials, Slot, Token};
+pub use hosts::{HostEntry, HostKey, Hosts, Login, NamedHost};
+pub use secrets::{CredStore, CredentialStore, Credentials, EnvSecrets, Slot, Token};
 
 /// The preferences file, relative to the config directory.
 pub const CONFIG_FILE: &str = "config.toml";
@@ -44,8 +44,72 @@ pub const HOSTS_FILE: &str = "hosts.toml";
 /// cannot set them for real without being both unsafe and order-dependent under
 /// `cargo test`'s thread pool. Injecting a [`MapEnv`] instead makes every test hermetic and
 /// parallel-safe.
+///
+/// Most variables treat **empty as unset** ([`Env::get`]): `FORGEJO_TOKEN=` in a CI script is one
+/// someone forgot to populate, not a request to authenticate with the empty string. A few mean
+/// something by being set to nothing — `PAGER=` turns paging off, `LESS=` is a deliberate empty
+/// option set — and ask [`Env::presence`] instead, which keeps the difference.
 pub trait Env {
-    fn get(&self, key: &str) -> Option<String>;
+    /// Whether `key` is unset, set to nothing, or set to a value. The one method an
+    /// implementation provides; the others are derived from it.
+    fn presence(&self, key: &str) -> Presence;
+
+    /// `key`'s value, with an empty variable counted as unset — and one that is not valid
+    /// UTF-8 too: no token, URL or name is made of such bytes, and a lossy copy would be wrong.
+    fn get(&self, key: &str) -> Option<String> {
+        self.presence(key).into_value()
+    }
+
+    /// `key`'s value as the operating system has it, for a variable that names a path
+    /// (`FJO_CONFIG_DIR`, `XDG_*`): a path need not be UTF-8, and dropping one that is not would
+    /// silently put the configuration somewhere else. Empty still counts as unset.
+    fn get_os(&self, key: &str) -> Option<std::ffi::OsString> {
+        self.presence(key).into_os()
+    }
+}
+
+/// What [`Env::presence`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Presence {
+    Unset,
+    /// Set, to the empty string.
+    Empty,
+    /// Set, to something non-empty.
+    Value(String),
+    /// Set, to something non-empty that is not valid UTF-8. Kept as it is, for a path.
+    NotUnicode(std::ffi::OsString),
+}
+
+impl Presence {
+    pub fn of(value: Option<std::ffi::OsString>) -> Self {
+        match value {
+            None => Self::Unset,
+            Some(v) if v.is_empty() => Self::Empty,
+            Some(v) => v.into_string().map_or_else(Self::NotUnicode, Self::Value),
+        }
+    }
+
+    pub fn is_unset(&self) -> bool {
+        matches!(self, Self::Unset)
+    }
+
+    /// The value, if there is a non-empty UTF-8 one. See [`Env::get`].
+    pub fn into_value(self) -> Option<String> {
+        match self {
+            Self::Value(v) => Some(v),
+            Self::Unset | Self::Empty | Self::NotUnicode(_) => None,
+        }
+    }
+
+    /// The value as the operating system has it, if there is a non-empty one. See
+    /// [`Env::get_os`].
+    pub fn into_os(self) -> Option<std::ffi::OsString> {
+        match self {
+            Self::Value(v) => Some(v.into()),
+            Self::NotUnicode(v) => Some(v),
+            Self::Unset | Self::Empty => None,
+        }
+    }
 }
 
 /// The real process environment.
@@ -53,17 +117,14 @@ pub trait Env {
 pub struct SystemEnv;
 
 impl Env for SystemEnv {
-    /// An empty variable counts as unset, matching `gh`. `FORGEJO_TOKEN=` in a CI script is
-    /// a variable someone forgot to populate, not a request to authenticate with the empty
-    /// string — and treating it as set produces a 401 whose cause is invisible.
-    fn get(&self, key: &str) -> Option<String> {
-        std::env::var(key).ok().filter(|v| !v.is_empty())
+    fn presence(&self, key: &str) -> Presence {
+        Presence::of(std::env::var_os(key))
     }
 }
 
 /// A fixed environment for tests.
 #[derive(Debug, Clone, Default)]
-pub struct MapEnv(BTreeMap<String, String>);
+pub struct MapEnv(BTreeMap<String, std::ffi::OsString>);
 
 impl MapEnv {
     pub fn new() -> Self {
@@ -72,14 +133,21 @@ impl MapEnv {
 
     #[must_use]
     pub fn with(mut self, key: &str, value: &str) -> Self {
-        self.0.insert(key.to_owned(), value.to_owned());
+        self.0.insert(key.to_owned(), value.into());
+        self
+    }
+
+    /// A value as the operating system may have it, not necessarily UTF-8.
+    #[must_use]
+    pub fn with_os(mut self, key: &str, value: impl Into<std::ffi::OsString>) -> Self {
+        self.0.insert(key.to_owned(), value.into());
         self
     }
 }
 
 impl Env for MapEnv {
-    fn get(&self, key: &str) -> Option<String> {
-        self.0.get(key).filter(|v| !v.is_empty()).cloned()
+    fn presence(&self, key: &str) -> Presence {
+        Presence::of(self.0.get(key).cloned())
     }
 }
 
@@ -96,10 +164,10 @@ impl Env for MapEnv {
 /// `$XDG_CONFIG_HOME` is honoured explicitly rather than left to `etcetera` so that it also
 /// works on Windows, where someone running under MSYS/Git-Bash may well have set it.
 pub fn config_dir(env: &dyn Env) -> Result<PathBuf> {
-    if let Some(dir) = env.get("FJO_CONFIG_DIR") {
+    if let Some(dir) = env.get_os("FJO_CONFIG_DIR") {
         return Ok(PathBuf::from(dir));
     }
-    if let Some(dir) = env.get("XDG_CONFIG_HOME") {
+    if let Some(dir) = env.get_os("XDG_CONFIG_HOME") {
         return Ok(PathBuf::from(dir).join("fjo"));
     }
     let base = etcetera::choose_base_strategy().map_err(|e| {
@@ -377,37 +445,14 @@ impl Config {
 
     // ------------------------------------------------------------------- typed getters
 
-    /// The configured editor, if any. See [`Config::resolved_editor`] for the full chain.
+    /// The configured editor, if any. The full chain, which also reads the environment and
+    /// `core.editor`, is the binary's (`fjo`'s `support::editor`), where a `GitCtx` is to hand.
     pub fn editor(&self, host: Option<&str>) -> Option<String> {
         self.string(host, "editor")
     }
 
-    /// Editor to launch: config → `$VISUAL` → `$EDITOR` → `vi` (`notepad` on Windows).
-    ///
-    /// `git config core.editor` is deliberately *not* consulted here; that would make
-    /// `Config` depend on [`crate::context::git`], and the binary can layer it in where it
-    /// already has a `GitCtx`.
-    pub fn resolved_editor(&self, host: Option<&str>, env: &dyn Env) -> String {
-        self.editor(host)
-            .or_else(|| env.get("VISUAL"))
-            .or_else(|| env.get("EDITOR"))
-            .unwrap_or_else(|| if cfg!(windows) { "notepad".into() } else { "vi".into() })
-    }
-
     pub fn pager(&self, host: Option<&str>) -> Option<String> {
         self.string(host, "pager")
-    }
-
-    /// Pager to launch: `$FJO_PAGER` → `$PAGER` → config → `less`.
-    ///
-    /// Environment before config is `gh`'s order and matters for one-off overrides
-    /// (`FJO_PAGER=cat fjo pr list`). An empty `$PAGER` counts as unset, not as "no
-    /// pager" — pass `--no-pager` for that.
-    pub fn resolved_pager(&self, host: Option<&str>, env: &dyn Env) -> String {
-        env.get("FJO_PAGER")
-            .or_else(|| env.get("PAGER"))
-            .or_else(|| self.pager(host))
-            .unwrap_or_else(|| "less".into())
     }
 
     /// Default: [`Prompt::Enabled`]. An unrecognised stored value falls back to the default
@@ -646,21 +691,27 @@ mod tests {
     }
 
     #[test]
-    fn pager_env_beats_config() {
-        let dir = tmp();
-        let mut c = Config::empty_at(dir.path());
-        c.set(None, "pager", "less").unwrap();
-        let env = MapEnv::new().with("FJO_PAGER", "cat");
-        assert_eq!(c.resolved_pager(None, &env), "cat");
-        assert_eq!(c.resolved_pager(None, &MapEnv::new()), "less");
-    }
-
-    #[test]
     fn config_dir_precedence() {
         let e = MapEnv::new().with("FJO_CONFIG_DIR", "/a").with("XDG_CONFIG_HOME", "/b");
         assert_eq!(config_dir(&e).unwrap(), PathBuf::from("/a"));
         let e = MapEnv::new().with("XDG_CONFIG_HOME", "/b");
         assert_eq!(config_dir(&e).unwrap(), PathBuf::from("/b/fjo"));
+    }
+
+    /// Bug this prevents: a value that is not UTF-8 read lossily, so a token or host came out
+    /// with U+FFFD in it, and a configuration directory with such bytes in its name was replaced
+    /// by a different, lossy path. A string lookup counts it as unset; a path lookup keeps it.
+    #[cfg(unix)]
+    #[test]
+    fn a_value_that_is_not_utf8_is_unset_as_text_and_kept_as_a_path() {
+        use std::os::unix::ffi::OsStringExt;
+        let raw = std::ffi::OsString::from_vec(b"/tmp/caf\xe9".to_vec());
+        let e =
+            MapEnv::new().with_os("FJO_CONFIG_DIR", raw.clone()).with_os("FJO_TOKEN", raw.clone());
+        assert_eq!(e.presence("FJO_TOKEN"), Presence::NotUnicode(raw.clone()));
+        assert_eq!(e.get("FJO_TOKEN"), None, "not a lossy token");
+        assert_eq!(config_dir(&e).unwrap(), PathBuf::from(raw), "the path, byte for byte");
+        assert_eq!(MapEnv::new().with("X", "").get_os("X"), None, "empty is still unset");
     }
 
     #[test]

@@ -19,7 +19,6 @@
 //!   issues and pull requests share one numbering sequence.
 
 use clap::Args as ClapArgs;
-use forgejo_core::config::SystemEnv;
 use forgejo_core::error::Result;
 use forgejo_core::http::encode;
 use forgejo_core::types::RepoSlug;
@@ -210,16 +209,12 @@ fn looks_like_path(target: Option<&str>) -> bool {
 /// browser preference — `browser` in the config file, then `$BROWSER`, then the platform's
 /// default handler — is consulted in exactly one place.
 pub(crate) fn open_or_print(rt: &Runtime, url: &str, no_browser: bool) -> Result<()> {
-    use std::io::Write;
     if no_browser {
-        // stdout, with a newline: this is the command's *result*, meant for `$(…)`.
-        let mut out = std::io::stdout().lock();
-        writeln!(out, "{url}")?;
-        out.flush()?;
-        return Ok(());
+        // The command's *result*, meant for `$(…)`.
+        return support::say(url);
     }
     support::note(rt.term(), &format!("opening {url}"));
-    let browser = rt.config().resolved_browser(Some(rt.host().as_str()), &SystemEnv);
+    let browser = rt.config().resolved_browser(Some(rt.host().as_str()), &crate::env::PROCESS);
     let result = match &browser {
         Some(b) => open::with(url, b),
         None => open::that(url),

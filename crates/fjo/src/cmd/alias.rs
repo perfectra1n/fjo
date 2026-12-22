@@ -37,7 +37,7 @@ use crate::global::GlobalOpts;
 use crate::output::{Table, Term, project::FieldKind, project::FieldSpec};
 
 /// `--json` selectable fields for `alias list`.
-const FIELDS: &[FieldSpec] = &[
+pub(crate) const FIELDS: &[FieldSpec] = &[
     FieldSpec { name: "name", kind: FieldKind::Str, doc: "the word you type" },
     FieldSpec { name: "expansion", kind: FieldKind::Str, doc: "what it becomes" },
 ];
@@ -248,7 +248,10 @@ fn find_cycle(start: &str, table: &BTreeMap<String, String>) -> Option<Vec<Strin
 fn list(globals: &GlobalOpts, _args: &ListArgs) -> Result<()> {
     let Some(machine) = Triad::for_local_table(globals, FIELDS)? else { return Ok(()) };
     let config = Config::load(common::env())?;
-    let aliases = config.aliases();
+    let mut aliases: Vec<_> = config.aliases().into_iter().collect();
+    let window = support::Window::whole(globals);
+    let total = aliases.len() as u64;
+    window.apply_vec(&mut aliases);
     let term = Term::detect();
     let mut out = support::writer(globals)?;
 
@@ -269,7 +272,11 @@ fn list(globals: &GlobalOpts, _args: &ListArgs) -> Result<()> {
     if aliases.is_empty() {
         support::note(
             &term,
-            "no aliases configured. Add one with `fjo alias set <name> '<command>'`.",
+            &window.empty_note(
+                Some(total),
+                "no aliases configured. Add one with `fjo alias set <name> '<command>'`."
+                    .to_owned(),
+            ),
         );
     }
     let mut table = Table::new(&term);
@@ -431,30 +438,6 @@ fn unquote(value: &str) -> Option<String> {
 
 // ------------------------------------------------------------------------------- expansion
 
-/// Long flags that take a separate value, so a leading global flag's *value* is not mistaken for
-/// the command word.
-///
-/// Mirrors `fjo_raw::build`'s own list for the same reason it exists there: a wrong guess costs a
-/// mis-expansion, which clap then reports as an ordinary unknown-subcommand error, never a crash.
-/// It is duplicated rather than shared because that list is private to another crate.
-const VALUE_FLAGS: &[&str] = &[
-    "--host",
-    "--hostname",
-    "--login",
-    "--repo",
-    "-R",
-    "--jq",
-    "-q",
-    "--template",
-    "-t",
-    "--color",
-    "--sudo",
-    "--otp",
-    "--max-retries",
-    "--limit",
-    "--output",
-];
-
 /// Rewrite `argv` with any leading alias expanded.
 ///
 /// Called from `main` before either parse phase. Returns `argv` unchanged whenever there is
@@ -519,7 +502,9 @@ fn command_word_index(argv: &[OsString]) -> Option<usize> {
         }
         if bytes == b"--" {
             end_of_flags = true;
-        } else if !bytes.contains(&b'=') && tok.to_str().is_some_and(|s| VALUE_FLAGS.contains(&s)) {
+        } else if !bytes.contains(&b'=')
+            && tok.to_str().is_some_and(|s| fjo_raw::GLOBAL_VALUE_FLAGS.contains(&s))
+        {
             i += 1;
         }
         i += 1;

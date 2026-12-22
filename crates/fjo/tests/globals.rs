@@ -1,0 +1,1521 @@
+//! The global foundations, end to end through the real binary: `--dry-run`, `--csv`,
+//! `FJO_ERROR_FORMAT`, `--no-input`, `--cwd`, `--page` and the environment fallbacks.
+//!
+//! No test here reaches a server. The ones that need a host name `https://127.0.0.1:9`, a port
+//! nothing listens on: a dry run must never connect for a write, and the fallbacks are proven by
+//! the error naming the host they selected.
+
+use assert_cmd::Command;
+use predicates::prelude::PredicateBooleanExt;
+use predicates::str::contains;
+
+/// An empty configuration, with every variable that could select a host or token removed —
+/// including the last-resort names, which would otherwise leak a developer's (or a Forgejo
+/// Actions runner's) setup into the test.
+fn cmd(dir: &std::path::Path) -> Command {
+    let mut c = Command::cargo_bin("fjo").expect("the fjo binary is built for its own tests");
+    c.env("FJO_CONFIG_DIR", dir).env("FJO_CREDENTIAL_STORE", "env");
+    for var in [
+        "FJO_HOST",
+        "FORGEJO_HOST",
+        "FJ_FALLBACK_HOST",
+        "FORGEJO_SERVER_URL",
+        "FORGEJO_ACTIONS",
+        "FJO_TOKEN",
+        "FORGEJO_TOKEN",
+        "FJO_REPO",
+        "FORGEJO_REPO",
+        "FJO_USER",
+        "FORGEJO_USER",
+        "FJO_ERROR_FORMAT",
+        "XDG_CONFIG_HOME",
+        "NO_COLOR",
+        "CLICOLOR_FORCE",
+    ] {
+        c.env_remove(var);
+    }
+    c
+}
+
+fn tmp() -> tempfile::TempDir {
+    tempfile::tempdir().expect("a temporary directory")
+}
+
+const NOWHERE: &str = "https://127.0.0.1:9";
+
+/// The promise `--dry-run` makes, at the process boundary: a write to a host that does not
+/// exist exits 0 with the request on stdout, because nothing tried to connect.
+#[test]
+fn a_dry_run_write_prints_the_request_and_never_connects() {
+    let dir = tmp();
+    cmd(dir.path())
+        .env("FJO_HOST", NOWHERE)
+        .env("FJO_TOKEN", "a-token-that-must-not-appear")
+        .args(["api", "-X", "POST", "repos/o/r/labels", "-f", "name=bug", "--dry-run"])
+        .assert()
+        .success()
+        .stdout(contains("Dry run: would send POST https://127.0.0.1:9/api/v1/repos/o/r/labels"))
+        .stdout(contains("\"name\": \"bug\""))
+        .stdout(contains("a-token-that-must-not-appear").not());
+}
+
+/// Bug this prevents: a bare `--json` under `--dry-run` being answered as field discovery (or,
+/// on `fjo api`, refused) instead of asking for the report as JSON.
+#[test]
+fn a_bare_json_under_a_dry_run_is_the_json_report() {
+    let dir = tmp();
+    let out = cmd(dir.path())
+        .env("FJO_HOST", NOWHERE)
+        .env("FJO_TOKEN", "t")
+        .args(["api", "-X", "DELETE", "repos/o/r", "--dry-run", "--json"])
+        .output()
+        .expect("runs");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("the JSON report");
+    assert_eq!(v["requests"][0]["method"], "DELETE");
+}
+
+/// Bug this prevents: a read under `--dry-run --json` printing its human output, because the
+/// bare `--json` was taken as a request for a report a read never produces.
+#[test]
+fn a_read_under_a_dry_run_keeps_its_bare_json() {
+    let dir = tmp();
+    let plain = cmd(dir.path()).args(["issue", "list", "--json"]).output().expect("runs");
+    let dry =
+        cmd(dir.path()).args(["issue", "list", "--json", "--dry-run"]).output().expect("runs");
+    assert!(dry.status.success(), "{}", String::from_utf8_lossy(&dry.stderr));
+    assert!(!plain.stdout.is_empty());
+    assert_eq!(plain.stdout, dry.stdout, "the same field list");
+}
+
+/// Bug this prevents: `--output FILE` ignored by a dry run, its report printed on stdout while
+/// the file the user named stayed empty.
+#[test]
+fn a_dry_run_report_honours_output() {
+    let dir = tmp();
+    let file = dir.path().join("report.json");
+    std::fs::write(&file, "stale").unwrap();
+    cmd(dir.path())
+        .env("FJO_HOST", NOWHERE)
+        .env("FJO_TOKEN", "t")
+        .args(["api", "-X", "DELETE", "repos/o/r", "--dry-run", "--json", "--output"])
+        .arg(&file)
+        .assert()
+        .success()
+        .stdout("");
+    let v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).expect("the JSON report");
+    assert_eq!(v["requests"][0]["method"], "DELETE");
+}
+
+#[test]
+fn a_dry_run_report_is_json_with_jq() {
+    let dir = tmp();
+    cmd(dir.path())
+        .env("FJO_HOST", NOWHERE)
+        .env("FJO_TOKEN", "t")
+        .args(["api", "-X", "DELETE", "repos/o/r", "--dry-run", "--jq", ".requests[0].method"])
+        .assert()
+        .success()
+        .stdout("DELETE\n");
+}
+
+/// Bug this prevents: a dry run whose report could not be written exiting 0, as though the
+/// preview had been shown.
+#[test]
+fn a_dry_run_report_that_cannot_be_written_is_a_failure() {
+    let dir = tmp();
+    cmd(dir.path())
+        .env("FJO_HOST", NOWHERE)
+        .env("FJO_TOKEN", "t")
+        .args([
+            "api",
+            "-X",
+            "DELETE",
+            "repos/o/r",
+            "--dry-run",
+            "--jq",
+            ".requests[0].method | error",
+        ])
+        .assert()
+        .failure()
+        .code(predicates::ord::ne(0));
+}
+
+#[test]
+fn a_dry_run_refuses_what_it_cannot_withhold() {
+    let dir = tmp();
+    cmd(dir.path())
+        .args(["config", "set", "editor", "vi", "--dry-run"])
+        .assert()
+        .code(2)
+        .stderr(contains("--dry-run cannot preview `fjo config set`"));
+    assert!(!dir.path().join("config.toml").exists(), "nothing was written");
+}
+
+#[test]
+fn bare_csv_lists_the_same_fields_as_bare_json() {
+    let dir = tmp();
+    let json = cmd(dir.path()).args(["issue", "list", "--json"]).output().expect("runs");
+    let csv = cmd(dir.path()).args(["issue", "list", "--csv"]).output().expect("runs");
+    assert!(json.status.success() && csv.status.success());
+    assert!(!json.stdout.is_empty());
+    assert_eq!(json.stdout, csv.stdout);
+}
+
+#[test]
+fn csv_cannot_be_combined_with_another_output_format() {
+    let dir = tmp();
+    cmd(dir.path())
+        .args(["issue", "list", "--csv", "number", "--jq", "."])
+        .assert()
+        .code(2)
+        .stderr(contains("--csv cannot be combined"));
+    cmd(dir.path())
+        .args(["issue", "list", "--csv", "nosuchfield"])
+        .assert()
+        .code(2)
+        .stderr(contains("nosuchfield"));
+}
+
+/// Bug this prevents: a refusal of `--csv` telling the user to change their `--json`.
+#[test]
+fn a_csv_refusal_names_csv() {
+    let dir = tmp();
+    for argv in [&["api", "user", "--csv"][..], &["wiki", "view", "Home", "--csv"]] {
+        cmd(dir.path())
+            .args(argv)
+            .assert()
+            .code(2)
+            .stderr(contains("--csv"))
+            .stderr(contains("--json").not());
+    }
+}
+
+/// The contract a program parses: one JSON line on stderr, the usual exit code, stdout clean.
+#[test]
+fn fjo_error_format_json_reports_one_line_on_stderr() {
+    let dir = tmp();
+    let out = cmd(dir.path())
+        .env("FJO_ERROR_FORMAT", "json")
+        .args(["api", "user"])
+        .output()
+        .expect("runs");
+    assert_eq!(out.status.code(), Some(4), "no host configured is an auth-class failure");
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8(out.stderr).expect("utf-8");
+    assert_eq!(stderr.lines().count(), 1, "{stderr}");
+    let v: serde_json::Value = serde_json::from_str(&stderr).expect("one JSON document");
+    assert_eq!(v["error"]["code"], 4);
+    assert_eq!(v["error"]["kind"], "authentication");
+
+    // clap's own refusals take the same shape.
+    let out = cmd(dir.path())
+        .env("FJO_ERROR_FORMAT", "json")
+        .args(["nosuchcommand"])
+        .output()
+        .expect("runs");
+    assert_eq!(out.status.code(), Some(2));
+    let v: serde_json::Value = serde_json::from_slice(&out.stderr).expect("JSON");
+    assert_eq!(v["error"]["kind"], "usage");
+}
+
+#[test]
+fn an_unknown_error_format_is_a_usage_error() {
+    let dir = tmp();
+    cmd(dir.path()).env("FJO_ERROR_FORMAT", "yaml").arg("--version").assert().success();
+    // The real failure (no host is set up: 4) is still reported, after a note on the variable.
+    cmd(dir.path())
+        .env("FJO_ERROR_FORMAT", "yaml")
+        .args(["api", "user"])
+        .assert()
+        .code(4)
+        .stderr(contains("FJO_ERROR_FORMAT"))
+        .stderr(contains("no Forgejo host"));
+    // A dry run that withheld its write printed no failure, so the variable never mattered.
+    cmd(dir.path())
+        .env("FJO_ERROR_FORMAT", "yaml")
+        .env("FJO_HOST", NOWHERE)
+        .env("FJO_TOKEN", "t")
+        .args(["api", "-X", "DELETE", "repos/o/r", "--dry-run"])
+        .assert()
+        .success();
+}
+
+/// `FJ_FALLBACK_HOST` names the host, and inside Forgejo Actions so does `FORGEJO_SERVER_URL`:
+/// the connection failure naming 127.0.0.1 is the proof the variable was used.
+#[test]
+fn the_last_resort_variables_select_the_host() {
+    let dir = tmp();
+    for (var, value, actions) in
+        [("FJ_FALLBACK_HOST", NOWHERE, false), ("FORGEJO_SERVER_URL", NOWHERE, true)]
+    {
+        let mut c = cmd(dir.path());
+        c.env(var, value).env("FORGEJO_TOKEN", "t");
+        if actions {
+            c.env("FORGEJO_ACTIONS", "true");
+        }
+        c.args(["api", "version"]).assert().code(6).stderr(contains("127.0.0.1"));
+    }
+    // The other direction: FJ_FALLBACK_HOST is a last resort, so a host hosts.toml already names
+    // wins over it, where FORGEJO_HOST would win over hosts.toml. (A job's own instance is no
+    // last resort for the job's token: see `a_jobs_token_stays_on_the_jobs_instance`.)
+    std::fs::write(
+        dir.path().join("hosts.toml"),
+        "active = \"127.0.0.2:9\"\n\n[[hosts]]\nname = \"127.0.0.2:9\"\nurl = \"http://127.0.0.2:9\"\n",
+    )
+    .expect("write hosts.toml");
+    cmd(dir.path())
+        .env("FJ_FALLBACK_HOST", NOWHERE)
+        .env("FORGEJO_TOKEN", "t")
+        .args(["api", "version"])
+        .assert()
+        .code(6)
+        .stderr(contains("127.0.0.2"))
+        .stderr(contains("127.0.0.1").not());
+    cmd(dir.path())
+        .env("FORGEJO_HOST", NOWHERE)
+        .env("FORGEJO_TOKEN", "t")
+        .args(["api", "version"])
+        .assert()
+        .stderr(contains("127.0.0.1"));
+    std::fs::remove_file(dir.path().join("hosts.toml")).expect("remove hosts.toml");
+
+    // Outside Actions, FORGEJO_SERVER_URL is not trusted.
+    cmd(dir.path())
+        .env("FORGEJO_SERVER_URL", NOWHERE)
+        .env("FORGEJO_TOKEN", "t")
+        .args(["api", "version"])
+        .assert()
+        .stderr(contains("127.0.0.1").not());
+}
+
+/// `cmd` as a Forgejo Actions job sees it, on the instance at `server`.
+fn job(dir: &std::path::Path, server: &str) -> Command {
+    let mut c = cmd(dir);
+    c.env("FORGEJO_ACTIONS", "true")
+        .env("FORGEJO_SERVER_URL", server)
+        .env("FORGEJO_TOKEN", "job-t");
+    c
+}
+
+/// Two configured hosts, nothing stored for either; the first is active.
+fn two_hosts(dir: &std::path::Path) {
+    std::fs::write(
+        dir.join("hosts.toml"),
+        "active = \"active.test\"\n\n[[hosts]]\nname = \"active.test\"\nurl = \"https://active.test\"\n\
+         \n[[hosts]]\nname = \"other.test\"\nurl = \"https://other.test\"\n",
+    )
+    .expect("write hosts.toml");
+}
+
+/// Bug this prevents: a job's token sent to whatever host a self-hosted runner's `hosts.toml` has
+/// active, or to the host a checked-out mirror came from.
+#[test]
+fn a_jobs_token_stays_on_the_jobs_instance() {
+    let dir = tmp();
+    two_hosts(dir.path());
+    let checkout = tmp();
+    let write = ["api", "-X", "DELETE", "repos/o/r", "--dry-run"];
+    let sends = |mut c: Command, url: &str| {
+        c.current_dir(checkout.path()).args(write).assert().success().stdout(contains(url));
+    };
+    sends(job(dir.path(), "https://ci.test"), "https://ci.test/api/v1/");
+    let mut both = job(dir.path(), "https://ci.test");
+    both.env("FJ_FALLBACK_HOST", "https://fallback.test");
+    sends(both, "https://ci.test/api/v1/");
+    let mut named = job(dir.path(), "https://ci.test");
+    named.env("FORGEJO_HOST", "other.test");
+    sends(named, "https://other.test/api/v1/");
+
+    let git = |args: &[&str]| {
+        let done =
+            std::process::Command::new("git").current_dir(checkout.path()).args(args).output();
+        assert!(done.expect("git runs").status.success());
+    };
+    git(&["init", "-q"]);
+    git(&["remote", "add", "origin", "https://other.test/o/r.git"]);
+    job(dir.path(), "https://ci.test")
+        .current_dir(checkout.path())
+        .args(write)
+        .assert()
+        .code(2)
+        .stderr(contains("other.test").and(contains("ci.test")).and(contains("--host")));
+    let mut named = job(dir.path(), "https://ci.test");
+    named.args(["--host", "other.test"]);
+    sends(named, "https://other.test/api/v1/");
+}
+
+/// What git's credential protocol answers for `url`.
+fn credential(mut c: Command, protocol: &str, host: &str) -> String {
+    let out = c
+        .args(["auth", "git-credential", "get"])
+        .write_stdin(format!("protocol={protocol}\nhost={host}\n\n"))
+        .output()
+        .expect("runs");
+    assert!(out.status.success(), "a helper never fails");
+    String::from_utf8(out.stdout).expect("UTF-8")
+}
+
+/// The auth commands agree on the host the environment names. Bug this prevents: `auth setup-git`
+/// configuring git for a job's instance and the helper it installs then answering nothing, while
+/// `auth token` said nobody was logged in — or, the other way, the helper handing the
+/// environment's token to every host a submodule points at.
+#[test]
+fn the_auth_commands_serve_the_environments_token_for_its_own_host_only() {
+    let empty = tmp();
+    let named = |var: &str, value: &str| {
+        let mut c = cmd(empty.path());
+        c.env(var, value).env("FORGEJO_TOKEN", "job-t");
+        c
+    };
+    for (what, env) in [
+        ("a job", &(|| job(empty.path(), "https://ci.test")) as &dyn Fn() -> Command),
+        ("FORGEJO_HOST", &|| named("FORGEJO_HOST", "https://ci.test")),
+        ("FJ_FALLBACK_HOST", &|| named("FJ_FALLBACK_HOST", "https://ci.test")),
+    ] {
+        let answer = credential(env(), "https", "ci.test");
+        assert!(answer.contains("password=job-t\n"), "{what}: {answer:?}");
+        assert!(answer.contains("username="), "{what}: git needs a name: {answer:?}");
+        assert_eq!(credential(env(), "https", "evil.test"), "", "{what}");
+        assert_eq!(credential(env(), "http", "ci.test"), "", "{what}: not in the clear");
+
+        env().args(["auth", "token"]).assert().success().stdout("job-t");
+        env()
+            .args(["auth", "setup-git", "--dry-run"])
+            .assert()
+            .success()
+            .stdout(contains("credential.https://ci.test.helper"));
+    }
+
+    // Configured hosts get nothing the environment did not mean for them, active or not.
+    let configured = tmp();
+    two_hosts(configured.path());
+    let token_only = || {
+        let mut c = cmd(configured.path());
+        c.env("FORGEJO_TOKEN", "job-t");
+        c
+    };
+    for host in ["active.test", "other.test"] {
+        assert_eq!(credential(token_only(), "https", host), "", "{host}");
+        assert_eq!(credential(job(configured.path(), "https://ci.test"), "https", host), "");
+    }
+    let mut c = token_only();
+    c.env("FORGEJO_HOST", "other.test");
+    assert!(credential(c, "https", "other.test").contains("password=job-t"));
+}
+
+/// Bug this prevents: `auth status` in a job saying no host is set up, when every other command
+/// works — and, on a runner with hosts of its own, trying the job's token on each of them.
+#[test]
+fn auth_status_reports_the_environments_host() {
+    let base = stub(&[("/api/v1/user", r#"{"id":1,"login":"ci-bot","is_admin":false}"#)]);
+    let dir = tmp();
+    let status = |dir: &std::path::Path| {
+        let out = job(dir, &base)
+            .args([
+                "auth",
+                "status",
+                "--json",
+                "host,url,login,active_host,authenticated,token_source",
+            ])
+            .output()
+            .expect("runs");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).expect("JSON")
+    };
+    let v = status(dir.path());
+    assert_eq!(v.as_array().map(Vec::len), Some(1), "{v}");
+    let row = &v[0];
+    assert_eq!(row["url"], base.as_str());
+    assert_eq!(row["login"], "ci-bot", "the server says whose token it is");
+    assert_eq!((&row["authenticated"], &row["active_host"]), (&true.into(), &true.into()));
+    assert_eq!(row["token_source"], "$FORGEJO_TOKEN");
+    job(dir.path(), &base)
+        .args(["auth", "status"])
+        .assert()
+        .success()
+        .stdout(contains("account ci-bot").and(contains("Token kept in: $FORGEJO_TOKEN")));
+
+    // The active host's address answers, so `authenticated` there would mean the token was sent.
+    let other = stub(&[("/api/v1/user", r#"{"id":1,"login":"leaked","is_admin":false}"#)]);
+    let name = other.trim_start_matches("http://");
+    std::fs::write(
+        dir.path().join("hosts.toml"),
+        format!("active = \"{name}\"\n\n[[hosts]]\nname = \"{name}\"\nurl = \"{other}\"\n"),
+    )
+    .expect("write hosts.toml");
+    let v = status(dir.path());
+    for row in v.as_array().expect("rows") {
+        assert_eq!(row["authenticated"] == true, row["url"] == base.as_str(), "{v}");
+        assert_eq!(row["active_host"] == true, row["url"] == base.as_str(), "{v}");
+    }
+}
+
+/// Bug this prevents: a token stored for `https://host` handed to git for an `http://` remote, for
+/// another port, or for a path that only looks like the instance's:
+/// three ways of getting git to send it somewhere fjo never would.
+#[test]
+fn a_stored_token_is_for_its_own_scheme_port_and_path() {
+    let dir = tmp();
+    let host = |name: &str, url: &str, token: &str| {
+        format!(
+            "[[hosts]]\nname = \"{name}\"\nurl = \"{url}\"\nactive_login = \"me\"\n\
+             [[hosts.logins]]\nuser = \"me\"\ntoken = \"{token}\"\n"
+        )
+    };
+    let hosts = host("tls.test", "https://tls.test", "tls-t")
+        + &host("plain.test", "http://plain.test", "plain-t")
+        + &host("sub.test/forgejo", "https://sub.test/forgejo", "sub-t");
+    std::fs::write(dir.path().join("hosts.toml"), hosts).expect("write hosts.toml");
+    let answer = |request: &str| {
+        let out = cmd(dir.path())
+            .env("FJO_CREDENTIAL_STORE", "file")
+            .args(["auth", "git-credential", "get"])
+            .write_stdin(format!("{request}\n\n"))
+            .output()
+            .expect("runs");
+        assert!(out.status.success(), "a helper never fails");
+        let said = String::from_utf8(out.stdout).expect("UTF-8");
+        said.lines().find_map(|l| l.strip_prefix("password=")).map(str::to_owned)
+    };
+    for (request, token) in [
+        ("protocol=https\nhost=tls.test", Some("tls-t")),
+        ("protocol=https\nhost=tls.test:443", Some("tls-t")),
+        ("protocol=https\nhost=tls.test:80", None),
+        ("protocol=http\nhost=tls.test", None),
+        ("protocol=http\nhost=tls.test:443", None),
+        ("host=tls.test", None),
+        ("protocol=http\nhost=plain.test:80", Some("plain-t")),
+        ("protocol=http\nhost=plain.test:443", None),
+        ("protocol=https\nhost=plain.test", None),
+        ("protocol=https\nhost=sub.test\npath=forgejo/o/r.git", Some("sub-t")),
+        ("protocol=https\nhost=sub.test\npath=forgejo/../other/o/r.git", None),
+        ("protocol=https\nhost=sub.test\npath=forgejo/%2E%2e/other/o/r.git", None),
+        ("protocol=https\nhost=sub.test\npath=other/o/r.git", None),
+        // `host` is a host and a port. One with a path in it names an instance git did not.
+        ("protocol=https\nhost=sub.test/forgejo", None),
+        ("protocol=https\nhost=tls.test/", None),
+        ("protocol=https\nhost=tls.test?.evil.test", None),
+        ("protocol=https\nhost=tls.test#.evil.test", None),
+        ("protocol=https\nhost=evil.test@tls.test", None),
+        ("protocol=https\nhost=tls.test\\.evil.test", None),
+        // An instance fjo does not know, below one it does.
+        ("protocol=https\nhost=tls.test\npath=o/r.git", Some("tls-t")),
+        ("protocol=https\nhost=tls.test\npath=o/r.git/info/lfs", Some("tls-t")),
+        ("protocol=https\nhost=tls.test\npath=forgejo/o/r.git", None),
+    ] {
+        assert_eq!(answer(request).as_deref(), token, "{request}");
+    }
+}
+
+/// Bug this prevents: of two instances behind one address, the one at the root answering for the
+/// other. git leaves the path out unless `setup-git` asked for it, on the root one as well.
+#[test]
+fn instances_that_share_an_address_are_told_apart_by_the_path_or_not_at_all() {
+    let dir = tmp();
+    let host = |name: &str, token: &str| {
+        format!(
+            "[[hosts]]\nname = \"{name}\"\nurl = \"https://{name}\"\nactive_login = \"me\"\n\
+             [[hosts.logins]]\nuser = \"me\"\ntoken = \"{token}\"\n"
+        )
+    };
+    let hosts = host("h.test", "root-t") + &host("h.test/f1", "f1-t") + &host("one.test", "one-t");
+    std::fs::write(dir.path().join("hosts.toml"), hosts).expect("write hosts.toml");
+    let fjo = || {
+        let mut c = cmd(dir.path());
+        c.env("FJO_CREDENTIAL_STORE", "file");
+        c
+    };
+    let without = fjo()
+        .args(["auth", "git-credential", "get"])
+        .write_stdin("protocol=https\nhost=h.test\n\n")
+        .output()
+        .expect("runs");
+    assert!(without.status.success() && without.stdout.is_empty(), "{without:?}");
+    let said = String::from_utf8_lossy(&without.stderr).into_owned();
+    let hint = said.lines().filter(|l| l.contains("setup-git"));
+    assert_eq!(hint.count(), 1, "{said}");
+
+    // git itself, configured in either order, asks in a way that is answered.
+    for order in [["h.test", "h.test/f1"], ["h.test/f1", "h.test"], ["h.test/f1", "h.test/f1"]] {
+        let home = tmp();
+        let config = home.path().join("gitconfig");
+        for host in order {
+            fjo()
+                .env("GIT_CONFIG_GLOBAL", &config)
+                .args(["auth", "setup-git", "--host", host])
+                .assert()
+                .success();
+        }
+        for (path, token) in [("o/r.git", "root-t"), ("f1/o/r.git", "f1-t")] {
+            let mut git = Command::new("git");
+            git.env("GIT_CONFIG_GLOBAL", &config).env("GIT_CONFIG_NOSYSTEM", "1");
+            git.env("GIT_TERMINAL_PROMPT", "0").env("FJO_CONFIG_DIR", dir.path());
+            git.env("FJO_CREDENTIAL_STORE", "file").current_dir(home.path());
+            let out = git
+                .args(["credential", "fill"])
+                .write_stdin(format!("url=https://h.test/{path}\n\n"))
+                .output()
+                .expect("git runs");
+            let said = String::from_utf8_lossy(&out.stdout).into_owned();
+            // The root's own helper is only there once it was set up.
+            let set_up = path.starts_with("f1") || order.contains(&"h.test");
+            let answered = said.contains(&format!("password={token}\n"));
+            assert_eq!(answered, set_up, "{order:?} {path}: {out:?}");
+        }
+    }
+    // One instance on an address needs no path.
+    fjo()
+        .args(["auth", "setup-git", "--host", "one.test", "--dry-run"])
+        .assert()
+        .success()
+        .stdout(contains("useHttpPath").not());
+}
+
+/// Bug this prevents: a typo in `FJ_FALLBACK_HOST` silently leaving no host at all.
+#[test]
+fn an_invalid_fallback_host_is_warned_about_and_skipped() {
+    let dir = tmp();
+    job(dir.path(), "https://ci.test")
+        .env_remove("FORGEJO_ACTIONS")
+        .env("FJ_FALLBACK_HOST", "https://")
+        .args(["auth", "token"])
+        .assert()
+        .failure()
+        .stderr(contains("ignoring FJ_FALLBACK_HOST"));
+    // Reached past the typo: in a job with no token for it to adopt, `hosts.toml` knows the host.
+    let two = tmp();
+    two_hosts(two.path());
+    let text = std::fs::read_to_string(two.path().join("hosts.toml")).unwrap();
+    std::fs::write(two.path().join("hosts.toml"), text.replace("active = \"active.test\"\n", ""))
+        .unwrap();
+    job(two.path(), "https://other.test")
+        .env_remove("FORGEJO_TOKEN")
+        .env("FJ_FALLBACK_HOST", "https://")
+        .args(["api", "-X", "DELETE", "x", "--dry-run"])
+        .assert()
+        .success()
+        .stderr(contains("ignoring FJ_FALLBACK_HOST").count(1))
+        .stdout(contains("https://other.test/api/v1/x"));
+}
+
+/// Bug this prevents: `fjo raw --dry-run -R unknown.test/o/r` previewing a request to the active
+/// host, when the real command refuses.
+#[test]
+fn a_raw_dry_run_refuses_a_repository_on_an_unknown_host() {
+    let dir = tmp();
+    two_hosts(dir.path());
+    let raw = ["raw", "repo", "delete", "-R"];
+    for extra in [&["--dry-run"][..], &[]] {
+        cmd(dir.path())
+            .args(raw)
+            .arg("unknown.test/o/r")
+            .args(extra)
+            .assert()
+            .code(4)
+            .stdout("")
+            .stderr(contains("unknown.test"));
+    }
+    cmd(dir.path())
+        .args(raw)
+        .args(["other.test/o/r", "--dry-run"])
+        .assert()
+        .success()
+        .stdout(contains("https://other.test/api/v1/repos/o/r"));
+    // The two hosts have to agree.
+    cmd(dir.path())
+        .args(raw)
+        .args(["other.test/o/r", "--host", "active.test", "--dry-run"])
+        .assert()
+        .code(2);
+    // With nothing set up there is still a preview; only the host is missing.
+    cmd(tmp().path())
+        .args(raw)
+        .args(["o/r", "--dry-run"])
+        .assert()
+        .success()
+        .stdout(contains("DELETE").and(contains("repos/o/r")));
+}
+
+/// Bug this prevents: `auth login --web --no-input` opening a browser and waiting two minutes for
+/// a click nobody is there to make.
+#[test]
+fn a_browser_login_is_refused_when_nobody_may_be_asked() {
+    cmd(tmp().path())
+        .args(["auth", "login", "--host", NOWHERE, "--web", "--no-input"])
+        .assert()
+        .code(2)
+        .stderr(contains("--with-token").and(contains("browser")));
+}
+
+/// Bug this prevents: `fjo repo clone --no-input` hanging on git's `Username for …:`, which git
+/// asks on /dev/tty whatever its stdin is. A stand-in `git` records what it was told.
+#[cfg(unix)]
+#[test]
+fn git_may_not_ask_when_fjo_may_not() {
+    let host = stub(&[(
+        "/api/v1/repos/o/r",
+        r#"{"id":1,"name":"r","full_name":"o/r","owner":{"login":"o"},"default_branch":"main",
+            "clone_url":"https://git.test/o/r.git","ssh_url":"git@git.test:o/r.git"}"#,
+    )]);
+    let bin = tmp();
+    let log = bin.path().join("log");
+    // Written by a child process: a script this one had open for writing could still be open in
+    // some other test's child when it is run ("Text file busy").
+    let script = format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$1 prompt=$GIT_TERMINAL_PROMPT askpass=${{GIT_ASKPASS-unset}}\" >> '{}'\nexit 1\n",
+        log.display()
+    );
+    let mut write = Command::new("sh");
+    write.args(["-c", "cat > \"$0\" && chmod +x \"$0\""]).arg(bin.path().join("git"));
+    write.write_stdin(script).assert().success();
+    let path = format!("{}:{}", bin.path().display(), std::env::var("PATH").unwrap_or_default());
+
+    let told = |config: &str, env: &[(&str, &str)], flags: &[&str]| {
+        let dir = tmp();
+        std::fs::write(dir.path().join("config.toml"), config).unwrap();
+        let _ = std::fs::remove_file(&log);
+        let mut c = cmd(dir.path());
+        c.env("PATH", &path).env("FJO_HOST", &host).env("FJO_TOKEN", "t");
+        c.env_remove("GIT_TERMINAL_PROMPT").env("GIT_ASKPASS", "my-askpass");
+        c.envs(env.iter().copied()).env_remove(if env.is_empty() {
+            "FJO_PROMPT_DISABLED"
+        } else {
+            "_"
+        });
+        c.args(["repo", "clone", "o/r"]).args(flags).assert().failure();
+        let log = std::fs::read_to_string(&log).unwrap();
+        log.lines().find(|l| l.starts_with("clone")).map(str::to_owned).unwrap_or(log)
+    };
+    let silent = "clone prompt=0 askpass=";
+    assert_eq!(told("", &[], &["--no-input"]), silent);
+    assert_eq!(told("", &[("FJO_PROMPT_DISABLED", "1")], &[]), silent);
+    assert_eq!(told("prompt = \"disabled\"\n", &[], &[]), silent);
+    assert_eq!(told("", &[], &[]), "clone prompt= askpass=my-askpass", "git may ask by default");
+}
+
+/// Bug this prevents: secrets in a withheld request's query printed because only the body's
+/// fields were masked. `-f` beside `--input` goes to the query.
+#[test]
+fn a_dry_run_masks_secrets_in_the_query() {
+    let dir = tmp();
+    let body = dir.path().join("b.json");
+    std::fs::write(&body, "{}").unwrap();
+    let body = body.to_str().unwrap();
+    for args in [
+        &[
+            "api",
+            "-X",
+            "POST",
+            "x",
+            "--input",
+            body,
+            "-f",
+            "password=LEAK",
+            "-f",
+            "auth_token=LEAK",
+        ][..],
+        &["api", "-X", "DELETE", "x?secret=LEAK&password=LEAK&api_key=LEAK"],
+        &["web", "POST", "o/r?password=LEAK"],
+    ] {
+        cmd(dir.path())
+            .env("FJO_HOST", NOWHERE)
+            .env("FJO_TOKEN", "t")
+            .args(args)
+            .arg("--dry-run")
+            .assert()
+            .success()
+            .stdout(contains("password=<redacted>").and(contains("LEAK").not()));
+    }
+}
+
+/// Bug this prevents: a dry run sending a `GET` that Forgejo answers by replacing the token
+/// runners register with.
+#[test]
+fn a_dry_run_withholds_a_get_that_writes() {
+    let dir = tmp();
+    for args in [
+        &["api", "admin/runners/registration-token"][..],
+        &["api", "repos/o/r/actions/runners/registration-token/?x=1"],
+        &["web", "GET", "o/r/settings/actions/runners/reset_registration_token"],
+        &["raw", "admin", "get-registration-token"],
+    ] {
+        cmd(dir.path())
+            .env("FJO_HOST", NOWHERE)
+            .env("FJO_TOKEN", "t")
+            .args(args)
+            .arg("--dry-run")
+            .assert()
+            .success()
+            .stdout(contains("would send GET").and(contains("registration")));
+    }
+}
+
+#[test]
+fn cwd_must_be_a_directory_and_page_must_be_a_page() {
+    let dir = tmp();
+    cmd(dir.path()).args(["--cwd", "/no/such/dir", "repo", "view"]).assert().code(2);
+    cmd(dir.path()).args(["label", "list", "--page", "0"]).assert().code(2);
+    cmd(dir.path())
+        .args(["pr", "view", "1", "--page", "2"])
+        .assert()
+        .code(2)
+        .stderr(contains("does not take --page"));
+}
+
+#[test]
+fn no_input_refuses_an_explicit_editor() {
+    let dir = tmp();
+    cmd(dir.path())
+        .args(["issue", "comment", "4", "-e", "--no-input"])
+        .assert()
+        .code(2)
+        .stderr(contains("--no-input cannot be combined with --editor"));
+}
+
+// ------------------------------------------------------------------------------------------------
+// The JSON report owns stdout, against a stub instance that answers the reads.
+
+/// What an unknown path is answered with; the message is as untrusted as any other text.
+const NOT_FOUND: &str = r#"{"message":"not\u001b[2J\u009b found"}"#;
+
+/// A loopback instance answering a path with fixed JSON, and 404 for anything else. A route is
+/// `/path`, or `METHOD /path` for one that answers a method differently.
+fn stub<B: AsRef<[u8]> + Copy + Send + 'static>(routes: &[(&'static str, B)]) -> String {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let base = format!("http://{}", listener.local_addr().expect("an address"));
+    let routes: Vec<(&str, B)> = routes.to_vec();
+    // Detached: every test is its own process under nextest, and the thread dies with it.
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let Ok(clone) = stream.try_clone() else { continue };
+            let mut reader = BufReader::new(clone);
+            let mut head = String::new();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                head.push_str(&line);
+            }
+            let target = head.split_whitespace().nth(1).unwrap_or("/");
+            let path = target.split('?').next().unwrap_or("/");
+            let exact = format!("{} {path}", head.split(' ').next().unwrap_or("GET"));
+            let (status, body) = routes
+                .iter()
+                .find(|(p, _)| *p == exact)
+                .or_else(|| routes.iter().find(|(p, _)| *p == path))
+                .map_or((404, NOT_FOUND.as_bytes()), |(_, b)| (200, b.as_ref()));
+            let kind = if path.contains("/raw/") { "text/plain" } else { "application/json" };
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status} X\r\nConnection: close\r\nContent-Type: {kind}\r\n\
+                 Content-Length: {}\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(body);
+        }
+    });
+    base
+}
+
+/// Bug this prevents: a dry run of a write with `--json` putting the command's own output — or
+/// nothing at all — on stdout, so `… --dry-run --json | jq` broke depending on the server's
+/// state. Stdout is the report and only the report, empty when nothing would be sent.
+#[test]
+fn the_json_report_is_all_of_stdout_even_when_nothing_is_withheld() {
+    let host = stub(&[(
+        "/api/v1/repos/o/r/issues/4",
+        r#"{"number":4,"title":"t","state":"open","pin_order":3,"html_url":"https://x/o/r/issues/4"}"#,
+    )]);
+    let dir = tmp();
+    let out = cmd(dir.path())
+        .env("FJO_HOST", &host)
+        .env("FJO_TOKEN", "t")
+        .args(["issue", "pin", "4", "-R", "o/r", "--dry-run", "--json"])
+        .output()
+        .expect("runs");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("only the report");
+    assert_eq!(v, serde_json::json!({"dry_run": true, "requests": [], "stopped_at_write": false}));
+
+    // A broken --jq on that empty report fails: it always runs.
+    cmd(dir.path())
+        .env("FJO_HOST", &host)
+        .env("FJO_TOKEN", "t")
+        .args(["issue", "pin", "4", "-R", "o/r", "--dry-run", "--jq", ".bad["])
+        .assert()
+        .failure();
+}
+
+/// Bug this prevents: `notification list --mark-read --dry-run --json` printing the listing as
+/// JSON (or a table) and no report, because the read was classified by its name alone. The table
+/// goes to stderr; stdout is the report with one PATCH per listed thread.
+#[test]
+fn a_read_made_a_write_by_its_flag_reports_its_writes() {
+    let host = stub(&[(
+        "/api/v1/notifications",
+        r#"[{"id":1,"unread":true,"pinned":false,"subject":{"title":"one","type":"Issue"}},
+            {"id":2,"unread":true,"pinned":false,"subject":{"title":"two","type":"Issue"}}]"#,
+    )]);
+    let dir = tmp();
+    let out = cmd(dir.path())
+        .env("FJO_HOST", &host)
+        .env("FJO_TOKEN", "t")
+        // `--limit 2`: the stub has no pagination, so without it the same page repeats.
+        .args(["notification", "list", "--mark-read", "--limit", "2", "--dry-run", "--json"])
+        .output()
+        .expect("runs");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("only the report");
+    let methods: Vec<&str> =
+        v["requests"].as_array().unwrap().iter().filter_map(|r| r["method"].as_str()).collect();
+    assert_eq!(methods, ["PATCH", "PATCH"], "{v}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("two"), "the listing went to stderr");
+}
+
+/// Bug this prevents: a dry run that failed before reaching any write printing the empty JSON
+/// report, which reads as "nothing to do". The error decides the exit code, stdout stays empty,
+/// and the report's `--jq` is not run on a report that was never produced.
+#[test]
+fn a_dry_run_that_failed_prints_no_json_report() {
+    let host = stub::<&str>(&[]);
+    let dir = tmp();
+    for filter in [&["--json"][..], &["--jq", ".bad["]] {
+        let out = cmd(dir.path())
+            .env("FJO_HOST", &host)
+            .env("FJO_TOKEN", "t")
+            .args(["issue", "pin", "4", "-R", "o/r", "--dry-run"])
+            .args(filter)
+            .output()
+            .expect("runs");
+        assert!(!out.status.success(), "{filter:?}");
+        assert!(out.stdout.is_empty(), "{filter:?}: {}", String::from_utf8_lossy(&out.stdout));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("error"), "{filter:?}: {stderr}");
+        assert!(!stderr.contains("warning:"), "{filter:?}: no report, no report failure: {stderr}");
+    }
+}
+
+/// Bug this prevents: a global flag's value taken for the command word, because the lists of
+/// value-taking flags that alias expansion and layer-2 peeking keep had no `--cwd`: `fjo --cwd
+/// DIR <alias>` then tried to run DIR, and `fjo --cwd DIR raw …` never reached layer 2.
+#[test]
+fn a_global_value_before_the_command_word_is_skipped_by_aliases_and_raw() {
+    let dir = tmp();
+    let cwd = dir.path().to_string_lossy().into_owned();
+    cmd(dir.path()).args(["alias", "set", "ls", "config list"]).assert().success();
+    cmd(dir.path()).args(["--cwd", &cwd, "ls"]).assert().success().stdout(contains("prompt"));
+    let page_2 = ["--page", "2", "-L", "1", "ls", "--jq", "length"];
+    cmd(dir.path()).args(page_2).assert().success().stdout("1\n");
+    for words in [
+        &["--cwd", cwd.as_str(), "raw", "repo", "get", "--help"][..],
+        &["raw", "--cwd", cwd.as_str(), "repo", "get", "--help"],
+    ] {
+        cmd(dir.path())
+            .args(words)
+            .assert()
+            .success()
+            .stdout(contains("GET /repos/{owner}/{repo}"));
+    }
+}
+
+/// The two lists that ask no server take the same flags as the ones that do.
+#[test]
+fn the_local_lists_take_the_flags_of_every_list() {
+    let dir = tmp();
+    for n in 1..=5 {
+        let (name, to) = (format!("a{n}"), "issue list");
+        cmd(dir.path()).args(["alias", "set", &name, to]).assert().success();
+    }
+    let keys = |args: &[&str], jq: &str| -> Vec<String> {
+        let out = cmd(dir.path()).args(args).args(["--jq", jq]).output().expect("runs");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).lines().map(str::to_owned).collect()
+    };
+    for (list, jq) in [("alias", ".[].name"), ("config", ".[].key")] {
+        let all = keys(&[list, "list"], jq);
+        assert!(all.len() >= 5, "{all:?}");
+        assert_eq!(keys(&[list, "list", "--paginate"], jq), all);
+        assert_eq!(keys(&[list, "list", "-L", "2"], jq), all[..2]);
+        assert_eq!(keys(&[list, "list", "--page", "2", "--limit", "2"], jq), all[2..4]);
+    }
+}
+
+/// Bug this prevents: `webhook list --output FILE` (and every command built the same way)
+/// printing to stdout and leaving FILE alone, and a failed one emptying FILE.
+#[test]
+fn output_names_the_file_a_list_is_written_to_and_a_failure_keeps_it() {
+    let dir = tmp();
+    let file = dir.path().join("out");
+    std::fs::write(&file, "yesterday").expect("a file");
+    let path = file.to_string_lossy().into_owned();
+    cmd(dir.path())
+        .env("FJO_HOST", NOWHERE)
+        .env("FJO_TOKEN", "t")
+        .args(["--max-retries", "0", "webhook", "list", "-R", "o/r", "--output", &path])
+        .assert()
+        .failure();
+    assert_eq!(std::fs::read_to_string(&file).expect("still there"), "yesterday");
+
+    let host = stub(&[("/api/v1/repos/o/r/hooks", "[]")]);
+    cmd(dir.path())
+        .env("FJO_HOST", host)
+        .env("FJO_TOKEN", "t")
+        .args(["webhook", "list", "-R", "o/r", "--json", "id", "--output", &path])
+        .assert()
+        .success()
+        .stdout("");
+    assert_eq!(std::fs::read_to_string(&file).expect("written"), "[]\n");
+}
+
+/// Every kind of command that prints: a table, a view, a URL after a write, a confirmation, a
+/// list of `--json` field names, a page, a layer-2 answer. What it would say on stdout is what
+/// `--output` puts in the file, and stdout is then empty.
+#[test]
+fn whatever_a_command_prints_goes_to_the_file_output_names() {
+    let pr = r#"{"id":7,"number":7,"title":"change","state":"open","merged":false,
+        "html_url":"https://x/o/r/pulls/7","url":"u","user":{"login":"ada"},
+        "head":{"ref":"topic","label":"topic","sha":"abc"},"base":{"ref":"main","label":"main"}}"#;
+    let prs: &str = format!("[{pr}]").leak();
+    let repo = r#"{"id":1,"name":"r","full_name":"o/r","owner":{"login":"o"},"description":"d",
+        "html_url":"https://x/o/r","default_branch":"main","private":false}"#;
+    let repos: &str = format!("[{repo}]").leak();
+    let host = stub(&[
+        ("/api/v1/repos/o/r", repo),
+        ("/api/v1/repos/o/r/pulls", prs),
+        ("POST /api/v1/repos/o/r/pulls", pr),
+        ("/api/v1/repos/o/r/pulls/7", pr),
+        ("/api/v1/repos/o/r/pulls/7/files", r#"[{"filename":"a.rs","status":"added"}]"#),
+        ("/api/v1/repos/o/r/issues/7", pr),
+        ("/api/v1/repos/o/r/issues/7/comments", r#"{"id":1,"html_url":"https://x/c/1"}"#),
+        ("/api/v1/user/repos", repos),
+        ("/api/v1/user", r#"{"id":1,"login":"ada"}"#),
+        ("/api/v1/orgs/o/repos", repo),
+        ("/o/r/labels", r#"{"page":1}"#),
+    ]);
+    let commands: &[&[&str]] = &[
+        &["pr", "list", "-R", "o/r", "-L", "1"],
+        &["pr", "files", "7", "-R", "o/r", "-L", "1"],
+        &["pr", "view", "7", "-R", "o/r"],
+        &["pr", "comment", "7", "-R", "o/r", "-b", "hello"],
+        &[
+            "pr", "create", "-R", "o/r", "--title", "t", "--body", "b", "--head", "x", "--base",
+            "main",
+        ],
+        &["pr", "list", "--json"],
+        &["pr", "files", "7", "--json"],
+        &["issue", "list", "--json"],
+        &["repo", "list", "-L", "1"],
+        &["repo", "view", "o/r"],
+        &["repo", "create", "o/r", "--private"],
+        &["web", "GET", "/o/r/labels"],
+        &["browse", "-R", "o/r", "--no-browser"],
+        &["raw", "search", "hook"],
+        &["raw", "repo", "get", "o", "r"],
+    ];
+    let dir = tmp();
+    let name = host.trim_start_matches("http://");
+    std::fs::write(
+        dir.path().join("hosts.toml"),
+        format!(
+            "active = \"{name}\"\n\n[[hosts]]\nname = \"{name}\"\nurl = \"{host}\"\n\
+             active_login = \"ada\"\n\n[[hosts.logins]]\nuser = \"ada\"\n"
+        ),
+    )
+    .expect("write hosts.toml");
+    let session = r#"{"v":1,"kind":"web-session","user":"ada","remember":"r","session":"s",
+        "remember_expires_at":"2126-10-22T08:00:00Z"}"#;
+    let run = |args: &[&str]| {
+        let out = cmd(dir.path())
+            .env("FJO_HOST", &host)
+            .env("FJO_TOKEN", "t")
+            .env("FJO_WEB_SESSION", session)
+            .args(args)
+            .output()
+            .expect("runs");
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "{args:?}: {stderr}");
+        String::from_utf8(out.stdout).expect("UTF-8")
+    };
+    let file = dir.path().join("out");
+    let path = file.to_str().expect("a UTF-8 path");
+    let mut wrong = Vec::new();
+    for args in commands {
+        let printed = run(args);
+        assert_ne!(printed, "", "{args:?} prints something");
+        std::fs::write(&file, "yesterday").expect("a file");
+        let left = run(&[args, &["--output", path][..]].concat());
+        let written = std::fs::read_to_string(&file).expect("the file");
+        if !left.is_empty() || written != printed {
+            wrong.push(format!("{args:?}: stdout {left:?}, file {written:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// What a hostile author would put in a title: a screen clear, a window title, a C1 control, a
+/// carriage return, a hidden style, a colour and a link.
+const HOSTILE: &str = "x\\u001b[2J\\u001b]0;owned\\u0007\\u009b2J\\ry\\u001b[8mhid\\u001b[31mred\
+                       \\u001b]8;;http://e\\u001b\\\\z";
+
+/// Whether a terminal shown `text` would act on it, other than by changing a colour: a title may
+/// still colour itself where fjo's own colours are in the same stream, up to the end of its cell
+/// or line.
+fn acts_on(text: &str) -> bool {
+    let mut rest = text;
+    while let Some(at) = rest.find(|c: char| c.is_control() && !matches!(c, '\n' | '\t')) {
+        let style = rest[at..].strip_prefix("\u{1b}[").and_then(|r| r.split_once('m'));
+        match style {
+            Some((n, after)) if n != "8" && n.split(';').all(|n| n.parse::<u8>().is_ok()) => {
+                rest = after;
+            }
+            _ => return true,
+        }
+    }
+    false
+}
+
+/// Every kind of view, given text that a terminal would act on, shows it instead. In a pipe the
+/// bytes are the server's.
+#[test]
+fn no_view_sends_the_servers_escapes_to_a_terminal() {
+    let leak = |s: String| -> &'static str { s.replace("HOSTILE", HOSTILE).leak() };
+    let user = r#"{"id":1,"login":"HOSTILE","full_name":"HOSTILE"}"#;
+    let issue = format!(
+        r##"{{"id":7,"number":7,"title":"HOSTILE","body":"HOSTILE\n# HOSTILE\n- HOSTILE","state":"open",
+        "html_url":"https://x/HOSTILE","user":{user},"labels":[{{"id":1,"name":"HOSTILE","color":"00ff00"}}],
+        "milestone":{{"id":1,"title":"HOSTILE"}},"assignees":[{user}],
+        "head":{{"ref":"HOSTILE","label":"HOSTILE","sha":"abc"}},"base":{{"ref":"HOSTILE","label":"HOSTILE"}}}}"##
+    );
+    let repo = format!(
+        r#"{{"id":1,"name":"r","full_name":"HOSTILE","owner":{user},"description":"HOSTILE",
+        "html_url":"https://x/HOSTILE","default_branch":"HOSTILE","website":"HOSTILE"}}"#
+    );
+    let release = format!(
+        r#"{{"id":1,"tag_name":"HOSTILE","name":"HOSTILE","body":"HOSTILE","author":{user},
+        "html_url":"HOSTILE","assets":[{{"id":1,"name":"HOSTILE"}}]}}"#
+    );
+    let comments = format!(r#"[{{"id":1,"body":"HOSTILE","user":{user}}}]"#);
+    let package = format!(
+        r#"{{"id":1,"name":"HOSTILE","version":"HOSTILE","type":"HOSTILE","owner":{user},"creator":{user}}}"#
+    );
+    // The same text with the escapes undone, as a body that is not JSON.
+    let raw: String = serde_json::from_str(&format!("\"{HOSTILE}\"")).expect("a JSON string");
+    let raw: &'static str = format!("{raw}\nmore\n").leak();
+    let host = stub(&[
+        ("/api/v1/repos/o/r", leak(repo.clone())),
+        ("/api/v1/repos/o/r/raw/README.md", raw),
+        ("/api/v1/repos/o/r/pulls/7", leak(issue.clone())),
+        ("/api/v1/repos/o/r/pulls/7/files", r#"[{"filename":"a\u001b[2J.rs","status":"added"}]"#),
+        ("/api/v1/repos/o/r/issues/7", leak(issue.clone())),
+        ("/api/v1/repos/o/r/issues/7/comments", leak(comments)),
+        ("/api/v1/repos/o/r/releases/tags/v1", leak(release)),
+        ("/api/v1/packages/o/generic/p/1", leak(package)),
+        ("/api/v1/repos/o/r/issues", leak(format!("[{issue}]"))),
+        ("/api/v1/user/repos", leak(format!("[{repo}]"))),
+        ("/api/v1/gitignore/templates/x", leak(r#"{"message":"HOSTILE"}"#.to_owned())),
+    ]);
+    let dir = tmp();
+    let run = |args: &[&str], tty: bool| {
+        let mut c = cmd(dir.path());
+        c.env("FJO_HOST", &host).env("FJO_TOKEN", "t").env("FORCE_HYPERLINK", "1").args(args);
+        if tty {
+            c.env("FJO_FORCE_TTY", "200").env("PAGER", "cat");
+        }
+        let out = c.output().expect("runs");
+        let text = |b: Vec<u8>| String::from_utf8(b).expect("UTF-8");
+        (text(out.stdout), text(out.stderr), out.status.success())
+    };
+    let views: &[&[&str]] = &[
+        &["pr", "view", "7", "-R", "o/r", "--comments"],
+        &["issue", "view", "7", "-R", "o/r", "--comments"],
+        &["issue", "list", "-R", "o/r", "-L", "1"],
+        &["issue", "list", "-R", "o/r", "-L", "1", "--template", "{{range .}}{{.title}}{{end}}"],
+        &["repo", "view", "o/r"],
+        &["repo", "list", "-L", "1"],
+        &["repo", "edit", "o/r", "--description", "d"],
+        &["release", "view", "v1", "-R", "o/r"],
+        &["package", "view", "p", "1", "--type", "generic", "--owner", "o"],
+        &["api", "repos/o/r/raw/README.md"],
+        &["api", "-i", "repos/o/r/raw/README.md"],
+        &["api", "repos/o/r"],
+        &["raw", "repo", "get-raw-file", "o", "r", "README.md"],
+    ];
+    let mut wrong = Vec::new();
+    for args in views {
+        let (out, err, _) = run(args, true);
+        if !(out.contains("owned") || err.contains("owned")) {
+            wrong.push(format!("{args:?} shows none of it: {out:?} {err}"));
+        }
+        // Text laid out as prose, or printed as it came, does not even keep its colour.
+        let prose =
+            matches!(args, ["pr" | "issue" | "repo" | "release", "view", ..] | ["api" | "raw", ..]);
+        for text in [out, err] {
+            if acts_on(&text) || (prose && text.contains("\u{1b}[31m")) {
+                wrong.push(format!("{args:?}: {text:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+
+    // An error quotes the server too.
+    let (_, err, ok) = run(&["repo", "view", "o/none"], true);
+    assert!(!ok && !acts_on(&err), "{err:?}");
+    // Unless that is what was asked for.
+    let (out, ..) =
+        run(&["pr", "files", "7", "-L", "1", "-R", "o/r", "--allow-escape-sequences"], true);
+    assert!(out.contains("a\u{1b}[2J.rs"), "{out:?}");
+    // And a pipe has the body as it came.
+    let (out, ..) = run(&["api", "repos/o/r/raw/README.md"], false);
+    assert_eq!(out, raw);
+}
+
+/// Bug this prevents: `fjo pr diff | git apply` failing, or changing the file's text, because the
+/// diff was decoded and its lone carriage returns were spelled out on the way.
+#[test]
+fn a_piped_diff_is_the_bytes_the_server_sent() {
+    const DIFF: &[u8] = b"diff --git a/f b/f\n@@ -1 +1 @@\n-caf\xe9\rold\r\n+caf\xc3\xa9\x1b[2J\n";
+    let host = stub::<&[u8]>(&[
+        ("/api/v1/repos/o/r/pulls/7", br#"{"id":7,"number":7,"title":"t","state":"open"}"#),
+        ("/api/v1/repos/o/r/pulls/7.diff", DIFF),
+        ("/api/v1/repos/o/r/pulls/7.patch", DIFF),
+    ]);
+    let dir = tmp();
+    let run = |args: &[&str], tty: bool| {
+        let mut c = cmd(dir.path());
+        c.env("FJO_HOST", &host).env("FJO_TOKEN", "t").args(["pr", "diff", "7", "-R", "o/r"]);
+        if tty {
+            c.env("FJO_FORCE_TTY", "80");
+        }
+        let out = c.args(args).output().expect("runs");
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        out.stdout
+    };
+    let file = dir.path().join("out");
+    let path = file.to_str().expect("a UTF-8 path");
+    assert_eq!(run(&[], false), DIFF);
+    assert_eq!(run(&["--patch"], false), DIFF);
+    for tty in [false, true] {
+        assert_eq!(run(&["--output", path], tty), b"");
+        assert_eq!(std::fs::read(&file).expect("the file"), DIFF, "from a terminal: {tty}");
+    }
+    assert_eq!(run(&["--allow-escape-sequences", "--color", "never"], true), DIFF);
+
+    // On a terminal, or coloured for one, it is made safe to look at.
+    let shown = "-caf\u{fffd}^Mold\r\n+caf\u{e9}^[[2J\n";
+    let text = String::from_utf8(run(&["--color", "never"], true)).expect("UTF-8");
+    assert!(text.ends_with(shown), "{text:?}");
+    let text = String::from_utf8(run(&["--color", "always"], false)).expect("UTF-8");
+    assert!(text.contains("^[[2J") && text.contains("^Mold") && text.contains("\u{1b}[32m+"));
+}
+
+/// An instance that, like Forgejo since 17.0.4, takes an SSH key only with a password, and what it
+/// was asked: `METHOD path scheme` (`none`, `token`, or a Basic header as sent).
+fn password_only_host() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let base = format!("http://{}", listener.local_addr().expect("an address"));
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = asked.clone();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let Ok(clone) = stream.try_clone() else { continue };
+            let mut reader = BufReader::new(clone);
+            let (mut request, mut auth, mut length) = (String::new(), String::new(), 0);
+            let _ = reader.read_line(&mut request);
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                match line.split_once(':') {
+                    Some((name, v)) if name.eq_ignore_ascii_case("authorization") => {
+                        auth = v.trim().to_owned();
+                    }
+                    Some((name, v)) if name.eq_ignore_ascii_case("content-length") => {
+                        length = v.trim().parse().unwrap_or(0);
+                    }
+                    _ => {}
+                }
+            }
+            let _ = reader.read_exact(&mut vec![0; length]);
+            let target = request.rsplit_once(' ').map_or("", |(t, _)| t).to_owned();
+            let auth = match auth.split_once(' ') {
+                None => "none".to_owned(),
+                Some(("Basic", _)) => auth,
+                Some(_) => "token".to_owned(),
+            };
+            let (status, body) = match (target.as_str(), auth.as_str()) {
+                ("GET /api/v1/user", _) => (200, r#"{"id":1,"login":"me"}"#),
+                ("POST /api/v1/user/keys", "token") => (401, r#"{"message":"unauthorized"}"#),
+                ("POST /api/v1/user/keys", _) => (201, r#"{"id":7,"title":"laptop"}"#),
+                _ => (404, NOT_FOUND),
+            };
+            if let Ok(mut log) = log.lock() {
+                log.push(format!("{target} {auth}"));
+            }
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status} X\r\nConnection: close\r\nContent-Type: application/json\r\n\
+                 Content-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    (base, asked)
+}
+
+/// Bug this prevents: `FJO_CREDENTIAL_STORE=file` with a token in the environment, and nothing
+/// stored for the host, sending requests with no token at all.
+#[test]
+fn an_environment_token_is_sent_whichever_store_is_chosen() {
+    for store in ["env", "file"] {
+        let dir = tmp();
+        let (host, asked) = password_only_host();
+        cmd(dir.path())
+            .env("FJO_CREDENTIAL_STORE", store)
+            .env("FJO_HOST", host)
+            .env("FJO_TOKEN", "t")
+            .args(["api", "user"])
+            .assert()
+            .success();
+        let asked = asked.lock().expect("the log");
+        assert!(asked.contains(&"GET /api/v1/user token".to_owned()), "{store}: {asked:?}");
+    }
+}
+
+/// Bug this prevents: the password `user ssh-key add` falls back to being asked for by a dry run,
+/// which sends nothing it could authenticate, or on a terminal by `--no-input`.
+#[test]
+fn adding_an_ssh_key_with_a_password_honours_dry_run_and_no_input() {
+    let dir = tmp();
+    let key = dir.path().join("id.pub");
+    std::fs::write(&key, "ssh-ed25519 AAAAC3Nz me@laptop\n").expect("a key file");
+    let key = key.to_string_lossy().into_owned();
+    let run = |flags: &[&str], file: &str, stdin: &str| {
+        let (host, asked) = password_only_host();
+        let out = cmd(dir.path())
+            .env("FJO_HOST", host)
+            .env("FJO_TOKEN", "t")
+            .args(["user", "ssh-key", "add", file, "--title", "laptop"])
+            .args(flags)
+            .write_stdin(stdin)
+            .output()
+            .expect("runs");
+        let posts: Vec<String> = asked
+            .lock()
+            .expect("the log")
+            .iter()
+            .filter_map(|r| r.strip_prefix("POST /api/v1/user/keys ").map(str::to_owned))
+            .collect();
+        let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+        (out.status.code(), text(&out.stdout), text(&out.stderr), posts)
+    };
+
+    let (code, stdout, stderr, posts) = run(&["--dry-run"], &key, "");
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(
+        stdout.contains("Dry run: would send POST") && stdout.contains("/user/keys"),
+        "{stdout}"
+    );
+    assert!(!stderr.contains("password"), "{stderr}");
+    assert!(posts.is_empty(), "{posts:?}");
+
+    // Nothing to ask and nothing piped: refused, without a request that has an empty password.
+    let (code, _, stderr, posts) = run(&["--no-input"], &key, "");
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(stderr.contains("me's password") && stderr.contains("pipe it in"), "{stderr}");
+    assert_eq!(posts, ["token"]);
+
+    // A pipe is not a prompt. `me:pw` in base64.
+    let (code, _, stderr, posts) = run(&["--no-input"], &key, "pw\n");
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(posts, ["token", "Basic bWU6cHc="]);
+
+    // The pipe already carried the key, so it cannot carry the password.
+    let (code, _, stderr, posts) = run(&["--no-input"], "-", "ssh-ed25519 AAAAC3Nz me@laptop\n");
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(stderr.contains("stdin already carried the key"), "{stderr}");
+    assert_eq!(posts, ["token"]);
+}
+
+/// Bug this prevents: `FJO_PROMPT_DISABLED` stopping every prompt but still opening an editor,
+/// though the docs say it does what `--no-input` does.
+#[test]
+fn fjo_prompt_disabled_refuses_an_editor_like_no_input() {
+    let dir = tmp();
+    cmd(dir.path())
+        .env("FJO_HOST", NOWHERE)
+        .env("FJO_TOKEN", "t")
+        .env("FJO_PROMPT_DISABLED", "1")
+        .args(["git-hook", "edit", "update", "-e", "-R", "o/r"])
+        .assert()
+        .code(2)
+        .stderr(contains("an editor cannot be opened").and(contains("FJO_PROMPT_DISABLED")));
+}
+
+/// A loopback port that counts the connections made to it and answers none: proof that a
+/// command sent nothing.
+fn counting_host() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let host = format!("http://{}", listener.local_addr().expect("an address"));
+    let seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = std::sync::Arc::clone(&seen);
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            drop(stream);
+        }
+    });
+    (host, seen)
+}
+
+/// Bug this prevents: `fjo web POST … --csv` (or a broken `--jq`) sending the write and only
+/// then failing on the output flags, so the change was made and the command exited 2. Every
+/// output flag is checked before anything is sent.
+#[test]
+fn a_bad_output_flag_on_a_web_write_sends_nothing() {
+    let (host, seen) = counting_host();
+    let dir = tmp();
+    for (flags, said) in [
+        (&["--csv"][..], "name the columns"),
+        (&["--jq", ".bad["], "invalid --jq expression"),
+        (&["-t", "{{"], "invalid --template syntax"),
+    ] {
+        cmd(dir.path())
+            .env("FJO_HOST", &host)
+            .env("FJO_TOKEN", "t")
+            .env("FJO_WEB_SESSION", "not-a-session")
+            .args(["web", "POST", "o/r/projects/3/12/move", "-f", "a=b"])
+            .args(flags)
+            .assert()
+            .code(2)
+            .stderr(contains(said));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 0, "nothing was sent");
+}
+
+/// The same rule for the porcelain that prints what it wrote: `project` checks its output flags
+/// before building anything, so a bare `--csv` on a board move sends nothing.
+#[test]
+fn a_bare_csv_on_a_project_write_sends_nothing() {
+    let (host, seen) = counting_host();
+    let dir = tmp();
+    cmd(dir.path())
+        .env("FJO_HOST", &host)
+        .env("FJO_TOKEN", "t")
+        .args(["project", "close", "3", "-R", "o/r", "--csv"])
+        .assert()
+        .code(2)
+        .stderr(contains("name the columns"));
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 0, "nothing was sent");
+}
+
+/// Bug this prevents: `fjo issue close 4 --dry-run --json nubmer` succeeding, because the dry
+/// run takes the field list for its report before the command could reject the typo — while the
+/// same line without `--dry-run` failed. The list is checked first, in both modes.
+#[test]
+fn a_mistyped_field_fails_with_and_without_a_dry_run() {
+    let dir = tmp();
+    for dry in [true, false] {
+        let mut c = cmd(dir.path());
+        c.env("FJO_HOST", NOWHERE)
+            .env("FJO_TOKEN", "t")
+            .args(["issue", "close", "4", "-R", "o/r", "--json", "nubmer"]);
+        if dry {
+            c.arg("--dry-run");
+        }
+        c.assert().code(2).stderr(contains("nubmer"));
+    }
+    cmd(dir.path())
+        .env("FJO_HOST", NOWHERE)
+        .env("FJO_TOKEN", "t")
+        .args(["api", "-X", "DELETE", "repos/o/r", "--dry-run", "--json", "a,,b"])
+        .assert()
+        .code(2)
+        .stderr(contains("empty name"));
+}
+
+/// Bug this prevents: `fjo schema issue list --jq .` taking `--jq` and `.` for command words, and
+/// so on for every word that followed the first.
+#[test]
+fn flags_may_follow_the_words_of_help_man_and_schema() {
+    let dir = tmp();
+    cmd(dir.path())
+        .args(["schema", "fjo", "issue", "list", "--jq", ".commands[].command"])
+        .assert()
+        .success()
+        .stdout("fjo issue list\n");
+    for (word, says) in [("man", ".TH fjo-pr-create"), ("help", "Usage: fjo pr create")] {
+        let file = dir.path().join(word);
+        cmd(dir.path())
+            .args([word, "pr", "create", "--output"])
+            .arg(&file)
+            .assert()
+            .success()
+            .stdout("");
+        let text = std::fs::read_to_string(&file).expect("--output was written");
+        assert!(text.contains(says), "{word}: {text}");
+    }
+}
+
+/// `--page` before a raw operation is the server's page in the wrong place, and an operation
+/// without pages has none at all.
+#[test]
+fn a_page_flag_before_a_raw_operation_says_where_it_goes() {
+    let dir = tmp();
+    for argv in [
+        &["--page", "2", "raw", "issue", "list-issues", "-R", "o/r"][..],
+        &["raw", "--page=2", "issue", "list-issues", "-R", "o/r"],
+    ] {
+        cmd(dir.path())
+            .args(argv)
+            .assert()
+            .code(2)
+            .stderr(contains("`fjo raw issue list-issues --page 2`"));
+    }
+    cmd(dir.path())
+        .env("FJO_HOST", NOWHERE)
+        .env("FJO_TOKEN", "t")
+        .args(["raw", "issue", "list-issues", "--page", "2", "-R", "o/r", "--dry-run"])
+        .assert()
+        .success()
+        .stdout(contains("/repos/o/r/issues?page=2"));
+    cmd(dir.path())
+        .args(["--page", "2", "raw", "misc", "get-version"])
+        .assert()
+        .code(2)
+        .stderr(contains("`fjo raw misc get-version` has no --page"));
+}
+
+/// Control characters are made visible for a terminal only: `--output` from a terminal is a
+/// file, and gets the bytes the server sent.
+#[test]
+fn a_file_written_from_a_terminal_keeps_the_servers_bytes() {
+    let dir = tmp();
+    let host = stub(&[("/api/v1/repos/o/r/labels", r#"[{"id":1,"name":"a\u001b[2Jb"}]"#)]);
+    let run = |extra: &[&str]| {
+        let out = cmd(dir.path())
+            .env("FJO_HOST", &host)
+            .env("FJO_TOKEN", "t")
+            .env("FJO_FORCE_TTY", "80")
+            .args(["api", "repos/o/r/labels"])
+            .args(extra)
+            .output()
+            .expect("runs");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).expect("UTF-8")
+    };
+    let file = dir.path().join("out");
+    let path = file.to_str().expect("a UTF-8 path");
+    for flags in [&["--jq", ".[].name"][..], &["--csv", "name"]] {
+        assert!(run(flags).contains("a^[[2Jb"), "{flags:?}");
+        assert_eq!(run(&[flags, &["--output", path]].concat()), "");
+        assert!(std::fs::read_to_string(&file).unwrap().contains("a\u{1b}[2Jb"), "{flags:?}");
+    }
+}

@@ -54,7 +54,6 @@ use std::io::{self, Write};
 use std::sync::{Arc, Mutex};
 
 use forgejo_client::Api;
-use forgejo_client::forgejo_core::config::{Prompt, SystemEnv};
 use forgejo_client::meta_types::FieldSpec as GenSpec;
 use forgejo_core::error::{Error, ErrorKind, Result};
 use forgejo_core::http::Request;
@@ -119,10 +118,7 @@ impl Out {
             None => None,
             Some(raw) => match project::resolve(raw, &specs)? {
                 Selection::Discover => {
-                    let term = Term::detect();
-                    let mut out = io::stdout().lock();
-                    project::write_field_list(&specs, &term, &mut out)?;
-                    out.flush()?;
+                    support::fields::print_list(&specs)?;
                     return Ok(None);
                 }
                 Selection::Fields(f) => Some(f),
@@ -193,7 +189,10 @@ pub struct Cx {
     pub web: String,
     repo: Option<RepoSlug>,
     prompt: bool,
-    editor: String,
+    /// Resolved — `git config core.editor` and all — only when an editor is opened.
+    editor: support::editor::EditorChoice,
+    /// For that `core.editor` read: `--cwd`'s checkout, or the current directory's.
+    git: Box<dyn forgejo_core::context::GitCtx>,
     browser: Option<String>,
     debug: bool,
 }
@@ -207,7 +206,7 @@ impl Cx {
 
     /// For a command that works without one — `fjo label list --org acme`.
     pub fn global(rt: &Runtime, _globals: &GlobalOpts, out: Out) -> Self {
-        let env = &SystemEnv;
+        let env = &crate::env::PROCESS;
         let host = Some(rt.host().as_str());
         Self {
             api: Api::new(rt.client().clone()),
@@ -215,8 +214,10 @@ impl Cx {
             out,
             web: rt.client().web_base().to_owned(),
             repo: None,
-            prompt: rt.config().prompt(host) == Prompt::Enabled && !prompt_disabled(env),
-            editor: rt.config().resolved_editor(host, env),
+            // The one gate, so --no-input, --dry-run and FJO_PROMPT_DISABLED hold here too.
+            prompt: support::can_prompt(rt),
+            editor: support::editor::EditorChoice::of(rt),
+            git: rt.git_here(),
             browser: rt.config().resolved_browser(host, env),
             debug: rt.is_debug(),
         }
@@ -232,7 +233,8 @@ impl Cx {
             out,
             repo: slug,
             prompt: false,
-            editor: "true".to_owned(),
+            editor: support::editor::EditorChoice::fixed("true"),
+            git: Box::new(forgejo_core::context::git::FakeGit::not_a_repo()),
             browser: None,
             debug: false,
         }
@@ -258,12 +260,12 @@ impl Cx {
     /// has not been switched off. Stdout matters as much as stdin — a prompt written into a
     /// pipe is invisible, and the command then looks hung.
     pub fn can_prompt(&self) -> bool {
-        self.prompt && support::interact::streams_are_terminals()
+        self.prompt
     }
 
     pub fn trace(&self, message: &str) {
         if self.debug {
-            eprintln!("debug: {message}");
+            support::warn(&format!("debug: {message}"));
         }
     }
 
@@ -272,7 +274,7 @@ impl Cx {
     /// The announcement is not decoration: on a headless box `open` may silently do nothing,
     /// and the printed URL is then the whole output the user needs.
     pub fn browse(&self, url: &str) -> Result<()> {
-        eprintln!("Opening {url} in your browser.");
+        support::warn(&format!("Opening {url} in your browser."));
         let result = match &self.browser {
             Some(b) => open::with(url, b),
             None => open::that(url),
@@ -282,39 +284,9 @@ impl Cx {
         })
     }
 
-    /// `$EDITOR` on a temporary file, returning what came back.
-    ///
-    /// The suffix is `.md` so an editor applies markdown highlighting and wrapping, which is
-    /// what the text actually is.
+    /// The editor on a temporary `.md` file, returning what came back.
     pub fn edit_text(&self, initial: &str) -> Result<String> {
-        let dir = std::env::temp_dir();
-        let path = dir.join(format!(
-            "fjo-{}-{}.md",
-            std::process::id(),
-            Timestamp::now().as_jiff().as_nanosecond()
-        ));
-        std::fs::write(&path, initial)?;
-
-        let mut parts = crate::output::pager::split_command(&self.editor);
-        if parts.is_empty() {
-            return Err(support::usage(
-                "no editor is configured; set $EDITOR or `fjo config set editor <cmd>`",
-            ));
-        }
-        let program = parts.remove(0);
-        let status =
-            std::process::Command::new(&program).args(&parts).arg(&path).status().map_err(|e| {
-                support::usage(format!("could not run the editor {program:?}: {e}"))
-            })?;
-        if !status.success() {
-            let _ = std::fs::remove_file(&path);
-            return Err(support::usage(format!(
-                "the editor {program:?} exited with {status}; nothing was sent"
-            )));
-        }
-        let text = std::fs::read_to_string(&path)?;
-        let _ = std::fs::remove_file(&path);
-        Ok(text)
+        support::interact::edit_text(&self.editor.resolve(self.git.as_ref())?, initial, "md")
     }
 
     /// A destructive action's confirmation. `--yes` skips it; a non-terminal requires it.
@@ -322,9 +294,10 @@ impl Cx {
         support::confirm_action(self.can_prompt(), yes, what)
     }
 
-    /// Ask for one line of text. Callers must check [`Cx::can_prompt`] first.
-    pub fn ask(&self, message: &str) -> Result<String> {
-        support::interact::ask(message, None)
+    /// Ask for one line of text, which `flag` supplies otherwise. Callers must check
+    /// [`Cx::can_prompt`] first.
+    pub fn ask(&self, flag: &str, message: &str) -> Result<String> {
+        support::interact::ask(support::interact::Needed::Flag(flag), message, None)
     }
 
     /// Resolve `@me` against the authenticated user, for any user-valued flag.
@@ -338,10 +311,6 @@ impl Cx {
     pub async fn resolve_users(&self, who: &[String]) -> Result<Vec<String>> {
         support::resolve_me(&self.api, who).await
     }
-}
-
-fn prompt_disabled(env: &dyn forgejo_core::config::Env) -> bool {
-    env.get("FJO_PROMPT_DISABLED").is_some_and(|v| !v.is_empty())
 }
 
 /// Where a title and a body came from on the command line.

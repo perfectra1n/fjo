@@ -54,6 +54,7 @@ use crate::output::Term;
 pub mod editor;
 pub mod emit;
 pub mod fields;
+pub mod fs;
 pub mod interact;
 pub mod listing;
 pub mod machine;
@@ -70,7 +71,7 @@ pub use interact::{
 };
 pub use listing::{Fields, Listing};
 pub use page::{
-    DEFAULT_LIMIT, banner, drain, item_cap, limit, plural_s, total_if_truncated, truncation_banner,
+    DEFAULT_LIMIT, Window, banner, limit, plural_s, total_if_truncated, truncation_banner,
 };
 
 /// A usage error: exit 2, and the message is the whole content.
@@ -92,6 +93,59 @@ pub fn not_found(kind: &'static str, id: impl std::fmt::Display, slug: &RepoSlug
 /// Open the destination `--output` selected, defaulting to stdout.
 pub fn writer(globals: &crate::global::GlobalOpts) -> forgejo_core::error::Result<Box<dyn Write>> {
     Ok(crate::output::open_dest(&crate::output::dest_for(globals.output.as_deref()))?)
+}
+
+/// [`writer`], opened by the first write or flush instead of at once.
+///
+/// For a command that picks its writer before it asks the server anything: a request that fails
+/// then leaves the file `--output` names as it was.
+pub struct Sink {
+    dest: crate::output::Dest,
+    open: Option<Box<dyn Write>>,
+}
+
+impl Sink {
+    pub fn new(globals: &crate::global::GlobalOpts) -> Self {
+        Self { dest: crate::output::dest_for(globals.output.as_deref()), open: None }
+    }
+
+    /// The same destination, for code that is not handed the options.
+    pub fn of_session() -> Self {
+        Self { dest: crate::session::dest(), open: None }
+    }
+
+    fn open(&mut self) -> std::io::Result<&mut Box<dyn Write>> {
+        let opened = match self.open.take() {
+            Some(out) => out,
+            None => crate::output::open_dest(&self.dest)?,
+        };
+        Ok(self.open.insert(opened))
+    }
+}
+
+/// Write `text` as the command's output: to `--output`'s file, or stdout.
+pub fn print(text: &str) -> forgejo_core::error::Result<()> {
+    let mut out = Sink::of_session();
+    out.write_all(text.as_bytes())?;
+    Ok(out.flush()?)
+}
+
+/// [`print()`], one line: the URL of what was made, or what was done.
+///
+/// What `println!` would be. That macro is a compile error in this crate, since it knows nothing
+/// of `--output`.
+pub fn say(line: impl std::fmt::Display) -> forgejo_core::error::Result<()> {
+    print(&format!("{line}\n"))
+}
+
+impl Write for Sink {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.open()?.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.open()?.flush()
+    }
 }
 
 /// The typed API surface over the runtime's client.
@@ -151,8 +205,7 @@ pub async fn me(api: &forgejo_client::Api) -> forgejo_core::error::Result<String
 /// browser exits — which for a `firefox` that was not already running is the difference between
 /// a prompt coming back and a hung terminal.
 pub fn open_web(rt: &crate::runtime::Runtime, url: &str) -> forgejo_core::error::Result<()> {
-    let browser =
-        rt.config().resolved_browser(Some(rt.host().as_str()), &forgejo_core::config::SystemEnv);
+    let browser = rt.config().resolved_browser(Some(rt.host().as_str()), &crate::env::PROCESS);
     open_url(rt.term(), browser, url)
 }
 
@@ -170,10 +223,9 @@ pub fn open_url(
     if !term.tty {
         // The URL is the answer when nobody is watching a browser: `fjo pr view --web | cat`
         // should still tell you where it would have gone.
-        println!("{url}");
-        return Ok(());
+        return say(url);
     }
-    eprintln!("Opening {url} in your browser.");
+    warn(&format!("Opening {url} in your browser."));
     let result = match browser {
         Some(b) => open::with_detached(url, b),
         None => open::that_detached(url),
@@ -212,7 +264,7 @@ pub fn ago(ts: Option<&forgejo_core::types::Timestamp>) -> String {
 /// of printing a table. A note is advisory; failing to deliver it is not worth a crash.
 pub fn note(term: &Term, message: &str) {
     if term.tty {
-        let _ = writeln!(std::io::stderr(), "{message}");
+        let _ = writeln!(crate::output::stderr(), "{message}");
     }
 }
 
@@ -231,5 +283,5 @@ pub fn note(term: &Term, message: &str) {
 ///
 /// Same discarded `writeln!` as `note`, for the same reason: `eprintln!` panics on `EPIPE`.
 pub fn warn(message: &str) {
-    let _ = writeln!(std::io::stderr(), "{message}");
+    let _ = writeln!(crate::output::stderr(), "{message}");
 }

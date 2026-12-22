@@ -1,0 +1,182 @@
+# Environment variables and global flags
+
+Every global flag works with every command, before or after the command name:
+`fjo --repo o/r pr list` and `fjo pr list --repo o/r` are the same command.
+
+## Global flags
+
+    --host HOST            the Forgejo instance (also --hostname)
+    --login USER           the account on that instance
+    -R, --repo OWNER/NAME  the repository: owner/name, host/owner/name, or a URL
+    --cwd DIR              run git in DIR: find the checkout there, and resolve a clone,
+                           worktree or --source directory against it
+    --json [FIELDS]        machine output; bare --json lists the fields
+    --csv [FIELDS]         the same fields as CSV; bare --csv lists them
+    -q, --jq EXPR          filter the JSON with a jq expression
+    -t, --template TMPL    format the JSON with a Go template
+    --limit N              at most N items, across pages
+    --page N               page N of a list, --limit items to a page
+    --paginate             follow pagination to the last page
+    --dry-run              show the writes the command would make, and make none
+    --no-input             never prompt or open an editor; fail with what to pass instead
+    --output FILE          write the output to FILE
+    --color WHEN           auto, always or never
+    --sudo USER            act as another user (administrators)
+    --otp CODE             a two-factor code, sent as X-FORGEJO-OTP
+    --no-retry             send each request once
+    --max-retries N        retry a retryable failure at most N times
+    --insecure-skip-tls-verify
+                           do not verify the server's TLS certificate
+    --debug                print context and request details to stderr
+    --force                allow binary output on a terminal
+
+`--dry-run` sends the requests that only read and stops at the first one that would
+change something, printing it instead (see `fjo help formatting`). An expiring OAuth
+token is still refreshed (and saved), and a lapsed web session still signed in, because
+the dry run's own reads need them; nothing else is sent, or written to fjo's files.
+
+`--no-input`, `FJO_PROMPT_DISABLED`, `prompt = "disabled"` in config.toml and `--dry-run`
+also stop git from asking for a password or a passphrase: a clone or a push that would
+have asked fails instead. Credential helpers still answer, fjo's own included. ssh is
+told to use its batch mode unless you chose the ssh command yourself (`GIT_SSH_COMMAND`,
+`GIT_SSH` or `core.sshCommand`). `fjo auth login --web` needs a person at the browser,
+so `--no-input` refuses it.
+
+## Which instance a command talks to
+
+The first of these that says:
+
+1. `--host`, then `FJO_HOST`, then `FORGEJO_HOST`.
+2. The host in `-R host/owner/name`, or in `FJO_REPO` or `FORGEJO_REPO`.
+3. In a Forgejo Actions job (`FORGEJO_ACTIONS=true`) with a token in the environment:
+   `FORGEJO_SERVER_URL`, the instance the job runs on. In a checkout whose remote is
+   another instance fjo knows, fjo stops and asks for `--host` rather than send the token
+   there.
+4. The checkout's remote, if it is on a host in hosts.toml.
+5. hosts.toml: the active host, or the only one.
+6. `FJ_FALLBACK_HOST`, then a job's `FORGEJO_SERVER_URL`.
+
+A host that is not in hosts.toml is used only with a token, or `FJO_WEB_SESSION`, in the
+environment, only when step 1, 3 or 6 names it, and is never saved. With neither, the
+last-resort variables are passed over, and a value that is not a host is passed over
+with a warning.
+
+A host that only step 2 names has to be in hosts.toml, token or no token: `-R` takes a
+pasted URL, and a link somebody sent you must not be able to collect your token. Name
+the host with `--host` to use it anyway.
+
+A host is named as `HOST`, `HOST:PORT`, `HOST/PREFIX` for an instance under a path, or
+its full URL. In a repository's address, what comes before owner/name is matched against
+the instances fjo knows, the longest prefix first; `-R https://example.org/git/o/r` is
+never `o/r` on the instance at the root of example.org. A host named with `https://` is
+not used over http because hosts.toml has it that way, nor the reverse: fjo stops, and
+`fjo auth login --host https://HOST` changes what hosts.toml has.
+
+The `fjo auth` commands are about an instance, not a repository. They read no checkout,
+and refuse a `-R` or `FJO_REPO` that names a different instance from the one they are
+about.
+
+## Where a token in the environment is sent
+
+It does not say which instance it is for. fjo sends it to one: the host the command
+talks to, by the steps above. In a Forgejo Actions job that is the job's own instance
+unless you name another in step 1 or 2. `FJO_CREDENTIAL_STORE` makes no difference to
+this. `FJO_WEB_SESSION` follows the same rule. What fjo read from the environment, and a
+session renewed with it, is never written to hosts.toml or the keyring.
+
+The token the runner makes for each job is for the job's instance only, and naming
+another does not send it there: fjo uses a login stored for that host, or stops and asks
+for `FJO_TOKEN`. The runner exports that token as `FORGEJO_TOKEN` and `GITHUB_TOKEN`
+alike, which is how fjo knows it; a `FORGEJO_TOKEN` your workflow sets to something else
+is yours, and so is any `FJO_TOKEN`. A step that sets `GITHUB_TOKEN` alone, to a token for
+github.com say, makes the two differ as well, so give such a step no other host, or set
+`FJO_TOKEN`:
+
+    - run: fjo --host codeberg.org release create v1.0 -R owner/name
+      env:
+        FJO_TOKEN: ${{ secrets.CODEBERG_TOKEN }}
+
+`fjo auth status` checks the other hosts with their stored tokens only. `fjo auth
+git-credential`, which git asks about every remote it meets, gives the environment's
+token only to the host the environment names: steps 1, 3 and 6, and never a host taken
+from hosts.toml. When several instances share an address, it answers only if git says
+which path it is asking about; `fjo auth setup-git` sets that up.
+
+A token goes to the instance's own address and path prefix only. An instance at the root
+of an address owns every path there except those of the other instances in hosts.toml;
+with only the root configured it owns the whole address, so add each of several
+instances that share one. A redirect that leaves them is followed without the token and
+any `-H` header, and not at all when it would send the contents of your request again.
+
+## Environment variables
+
+An empty variable counts as unset, so an empty `FJO_HOST` falls through to `FORGEJO_HOST`.
+Two kinds of variable are the exception, because for them empty is an answer:
+
+- The three switches, `FJO_PROMPT_DISABLED`, `FJO_NO_COMPAT_NOTES` and `FJO_CONTAINER`,
+  are on when set to anything but `0`, the empty string included.
+- The pager variables. An empty `FJO_PAGER` or `PAGER` means "no pager", deliberately,
+  the same rule git uses: paging is off, and neither the next variable nor config.toml
+  is consulted. An empty `LESS` (or `LV`) is a choice of no options, and is kept rather
+  than replaced with fjo's `FRX`.
+
+    FJO_HOST, FORGEJO_HOST   the instance, overriding the checkout and hosts.toml; see
+                             "Which instance a command talks to" above
+    FJ_FALLBACK_HOST         a last resort: the instance when nothing else names one; it needs
+                             a token (the `fj` client reads it too)
+    FORGEJO_SERVER_URL       inside Forgejo Actions (FORGEJO_ACTIONS=true) only: the instance
+                             the job runs on, and where the job's token goes
+    FJO_TOKEN, FORGEJO_TOKEN an access token, used when none is stored for the account; see
+                             "Where a token in the environment is sent" above
+    GITHUB_TOKEN             never used as a token; equal to FORGEJO_TOKEN in a Forgejo
+                             Actions job, it says that one is the job's own
+    FJO_USER, FORGEJO_USER   the account, like --login
+    FJO_REPO, FORGEJO_REPO   the repository, like --repo
+    FJO_CONFIG_DIR           where config.toml and hosts.toml live
+    FJO_CREDENTIAL_STORE     where tokens are kept: keyring, file or env
+    FJO_WEB_SESSION          a web session exported with `fjo auth export --web`, for CI
+    FJO_EDITOR               the editor, overriding everything below
+    FJO_PAGER                the pager, overriding PAGER and config.toml; empty: no pager
+    FJO_PROMPT_DISABLED      switch: never prompt
+    FJO_FORCE_TTY            format for a terminal even when piped; a number sets the width
+    FJO_ERROR_FORMAT         how failures are reported on stderr: text or json
+    FJO_NO_COMPAT_NOTES      switch: hide notes about values newer than this build
+    FJO_CONTAINER            switch, set by the container image: `fjo upgrade` says to pull
+    XDG_CONFIG_HOME          the configuration directory's parent, when FJO_CONFIG_DIR is unset
+    XDG_DATA_HOME            where `fjo upgrade` installs shell completions
+    NO_COLOR                 no colour
+    CLICOLOR_FORCE           colour even when piped; CLICOLOR=0 turns automatic colour off
+    COLUMNS                  the terminal width, when it cannot be measured
+    GIT_EDITOR, VISUAL, EDITOR
+                             the editor, in git's order; see "The editor" below
+    PAGER                    the pager, when FJO_PAGER is unset; empty: no pager
+    BROWSER                  the browser for --web, when config.toml names none
+
+## The editor
+
+`-e/--editor`, and every other editor fjo opens, runs the first of:
+
+    FJO_EDITOR → editor in config.toml → GIT_EDITOR → git config core.editor
+      → VISUAL → EDITOR → vi (notepad on Windows)
+
+fjo's own two settings come first; the rest is git's documented order, so an editor set
+up for commit messages is the one fjo opens too. An empty variable is skipped.
+
+It runs on the terminal even when stdout is a pipe. With no terminal at all, an editor
+chosen with FJO_EDITOR, config.toml, GIT_EDITOR or core.editor still runs (it may be one
+that needs none, such as `code --wait`); VISUAL, EDITOR and the `vi` fallback do not,
+since CI images export the first two as a matter of course: fjo asks for -b/--body or
+-F/--body-file instead.
+
+## Errors as JSON
+
+With `FJO_ERROR_FORMAT=json` a failure prints one line of JSON on stderr instead of
+text. The exit code does not change (see `fjo help exit-codes`), and stdout is untouched:
+
+    {"error":{"code":4,"kind":"authentication","message":"…","status":401,"request":"GET /api/v1/user","detail":"…"}}
+
+`kind` is one of failure, usage, update_available, authentication, not_found, network,
+server, pending and cancelled, one per exit code. `status` and `request` are present
+when the failure was an answer from Forgejo. `detail` is the full text report, including
+what to do. Any other value is ignored: fjo warns about it once, on stderr, and reports
+the failure as text with its usual exit code.

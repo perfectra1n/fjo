@@ -23,13 +23,14 @@
 //! never stdout, so `| gh secret set` stays a clean pipe.
 
 use clap::Args as ClapArgs;
-use forgejo_core::config::{HostKey, Slot};
+use forgejo_core::config::Slot;
 use forgejo_core::error::{Error, ErrorKind, Result};
 use forgejo_core::web::{WebCredential, session};
 
-use crate::cmd::auth::common::{self, Setup, warn};
+use crate::cmd::auth::common::{Setup, warn};
 use crate::cmd::auth::web_password;
 use crate::global::GlobalOpts;
+use crate::runtime::Chosen;
 
 #[derive(Debug, ClapArgs)]
 pub struct ExportArgs {
@@ -48,9 +49,9 @@ pub struct ImportArgs {
 pub fn export(globals: &GlobalOpts, args: &ExportArgs) -> Result<()> {
     require_web(args.web, "export")?;
     let mut setup = Setup::load()?;
-    let (key, login) = resolve(&mut setup, globals)?;
+    let (Chosen { host: key, env_secrets_for }, login) = resolve(&mut setup, globals)?;
 
-    let mut creds = setup.credentials(Some(&key));
+    let mut creds = setup.credentials(&key, env_secrets_for);
     let found = creds.secret(&mut setup.hosts, &key, &login, Slot::Web)?;
     for kind in creds.take_warnings() {
         warn(&kind);
@@ -62,7 +63,7 @@ pub fn export(globals: &GlobalOpts, args: &ExportArgs) -> Result<()> {
 
     // A terminal is not a destination for this. `--force` is the flag that already means
     // "yes, really write that to my terminal" everywhere else in the tool.
-    if std::io::IsTerminal::is_terminal(&std::io::stdout()) && !globals.force {
+    if crate::output::tty::stdout_is_terminal() && !globals.force {
         return Err(Error::new(ErrorKind::Usage(format!(
             "refusing to print a web session to the terminal: it authenticates the whole {} \
              account until {}, and cannot be scoped. Pipe it (`| gh secret set FJO_WEB_SESSION`), \
@@ -73,28 +74,28 @@ pub fn export(globals: &GlobalOpts, args: &ExportArgs) -> Result<()> {
     }
 
     // stderr, so stdout stays a clean pipe.
-    eprintln!(
+    crate::cmd::support::warn(&format!(
         "warning: this is a full-account credential for {} on {}, valid until {}. It cannot be \
          scoped like a token; prefer a dedicated account for CI.",
         cred.user,
         key,
         cred.remember_expires_at.strftime("%Y-%m-%d")
-    );
-    println!("{}", cred.to_export_json()?);
-    Ok(())
+    ));
+    crate::cmd::support::say(cred.to_export_json()?)
 }
 
 pub fn import(globals: &GlobalOpts, args: &ImportArgs) -> Result<()> {
     require_web(args.web, "import")?;
     let mut setup = Setup::load()?;
-    let (key, _) = resolve(&mut setup, globals)?;
+    let (Chosen { host: key, .. }, _) = resolve(&mut setup, globals)?;
     let url = setup.hosts.get(&key).map(|e| e.url.clone()).ok_or_else(|| {
         Error::new(ErrorKind::UnknownHost { given: key.to_string(), known: setup.hosts.known() })
     })?;
 
-    let mut raw = String::new();
-    std::io::Read::read_to_string(&mut std::io::stdin().lock(), &mut raw)
-        .map_err(|e| usage(format!("could not read the session from stdin: {e}")))?;
+    let raw = crate::cmd::support::interact::piped_stdin(
+        "pipe the session document in: `fjo auth export --web | fjo auth import --web` on the \
+         same machine, or from a file with `< session.json`",
+    )?;
     let cred = WebCredential::parse(raw.trim()).ok_or_else(|| {
         usage(
             "that does not look like a session document. Produce one with \
@@ -104,16 +105,16 @@ pub fn import(globals: &GlobalOpts, args: &ImportArgs) -> Result<()> {
 
     // Verify before storing, the same contract login and import share: filing away a credential
     // that cannot mint a session moves the failure somewhere with less context.
-    let client = crate::runtime::web_client(&url, crate::runtime::tls_policy(globals))?;
+    let client =
+        crate::runtime::web_client(&setup.hosts, &url, crate::runtime::tls_policy(globals))?;
     let cred = crate::runtime::block_on_value(session::renew(&client, cred))?;
 
     web_password::store(&mut setup, &key, &cred)?;
-    println!(
+    crate::cmd::support::say(format!(
         "✓ web session for {} on {key} imported; it lapses on {}",
         cred.user,
         cred.remember_expires_at.strftime("%Y-%m-%d")
-    );
-    Ok(())
+    ))
 }
 
 /// `--web` is required rather than defaulted, so that a future second kind cannot silently
@@ -130,10 +131,10 @@ fn require_web(web: bool, verb: &str) -> Result<()> {
 
 /// Host and login exactly as every other `auth` subcommand resolves them, so that
 /// `--host`/`--login` mean here what they mean in `fjo auth token`.
-fn resolve(setup: &mut Setup, globals: &GlobalOpts) -> Result<(HostKey, String)> {
-    let key = setup.hosts.resolve_host(globals.host.as_deref(), common::env())?;
-    let login = setup.hosts.resolve_login(&key, globals.login.as_deref())?;
-    Ok((key, login))
+fn resolve(setup: &mut Setup, globals: &GlobalOpts) -> Result<(Chosen, String)> {
+    let chosen = setup.choose(globals)?;
+    let login = setup.hosts.resolve_login(&chosen.host, globals.login.as_deref())?;
+    Ok((chosen, login))
 }
 
 fn usage(msg: impl Into<String>) -> Error {

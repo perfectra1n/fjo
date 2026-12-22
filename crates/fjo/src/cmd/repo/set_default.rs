@@ -105,7 +105,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 /// remote-name scoring with the score it won by.
 fn view(rt: &Runtime, globals: &GlobalOpts) -> Result<()> {
     let ctx = rt.repo(globals)?;
-    println!("{}", ctx.slug);
+    support::say(&ctx.slug)?;
     support::note(rt.term(), &format!("resolved from {}", ctx.source));
     Ok(())
 }
@@ -185,11 +185,11 @@ pub(crate) fn record(rt: &Runtime, candidates: &[Candidate], slug: &RepoSlug) ->
 /// re-listing the same candidates.
 fn pick(rt: &Runtime, candidates: &[Candidate]) -> Result<()> {
     if !support::can_prompt(rt) {
-        return Err(Error::new(ErrorKind::Usage(
-            "there is no terminal to show a picker on; name the repository \
-             (`fjo repo set-default owner/name`), or use --view / --unset"
-                .to_owned(),
-        )));
+        return Err(Error::new(ErrorKind::Usage(format!(
+            "fjo cannot show a picker ({}); name the repository \
+             (`fjo repo set-default owner/name`), or use --view / --unset",
+            support::interact::why_not_asked_rt(rt)
+        ))));
     }
     if candidates.is_empty() {
         return Err(Error::new(ErrorKind::Usage("this checkout has no Git remotes".to_owned())));
@@ -198,8 +198,11 @@ fn pick(rt: &Runtime, candidates: &[Candidate]) -> Result<()> {
     let mut labels: Vec<String> = candidates.iter().map(Candidate::label).collect();
     labels.push("none (disable automatic repository selection)".to_owned());
 
-    let chosen =
-        support::interact::select("Which repository should fjo commands act on?", &labels)?;
+    let chosen = support::interact::select(
+        support::interact::Needed::Value("the repository to use (pass it as `owner/name`)"),
+        "Which repository should fjo commands act on?",
+        &labels,
+    )?;
     if chosen == candidates.len() {
         // On the best-scoring remote, because that is the first one the resolver looks at, and an
         // opt-out the resolver reaches only after scoring would not stop anything.

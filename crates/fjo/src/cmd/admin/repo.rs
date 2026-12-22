@@ -10,8 +10,8 @@
 //! *your* repositories, and it will not error to tell you so.
 
 use clap::{Args as ClapArgs, Subcommand};
-use forgejo_client::Api;
 use forgejo_client::forgejo_model::{CreateRepoOption, Repository};
+use forgejo_client::{Api, query};
 use forgejo_core::error::Result;
 
 use crate::cmd::support::{self, Emit};
@@ -117,12 +117,10 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Cmd
             if let Some(text) = &a.query {
                 q = q.with_q(text);
             }
+            // The API scopes a search by the owner's id, and counts what others own and they can
+            // reach unless `exclusive` is set.
             if let Some(owner) = &a.owner {
-                // `q` searches names; the API scopes to an owner by passing the owner's name in
-                // `q` together with `exclusive`, which is not the same thing. Using the documented
-                // route — a `user/{owner}` prefix is not supported here — means we filter after
-                // the fact rather than pretend the server did it.
-                q = q.with_q(owner).with_exclusive(true);
+                q = q.with_uid(api.user().get(owner).await?.id.get()).with_exclusive(true);
             }
             if a.archived {
                 q = q.with_archived(true);
@@ -133,22 +131,14 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Cmd
             if let Some(sort) = &a.sort {
                 q = q.with_sort(sort);
             }
-            // `--limit` reaches the server as the page size, because `/repos/search` is a
-            // single-shot search rather than a walked collection.
-            if let Some(cap) = support::item_cap(globals) {
-                q = q.with_limit(i32::try_from(cap).unwrap_or(i32::MAX));
-            }
-
-            let found = api.repo().search(&q).await?;
-            let repos: Vec<Repository> = match &a.owner {
-                Some(owner) => found
-                    .data
-                    .into_iter()
-                    .filter(|r| r.owner.as_ref().is_some_and(|u| &u.login == owner))
-                    .collect(),
-                None => found.data,
-            };
-            emit.many(&repos, None, "repositories", |table, repos| {
+            let window = support::Window::new(globals);
+            let (repos, total) = window
+                .pages(api.client(), async |page, limit| {
+                    let q = query::RepoSearchQuery { page: Some(page), limit, ..q.clone() };
+                    Ok((api.repo().search(&q).await?.data, None))
+                })
+                .await?;
+            emit.many(&repos, total, window, "repositories", |table, repos| {
                 table.headers(["REPOSITORY", "VISIBILITY", "SIZE (KiB)", "UPDATED"]);
                 for r in repos {
                     table.row([
@@ -245,28 +235,30 @@ mod tests {
                 Emit::new(&globals, None, &crate::output::Term::piped(), &mut buf).unwrap();
             run(&api, &globals, &mut emit, &Cmd::List(list_args())).await.unwrap();
         }
-        assert_eq!(fake.calls()[0].query_param("private"), Some("true"));
-        assert_eq!(fake.calls()[0].query_param("limit"), Some("30"));
+        let search = &testing::calls(&fake, "GET", "/api/v1/repos/search")[0];
+        assert_eq!(search.query_param("private"), Some("true"));
+        assert_eq!(search.query_param("limit"), Some("30"));
         insta::assert_snapshot!(String::from_utf8(buf).unwrap());
     }
 
     /// Bug this prevents: `--owner acme` returning every repository whose *name* contains "acme".
-    /// The search endpoint has no owner parameter, so the filter has to be applied here — and
-    /// silently returning the unfiltered list would be the worst of the three options.
+    /// The search takes the owner's id, and without `exclusive` adds what the owner can reach in
+    /// other accounts.
     #[tokio::test]
-    async fn the_owner_filter_is_applied_even_though_the_endpoint_has_none() {
-        let fake = Arc::new(testing::on(
+    async fn the_owner_filter_is_sent_as_the_owners_id() {
+        let fake = testing::on(
             FakeTransport::new(),
             "GET",
+            "/api/v1/users/acme",
+            Canned::json(200, r#"{"id":7,"login":"acme"}"#),
+        );
+        let fake = Arc::new(testing::on(
+            fake,
+            "GET",
             "/api/v1/repos/search",
-            Canned::json(
-                200,
-                r#"{"ok":true,"data":[
-                    {"full_name":"acme/widget","owner":{"login":"acme"}},
-                    {"full_name":"ada/acme-tools","owner":{"login":"ada"}}]}"#,
-            ),
+            Canned::json(200, r#"{"ok":true,"data":[{"full_name":"acme/widget"}]}"#),
         ));
-        let api = testing::api(fake);
+        let api = testing::api(fake.clone());
         let globals = GlobalOpts::default();
         let mut args = list_args();
         args.owner = Some("acme".to_owned());
@@ -278,7 +270,10 @@ mod tests {
         }
         let out = String::from_utf8(buf).unwrap();
         assert!(out.contains("acme/widget"), "{out}");
-        assert!(!out.contains("ada/acme-tools"), "{out}");
+        let search = &testing::calls(&fake, "GET", "/api/v1/repos/search")[0];
+        assert_eq!(search.query_param("uid"), Some("7"), "{}", search.query);
+        assert_eq!(search.query_param("exclusive"), Some("true"), "{}", search.query);
+        assert_eq!(search.query_param("q"), None, "{}", search.query);
     }
 
     /// Bug this prevents: creating the repository under the caller's own account, which is what

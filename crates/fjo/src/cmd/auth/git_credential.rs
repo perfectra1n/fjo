@@ -25,7 +25,8 @@ use std::io::{BufRead, Write};
 use clap::Args as ClapArgs;
 use forgejo_core::ErrorKind;
 use forgejo_core::Result;
-use forgejo_core::config::HostKey;
+use forgejo_core::config::hosts::split_segments;
+use forgejo_core::config::{EnvSecrets, HostEntry, HostKey, Hosts};
 use forgejo_core::http::TlsPolicy;
 
 use super::common::{self, Setup};
@@ -39,7 +40,8 @@ pub struct Args {
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    run_with(globals, args, &mut std::io::stdin().lock(), &mut std::io::stdout().lock())
+    // Not `--output`: git reads this process's stdout.
+    run_with(globals, args, &mut std::io::stdin().lock(), &mut crate::output::stdout())
 }
 
 /// The testable core. Streams are parameters so a test never touches the process's real stdin —
@@ -105,13 +107,54 @@ fn read_request(input: &mut dyn BufRead) -> Result<Request> {
     Ok(out)
 }
 
-/// The credential for the host git is asking about, or `None`.
+/// The instance git is asking about, in the form `hosts.toml` keeps one, with git's scheme: that
+/// is what says which port `host` means when it names none.
 ///
-/// Longest-prefix matching through [`forgejo_core::config::Hosts::match_prefix`] rather than a
-/// bare hostname lookup, because two Forgejo instances can sit behind one authority at different
-/// path prefixes — the case `setup-git` enables `credential.useHttpPath` for. Matching on the
-/// authority alone would hand instance A's token to instance B.
-/// Resolve a credential for the host git is asking about, renewing an OAuth session first.
+/// `None` when the request does not say how the answer would travel, which git always does, and
+/// when `host` is more than a host and a port: whatever a reader of URLs would take for something
+/// else in it is a way to have a token answered for one instance and sent to another.
+fn asked_for(request: &Request) -> Option<(&str, HostKey)> {
+    let protocol = request.get("protocol")?;
+    let host = request.get("host").filter(|h| !h.contains(['/', '?', '#', '@', '\\']))?;
+    Some((protocol, HostKey::parse(&format!("{protocol}://{host}")).ok()?))
+}
+
+/// Whether git will send what it is given where fjo itself would send it: `url`'s scheme, host and
+/// port. A token stored for `https://host` is not for a `http://host` remote, which would put it
+/// on the wire in the clear, nor for whatever answers on another port.
+fn same_origin(url: &str, protocol: &str, asked: &HostKey) -> bool {
+    url.split_once("://").is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case(protocol))
+        && HostKey::parse(url).is_ok_and(|key| key.authority() == asked.authority())
+}
+
+/// The host fjo knows that the repository git is asking about is on, by the longest path prefix.
+///
+/// Several Forgejo instances can sit behind one authority, so the authority alone is an answer
+/// only while fjo knows one there; `setup-git` has git send the path (`credential.useHttpPath`)
+/// when it knows more. With the path, what follows the instance has to be a repository, or this
+/// is about an instance fjo does not know. Anything looser hands one instance's token to another.
+fn instance<'a>(hosts: &'a Hosts, asked: &HostKey, path: &str) -> Option<&'a HostEntry> {
+    let sharing = hosts.hosts().iter().filter(|h| h.name.authority() == asked.authority());
+    if split_segments(path).is_empty() && sharing.count() > 1 {
+        let host = asked.authority();
+        crate::cmd::support::warn(&format!(
+            "warning: more than one instance fjo knows is on {host}, and git did not say which it \
+             is asking about; run `fjo auth setup-git --host HOST` for each one you use"
+        ));
+        return None;
+    }
+    let (entry, rest) = hosts.match_prefix(asked.authority(), path)?;
+    let is_repo = match split_segments(&rest).as_slice() {
+        // The instance itself.
+        [] => true,
+        // `info` is git-lfs, which asks about `owner/name.git/info/lfs`.
+        [_, name] | [_, name, "info", ..] => !name.contains('\\'),
+        _ => false,
+    };
+    is_repo.then_some(entry)
+}
+
+/// The credential for the host git is asking about, or `None`, renewing an OAuth session first.
 ///
 /// # Why the refresh belongs here and not only in `Runtime`
 ///
@@ -128,22 +171,31 @@ fn read_request(input: &mut dyn BufRead) -> Result<Request> {
 /// answered — it may have minutes left — and the failure goes to stderr, where the user sees why
 /// a push is about to be refused.
 fn lookup(globals: &GlobalOpts, request: &Request) -> Option<(String, common::Credential)> {
-    let host = request.get("host")?;
+    let (protocol, asked) = asked_for(request)?;
     let path = request.get("path").unwrap_or("");
     let mut setup = Setup::load().ok()?;
+    // First, because it is what makes a host only the environment names a known one. git asks
+    // about whatever a remote or a submodule points at, so the environment's token is given only
+    // for the host the environment itself names, and not for the active host in `hosts.toml`.
+    let token = crate::runtime::environment_host(&mut setup.hosts, common::env());
+    let env_secrets_for = EnvSecrets { token, web_session: None };
 
-    let key = match setup.hosts.match_prefix(host, path) {
-        Some((entry, _)) => entry.name.clone(),
-        None => {
-            let parsed = HostKey::parse(host).ok()?;
-            setup.hosts.get(&parsed).map(|e| e.name.clone())?
-        }
-    };
-    let url = setup.hosts.get(&key).map(|e| e.url.clone())?;
+    let entry = instance(&setup.hosts, &asked, path)?;
+    let (key, url) = (entry.name.clone(), entry.url.clone());
+    if !same_origin(&url, protocol, &asked) {
+        return None;
+    }
 
-    let login = setup.hosts.resolve_login(&key, globals.login.as_deref()).ok()?;
-    let mut creds = setup.credentials(Some(&key));
-    let token = creds.token(&mut setup.hosts, &key, &login).ok()??;
+    let login = setup.login(&key, globals.login.as_deref()).ok()?;
+    let mut creds = setup.credentials(&key, env_secrets_for);
+    let token =
+        crate::runtime::read_token(&mut creds, &mut setup.hosts, &key, login.as_deref()).ok()??;
+    // Forgejo identifies a token by itself and ignores the name beside it, but git insists on
+    // one: whatever it already has, or a placeholder.
+    let login = login
+        .or_else(|| request.get("username").map(str::to_owned))
+        .unwrap_or_else(|| "fjo".to_owned());
+    let from_env = token.is_from_env();
     let credential = common::Credential::new(token);
 
     // Renew before answering, if it is an OAuth session that is about to lapse. A failure is a
@@ -151,7 +203,9 @@ fn lookup(globals: &GlobalOpts, request: &Request) -> Option<(String, common::Cr
     // minutes left, and if it does not, git's own 401 handling beats a failed push.
     let credential = match credential.session() {
         Some(s)
-            if s.can_refresh()
+            // Renewing writes the new session to a store; see `Token::is_from_env`.
+            if !from_env
+                && s.can_refresh()
                 && s.is_expiring(crate::oauth_refresh::SKEW, jiff::Timestamp::now()) =>
         {
             // Always verified: see `CERTIFICATE_LIMIT`.

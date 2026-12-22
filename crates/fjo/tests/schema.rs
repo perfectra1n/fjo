@@ -1,0 +1,126 @@
+//! `fjo schema` against what every command really lists.
+//!
+//! Bare `--json` is answered before any request, with no host and no token, so every porcelain
+//! leaf can be asked for its fields in a sandbox. This runs all of them and holds `fjo schema`'s
+//! table to the answers: a command that lists fields must have a row, and the row must list the
+//! same names in the same order. A row for a command that lists none is a failure too.
+
+use std::process::Command;
+
+/// Every porcelain leaf, and every group that is a command itself.
+fn leaves() -> Vec<String> {
+    fn collect(cmd: &clap::Command, path: String, out: &mut Vec<String>) {
+        let mut children = cmd.get_subcommands().filter(|c| c.get_name() != "help").peekable();
+        if children.peek().is_none() {
+            out.push(path);
+            return;
+        }
+        // A group that does something on its own is a command as well (`fjo ci`).
+        if !cmd.is_subcommand_required_set() {
+            out.push(path.clone());
+        }
+        for sub in children {
+            collect(sub, format!("{path} {}", sub.get_name()), out);
+        }
+    }
+    let root = fjo::cli::command();
+    let mut out = Vec::new();
+    for group in root.get_subcommands() {
+        if matches!(group.get_name(), "api" | "web" | "raw" | "help") {
+            continue;
+        }
+        collect(group, group.get_name().to_owned(), &mut out);
+    }
+    out
+}
+
+/// A placeholder for each argument `leaf` requires, and for one member of each required group,
+/// so that clap accepts the line and the command itself answers `--json`.
+fn required_args(leaf: &str) -> Vec<String> {
+    let mut cmd = fjo::cli::command();
+    // A group declared from its arguments (`group = "where"`) has no members until this.
+    cmd.build();
+    for word in leaf.split(' ') {
+        cmd = cmd.find_subcommand(word).unwrap_or_else(|| panic!("{leaf}")).clone();
+    }
+    let mut required: Vec<&clap::Arg> =
+        cmd.get_arguments().filter(|a| a.is_required_set()).collect();
+    for group in cmd.get_groups().filter(|g| g.is_required_set()) {
+        if let Some(first) = group.get_args().next()
+            && let Some(arg) = cmd.get_arguments().find(|a| a.get_id() == first)
+        {
+            required.push(arg);
+        }
+    }
+    let mut out = Vec::new();
+    for arg in required {
+        let repository = arg.get_value_names().is_some_and(|n| n.iter().any(|n| n == "OWNER/NAME"));
+        let value = arg.get_possible_values().first().map_or_else(
+            || if repository { "o/r" } else { "1" }.to_owned(),
+            |v| v.get_name().to_owned(),
+        );
+        let takes_value = arg.get_num_args().is_none_or(|n| n.takes_values());
+        match arg.get_long() {
+            Some(long) if takes_value => out.extend([format!("--{long}"), value]),
+            Some(long) => out.push(format!("--{long}")),
+            None => out.push(value),
+        }
+    }
+    out
+}
+
+/// Clap must accept the line [`listed`] runs. Otherwise its refusal would read as "this command
+/// lists nothing", and a leaf whose placeholders went stale would drop out of the test unnoticed.
+#[test]
+fn every_commands_placeholder_arguments_parse() {
+    let refused: Vec<String> = leaves()
+        .iter()
+        .filter_map(|leaf| {
+            let argv = ["fjo"].into_iter().chain(leaf.split(' ')).map(str::to_owned);
+            let argv = argv.chain(required_args(leaf)).chain(["--json".to_owned()]);
+            let e = fjo::cli::command().try_get_matches_from(argv).err()?;
+            Some(format!("{leaf}: {}", e.render()))
+        })
+        .collect();
+    assert!(refused.is_empty(), "extend `required_args`:\n{}", refused.join("\n"));
+}
+
+/// What `fjo <leaf> --json` lists, or `None` when it lists nothing (an error, or no table).
+fn listed(leaf: &str, dir: &std::path::Path) -> Option<Vec<String>> {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_fjo"));
+    c.current_dir(dir).env("FJO_CONFIG_DIR", dir).env("FJO_CREDENTIAL_STORE", "env");
+    for var in ["FJO_HOST", "FORGEJO_HOST", "FJ_FALLBACK_HOST", "FJO_TOKEN", "FORGEJO_TOKEN"] {
+        c.env_remove(var);
+    }
+    c.args(leaf.split(' ')).args(required_args(leaf)).arg("--json");
+    let out = c.output().expect("fjo runs");
+    let names: Vec<String> =
+        String::from_utf8_lossy(&out.stdout).lines().map(str::to_owned).collect();
+    (out.status.success() && !names.is_empty()).then_some(names)
+}
+
+fn schema_names(leaf: &str) -> Option<Vec<String>> {
+    fjo::cmd::schema::SCHEMA
+        .iter()
+        .find(|(l, _)| *l == leaf)
+        .map(|(_, fields)| fields.specs().iter().map(|s| s.name.to_owned()).collect())
+}
+
+#[test]
+fn fjo_schema_agrees_with_every_commands_bare_json() {
+    let dir = tempfile::tempdir().expect("a sandbox");
+    let mut problems = Vec::new();
+    for leaf in leaves() {
+        match (listed(&leaf, dir.path()), schema_names(&leaf)) {
+            (Some(got), Some(want)) if got != want => {
+                problems.push(format!("{leaf}: lists {got:?} but fjo schema says {want:?}"));
+            }
+            (Some(_), None) => problems.push(format!("{leaf}: lists --json fields but has no row")),
+            (None, Some(_)) => {
+                problems.push(format!("{leaf}: has a row but lists no --json fields"))
+            }
+            _ => {}
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}

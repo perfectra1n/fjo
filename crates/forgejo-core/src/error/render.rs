@@ -249,6 +249,9 @@ pub fn headline(kind: &ErrorKind) -> String {
         NoHostConfigured => "no Forgejo host configured".to_owned(),
         UnknownHost { given, .. } => format!("host {given} is not configured"),
         NotAuthenticated { host } => format!("you are not logged in to {host}"),
+        JobTokenElsewhere { host, .. } => {
+            format!("the token of this Forgejo Actions job is not for {host}")
+        }
         WebSessionMissing { host } => format!("no web session for {host}"),
         WebSessionExpired { host } => format!("your web session for {host} has expired"),
         WebLoginFailed { host, .. } => format!("{host} rejected the sign-in"),
@@ -262,6 +265,9 @@ pub fn headline(kind: &ErrorKind) -> String {
         CredFilePermissions { .. } => "your credentials file can be read by other users".to_owned(),
         InsecureRedirectRefused { to, .. } => {
             format!("refused to follow a redirect to {to} with certificate verification off")
+        }
+        RedirectedBodyRefused { .. } => {
+            "refused to send this request on to an address outside the instance".to_owned()
         }
         TlsVerificationDisabled => {
             "TLS certificate verification is off for this command".to_owned()
@@ -367,7 +373,8 @@ pub fn headline(kind: &ErrorKind) -> String {
 
         Usage(msg) => msg.clone(),
         UnknownJsonField { given, .. } => {
-            format!("unknown --json field: {given}")
+            // Not "--json": the same selection is made by --csv, and the message must fit both.
+            format!("unknown output field: {given}")
         }
         JqCompile { .. } => "invalid --jq expression".to_owned(),
         Template { .. } => "invalid --template syntax".to_owned(),
@@ -384,6 +391,7 @@ pub fn headline(kind: &ErrorKind) -> String {
         Upgrade(problem) => upgrade_headline(problem),
         Io(e) => format!("a local file operation failed: {e}"),
         Cancelled => "cancelled".to_owned(),
+        DryRunWithheld { what } => format!("dry run: withheld {what}"),
     }
 }
 
@@ -810,8 +818,12 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .fact("configured", if known.is_empty() { "(none)".to_owned() } else { known.join(", ") })
             .todo(Line::step(1, format!("fjo auth login --host {given}")).and_text("  (add it)"))
             .todo(Line::step(2, "fjo auth status").and_text("  (list configured hosts)"))
+            .todo(Line::step(3, format!("fjo ... --host {given}")).and_text(
+                "  (use the token in FJO_TOKEN or FORGEJO_TOKEN there, just this once)",
+            ))
             .todo(Line::note(
-                "git.example.org and www.git.example.org are separate hosts.",
+                "git.example.org and www.git.example.org are separate hosts. A host named only by \
+                 -R or a pasted URL is never sent the token in the environment.",
             )),
 
         NotAuthenticated { host } => a
@@ -826,6 +838,17 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(Line::note(
                 "in CI, set FJO_TOKEN or FORGEJO_TOKEN instead of logging in.",
             )),
+
+        JobTokenElsewhere { host, instance } => a
+            .fact("asked for", host)
+            .fact("the job runs on", instance.as_deref().unwrap_or("(FORGEJO_SERVER_URL is not set)"))
+            .todo(Line::text(
+                "the runner made the token in FORGEJO_TOKEN for this job, and fjo sends it to the \
+                 job's own instance only. For another one:",
+            ))
+            .todo(Line::step(1, format!("create a token on {host} and save it as a secret")))
+            .todo(Line::step(2, "set FJO_TOKEN to that secret in the step's env"))
+            .todo(Line::note("a GITHUB_TOKEN equal to FORGEJO_TOKEN is how fjo knows it is the job's.")),
 
         // ------------------------------------------------------------------ web session
         //
@@ -1096,6 +1119,16 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 "if that address is the instance itself, confirm it with whoever runs the \
                  instance before using it: this answer was not verified.",
             )),
+
+        RedirectedBodyRefused { from, to } => a
+            .fact("from", from)
+            .fact("to", to)
+            .todo(Line::text(
+                "the server answered with a redirect that asks for the request's contents to be \
+                 sent to another address. If that address is the instance itself, log in to it by \
+                 that name:",
+            ))
+            .todo(Line::step(1, "fjo auth login --host <the address in `to`>")),
 
         TlsVerificationDisabled => a
             .fact("risk", "anything on the network path can read your token")
@@ -1751,6 +1784,16 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(Line::text("check the operation's result before retrying."))
             .todo(Line::step(1, api_command(ctx)).and_text("  (check whether the request went through)"))
             .todo(Line::note("a request already sent may still have completed on the server.")),
+
+        // The command that would have run, verbatim for git and as its `fjo api` equivalent for
+        // a request: either is what "do it for real" means, one step at a time.
+        DryRunWithheld { what } => a
+            .todo(Line::text("no write was sent. Run the command again without --dry-run, or this step on its own:"))
+            .todo(Line::step(
+                1,
+                if what.starts_with("git ") { what.clone() } else { api_command(ctx) },
+            ))
+            .todo(Line::note("a dry run stops at its first write, because later steps depend on its result.")),
     }
 }
 
@@ -2002,6 +2045,7 @@ mod tests {
             NoHostConfigured => "NoHostConfigured",
             UnknownHost { .. } => "UnknownHost",
             NotAuthenticated { .. } => "NotAuthenticated",
+            JobTokenElsewhere { .. } => "JobTokenElsewhere",
             WebSessionMissing { .. } => "WebSessionMissing",
             WebSessionExpired { .. } => "WebSessionExpired",
             WebLoginFailed { .. } => "WebLoginFailed",
@@ -2020,6 +2064,7 @@ mod tests {
             CredFilePermissions { .. } => "CredFilePermissions",
             TlsVerificationDisabled => "TlsVerificationDisabled",
             InsecureRedirectRefused { .. } => "InsecureRedirectRefused",
+            RedirectedBodyRefused { .. } => "RedirectedBodyRefused",
             NotAGitRepo => "NotAGitRepo",
             RepoNotResolved { .. } => "RepoNotResolved",
             AmbiguousRemote { .. } => "AmbiguousRemote",
@@ -2054,6 +2099,7 @@ mod tests {
             Upgrade(_) => "Upgrade",
             Io(_) => "Io",
             Cancelled => "Cancelled",
+            DryRunWithheld { .. } => "DryRunWithheld",
         }
     }
 
@@ -2190,6 +2236,10 @@ mod tests {
             NoHostConfigured,
             UnknownHost { given: "codeberg.org".into(), known: vec!["git.example.org".into()] },
             NotAuthenticated { host: "git.example.org".into() },
+            JobTokenElsewhere {
+                host: "codeberg.org".into(),
+                instance: Some("https://git.example.org".into()),
+            },
             WebSessionMissing { host: "git.example.org".into() },
             WebSessionExpired { host: "git.example.org".into() },
             // Both shapes: the server's message is the useful half when there is one, and its
@@ -2270,6 +2320,10 @@ mod tests {
             InsecureRedirectRefused {
                 from: "https://git.example.org:443".into(),
                 to: "https://elsewhere.example:443".into(),
+            },
+            RedirectedBodyRefused {
+                from: "https://git.example.org/api/v1/repos/o/r/issues".into(),
+                to: "https://elsewhere.example/api/v1/repos/o/r/issues".into(),
             },
             NotAGitRepo,
             RepoNotResolved {
@@ -2524,6 +2578,7 @@ mod tests {
             UpdateAvailable { current: "0.3.4".into(), latest: "0.3.5".into() },
             Io(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "permission denied")),
             Cancelled,
+            DryRunWithheld { what: "POST https://git.example.org/api/v1/repos/o/r/issues".into() },
         ]
         .into_iter()
         .chain(all_upgrade_problems().into_iter().map(Upgrade))
@@ -3487,6 +3542,28 @@ mod tests {
             ErrorKind::InsecureRedirectRefused {
                 from: "https://git.example.org:443".into(),
                 to: "https://elsewhere.example:443".into(),
+            },
+            RequestCtx::default()
+        ));
+    }
+
+    #[test]
+    fn snapshot_job_token_elsewhere() {
+        insta::assert_snapshot!(snap(
+            ErrorKind::JobTokenElsewhere {
+                host: "codeberg.org".into(),
+                instance: Some("https://git.example.org".into()),
+            },
+            RequestCtx::default()
+        ));
+    }
+
+    #[test]
+    fn snapshot_redirected_body_refused() {
+        insta::assert_snapshot!(snap(
+            ErrorKind::RedirectedBodyRefused {
+                from: "https://git.example.org/api/v1/repos/o/r/issues".into(),
+                to: "https://elsewhere.example/api/v1/repos/o/r/issues".into(),
             },
             RequestCtx::default()
         ));

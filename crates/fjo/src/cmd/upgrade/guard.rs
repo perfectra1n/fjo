@@ -24,8 +24,9 @@ use super::place;
 /// with cgroup v2; and the path `/usr/local/bin/fjo` is also where a person puts a binary on an
 /// ordinary machine. The image is ours, so it can simply say what it is.
 ///
-/// Any non-empty value other than `0` counts. Somebody building their own image on top can
-/// set `FJO_CONTAINER=0` to take responsibility for updates themselves.
+/// Read as a switch ([`crate::env::switch`]): any value but `0` counts, even an empty one.
+/// Somebody building their own image on top can set `FJO_CONTAINER=0` to take responsibility
+/// for updates themselves.
 pub const CONTAINER_MARKER: &str = "FJO_CONTAINER";
 
 /// The facts about this machine that the refusals and the completion refresh depend on, read
@@ -45,10 +46,10 @@ pub struct Host {
 
 impl Host {
     pub fn from_env() -> Self {
-        let path = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+        use forgejo_core::config::Env as _;
+        let path = |k: &str| crate::env::PROCESS.get_os(k).map(PathBuf::from);
         Self {
-            container: std::env::var_os(CONTAINER_MARKER)
-                .is_some_and(|v| !v.is_empty() && v != "0"),
+            container: crate::env::switch(CONTAINER_MARKER),
             cargo_home: path("CARGO_HOME"),
             home: std::env::home_dir().filter(|h| !h.as_os_str().is_empty()),
             xdg_data_home: path("XDG_DATA_HOME"),

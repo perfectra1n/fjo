@@ -37,7 +37,7 @@ use clap::{Args as ClapArgs, Subcommand};
 use forgejo_client::Api;
 use forgejo_client::forgejo_model::{CreateUserOption, User};
 use forgejo_core::error::Result;
-use forgejo_core::http::{Paging, Request, encode};
+use forgejo_core::http::{Request, encode};
 use serde_json::{Map, Value};
 
 use crate::cmd::support::{self, Emit};
@@ -284,18 +284,13 @@ async fn list(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, args: &List)
         q = q.with_sort(s);
     }
 
-    let cap = support::item_cap(globals);
-    let (users, total) = if globals.paginate {
-        let users = support::drain(api.admin().search_users(&q), cap).await?;
-        let n = users.len() as u64;
-        (users, Some(n))
-    } else {
-        let (users, info) =
-            api.admin().search_users_page(&q, Paging { limit: cap, per_page: None }).await?;
-        (users, info.total_count)
-    };
+    let window = support::Window::new(globals);
+    let ops = api.admin();
+    let (users, total) = window
+        .counted(ops.search_users(&q), emit.machine(), |p| ops.search_users_page(&q, p))
+        .await?;
 
-    emit.many(&users, total, "accounts", |table, users| {
+    emit.many(&users, total, window, "accounts", |table, users| {
         table.headers(["LOGIN", "EMAIL", "ROLE", "STATE", "LAST LOGIN"]);
         for u in users {
             table.row([
@@ -430,17 +425,19 @@ async fn send_patch(api: &Api, username: &str, patch: Map<String, Value>) -> Res
 // -------------------------------------------------------------------------------- presentation
 
 fn prompt_password(emit: &Emit<'_>) -> Result<String> {
-    if !emit.term().tty {
-        return Err(support::usage(
-            "creating an account needs a password; pass --password, or run this on a terminal to \
-             be prompted for one",
-        ));
+    // The account a dry run would create is withheld, so the password it would carry is never
+    // sent; asking for one would make the preview cost a secret, as with `user token create`.
+    if crate::session::previews_writes() {
+        return Ok(forgejo_core::http::redact::MASK.to_owned());
     }
-    inquire::Password::new("Initial password:")
-        .with_display_toggle_enabled()
-        .without_confirmation()
-        .prompt()
-        .map_err(|_| forgejo_core::Error::new(forgejo_core::ErrorKind::Cancelled))
+    if !emit.term().tty || !support::may_prompt() {
+        return Err(support::usage(format!(
+            "creating an account needs a password, and fjo cannot ask for one ({}); pass \
+             --password",
+            support::interact::why_not_asked(None)
+        )));
+    }
+    support::interact::secret(support::interact::Needed::Flag("--password"), "Initial password:")
 }
 
 /// The words an operator scans for: whether the account can sign in at all.
@@ -702,6 +699,18 @@ mod tests {
         assert!(e.to_string().contains("--password"), "{e}");
     }
 
+    /// Bug this prevents: `admin user create --dry-run` without `--password` telling the user to
+    /// find a terminal, for a password the dry run would never send.
+    #[test]
+    fn a_dry_run_needs_no_password() {
+        crate::session::begin(&GlobalOpts { dry_run: true, ..GlobalOpts::default() });
+        let mut buf: Vec<u8> = Vec::new();
+        let globals = GlobalOpts::default();
+        let emit = Emit::new(&globals, None, &crate::output::Term::piped(), &mut buf).unwrap();
+        assert!(prompt_password(&emit).is_ok());
+        crate::session::begin(&GlobalOpts::default());
+    }
+
     #[test]
     fn the_list_view_says_whether_an_account_can_sign_in() {
         let users: Vec<User> = serde_json::from_str(
@@ -713,18 +722,24 @@ mod tests {
         .unwrap();
         let out =
             testing::captured(&GlobalOpts::default(), None, &crate::output::Term::tty(90), |e| {
-                e.many(&users, Some(3), "accounts", |table, users| {
-                    table.headers(["LOGIN", "EMAIL", "ROLE", "STATE", "LAST LOGIN"]);
-                    for u in users {
-                        table.row([
-                            u.login.clone(),
-                            u.email.clone(),
-                            if u.is_admin { "admin" } else { "user" }.to_owned(),
-                            state_of(u),
-                            String::new(),
-                        ]);
-                    }
-                })
+                e.many(
+                    &users,
+                    Some(3),
+                    crate::cmd::support::Window::ALL,
+                    "accounts",
+                    |table, users| {
+                        table.headers(["LOGIN", "EMAIL", "ROLE", "STATE", "LAST LOGIN"]);
+                        for u in users {
+                            table.row([
+                                u.login.clone(),
+                                u.email.clone(),
+                                if u.is_admin { "admin" } else { "user" }.to_owned(),
+                                state_of(u),
+                                String::new(),
+                            ]);
+                        }
+                    },
+                )
             });
         insta::assert_snapshot!(out);
     }

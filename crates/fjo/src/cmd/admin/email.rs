@@ -12,7 +12,6 @@
 use clap::{Args as ClapArgs, Subcommand};
 use forgejo_client::Api;
 use forgejo_core::error::Result;
-use forgejo_core::http::Paging;
 
 use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
@@ -42,7 +41,8 @@ pub fn op(cmd: &Cmd) -> &'static str {
 
 pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Cmd) -> Result<()> {
     let Cmd::Search(args) = cmd;
-    let cap = support::item_cap(globals);
+    let window = support::Window::new(globals);
+    let (ops, machine) = (api.admin(), emit.machine());
 
     // Two endpoints rather than one with an empty `q`: `/admin/emails/search` with no keyword
     // returns nothing on some releases, which would look like "no such address" for a command that
@@ -50,35 +50,17 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Cmd
     let (emails, total) = match &args.query {
         Some(q) => {
             let query = forgejo_client::query::AdminSearchEmailsQuery::default().with_q(q);
-            if globals.paginate {
-                let v = support::drain(api.admin().search_emails(&query), cap).await?;
-                let n = v.len() as u64;
-                (v, Some(n))
-            } else {
-                let (v, info) = api
-                    .admin()
-                    .search_emails_page(&query, Paging { limit: cap, per_page: None })
-                    .await?;
-                (v, info.total_count)
-            }
+            let probe = |p| ops.search_emails_page(&query, p);
+            window.counted(ops.search_emails(&query), machine, probe).await?
         }
         None => {
             let query = forgejo_client::query::AdminGetAllEmailsQuery::default();
-            if globals.paginate {
-                let v = support::drain(api.admin().get_all_emails(&query), cap).await?;
-                let n = v.len() as u64;
-                (v, Some(n))
-            } else {
-                let (v, info) = api
-                    .admin()
-                    .get_all_emails_page(&query, Paging { limit: cap, per_page: None })
-                    .await?;
-                (v, info.total_count)
-            }
+            let probe = |p| ops.get_all_emails_page(&query, p);
+            window.counted(ops.get_all_emails(&query), machine, probe).await?
         }
     };
 
-    emit.many(&emails, total, "email addresses", |table, emails| {
+    emit.many(&emails, total, window, "email addresses", |table, emails| {
         table.headers(["EMAIL", "ACCOUNT", "PRIMARY", "VERIFIED"]);
         for e in emails {
             table.row([
@@ -96,7 +78,6 @@ mod tests {
     use super::*;
     use crate::cmd::support::testing;
     use forgejo_core::http::FakeTransport;
-    use forgejo_core::http::transport::Canned;
     use std::sync::Arc;
 
     const FOUND: &str = r#"[{"email":"ada@example.invalid","username":"ada","primary":true,
@@ -107,9 +88,9 @@ mod tests {
             FakeTransport::new(),
             "GET",
             "/api/v1/admin/emails/search",
-            Canned::json(200, FOUND),
+            testing::one_page(FOUND),
         );
-        Arc::new(testing::on(fake, "GET", "/api/v1/admin/emails", Canned::json(200, FOUND)))
+        Arc::new(testing::on(fake, "GET", "/api/v1/admin/emails", testing::one_page(FOUND)))
     }
 
     /// Bug this prevents: sending an empty `q` to the search route when no query was given. Some
@@ -129,13 +110,11 @@ mod tests {
                 .unwrap();
             run(&api, &globals, &mut emit, &Cmd::Search(Search { query: None })).await.unwrap();
         }
-        let paths: Vec<String> = fake.calls().into_iter().map(|c| c.path).collect();
-        assert_eq!(
-            paths,
-            vec!["/api/v1/admin/emails/search".to_owned(), "/api/v1/admin/emails".to_owned(),]
-        );
-        assert_eq!(fake.calls()[0].query_param("q"), Some("ada"));
-        assert_eq!(fake.calls()[1].query_param("q"), None);
+        let searched = testing::calls(&fake, "GET", "/api/v1/admin/emails/search");
+        let listed = testing::calls(&fake, "GET", "/api/v1/admin/emails");
+        assert_eq!((searched.len(), listed.len()), (1, 1));
+        assert_eq!(searched[0].query_param("q"), Some("ada"));
+        assert_eq!(listed[0].query_param("q"), None);
     }
 
     /// The whole reason this command exists is the `ACCOUNT` column: an address on its own is not

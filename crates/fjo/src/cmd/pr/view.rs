@@ -9,6 +9,7 @@ use super::common;
 use crate::cmd::support;
 use crate::global::GlobalOpts;
 use crate::output::color::{paint, style_by_name};
+use crate::output::escape;
 use crate::runtime::Runtime;
 
 #[derive(Debug, ClapArgs)]
@@ -53,9 +54,11 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         let comments = comments_for(&api, &found, args.comments && !is_machine(&wanted)).await?;
 
         common::emit_or(&rt, globals, &wanted, &found.pr, || {
-            let mut out = std::io::stdout().lock();
-            out.write_all(common::detail(&found.pr, rt.term(), true).as_bytes())?;
+            let mut out = support::Sink::new(globals);
+            let pr = escape::shown(rt.term(), found.pr.clone())?;
+            out.write_all(common::detail(&pr, rt.term(), true).as_bytes())?;
             if args.comments {
+                let comments = escape::shown(rt.term(), comments)?;
                 out.write_all(render_comments(&comments, rt.term()).as_bytes())?;
             }
             out.flush()?;

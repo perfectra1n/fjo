@@ -1,0 +1,16 @@
+---
+source: crates/forgejo-core/src/error/render.rs
+expression: "snap(ErrorKind::JobTokenElsewhere\n{\n    host: \"codeberg.org\".into(), instance:\n    Some(\"https://git.example.org\".into()),\n}, RequestCtx::default())"
+---
+error: the token of this Forgejo Actions job is not for codeberg.org
+
+  asked for:       codeberg.org
+  the job runs on: https://git.example.org
+
+what to do:
+  the runner made the token in FORGEJO_TOKEN for this job, and fjo sends it to
+  the job's own instance only. For another one:
+  1. create a token on codeberg.org and save it as a secret
+  2. set FJO_TOKEN to that secret in the step's env
+  note: a GITHUB_TOKEN equal to FORGEJO_TOKEN is how fjo knows it is the
+        job's.

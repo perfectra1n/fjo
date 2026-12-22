@@ -17,7 +17,7 @@
 
 use clap::Args as ClapArgs;
 use forgejo_client::Api;
-use forgejo_core::context::git::{CloneSpec, FetchSpec, GitCtx};
+use forgejo_core::context::git::{CloneSpec, FetchSpec};
 use forgejo_core::context::{RESOLVED_BASE, resolved_key};
 use forgejo_core::types::RepoSlug;
 use forgejo_core::{Error, ErrorKind, Result};
@@ -101,10 +101,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             support::machine::Wanted::Machine(m) => {
                 support::machine::emit(&rt, globals, m, support::to_value(&fork)?)
             }
-            _ => {
-                println!("{}", fork.html_url);
-                Ok(())
-            }
+            _ => support::say(&fork.html_url),
         }
     })
 }

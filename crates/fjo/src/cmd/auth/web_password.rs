@@ -14,7 +14,7 @@
 //! the prompt (or stdin) straight into [`forgejo_core::web::password`] and is dropped. Nothing
 //! in this file should ever read `let password = ...`.
 
-use forgejo_core::config::{HostKey, Slot};
+use forgejo_core::config::{EnvSecrets, HostKey, Slot};
 use forgejo_core::error::{Error, ErrorKind, Result};
 use forgejo_core::http::TlsPolicy;
 use forgejo_core::web::{LoginStep, WebClient, WebCredential, login, session};
@@ -35,7 +35,7 @@ pub struct Ctx<'a> {
 }
 
 pub fn run(mut setup: Setup, ctx: Ctx<'_>) -> Result<()> {
-    let client = crate::runtime::web_client(&ctx.url, ctx.tls)?;
+    let client = crate::runtime::web_client(&setup.hosts, &ctx.url, ctx.tls)?;
     let user = ask_user(&ctx)?;
 
     let cred = crate::runtime::block_on_value(sign_in(&client, &user, &ctx));
@@ -49,9 +49,14 @@ pub fn run(mut setup: Setup, ctx: Ctx<'_>) -> Result<()> {
     store(&mut setup, &ctx.key, &cred)?;
 
     let when = cred.remember_expires_at.strftime("%Y-%m-%d");
-    println!("✓ web session for {} on {} stored; it lapses on {when}", cred.user, ctx.key);
-    println!("  renew it with `fjo auth login --host {} --with-password`", ctx.key);
-    Ok(())
+    crate::cmd::support::say(format!(
+        "✓ web session for {} on {} stored; it lapses on {when}",
+        cred.user, ctx.key
+    ))?;
+    crate::cmd::support::say(format!(
+        "  renew it with `fjo auth login --host {} --with-password`",
+        ctx.key
+    ))
 }
 
 /// The two legs of a sign-in, with the second only when Forgejo asks for it.
@@ -67,9 +72,11 @@ async fn sign_in(client: &WebClient, user: &str, ctx: &Ctx<'_>) -> Result<WebCre
         LoginStep::TotpRequired { state } => {
             let code = match ctx.otp {
                 Some(c) => c.to_owned(),
-                None if ctx.interactive => inquire::Text::new("Two-factor code:")
-                    .prompt()
-                    .map_err(|e| prompt_failed(&e.to_string()))?,
+                None if ctx.interactive => crate::cmd::support::interact::ask(
+                    crate::cmd::support::interact::Needed::Flag("--otp"),
+                    "Two-factor code:",
+                    None,
+                )?,
                 None => {
                     return Err(Error::new(ErrorKind::Usage(
                         "this account needs a two-factor code: pass it with --otp <CODE>"
@@ -102,43 +109,31 @@ fn ask_user(ctx: &Ctx<'_>) -> Result<String> {
                 .to_owned(),
         )));
     }
-    inquire::Text::new("Username:")
-        .prompt()
-        .map(|s| s.trim().to_owned())
-        .map_err(|e| prompt_failed(&e.to_string()))
+    crate::cmd::support::interact::ask(
+        crate::cmd::support::interact::Needed::Flag("--login"),
+        "Username:",
+        None,
+    )
+    .map(|s| s.trim().to_owned())
 }
 
 /// Hidden on a terminal, a line from stdin otherwise, so CI can pipe one in.
 fn read_password(ctx: &Ctx<'_>) -> Result<String> {
-    if ctx.interactive {
-        return inquire::Password::new("Password:")
-            .without_confirmation()
-            .prompt()
-            .map_err(|e| prompt_failed(&e.to_string()));
-    }
-    let mut line = String::new();
-    std::io::BufRead::read_line(&mut std::io::stdin().lock(), &mut line)
-        .map_err(|e| Error::new(ErrorKind::Usage(format!("could not read a password: {e}"))))?;
-    let trimmed = line.trim_end_matches(['\n', '\r']);
-    if trimmed.is_empty() {
-        return Err(Error::new(ErrorKind::Usage(
-            "no password on stdin; pipe one in, or run this on a terminal".to_owned(),
-        )));
-    }
-    Ok(trimmed.to_owned())
+    crate::cmd::support::interact::secret_or_stdin(
+        ctx.interactive,
+        crate::cmd::support::interact::Needed::Value("the password"),
+        "Password:",
+        "no password: pipe one in, or run this on a terminal",
+        crate::cmd::support::interact::Piped::Line,
+    )
 }
 
 pub(crate) fn store(setup: &mut Setup, key: &HostKey, cred: &WebCredential) -> Result<()> {
-    let mut creds = forgejo_core::config::Credentials::new(crate::cmd::auth::common::env())
-        .with_preference(setup.config.credential_store(Some(key.as_str())));
+    let mut creds = setup.credentials(key, EnvSecrets::default());
     let doc = cred.to_json()?;
     creds.store_in(&mut setup.hosts, key, &cred.user, Slot::Web, &doc, Vec::new(), None)?;
     for kind in creds.take_warnings() {
         warn(&kind);
     }
     setup.hosts.save_if_dirty()
-}
-
-fn prompt_failed(why: &str) -> Error {
-    Error::new(ErrorKind::Usage(format!("could not read the prompt: {why}")))
 }

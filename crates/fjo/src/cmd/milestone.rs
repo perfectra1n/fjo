@@ -71,10 +71,6 @@ pub struct ListArgs {
     /// Which milestones to show
     #[arg(short = 's', long, value_enum, default_value_t = State::Open)]
     pub state: State,
-
-    /// Maximum number of milestones (also settable as --limit)
-    #[arg(short = 'L', value_name = "N")]
-    pub limit: Option<usize>,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -132,10 +128,6 @@ pub struct IssuesArgs {
     /// Which issues to show
     #[arg(short = 's', long, value_enum, default_value_t = State::Open)]
     pub state: State,
-
-    /// Maximum number of issues (also settable as --limit)
-    #[arg(short = 'L', value_name = "N")]
-    pub limit: Option<usize>,
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
@@ -167,8 +159,12 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 async fn list(cx: &Cx, globals: &GlobalOpts, a: &ListArgs) -> Result<()> {
     let query =
         forgejo_client::query::IssueGetMilestonesListQuery::default().with_state(a.state.as_str());
-    let cap = support::limit(a.limit, globals);
-    let mut stream = cx.api.issue().get_milestones_list(cx.owner()?, cx.name()?, &query).take(cap);
+    let window = support::Window::new(globals);
+    let mut stream = std::pin::pin!(window.apply(cx.api.issue().get_milestones_list(
+        cx.owner()?,
+        cx.name()?,
+        &query
+    )));
 
     let mut milestones: Vec<Milestone> = Vec::new();
     while let Some(item) = stream.next().await {
@@ -178,20 +174,20 @@ async fn list(cx: &Cx, globals: &GlobalOpts, a: &ListArgs) -> Result<()> {
     if cx.out.is_machine() {
         return cx.out.machine(support::to_value(&milestones)?, &cx.term);
     }
-    if milestones.is_empty() {
-        support::note(&cx.term, &format!("no {} milestones in {}", a.state.as_str(), cx.repo()?));
-        return cx.out.table(&Table::new(&cx.term));
-    }
-
     // What the capped stream could not say — see `support::total_if_truncated`.
     let total = {
         let (owner, name) = (cx.owner()?, cx.name()?);
         let ops = cx.api.issue();
-        support::total_if_truncated(milestones.len(), cap, |p| {
+        support::total_if_truncated(milestones.len(), window, |p| {
             ops.get_milestones_list_page(owner, name, &query, p)
         })
         .await
     };
+    if milestones.is_empty() {
+        let otherwise = format!("no {} milestones in {}", a.state.as_str(), cx.repo()?);
+        support::note(&cx.term, &window.empty_note(total, otherwise));
+        return cx.out.table(&Table::new(&cx.term));
+    }
 
     let mut table = Table::new(&cx.term);
     table.headers(["TITLE", "STATE", "OPEN", "CLOSED", "DUE", "UPDATED"]);
@@ -297,8 +293,9 @@ async fn issues(cx: &Cx, globals: &GlobalOpts, a: &IssuesArgs) -> Result<()> {
         .with_state(a.state.as_str())
         .with_type("issues")
         .with_milestones(&milestone.title);
-    let cap = support::limit(a.limit, globals);
-    let mut stream = cx.api.issue().list_issues(cx.owner()?, cx.name()?, &query).take(cap);
+    let window = support::Window::new(globals);
+    let mut stream =
+        std::pin::pin!(window.apply(cx.api.issue().list_issues(cx.owner()?, cx.name()?, &query)));
 
     let mut found = Vec::new();
     while let Some(item) = stream.next().await {
@@ -309,10 +306,9 @@ async fn issues(cx: &Cx, globals: &GlobalOpts, a: &IssuesArgs) -> Result<()> {
         return cx.out.machine(support::to_value(&found)?, &cx.term);
     }
     if found.is_empty() {
-        support::note(
-            &cx.term,
-            &format!("no {} issues in milestone {:?}", a.state.as_str(), milestone.title),
-        );
+        let otherwise =
+            format!("no {} issues in milestone {:?}", a.state.as_str(), milestone.title);
+        support::note(&cx.term, &window.empty_note(None, otherwise));
         return cx.out.table(&Table::new(&cx.term));
     }
 
@@ -532,7 +528,7 @@ mod tests {
         let buf = Arc::new(Mutex::new(Vec::new()));
         let globals = GlobalOpts::default();
         let cx = cx(fake, &buf, &globals, Term::tty(90), forgejo_client::fields::FIELDS_MILESTONE);
-        let args = ListArgs { state: State::Open, limit: None };
+        let args = ListArgs { state: State::Open };
         list(&cx, &globals, &args).await.unwrap();
         insta::assert_snapshot!("list_human", text(&buf));
     }
@@ -546,7 +542,7 @@ mod tests {
             ..GlobalOpts::default()
         };
         let cx = cx(fake, &buf, &globals, Term::piped(), forgejo_client::fields::FIELDS_MILESTONE);
-        let args = ListArgs { state: State::Open, limit: None };
+        let args = ListArgs { state: State::Open };
         list(&cx, &globals, &args).await.unwrap();
         insta::assert_snapshot!("list_json", text(&buf));
     }
@@ -570,11 +566,7 @@ mod tests {
         let globals = GlobalOpts::default();
         let cx =
             cx(fake.clone(), &buf, &globals, Term::tty(90), forgejo_client::fields::FIELDS_ISSUE);
-        let args = IssuesArgs {
-            target: TitleArgs { title: "1.0".to_owned() },
-            state: State::Open,
-            limit: None,
-        };
+        let args = IssuesArgs { target: TitleArgs { title: "1.0".to_owned() }, state: State::Open };
         issues(&cx, &globals, &args).await.unwrap();
 
         let call = fake
