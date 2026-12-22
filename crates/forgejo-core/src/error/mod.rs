@@ -323,11 +323,13 @@ pub enum WebAnswer {
     Silent,
     /// A redirect to the same route under a new name: the repository, or its owner, was renamed
     /// or transferred. Nothing was done. A repository's names are `owner/name`, an owner's are
-    /// the owner's alone.
-    Moved { from: String, to: String },
-    /// A redirect elsewhere, masked: a page the user has to deal with first, such as a password
-    /// change or setting up two-factor authentication.
-    Redirected { to: String },
+    /// the owner's alone. `by_url` is whether the command line named it with the URL of a page in
+    /// it, which `-R` cannot contradict.
+    Moved { from: String, to: String, by_url: bool },
+    /// A redirect elsewhere, masked. `account` is whether it is to a page of the user's own
+    /// (`/user/…`), which has to be dealt with first: a password change, or setting up two-factor
+    /// authentication.
+    Redirected { to: String, account: bool },
 }
 
 /// Why the OAuth redirect never arrived. Two shapes, one variant, because the facts differ

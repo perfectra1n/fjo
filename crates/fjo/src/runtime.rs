@@ -34,7 +34,7 @@
 //! over SSH, in containers, and in CI — exactly where a CLI runs — so making it fatal would
 //! break the tool in its most common environment.
 
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell};
 use std::path::Path;
 use std::time::Duration;
 
@@ -101,6 +101,8 @@ pub struct Runtime {
     /// otherwise. Still a cell rather than a plain field because resolution legitimately fails
     /// on a command that needs no repository, and that must not fail the command.
     repo: OnceCell<RepoContext>,
+    /// Whether [`Runtime::repo_of_url`] answered which repository this is about.
+    named_by_url: Cell<bool>,
 }
 
 impl Runtime {
@@ -253,6 +255,7 @@ impl Runtime {
             env_secrets_for,
             env_session: None,
             repo: seeded(resolved),
+            named_by_url: Cell::new(false),
         };
 
         for warning in &warnings {
@@ -393,6 +396,7 @@ impl Runtime {
                 ))));
             }
         }
+        self.named_by_url.set(true);
         let ctx = RepoContext {
             host: self.host.clone(),
             login: self.login.clone(),
@@ -401,6 +405,11 @@ impl Runtime {
         };
         self.trace(&format!("repo {} via {}", ctx.slug, ctx.source));
         Ok((ctx, page.page))
+    }
+
+    /// Whether the repository came from the URL of a page in it, on the command line.
+    pub fn repo_was_named_by_url(&self) -> bool {
+        self.named_by_url.get()
     }
 
     /// One `--debug` line. Deliberately never prints headers or request bodies: the
@@ -1297,6 +1306,7 @@ pub mod testing {
             env_secrets_for: EnvSecrets::default(),
             env_session: None,
             repo: OnceCell::new(),
+            named_by_url: Cell::new(false),
         })
     }
 }

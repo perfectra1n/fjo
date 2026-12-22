@@ -589,12 +589,8 @@ async fn internal_id(
     globals: &GlobalOpts,
     number: IssueIndex,
 ) -> Result<IssueId> {
-    let (owner, name) = {
-        let repo = rt.repo(globals)?;
-        (repo.slug.owner.clone(), repo.slug.name.clone())
-    };
-    let path = format!("{owner}/{name}/issues/{number}");
-    let resp = crate::web::page(rt, &path).await?;
+    let slug = rt.repo(globals)?.slug.clone();
+    let resp = crate::web::issue_page(rt, &slug, number).await?;
     parse::parse_issue_id(&resp.text())
 }
 

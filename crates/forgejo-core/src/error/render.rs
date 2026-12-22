@@ -402,9 +402,9 @@ pub fn headline(kind: &ErrorKind) -> String {
                 format!("Forgejo refused that: {}", m.trim_end_matches('.'))
             }
             WebAnswer::Silent => format!("Forgejo answered HTTP {status} to {path}"),
-            WebAnswer::Moved { from, to } => format!("{from} has moved to {to}"),
-            WebAnswer::Redirected { to } => {
-                format!("Forgejo sent {path} on to {to} instead of doing it")
+            WebAnswer::Moved { from, to, .. } => format!("{from} has moved to {to}"),
+            WebAnswer::Redirected { to, .. } => {
+                format!("Forgejo answered {path} by sending it on to {to}")
             }
         },
         WebLoginFailed { host, .. } => format!("{host} rejected the sign-in"),
@@ -747,6 +747,11 @@ fn api_words(ctx: &RequestCtx, rel: &str, method: Option<&str>) -> String {
         Some(m) => format!("api -X {m} {rel}"),
     };
     here(ctx, None, &words, None)
+}
+
+/// Whether the request only asked for something, so that a refusal changed nothing by its nature.
+fn reads(ctx: &RequestCtx) -> bool {
+    ctx.method.as_deref() == Some("GET")
 }
 
 /// A best-effort web URL for this instance, for "do it in the UI" advice.
@@ -1214,10 +1219,23 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
 
         WebRefused { path, status, answer } => {
             let a = a.fact("path", path).fact("status", status.to_string());
+            let nothing = if reads(ctx) { "nothing was read." } else { "nothing was changed." };
             match answer {
-                WebAnswer::Moved { to, .. } => {
+                WebAnswer::Moved { from, to, by_url: true } => a
+                    .todo(Line::text(format!("{nothing} Name it by its new name:")))
+                    .todo(
+                        Line::text(format!(
+                            "1. repeat the command with {to} in place of {from} in the URL"
+                        ))
+                        .hang(3),
+                    )
+                    .todo(
+                        Line::step(2, api_words(ctx, &format!("repos/{to}"), None))
+                            .and_text("  (is it the one you mean?)"),
+                    ),
+                WebAnswer::Moved { to, by_url: false, .. } => {
                     let flag = if to.contains('/') { "-R" } else { "--owner" };
-                    a.todo(Line::text("nothing was changed. Name it by its new name:"))
+                    a.todo(Line::text(format!("{nothing} Name it by its new name:")))
                         .todo(Line::text("1. repeat the command with ").and_cmd(format!(
                             "{flag} {}",
                             crate::dry_run::shell_word(to)
@@ -1227,11 +1245,24 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                              one with git remote set-url.",
                         ))
                 }
-                WebAnswer::Redirected { .. } => a
-                    .todo(Line::text(
-                        "nothing was changed. The server wants something done in the browser \
-                         first, such as a new password or two-factor authentication.",
-                    ))
+                WebAnswer::Redirected { account: false, .. } => a
+                    .todo(Line::text(format!(
+                        "{nothing} The server has another page for this than fjo expects."
+                    )))
+                    .todo(
+                        Line::text("1. see what the page says in a browser: ")
+                            .and_url(format!("{}/{path}", web_base(ctx)))
+                            .hang(3),
+                    )
+                    .todo(
+                        Line::step(2, here(ctx, None, "auth status", None))
+                            .and_text("  (which account is it?)"),
+                    ),
+                WebAnswer::Redirected { account: true, .. } => a
+                    .todo(Line::text(format!(
+                        "{nothing} The server wants something done in the browser first, such as \
+                         a new password or two-factor authentication."
+                    )))
                     .todo(Line::text("1. sign in to the web interface and do what it asks"))
                     .todo(Line::step(2, here(ctx, None, "auth login --with-password", None)))
                     .todo(Line::text("3. repeat the command")),
@@ -2805,17 +2836,34 @@ mod tests {
             WebRefused {
                 path: "o/r/actions/disable".into(),
                 status: 301,
-                answer: WebAnswer::Moved { from: "o/r".into(), to: "new/name".into() },
+                answer: WebAnswer::Moved { from: "o/r".into(), to: "new/name".into(), by_url: false },
             },
             WebRefused {
                 path: "o/-/projects/new".into(),
                 status: 307,
-                answer: WebAnswer::Moved { from: "o".into(), to: "new".into() },
+                answer: WebAnswer::Moved { from: "o".into(), to: "new".into(), by_url: false },
             },
             WebRefused {
                 path: "o/r/actions/disable".into(),
                 status: 303,
-                answer: WebAnswer::Redirected { to: "/user/settings/change_password".into() },
+                answer: WebAnswer::Redirected {
+                    to: "/user/settings/change_password".into(),
+                    account: true,
+                },
+            },
+            WebRefused {
+                path: "o/r/actions/disable".into(),
+                status: 301,
+                answer: WebAnswer::Moved {
+                    from: "o/r".into(),
+                    to: "new/name".into(),
+                    by_url: true,
+                },
+            },
+            WebRefused {
+                path: "o/r/issues/3".into(),
+                status: 303,
+                answer: WebAnswer::Redirected { to: "/o/r".into(), account: false },
             },
             // Both shapes: the server's message is the useful half when there is one, and its
             // absence must not produce advice with an empty fact line.
@@ -4277,6 +4325,36 @@ mod tests {
         );
         assert!(https.contains("https://git.example.org"), "{https}");
         assert!(!https.contains("http://git.example.org"), "{https}");
+    }
+
+    /// Bug this prevents: "nothing was changed" and a new password advised for a page that was
+    /// only read and led somewhere ordinary, and `-R new/name` advised to someone who typed a
+    /// URL, which that contradicts.
+    #[test]
+    fn a_redirect_is_answered_by_where_it_leads_and_what_was_asked() {
+        let said = |method: &str, answer| {
+            let at = RequestCtx {
+                method: Some(method.into()),
+                web_root: Some("http://h:3000/f".into()),
+                ..RequestCtx::default()
+            };
+            snap(ErrorKind::WebRefused { path: "o/r/issues/3".into(), status: 303, answer }, at)
+        };
+        let to = |to: &str, account| WebAnswer::Redirected { to: to.into(), account };
+        let read = said("GET", to("/o/r", false));
+        assert!(read.contains("nothing was read"), "{read}");
+        assert!(read.contains("http://h:3000/f/o/r/issues/3"), "{read}");
+        assert!(!read.contains("password") && !read.contains("changed"), "{read}");
+        let account = said("POST", to("/user/settings/change_password", true));
+        assert!(account.contains("nothing was changed"), "{account}");
+        assert!(account.contains("--with-password"), "{account}");
+
+        let moved = |by_url| {
+            said("POST", WebAnswer::Moved { from: "o/r".into(), to: "n/m".into(), by_url })
+        };
+        assert!(moved(false).contains("-R n/m"), "{}", moved(false));
+        assert!(!moved(true).contains("-R"), "{}", moved(true));
+        assert!(moved(true).contains("n/m in place of o/r in the URL"), "{}", moved(true));
     }
 
     /// Bug this prevents: every remedy that names the instance writing `--host [::1]:3000`, which

@@ -328,6 +328,66 @@ fn a_projects_page_that_is_not_there_is_not_an_empty_one() {
     }
 }
 
+/// Bug this prevents: `-R new/name` advised for a repository the command line named with a URL.
+#[test]
+fn a_rename_is_answered_in_the_form_the_repository_was_named_in() {
+    let resolve = |argv| Case {
+        argv,
+        reads: all_cases()
+            .iter()
+            .find(|c| c.argv.starts_with(&["pr", "resolve"]))
+            .expect("a `pr resolve` case")
+            .reads,
+        git: checkout,
+    };
+    let by_url: &[&str] = &["pr", "resolve", "https://forge.test/o/r/pulls/5#issuecomment-123"];
+    for (argv, url) in
+        [(by_url, true), (&["pr", "resolve", "5", "--comment", "123", "-R", "o/r"], false)]
+    {
+        let case = resolve(argv);
+        let sent = run_with(&case, false).sent;
+        let to_web = sent.iter().find(|s| !s.contains("/api/v1/")).expect("a web write");
+        let (_, path) = to_web.split_once(' ').expect("METHOD PATH");
+        let moved = Canned::new(301).with_header("location", path.replace("/o/r/", "/n/m/"));
+        let fake = signs_in(transport(case.reads)).on(Method::POST, path, moved);
+        let e = run_on(&case, false, Arc::new(fake)).result.expect_err("moved");
+        let forgejo_core::ErrorKind::WebRefused { answer, .. } = e.kind() else { panic!("{e}") };
+        let forgejo_core::error::WebAnswer::Moved { by_url, .. } = answer else { panic!("{e}") };
+        assert_eq!(*by_url, url, "{argv:?}");
+    }
+}
+
+/// Bug this prevents: `project card add N` failing for a pull request, which Forgejo keeps at
+/// `/pulls/N`, with advice to change a password. No other redirect is followed.
+#[test]
+fn a_card_is_an_issue_or_a_pull_request() {
+    let add = all_cases()
+        .into_iter()
+        .find(|c| c.argv.starts_with(&["project", "card", "add"]))
+        .expect("a case");
+    let (issue, board) = add.reads.split_last().expect("the board, then the issue");
+    assert_eq!(issue.0, "/o/r/issues/4");
+    let away = |to: &str| Canned::new(303).with_header("location", to);
+    let page = || Canned::html(200, r#"<div data-issue-id="77"></div>"#);
+    for (to, works) in [
+        ("/o/r/pulls/4", true),
+        ("https://forge.test/O/R/pulls/4", true),
+        ("/o/r/pulls/5", false),
+        ("/o/other/pulls/4", false),
+        ("https://evil.example/o/r/pulls/4", false),
+    ] {
+        let fake = ["/o/r/pulls/4", "/o/r/pulls/5", "/o/other/pulls/4"]
+            .into_iter()
+            .fold(signs_in(transport(board)), |f, path| f.on(Method::GET, path, page()))
+            .on(Method::GET, "/o/r/issues/4", away(to))
+            .on(Method::POST, "/o/r/issues/projects", Canned::json(200, "{}"));
+        let done = run_on(add, false, Arc::new(fake));
+        assert_eq!(done.result.is_ok(), works, "{to}: {:?}", done.result);
+        let wrote = done.sent.iter().any(|s| s.starts_with("POST"));
+        assert_eq!(wrote, works, "{to}: {:?}", done.sent);
+    }
+}
+
 /// `project card move` previews the request the board's own page would send: the route with the
 /// column's id, and the issue's internal id in a JSON body.
 #[test]

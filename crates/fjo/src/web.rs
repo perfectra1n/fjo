@@ -29,6 +29,8 @@ use forgejo_core::ErrorKind;
 use forgejo_core::dry_run::{Withheld, WithheldRequest};
 use forgejo_core::error::{Error, Result, Route, WebAnswer, usage};
 use forgejo_core::http::{Method, redact};
+use forgejo_core::types::RepoSlug;
+use forgejo_core::types::ids::IssueIndex;
 use forgejo_core::web::session;
 use forgejo_core::web::{
     Cookie, SESSION_COOKIE, WebBody, WebClient, WebCredential, WebResponse, flash_error,
@@ -280,6 +282,28 @@ pub(crate) async fn page(rt: &mut Runtime, path: &str) -> Result<WebResponse> {
     Err(refused(rt, &Method::GET, path, &resp))
 }
 
+/// The page of issue `number`, or of the pull request with that number: Forgejo answers a pull
+/// request's `/issues/N` with a redirect to its `/pulls/N`. That one redirect is followed, and
+/// no other.
+pub(crate) async fn issue_page(
+    rt: &mut Runtime,
+    slug: &RepoSlug,
+    number: IssueIndex,
+) -> Result<WebResponse> {
+    let path = format!("{slug}/issues/{number}");
+    let resp = request(rt, Method::GET, &path, WebBody::None).await?;
+    if resp.status.is_success() {
+        return Ok(resp);
+    }
+    let pull = format!("{slug}/pulls/{number}");
+    let is_pull = resp.status.is_redirection()
+        && resp
+            .location()
+            .and_then(|to| on_instance(rt.client().web_base(), to))
+            .is_some_and(|to| to.eq_ignore_ascii_case(&pull));
+    if is_pull { page(rt, &pull).await } else { Err(refused(rt, &Method::GET, &path, &resp)) }
+}
+
 /// What `resp` says about a request for `path` that was not carried out, in the server's words
 /// where it gave any.
 fn refused(rt: &Runtime, method: &Method, path: &str, resp: &WebResponse) -> Error {
@@ -291,9 +315,12 @@ fn refused(rt: &Runtime, method: &Method, path: &str, resp: &WebResponse) -> Err
     let answer = match resp.location().filter(|_| resp.status.is_redirection()) {
         Some(to) => {
             let landing = on_instance(rt.client().web_base(), to);
-            landing
-                .and_then(|to| moved(path, to))
-                .unwrap_or_else(|| WebAnswer::Redirected { to: redact::url(to).into_owned() })
+            landing.and_then(|to| moved(path, to, rt.repo_was_named_by_url())).unwrap_or_else(
+                || WebAnswer::Redirected {
+                    to: redact::url(to).into_owned(),
+                    account: landing.is_some_and(|to| to.starts_with("user/")),
+                },
+            )
         }
         None => said(resp).map_or(WebAnswer::Silent, WebAnswer::Said),
     };
@@ -303,6 +330,7 @@ fn refused(rt: &Runtime, method: &Method, path: &str, resp: &WebResponse) -> Err
     e.ctx.path = Some(path.to_owned());
     e.ctx.status = Some(status);
     e.ctx.route = Route::Web;
+    e.ctx.web_root = Some(redact::url(rt.client().web_base()).into_owned());
     e
 }
 
@@ -334,7 +362,7 @@ fn on_instance<'a>(base: &str, to: &'a str) -> Option<&'a str> {
 }
 
 /// The rename behind a redirect from `path` to the same route under another owner or name.
-fn moved(path: &str, to: &str) -> Option<WebAnswer> {
+fn moved(path: &str, to: &str, by_url: bool) -> Option<WebAnswer> {
     let split = |p: &str| {
         let mut parts = p.trim_matches('/').splitn(3, '/').map(str::to_owned);
         Some((parts.next()?, parts.next()?, parts.next()?))
@@ -345,9 +373,10 @@ fn moved(path: &str, to: &str) -> Option<WebAnswer> {
     }
     // `{owner}/-/projects` is the owner's own page.
     Some(if name == "-" {
-        WebAnswer::Moved { from: owner, to: new_owner }
+        WebAnswer::Moved { from: owner, to: new_owner, by_url }
     } else {
-        WebAnswer::Moved { from: format!("{owner}/{name}"), to: format!("{new_owner}/{new_name}") }
+        let (from, to) = (format!("{owner}/{name}"), format!("{new_owner}/{new_name}"));
+        WebAnswer::Moved { from, to, by_url }
     })
 }
 
@@ -629,7 +658,7 @@ mod tests {
     #[test]
     fn a_rename_is_the_same_route_under_another_name() {
         let named = |from: &str, to: &str| {
-            Some(WebAnswer::Moved { from: from.to_owned(), to: to.to_owned() })
+            Some(WebAnswer::Moved { from: from.to_owned(), to: to.to_owned(), by_url: false })
         };
         for (from, to, answer) in [
             ("o/r/actions/disable", "n/m/actions/disable", named("o/r", "n/m")),
@@ -640,7 +669,7 @@ mod tests {
             ("o/r/projects/3", "user/settings/change_password", None),
             ("o/r/projects", "user/login", None),
         ] {
-            assert_eq!(moved(from, to), answer, "{from} -> {to}");
+            assert_eq!(moved(from, to, false), answer, "{from} -> {to}");
         }
     }
 }
