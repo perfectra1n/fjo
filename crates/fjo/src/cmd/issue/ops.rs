@@ -166,7 +166,7 @@ async fn create(cx: &mut Cx, rt: &mut Runtime, a: &CreateArgs) -> Result<()> {
     if a.editor {
         edit_draft(cx, &mut draft)?;
     }
-    let issue = match file_issue(cx, &mut draft, option).await {
+    let mut issue = match file_issue(cx, &mut draft, option).await {
         Ok(i) => i,
         // A dry run's withheld request is not a failure: there is no draft to rescue.
         Err(e) if forgejo_core::dry_run::withheld(&e) => return Err(e),
@@ -208,7 +208,8 @@ async fn create(cx: &mut Cx, rt: &mut Runtime, a: &CreateArgs) -> Result<()> {
         board.write(rt, cx.repo()?, (issue.number, issue.id), &mut rest).await?;
     }
     let on = On { at: cx.at()?, index: issue.number, group: "issue" };
-    files.attach(Host { on, comment: None }, None, &mut rest).await?;
+    let attached = files.attach(Host { on, comment: None }, None, &mut rest).await?;
+    issue.assets.extend(attached);
     // It is there whatever failed after it, so it is printed before the error.
     state::emit(cx, &issue, "Created")?;
     rest.finish()

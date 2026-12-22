@@ -207,7 +207,9 @@ pub async fn run(
                 let option = EditIssueCommentOption { body, ..Default::default() };
                 let edit = issues.edit_comment(owner, repo, old.id.get(), &option);
                 match edit.await {
-                    Ok(new) => {
+                    Ok(mut new) => {
+                        // Forgejo leaves the files out of its answer to an edit.
+                        new.assets = old.assets;
                         steps.done(format!("comment {} on #{} was edited", new.id, on.index));
                         written = true;
                         new

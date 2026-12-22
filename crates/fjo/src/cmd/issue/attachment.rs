@@ -991,6 +991,35 @@ mod tests {
         assert!(retry[0].starts_with(&format!("fjo issue attachment upload 4 {one} ")));
     }
 
+    /// Bug this prevents: `--json assets` of a new issue without the files just attached, and of
+    /// an edited comment without those it has, since Forgejo answers before or without them.
+    #[test]
+    fn json_has_every_file_that_is_there() {
+        let (_dir, [new]) = files(["new.txt"]);
+        for (argv, names) in [
+            (&["issue", "create", "--title", "T", "-b", "x"][..], &["new.txt"][..]),
+            (&["issue", "comment", "4", "-b", "x"], &["new.txt"]),
+            (&["issue", "comment", "4", "--edit", "55", "-b", "y"], &["c.txt", "new.txt"]),
+            (&["issue", "comment", "4", "--edit", "55"], &["c.txt", "new.txt"]),
+        ] {
+            let at = "/api/v1/repos/o/r/issues";
+            let old = format!(
+                r#"{{"id":55,"body":"x","issue_url":"https://forge.test/o/r/issues/4","user":{{"id":1}},"assets":[{}]}}"#,
+                asset(7, "c.txt")
+            );
+            let bare = r#"{"id":55,"body":"y","assets":null}"#;
+            let comment = format!("{COMMENTS}/55");
+            let fake = t::on(t::transport(), "GET", &comment, Canned::json(200, old));
+            let fake = t::on(fake, "PATCH", &comment, Canned::json(200, bare));
+            let fake = t::on(fake, "POST", at, Canned::json(201, r#"{"number":4,"title":"T"}"#));
+            let fake = t::on(fake, "POST", &format!("{at}/4/comments"), Canned::json(201, bare));
+            let jq = ["--attachment", &new, "--jq", "[.assets[].name]"];
+            let (ran, out, _) = run(&[argv, &jq].concat(), beside(fake));
+            ran.unwrap_or_else(|e| panic!("{argv:?}: {e:?}"));
+            assert_eq!(serde_json::from_str::<Vec<String>>(&out).unwrap(), names, "{argv:?}");
+        }
+    }
+
     /// Bug this prevents: nothing on standard output for an issue, a comment or a file that is
     /// there, so that a script loses it when a file after it is refused.
     #[test]
