@@ -1330,8 +1330,8 @@ pub enum ErrorKind {
         /// The `--workflow` filter, when only its runs were waited for.
         workflow: Option<String>,
     },
-    /// A wait gave up at its deadline before it learned what it waited for, and nothing has
-    /// failed: `fjo notification watch --timeout` before any check answered. A loop with a
+    /// A wait gave up at its deadline before it learned what it waited for:
+    /// `fjo notification watch --timeout` before any check answered. A loop with a
     /// verdict of its own ([`ErrorKind::ChecksPending`], [`ErrorKind::CiPending`]) keeps that.
     ///
     /// Exit 8, as those are: see [`ErrorKind::exit_code`].
@@ -1340,6 +1340,8 @@ pub enum ErrorKind {
         what: String,
         /// How long the command waited before giving up.
         waited: Duration,
+        /// Why the last look at it failed, in one line, when that is why nothing was learned.
+        failed: Option<String>,
         /// The command that resumes the wait. The rendering adds `--host` for the instance the
         /// command ran against when it names none.
         resume: render::Command,

@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use clap::Args as ClapArgs;
 use forgejo_client::Api;
-use forgejo_core::error::render::Command;
+use forgejo_core::error::render::{Command, error_line};
 use forgejo_core::error::{Error, ErrorKind, Result};
 use forgejo_core::types::Timestamp;
 use forgejo_model::NotificationThread;
@@ -122,7 +122,8 @@ pub(super) async fn watch(
             Tick::Poll => {}
             Tick::TimedOut => {
                 let waited = timeout.get().unwrap_or_default().max(ticker.waited());
-                at_deadline(first.is_some(), &mut outage, || unfinished(globals, args, waited))?;
+                let unfinished = |failed| unfinished(globals, args, waited, failed);
+                at_deadline(first.is_some(), &mut outage, unfinished)?;
                 // A watch that printed nothing still leaves `--output`'s file holding this run's
                 // (empty) answer.
                 return emit.nothing();
@@ -168,18 +169,16 @@ pub(super) fn refuse_until(filters: &Filters, globals: &GlobalOpts) -> Result<()
 ///
 /// * no check ever answered (the first failed, and every one after it, inside the outage
 ///   grace): `unfinished` (still pending, exit 8), since nothing was printed and exiting 0
-///   would read as an empty inbox;
+///   would read as an empty inbox. It says why the latest one failed;
 /// * the latest checks failed (an outage still under way): that failure, with its own exit
 ///   code, since threads that arrived meanwhile were never printed.
 fn at_deadline(
     first_pending: bool,
     outage: &mut Outage,
-    unfinished: impl FnOnce() -> Error,
+    unfinished: impl FnOnce(Option<Error>) -> Error,
 ) -> Result<()> {
-    if first_pending {
-        return Err(unfinished());
-    }
     match outage.take_failure() {
+        failed if first_pending => Err(unfinished(failed)),
         Some(e) => Err(e),
         None => Ok(()),
     }
@@ -187,12 +186,18 @@ fn at_deadline(
 
 /// No check answered by `--timeout`, after `waited` (the time the watch ran, which a check's
 /// last request can stretch past `--timeout`): still pending, resumed by the same watch started
-/// over, with twice that time.
-fn unfinished(globals: &GlobalOpts, args: &WatchArgs, waited: Duration) -> Error {
+/// over, with twice that time. `failed` is why the last check got none.
+fn unfinished(
+    globals: &GlobalOpts,
+    args: &WatchArgs,
+    waited: Duration,
+    failed: Option<Error>,
+) -> Error {
     let doubled = Timeout::after(waited.saturating_mul(2));
     Error::new(ErrorKind::StillPending {
         what: "a first look at the notifications".to_owned(),
         waited,
+        failed: failed.as_ref().map(error_line),
         resume: resume(globals, args, doubled),
     })
 }
@@ -546,6 +551,9 @@ mod tests {
         );
         assert_eq!(*waited, Duration::from_secs(12));
         assert_eq!(out, "");
+        // A script reads why from the JSON report, a person from the first line.
+        let report = crate::exit::error_json(&e)["error"]["message"].to_string();
+        assert!(report.contains("server error (HTTP 503)"), "{report}");
     }
 
     /// Bug this prevents: a watch whose server went down after the first check exiting 0 at its
@@ -646,7 +654,7 @@ mod tests {
         let mut a = args("3");
         a.filters.types = vec![crate::args::SubjectKind::Pull];
         let globals = GlobalOpts { limit: Some(5), ..GlobalOpts::default() };
-        let pending = || unfinished(&globals, &a, Duration::from_secs(3));
+        let pending = |failed| unfinished(&globals, &a, Duration::from_secs(3), failed);
         let mut outage = Outage::every(a.interval);
         let failed: Result<Option<()>> = outage.record(Err(Error::new(ErrorKind::ServerError {
             status: 502,

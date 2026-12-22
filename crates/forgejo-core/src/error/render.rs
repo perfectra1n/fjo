@@ -640,8 +640,9 @@ pub fn headline(kind: &ErrorKind) -> String {
             let of = workflow.as_ref().map(|w| format!(" of {}", crate::http::redact::name(w)));
             format!("no Actions run{} appeared for commit {}", of.unwrap_or_default(), sha.short())
         }
-        StillPending { what, waited, .. } => {
-            format!("{what} is still pending after {}", span(*waited))
+        StillPending { what, waited, failed, .. } => {
+            let failed = failed.as_ref().map(|why| format!("; the latest request failed: {why}"));
+            format!("{what} is still pending after {}{}", span(*waited), failed.unwrap_or_default())
         }
         PaginationDidNotTerminate { pages, .. } => {
             format!("pagination stopped after {pages} pages without reaching the end")
@@ -2736,9 +2737,12 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 )
                 .todo(Line::note("no CI result returns exit code 8, as pending CI does."))
         }
-        // The loop knows how to resume; nothing has failed, so the one remedy is to wait again.
-        StillPending { resume, .. } => a
-            .todo(Line::text("nothing has failed yet; it needs more time."))
+        // The loop knows how to resume. What failed may pass, or it would have ended the wait.
+        StillPending { resume, failed, .. } => a
+            .todo(Line::text(match failed {
+                Some(_) => "the server has not answered yet; it may need more time.",
+                None => "nothing has failed yet; it needs more time.",
+            }))
             .todo(Line::step(1, reaching(ctx, resume)).and_text("  (keep waiting)"))
             .todo(Line::note("still pending returns exit code 8. Rate limits also use this code.")),
 
@@ -4034,6 +4038,7 @@ mod tests {
             StillPending {
                 what: "the first check".into(),
                 waited: Duration::from_secs(600),
+                failed: None,
                 resume: Command::new("notification watch --timeout 10m"),
             },
             PaginationDidNotTerminate { pages: 10_000, items: 500_000 },
@@ -5441,6 +5446,7 @@ mod tests {
             ErrorKind::StillPending {
                 what: "the first check".into(),
                 waited: Duration::from_secs(3_900),
+                failed: None,
                 resume: Command::new("notification watch --timeout 1h5m"),
             },
             RequestCtx::default(),
@@ -5448,6 +5454,26 @@ mod tests {
         assert!(out.contains("the first check is still pending after 1h5m"), "{out}");
         assert!(out.contains("fjo notification watch --timeout 1h5m"), "{out}");
         insta::assert_snapshot!(out);
+    }
+
+    /// Bug this prevents: "nothing has failed yet" said of a wait whose every request failed.
+    #[test]
+    fn a_wait_that_only_saw_failures_names_the_last_one() {
+        let e = Error::new(ErrorKind::StillPending {
+            what: "the first check".into(),
+            waited: Duration::from_secs(60),
+            failed: Some("server error (HTTP 503)".into()),
+            resume: Command::new("notification watch --timeout 2m"),
+        });
+        assert_eq!(
+            error_headline(&e),
+            "the first check is still pending after 1m; the latest request failed: server error \
+             (HTTP 503)"
+        );
+        let out = render(&e, Color::Never);
+        assert!(!out.contains("nothing has failed"), "{out}");
+        assert!(out.contains("fjo notification watch --timeout 2m"), "{out}");
+        assert_eq!(e.exit_code(), 8);
     }
 
     #[test]
