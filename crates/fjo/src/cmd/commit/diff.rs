@@ -6,7 +6,7 @@ use forgejo_core::http::{Request, encode};
 
 use super::target;
 use crate::args::RevArg;
-use crate::cmd::diff_view::{self, Look};
+use crate::cmd::diff_view::{self, DiffFilterArgs, Look};
 use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
@@ -20,8 +20,11 @@ On a terminal, and in colour, escape sequences are displayed as caret notation.
 A pipe or an --output file gets the exact bytes, so a --patch applies with git am.
 Color is controlled by the global --color option.
 
+--path, --exclude, --name-only, --name-status and --stat are as for fjo pr diff.
+
   fjo commit diff
   fjo commit diff f36d1a7
+  fjo commit diff f36d1a7 --path docs/ --name-status
   fjo commit diff v1.2.0 --patch > v1.2.0.patch
   fjo commit diff main --color always | less -R")]
 pub struct Args {
@@ -32,6 +35,9 @@ pub struct Args {
     /// Produce a `git am`-applicable patch rather than a diff
     #[arg(long)]
     pub patch: bool,
+
+    #[command(flatten)]
+    pub filter: DiffFilterArgs,
 
     /// Print escape sequences in the diff verbatim. See this command's help for why you would not
     #[arg(long)]
@@ -60,5 +66,5 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, a: &Args, emit: &mut Emit) 
         diff_view::kind(a.patch),
     );
     let look = Look::new(emit.term(), a.allow_escape_sequences);
-    diff_view::show(rt, emit, Request::get(path), look).await
+    diff_view::show(rt, emit, Request::get(path), &a.filter, look).await
 }

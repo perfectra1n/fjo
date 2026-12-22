@@ -11,8 +11,21 @@ Arguments:
           Pull request number, URL, or branch. Defaults to the branch you are on
 
 Options:
+      --path <PATTERN>
+          Only files matching: a file, a directory/, or a glob such as '*.rs' or 'src/**/mod.rs'.
+          Repeatable
+
+      --exclude <PATTERN>
+          Leave out files matching PATTERN (written like --path). Repeatable
+
       --name-only
           List the changed file names instead of the diff
+
+      --name-status
+          List the changed files with A, M, D, R or C instead of the diff
+
+      --stat
+          Lines added and removed per file, and the total, instead of the diff
 
       --patch
           Produce a `git am`-applicable patch rather than a diff
@@ -22,6 +35,9 @@ Options:
 
       --allow-escape-sequences
           Print escape sequences in the diff verbatim. See this command's help for why you would not
+
+  -w, --web
+          Open the changed files in a browser
 
   -h, --help
           Print help (see a summary with '-h')
