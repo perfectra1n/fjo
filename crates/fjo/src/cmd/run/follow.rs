@@ -32,7 +32,7 @@ use super::view::exit_status;
 use super::wait::Wait;
 use super::watch;
 use crate::args::ActionsOutcome;
-use crate::cmd::support::{self, Emit, Tick};
+use crate::cmd::support::{self, Emit, Outage, Tick};
 
 /// The `--interval` of a follow that was given none.
 pub(crate) const INTERVAL: &str = "3s";
@@ -63,9 +63,21 @@ pub(crate) async fn follow_to_its_end(
     let (owner, name) = (&here.slug.owner, &here.slug.name);
     let mut wait = Wait::start(api, here, interval, timeout)?;
     let follow = Follow { run, only: None, timestamps: false };
-    let ended = follow.print(emit, &mut wait, Vec::new()).await?;
-    // Read even when time is up: the run may have ended with its last line.
-    let last = api.run().view(owner, name, run.get()).await;
+    let mut ended = follow.print(emit, &mut wait, None).await?;
+    let mut outage = wait.outage().answered();
+    let last = loop {
+        // Read even when time is up: the run may have ended with its last line.
+        let now = api.run().view(owner, name, run.get()).await;
+        if matches!(ended, Followed::TimedOut(_)) {
+            break now;
+        }
+        if let Some(run) = outage.record(now)? {
+            break Ok(run);
+        }
+        if wait.next(&[&outage]).await == Tick::TimedOut {
+            ended = Followed::TimedOut(outage.take_failure());
+        }
+    };
     let pending = |run: &ActionRun, failed| watch::still_pending(&wait, run, failed, true, None);
     match (ended, last) {
         (Followed::TimedOut(failed), Ok(run)) if !run.run_status().is_finished() => {
@@ -116,21 +128,26 @@ impl Follow {
 
     /// Print the log of every job (or of the one asked for) as it is written, until each ends.
     ///
-    /// `jobs` are the run's as they are now. They are listed again afterwards, since Forgejo adds
+    /// `jobs` are the run's as they were just read, or `None` before that. They are listed again afterwards, since Forgejo adds
     /// the jobs of a matrix that needs another job's output only once that job is done.
     pub(super) async fn print(
         self,
         emit: &mut Emit,
         wait: &mut Wait<'_>,
-        jobs: Vec<ActionRunJob>,
+        jobs: Option<Vec<ActionRunJob>>,
     ) -> Result<Followed> {
         let (api, slug) = (wait.api, &wait.here.slug);
         let run = self.run.get();
-        let mut jobs = jobs;
         let mut followed: BTreeSet<JobId> = BTreeSet::new();
         let mut prefixed = false;
         let mut announced = false;
-        let mut outage = wait.outage();
+        // The first listing can say that this instance has no such route. Whatever is read after it
+        // was seen to be there.
+        let mut outage = if jobs.is_some() { wait.outage().answered() } else { wait.outage() };
+        let mut run_outage = wait.outage().answered();
+        let mut job_outages =
+            Outages { status: wait.outage().answered(), log: wait.outage().answered() };
+        let mut jobs = jobs.unwrap_or_default();
         loop {
             jobs.retain(|j| self.only.is_none_or(|only| only == j.id) && !followed.contains(&j.id));
             prefixed |= jobs.len() + followed.len() > 1;
@@ -138,7 +155,7 @@ impl Follow {
                 let prefix = if prefixed { format!("{}\t", job.name) } else { String::new() };
                 let mut lines = Lines { prefix, timestamps: self.timestamps, printed: 0 };
                 if let Followed::TimedOut(failed) =
-                    self.print_job(emit, wait, job, &mut lines).await?
+                    self.print_job(emit, wait, job, &mut lines, &mut job_outages).await?
                 {
                     return Ok(Followed::TimedOut(failed));
                 }
@@ -159,7 +176,7 @@ impl Follow {
                 // No job at all: Forgejo has not made them yet, or the run ended without any (its
                 // workflow could not be read).
                 let now = api.run().view(&slug.owner, &slug.name, run).await;
-                if outage.record(now)?.is_some_and(|r| r.run_status().is_finished()) {
+                if run_outage.record(now)?.is_some_and(|r| r.run_status().is_finished()) {
                     return Ok(Followed::Done);
                 }
                 if !announced {
@@ -169,8 +186,9 @@ impl Follow {
             } else if !jobs.iter().all(|j| followed.contains(&j.id)) {
                 continue;
             }
-            if wait.next(&[&outage]).await == Tick::TimedOut {
-                return Ok(Followed::TimedOut(outage.take_failure()));
+            if wait.next(&[&outage, &run_outage]).await == Tick::TimedOut {
+                let failed = outage.take_failure().or_else(|| run_outage.take_failure());
+                return Ok(Followed::TimedOut(failed));
             }
         }
     }
@@ -182,24 +200,24 @@ impl Follow {
         wait: &mut Wait<'_>,
         job: &ActionRunJob,
         lines: &mut Lines,
+        outages: &mut Outages,
     ) -> Result<Followed> {
         let (api, slug) = (wait.api, &wait.here.slug);
         let mut seen = String::new();
         let mut announced = false;
         let mut vanished = 0;
-        let (mut status_outage, mut log_outage) = (wait.outage(), wait.outage());
         let mut ended: Option<ActionRunJob> = None;
         loop {
             if ended.is_none() {
                 let now = api.repo().get_action_job(&slug.owner, &slug.name, job.id.get()).await;
-                ended = status_outage.record(now)?.filter(|j| j.run_status().is_finished());
+                ended = outages.status.record(now)?.filter(|j| j.run_status().is_finished());
             }
             // A job no runner has taken has no log, which Forgejo answers with a 404.
             let read = match job_log(api, slug, job.id, None).await {
                 Err(e) if e.answered_not_found() => Ok(None),
                 read => read.map(Some),
             };
-            let read = log_outage.record(read)?;
+            let read = outages.log.record(read)?;
             let expected = !seen.is_empty() || ended.as_ref().is_some_and(ran);
             let log = match read {
                 Some(None) if expected && vanished < VANISHED_POLLS => {
@@ -235,12 +253,19 @@ impl Follow {
                 support::note(emit.term(), &format!("{}: waiting for it to start…", job.name));
                 announced = true;
             }
-            if wait.next(&[&status_outage, &log_outage]).await == Tick::TimedOut {
-                let failed = status_outage.take_failure().or_else(|| log_outage.take_failure());
+            if wait.next(&[&outages.status, &outages.log]).await == Tick::TimedOut {
+                let failed = outages.status.take_failure().or_else(|| outages.log.take_failure());
                 return Ok(Followed::TimedOut(failed));
             }
         }
     }
+}
+
+/// The failures in a row of the two routes the jobs are read from, over every job.
+#[derive(Debug)]
+struct Outages {
+    status: Outage,
+    log: Outage,
 }
 
 /// Whether a runner took the job, which its log cannot tell: that of a job that ran can read as
@@ -358,6 +383,17 @@ mod tests {
             result.unwrap();
             assert_eq!(out, "a\nlast\n");
         }
+    }
+
+    /// Bug this prevents: a proxy's page in place of the first answer about a job ending the follow
+    /// of a run that was read a moment before.
+    #[test]
+    fn a_page_from_a_proxy_in_place_of_the_first_answer_is_ridden_out() {
+        let page = || Canned::html(404, "<html>starting</html>");
+        let (result, out) =
+            follow(vec![page(), job("success", 1)], vec![page(), Canned::text(200, "a\n")], &[]);
+        result.unwrap();
+        assert_eq!(out, "a\n");
     }
 
     /// Bug this prevents: a rerun's log printed from its middle as the end of the log before it.

@@ -1876,6 +1876,9 @@ mod start_tests {
     fn started(statuses: &[&str]) -> Arc<FakeTransport> {
         let get = |path: &str| format!("/api/v1/repos/o/r/{path}");
         let run = |s: &&str| {
+            if *s == "down" {
+                return Canned::json(502, r#"{"message":"bad gateway"}"#);
+            }
             let run = format!(
                 r#"{{"id":77,"index_in_repo":12,"workflow_id":"ci.yml","status":"{s}","title":"T","prettyref":"main"}}"#
             );
@@ -1917,6 +1920,9 @@ mod start_tests {
             (&["success"][..], &[][..], 0),
             (&["failure"], &[], 1),
             (&["cancelled"], &[], 1),
+            // The logs are printed, and the server is restarting as their run is read.
+            (&["down", "failure"], &["-i", "1"], 1),
+            (&["down"], &["--timeout", "1", "-i", "1"], 8),
             (&["running"], &["--timeout", "1", "-i", "1"], 8),
         ] {
             let argv = [&["workflow", "run", "ci", "--ref", "main", "--follow"][..], more].concat();

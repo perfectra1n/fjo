@@ -297,6 +297,13 @@ impl Outage {
         Self { grace, answered: false, since: None, asked: Duration::ZERO, last: None }
     }
 
+    /// For a loop that begins after what it polls was read once, so that even its first poll may
+    /// fail as one in the middle of it.
+    #[must_use]
+    pub fn answered(self) -> Self {
+        Self { answered: true, ..self }
+    }
+
     /// `Some(value)` after a success. After a failure that may pass, `None` (warning once on
     /// stderr, on the first failure of an outage) until the failures have lasted the grace, then
     /// the error.

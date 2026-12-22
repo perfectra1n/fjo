@@ -28,7 +28,7 @@ use super::view::names;
 use super::{FollowUp, Shown, WatchArgs, repo_flag, report, select};
 use crate::args::ActionsOutcome;
 use crate::cmd::support::poll::{Observation, changes};
-use crate::cmd::support::{self, Emit};
+use crate::cmd::support::{self, Emit, Interval, Outage};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -43,7 +43,7 @@ pub(super) async fn run(
     let resolved = target::resolve_target(rt, globals, api, args.target.as_ref()).await?;
     let poll = Poll {
         workflow: args.workflow.as_deref(),
-        interval: args.interval.get(),
+        interval: args.interval,
         appear_timeout: Duration::from_secs(args.appear_timeout),
     };
     let runs =
@@ -70,7 +70,7 @@ pub(super) async fn run(
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Poll<'a> {
     pub workflow: Option<&'a str>,
-    pub interval: Duration,
+    pub interval: Interval,
     pub appear_timeout: Duration,
 }
 
@@ -94,8 +94,15 @@ where
     let mut seen: Option<Vec<State>> = None;
     let mut waited = Duration::ZERO;
     let mut announced = false;
+    let mut outage = Outage::every(poll.interval);
     loop {
-        let runs = target::runs_for_sha(api, &resolved.slug, &resolved.sha).await?;
+        let read = target::runs_for_sha(api, &resolved.slug, &resolved.sha).await;
+        let Some(runs) = outage.record(read)? else {
+            let pause = poll.interval.get().max(outage.asked_to_wait().unwrap_or_default());
+            sleep(pause).await;
+            waited += pause;
+            continue;
+        };
         let selected = select(&runs, false, poll.workflow);
         if selected.is_empty() {
             if waited >= poll.appear_timeout {
@@ -127,8 +134,8 @@ where
                 return Ok(runs);
             }
         }
-        sleep(poll.interval).await;
-        waited += poll.interval;
+        sleep(poll.interval.get()).await;
+        waited += poll.interval.get();
     }
 }
 

@@ -638,7 +638,7 @@ fn every_log_is_headed_with_its_workflow_run_and_job() {
 fn poll(appear: u64) -> Poll<'static> {
     Poll {
         workflow: None,
-        interval: Duration::from_secs(1),
+        interval: "1".parse().unwrap(),
         appear_timeout: Duration::from_secs(appear),
     }
 }
@@ -680,6 +680,26 @@ async fn watch_sleeps_between_every_poll_and_reports_each_change() {
         ["ci.yml: waiting → running", "ci.yml: running → failure", "lint.yml: running → success"]
     );
     assert!(fake.calls()[0].query.contains(&format!("head_sha={SHA}")));
+}
+
+/// Bug this prevents: an hour's watch ended by one answer of a server that was restarting.
+#[tokio::test]
+async fn watch_rides_out_a_restart_of_the_server() {
+    let replies = vec![
+        Canned::json(200, runs_body(&[run(1, "ci.yml", "running")])),
+        Canned::json(503, "{}").with_header("retry-after", "20"),
+        Canned::html(404, "<html>starting</html>"),
+        Canned::json(200, runs_body(&[run(1, "ci.yml", "success")])),
+    ];
+    let fake = Arc::new(testing::transport().on_sequence(testing::method("GET"), RUNS, replies));
+    let slept = Cell::new(Duration::ZERO);
+    let wait = |d| {
+        slept.set(slept.get() + d);
+        std::future::ready(())
+    };
+    let runs = follow(&testing::api(fake), &resolved(None), &poll(60), wait, |_| ()).await.unwrap();
+    assert_eq!(runs[0].status, "success");
+    assert_eq!(slept.get(), Duration::from_secs(22), "the server asked for 20s");
 }
 
 /// Right after a push there may be no runs yet. The loop keeps polling — sleeping each time —

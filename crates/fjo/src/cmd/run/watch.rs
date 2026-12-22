@@ -115,7 +115,8 @@ pub(super) async fn poll(term: &Term, wait: &mut Wait<'_>, run: ActionRun) -> Re
     let slug = &here.slug;
     let id = run.id.get();
     let mut run = run;
-    let (mut outage, mut jobs_outage) = (wait.outage(), wait.outage());
+    // The run was read to get here, so the instance and the run are known to answer.
+    let (mut outage, mut jobs_outage) = (wait.outage().answered(), wait.outage().answered());
     let mut explained = false;
     loop {
         if run.run_status().is_finished() {
@@ -213,6 +214,11 @@ mod tests {
         let down = || Canned::json(502, r#"{"message":"bad gateway"}"#);
         let answers = vec![reads("running"), down(), down(), reads("success")];
         let (watched, ..) = polled(answers, "0").await;
+        assert!(matches!(watched.unwrap(), Watched::Finished(r) if r.status == "success"));
+
+        // The run was read before the first poll, so a proxy's page there is an outage as well.
+        let page = Canned::html(404, "<html>starting</html>");
+        let (watched, ..) = polled(vec![page, reads("success")], "0").await;
         assert!(matches!(watched.unwrap(), Watched::Finished(r) if r.status == "success"));
 
         let (watched, ..) = polled(vec![reads("running"), down()], "5s").await;
