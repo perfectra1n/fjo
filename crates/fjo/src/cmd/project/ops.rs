@@ -19,7 +19,7 @@ use forgejo_core::types::RepoSlug;
 use forgejo_core::types::ids::{ColumnId, IssueId, ProjectId};
 use forgejo_core::web::WebBody;
 
-use super::parse::{Board, Column, ProjectRef, parse_board, parse_form, parse_index};
+use super::parse::{Board, Column, Form, ProjectRef, parse_board, parse_form, parse_index};
 use super::{CardType, Template};
 use crate::args::{OpenClosed, StateFilter};
 use crate::cmd::support::Reach;
@@ -308,11 +308,15 @@ pub async fn edit(
 ) -> Result<()> {
     let path = format!("{}/edit", scope.board(board.id));
     let now = parse_form(&crate::web::page(rt, &path).await?.text())?;
-    let title = patch.title.clone().unwrap_or(now.title);
+    let wanted = Form {
+        title: patch.title.clone().unwrap_or_else(|| now.title.clone()),
+        description: patch.description.clone().unwrap_or_else(|| now.description.clone()),
+        card_type: patch.card_type.map_or_else(|| now.card_type.clone(), |t| t.wire().to_owned()),
+    };
     let form = vec![
-        ("title".to_owned(), title.clone()),
-        ("content".to_owned(), patch.description.clone().unwrap_or(now.description)),
-        ("card_type".to_owned(), patch.card_type.map_or(now.card_type, |t| t.wire().to_owned())),
+        ("title".to_owned(), wanted.title.clone()),
+        ("content".to_owned(), wanted.description.clone()),
+        ("card_type".to_owned(), wanted.card_type.clone()),
     ];
     let sent = crate::web::submit_form(rt, &path, form, scope.index()).await;
     // An edit of an owner's board opens it: `EditProjectPost` in `routers/web/org/projects.go`
@@ -324,26 +328,28 @@ pub async fn edit(
     let close = |title: &str| scope.command("project close", title).flag_value("--id", &id);
     let preview: Option<Error> = match sent {
         Err(e) if withheld(&e) => Some(e),
-        // No answer. Opening it is the last thing the edit does (`UpdateProject` in
-        // `services/project/project.go`), so an open board is an edited one.
-        Err(e) if e.may_have_arrived() => match list(rt, scope, StateFilter::Open).await {
-            Ok(open) if open.iter().any(|b| b.id == board.id) => None,
-            Ok(_) => return Err(e),
-            // By its new title: with the old one it was not edited, and is closed.
-            Err(_) => {
+        // No answer. Whether the board is open says nothing of this edit: somebody else may have
+        // opened it, and an edit that is still on its way opens it later. What it holds does.
+        Err(e) if e.may_have_arrived() => {
+            let after = crate::web::page(rt, &path).await.and_then(|p| parse_form(&p.text()));
+            // An edit that changes nothing cannot be told from one that did not arrive.
+            if wanted == now || !after.is_ok_and(|after| after == wanted) {
+                // By its new title, which it has once the edit has arrived.
                 return Err(e.with_hint(format!(
-                    "the board was closed, and the edit opens it if it did arrive; `{}` closes it \
-                     again",
-                    close(&title)
+                    "the board was closed, and the edit opens it when it arrives, which it may \
+                     still do; `{}` then closes it again",
+                    close(&wanted.title)
                 )));
             }
-        },
+            None
+        }
         other => other.map(|()| None)?,
     };
     let closed = set_state(rt, scope, board.id, "close").await.map_err(|e| {
         let mut steps = Steps::default();
+        let title = &wanted.title;
         steps.done(format!("board {title:?} was updated, which opened it"));
-        steps.failed(format!("close board {title:?} again"), e, [close(&title).into()])
+        steps.failed(format!("close board {title:?} again"), e, [close(title).into()])
     });
     preview.map_or(closed, Err)
 }
