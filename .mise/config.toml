@@ -1,6 +1,6 @@
 # mise tasks + tooling for fjo. `mise tasks` lists them; `mise run <task>`.
 # Mise is the source of truth for tools and tasks in developer shells AND in CI:
-# .gitea/workflows/ci.yml invokes `mise run <task>` rather than restating the
+# .github/workflows/ci.yaml invokes `mise run <task>` rather than restating the
 # commands, so the two cannot drift. Change a gate here and CI follows.
 
 [tools]

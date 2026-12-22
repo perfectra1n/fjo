@@ -148,7 +148,7 @@ Output is space-padded columns with no borders, which is `gh`'s look. There is e
 | 5 | not found |
 | 6 | network or transport failure |
 | 7 | server error (5xx) |
-| 8 | rate limited |
+| 8 | no result yet: rate limited, checks or CI still pending |
 | 130 | interrupted |
 
 An empty list is success, exactly as in `gh`: `fjo pr list --json number` on a repository with no open pull requests prints `[]` and exits 0, so `if fjo pr list ...` tests reachability rather than emptiness.
@@ -183,3 +183,9 @@ And several groups have no GitHub counterpart to copy from, so their shape is `f
 ## 10. The editor follows git's order, `core.editor` included
 
 `fjo` opens the first of `FJO_EDITOR` → `editor` in `config.toml` → `GIT_EDITOR` → `git config core.editor` → `VISUAL` → `EDITOR` → `vi` (`notepad` on Windows). `gh` reads `GH_EDITOR`, its config, then `GIT_EDITOR`, `VISUAL` and `EDITOR`, and falls back to `nano`; it never reads `core.editor`. `fjo` works on git checkouts and opens the editor for text that often ends up in a commit or a pull request, so after its own two settings it follows git's documented order exactly (`git help var`), and an editor configured once for git is the one `fjo` opens. The last resort is git's too: `vi`.
+
+## 11. `--paginate` on every list, `--web` in a pipe
+
+In `gh`, `--paginate` belongs to `gh api`, and a list is read in full by giving `-L` a number large enough. In `fjo` it is a global flag: `fjo issue list --paginate` reads to the last page, as `fjo api --paginate` does.
+
+`--web` opens a browser when stdout is a terminal. When it is not, there is nobody to look at one, so `fjo pr view 42 --web | cat` prints the address instead, and `--output FILE` writes it to the file. `gh` opens the browser either way.

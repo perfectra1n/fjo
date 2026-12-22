@@ -71,7 +71,7 @@ A leaf that edits text opens the editor between 4 and 6 (`BodyOpts::resolve`, or
 | `--json` fields | `FieldTable::Op("opId")` or `Model(FIELDS_…)`; `Local` only for a document `fjo` computes; `None`/`Prose`/`Ignored` to refuse or skip |
 | Print a result | `Emit::one` / `one_text` / `detail` (one object), `list` / `list_value` (a collection, with `Shown::counted` or `Shown::truncated`), `line` (one line of prose), `text` (verbatim text), `done` (stderr confirmation) |
 | A note or warning | `support::note(term, ..)` (stderr, terminal only), `support::warn(..)` (stderr, always) |
-| A list under `-L`, `--limit`, `--paginate`, `--page` | `support::fetch(globals, a.limit, stream, \|p\| ops.x_page(.., p))` → `Fetched::counted(noun)`; `Window::new(..).drain(stream)` with no `_page` twin; `support::pages` for `{data}` / `{total_count}` routes |
+| A list under `-L`, `--limit`, `--paginate`, `--page` | `support::fetch(globals, a.limit, stream, \|p\| ops.x_page(.., p))` → `Fetched::counted(noun)`; `Window::new(..).drain(stream)` with no `_page` twin; `Window::pages` for `{data}` / `{total_count}` routes |
 | A state flag | `args::StateFilter` (`open`/`closed`/`all`), `OpenClosed`, `PrStateFilter` + `PrState`, `ThreadState` |
 | An Actions status | `args::ActionsOutcome` → `RunStatus` / `Conclusion`; `RunStatusFilter` for `--status` |
 | A flag whose values the spec enumerates | `value_parser = args::open_enum::<E>()` (passes unknown values through) or `known_enum::<E>()` (rejects them, as `value_parser = [..]` did) |
