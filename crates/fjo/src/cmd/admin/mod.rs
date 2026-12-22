@@ -33,9 +33,8 @@
 //!
 //! # Not implemented, for lack of an endpoint
 //!
-//! User **badges** have no route in the API description this build was generated from
-//! (`spec/forgejo-v16.0.4.json` mentions `badge` nowhere), so `fjo admin badge` does not exist.
-//! When a Forgejo release adds it, `fjo raw search badge` will find it before this group does.
+//! User **badges** have no route in Forgejo's API, so `fjo admin user badge` does not exist. When
+//! a Forgejo release adds one, `fjo raw search badge` will find it before this group does.
 
 pub mod adopt;
 pub mod cron;
@@ -131,6 +130,9 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     let Prepared::Ready(emit) = Emit::prepare(globals, args.command.fields())? else {
         return Ok(());
     };
+    if let Cmd::User(c) = &args.command {
+        user::check(c)?;
+    }
 
     support::in_runtime(globals, emit, async |rt, emit| {
         // Deliberately never `rt.repo(globals)`: administering an instance is not something you
@@ -140,7 +142,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         let settings = rt.client().settings_url();
 
         let outcome = match &args.command {
-            Cmd::User(c) => user::run(&api, globals, emit, c).await,
+            Cmd::User(c) => user::run(rt, &api, globals, emit, c).await,
             Cmd::Org(c) => org::run(&api, globals, emit, c).await,
             Cmd::Repo(c) => repo::run(&api, globals, emit, c).await,
             Cmd::Cron(c) => cron::run(&api, globals, emit, c).await,

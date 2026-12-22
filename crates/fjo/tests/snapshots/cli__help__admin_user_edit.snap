@@ -44,7 +44,11 @@ Options:
           New display name
 
       --password <PASSWORD>
-          New password. The account is not asked to change it again unless you say so
+          New password, inline (it lands in shell history; prefer --password-file). The account is
+          not asked to change it again unless you say so
+
+      --password-file <FILE>
+          Read the new password from the first line of a file; `-` reads stdin
 
       --must-change-password
           Require a password change at the next web sign-in
@@ -63,6 +67,24 @@ Options:
 
       --website <URL>
           Profile website
+
+      --allow-git-hook
+          Let the account create Git hooks, which run on the server
+
+      --no-allow-git-hook
+          Undo --allow-git-hook
+
+      --allow-import-local
+          Let the account import repositories from the server's own disk
+
+      --no-allow-import-local
+          Undo --allow-import-local
+
+      --allow-create-organization
+          Let the account create organizations
+
+      --no-allow-create-organization
+          Stop the account creating organizations
 
   -h, --help
           Print help (see a summary with '-h')

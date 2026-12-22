@@ -333,7 +333,7 @@ fn uploading_an_avatar_changes_the_url_and_deleting_it_restores_the_default() {
 fn an_ssh_key_added_by_fjo_appears_in_both_listings_and_is_gone_after_delete() {
     let inst = instance_or_skip!();
     cover!(
-        porcelain: ["user ssh-key add", "user ssh-key list", "user ssh-key delete"],
+        porcelain: ["user ssh-key add", "user ssh-key list", "user ssh-key view", "user ssh-key delete"],
         hits: [
             "userCurrentPostKey",
             "userCurrentListKeys",
@@ -404,6 +404,13 @@ fn an_ssh_key_added_by_fjo_appears_in_both_listings_and_is_gone_after_delete() {
     inst.fjo(["raw", "user", "current-get-key", &id.to_string()])
         .assert_ok("fjo raw user current-get-key");
 
+    // By title and by id, the same key.
+    for key in [title.as_str(), &id.to_string()] {
+        let viewed = inst.fjo(["user", "ssh-key", "view", key, "--json", "id,title"]);
+        viewed.assert_ok("fjo user ssh-key view");
+        assert_eq!(viewed.json()["id"], id, "ssh-key view {key} found another key");
+    }
+
     inst.fjo(["user", "ssh-key", "delete", &id.to_string(), "--yes"])
         .assert_ok("fjo user ssh-key delete");
     let (code, body) = inst.api("GET", &format!("user/keys/{id}"), None);
@@ -425,7 +432,14 @@ fn an_ssh_key_added_by_fjo_appears_in_both_listings_and_is_gone_after_delete() {
 fn a_gpg_key_is_only_accepted_once_its_user_id_email_is_on_the_account() {
     let inst = instance_or_skip!();
     cover!(
-        porcelain: ["user gpg-key add", "user gpg-key list", "user gpg-key delete"],
+        porcelain: [
+            "user gpg-key add",
+            "user gpg-key list",
+            "user gpg-key view",
+            "user gpg-key token",
+            "user gpg-key verify",
+            "user gpg-key delete"
+        ],
         hits: [
             "userAddEmail",
             "userListEmails",
@@ -507,24 +521,31 @@ fn a_gpg_key_is_only_accepted_once_its_user_id_email_is_on_the_account() {
         .assert_ok("fjo raw user current-get-gpg-key")
         .assert_says(GPG_KEY_ID);
 
-    // The token the server wants signed. Only its shape can be asserted — it is random per call.
-    let token = inst.fjo(["raw", "user", "get-verification-token"]);
-    token.assert_ok("fjo raw user get-verification-token");
+    // By id and by its GPG key id, the same key, not yet verified.
+    for key in [id.to_string(), GPG_KEY_ID.to_owned()] {
+        let viewed = inst.fjo(["user", "gpg-key", "view", &key, "--json", "id,verified"]);
+        viewed.assert_ok("fjo user gpg-key view");
+        assert_eq!(viewed.json(), serde_json::json!({"id": id, "verified": false}), "{key}");
+    }
+
+    // The token the server wants signed, alone on stdout so it pipes into gpg. Only its shape
+    // can be asserted — it is random per call.
+    let token = inst.fjo(["user", "gpg-key", "token"]);
+    token.assert_ok("fjo user gpg-key token");
     assert!(
-        token.stdout.trim().len() >= 32,
-        "the verification token looks too short to be one: {:?}",
+        token.stdout.trim().len() >= 32 && token.stdout.trim().lines().count() == 1,
+        "the verification token does not look like one: {:?}",
         token.stdout
     );
 
-    let bogus = inst.fjo([
-        "raw",
-        "user",
-        "verify-gpg-key",
-        "--key-id",
-        GPG_KEY_ID,
-        "--armored-signature",
-        "-----BEGIN PGP SIGNATURE-----\n\nnot-a-signature\n-----END PGP SIGNATURE-----",
-    ]);
+    // A real signature needs the private half, which this repository does not carry, so an
+    // armoured but bogus one is refused by the server: the path, the method and the body reach
+    // the handler, which is the part a mock cannot confirm.
+    let sig = scratch.file(
+        "token.sig",
+        "-----BEGIN PGP SIGNATURE-----\n\nnot-a-signature\n-----END PGP SIGNATURE-----\n",
+    );
+    let bogus = inst.fjo(["user", "gpg-key", "verify", GPG_KEY_ID, sig.as_str()]);
     assert!(
         !bogus.ok(),
         "an invalid signature must not verify a key:\n{}\n{}",
@@ -532,6 +553,10 @@ fn a_gpg_key_is_only_accepted_once_its_user_id_email_is_on_the_account() {
         bogus.stderr
     );
     bogus.assert_says("signature");
+    // And a file that is not a signature at all is refused before anything is sent.
+    inst.fjo(["user", "gpg-key", "verify", GPG_KEY_ID, key_path.as_str()])
+        .assert_code(2, "fjo user gpg-key verify with a public key as the signature")
+        .assert_says("gpg-key token");
 
     inst.fjo(["user", "gpg-key", "delete", &id.to_string(), "--yes"])
         .assert_ok("fjo user gpg-key delete");
