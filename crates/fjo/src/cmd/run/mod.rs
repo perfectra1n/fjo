@@ -49,6 +49,7 @@ use forgejo_core::error::Result;
 use forgejo_core::types::RepoSlug;
 
 use crate::args::{EndBound, LocalRev, RunStatusFilter, TimeBound, UserArg, YesArg};
+use crate::cmd::runner;
 use crate::cmd::support::transfer::Save;
 use crate::cmd::support::{self, Emit, FieldTable, Prepared};
 use crate::global::GlobalOpts;
@@ -145,7 +146,7 @@ Nothing is written unless everything can be, and nothing outside --dir.
   fjo run download '#3623' --logs")]
     Download(DownloadArgs),
     /// List the runners that could pick up this repository's jobs, and their labels
-    Runners(RunnersArgs),
+    Runners(runner::ListArgs),
 }
 
 #[derive(Debug, Default, ClapArgs)]
@@ -303,22 +304,6 @@ pub struct DownloadArgs {
     pub dest: Save,
 }
 
-#[derive(Debug, ClapArgs)]
-pub struct RunnersArgs {
-    /// Runners of an organization instead of this repository
-    #[arg(long, value_name = "ORG", value_parser = crate::args::account_name, conflicts_with_all = ["user", "admin"])]
-    pub org: Option<String>,
-    /// Your own runners instead of this repository's
-    #[arg(long, conflicts_with = "admin")]
-    pub user: bool,
-    /// Every runner on the instance (admin only)
-    #[arg(long)]
-    pub admin: bool,
-    /// Only runners registered directly against the scope, excluding inherited ones
-    #[arg(long = "owned-only")]
-    pub owned_only: bool,
-}
-
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     // Before the runtime, so `fjo run list --json` needs no host, no token and no network.
     let Prepared::Ready(emit) = Emit::prepare(globals, fields_for(&args.command))? else {
@@ -337,7 +322,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             Cmd::Jobs(a) => jobs::jobs(rt, emit, globals, &api, a).await,
             Cmd::Artifacts(a) => artifacts::artifacts(rt, emit, globals, &api, a).await,
             Cmd::Download(a) => download::download(rt, emit, globals, &api, a).await,
-            Cmd::Runners(a) => runners::runners(rt, emit, globals, &api, a).await,
+            Cmd::Runners(a) => runner::list(rt, emit, globals, &api, a).await,
         }
     })
 }

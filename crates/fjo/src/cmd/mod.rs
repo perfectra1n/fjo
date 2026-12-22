@@ -51,6 +51,7 @@ pub mod reaction;
 pub mod release;
 pub mod repo;
 pub mod run;
+pub mod runner;
 pub(crate) use run::run_ref;
 pub mod schema;
 pub mod search;
@@ -119,6 +120,9 @@ pub enum Porcelain {
     /// Forgejo Actions runs
     #[command(name = "run")]
     Run(run::Args),
+    /// Actions runners at repository, org, user and global scope
+    #[command(name = "runner")]
+    Runner(runner::Args),
     /// CI status and logs for a pull request, branch or commit
     #[command(name = "ci", long_about = ci::LONG_ABOUT)]
     Ci(ci::Args),
@@ -226,6 +230,7 @@ impl Porcelain {
             Self::Project(a) => project::run(globals, a),
             Self::Release(a) => release::run(globals, a),
             Self::Run(a) => run::run(globals, a),
+            Self::Runner(a) => runner::run(globals, a),
             Self::Ci(a) => ci::run(globals, a),
             Self::Workflow(a) => workflow::run(globals, a),
             Self::Secret(a) => secret::run(globals, a),

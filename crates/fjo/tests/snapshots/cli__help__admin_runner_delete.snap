@@ -7,11 +7,11 @@ Remove a runner's registration, so it can no longer pick up jobs
 This does not stop the runner process; it revokes its registration. A running job is not
 interrupted, but nothing new is handed to it.
 
-Usage: fjo admin runner delete [OPTIONS] <RUNNER-ID>
+Usage: fjo admin runner delete [OPTIONS] <RUNNER>...
 
 Arguments:
-  <RUNNER-ID>
-          The runner's numeric id, as shown by `fjo admin runner list`
+  <RUNNER>...
+          The runners: each an id or a name (`id:12` or `name:12` when digits could be either)
 
 Options:
       --yes

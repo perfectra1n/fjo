@@ -1,4 +1,4 @@
-//! `run runners`, and why a job is waiting for one.
+//! Why a job is waiting for a runner.
 
 use forgejo_client::{Api, query};
 use forgejo_core::error::Result;
@@ -6,81 +6,8 @@ use forgejo_core::types::RepoSlug;
 use forgejo_model::{ActionRunJob, ActionRunner, ActionRunnerStatus};
 use futures::{StreamExt, TryStreamExt};
 
-use super::{RunnersArgs, labels, slug};
-use crate::args::{ActionsOutcome, OwnerScope, RunStatus};
-use crate::cmd::support::{self, Emit, Shown};
-use crate::global::GlobalOpts;
-use crate::runtime::Runtime;
-
-pub(super) async fn runners(
-    rt: &Runtime,
-    emit: &mut Emit,
-    globals: &GlobalOpts,
-    api: &Api,
-    args: &RunnersArgs,
-) -> Result<()> {
-    let window = support::Window::new(globals);
-    // `visible` is the interesting part: a repository's jobs can be picked up by runners
-    // registered against the organization or the whole instance, and a listing that hid those
-    // would answer "no runners" for a repository whose jobs run fine.
-    let visible = Some(!args.owned_only);
-
-    let scope = OwnerScope::from_flags(args.org.as_deref(), args.user, args.admin, || {
-        slug(rt, globals).cloned()
-    })?;
-    let items: Vec<ActionRunner> = match &scope {
-        OwnerScope::Global => {
-            let q = query::GetAdminRunnersQuery::default();
-            window.drain(api.admin().get_admin_runners(&q)).await?
-        }
-        OwnerScope::Me => {
-            let q = query::GetUserRunnersQuery { visible, ..Default::default() };
-            window.drain(api.user().get_user_runners(&q)).await?
-        }
-        OwnerScope::Org(org) => {
-            let q = query::GetOrgRunnersQuery { visible, ..Default::default() };
-            window.drain(api.org().get_org_runners(org, &q)).await?
-        }
-        OwnerScope::Repo(slug) => {
-            let q = query::GetRepoRunnersQuery { visible, ..Default::default() };
-            window.drain(api.repo().get_repo_runners(&slug.owner, &slug.name, &q)).await?
-        }
-    };
-
-    let drawn = *emit.term();
-    let shown = Shown::truncated("runners").window(window);
-    emit.list_value(support::to_value(&items)?, items.len(), shown, |t| {
-        t.headers(["ID", "NAME", "STATUS", "LABELS", "VERSION", "SCOPE"]);
-        for r in &items {
-            t.row([
-                r.id.to_string(),
-                r.name.clone(),
-                support::render::state_cell(&drawn, r.status.as_str()),
-                labels(&r.labels),
-                r.version.clone(),
-                runner_scope(r),
-            ]);
-        }
-    })?;
-    if items.is_empty() {
-        support::note(
-            rt.term(),
-            "no runner is visible here, so any job this repository starts will wait forever. \
-             Register one with `forgejo-runner register`, and give it the labels your workflows' \
-             `runs-on:` values name.",
-        );
-    }
-    Ok(())
-}
-
-/// Where a runner is registered, which decides which repositories can use it.
-pub(super) fn runner_scope(r: &ActionRunner) -> String {
-    match (r.repo_id, r.owner_id) {
-        (0, 0) => "instance".to_owned(),
-        (0, owner) => format!("owner {owner}"),
-        (repo, _) => format!("repo {repo}"),
-    }
-}
+use super::labels;
+use crate::args::{ActionsOutcome, RunStatus};
 
 /// How many runners a diagnosis reads: more than any instance is likely to show one repository.
 const MOST_RUNNERS: usize = 1_000;

@@ -73,6 +73,15 @@ pub const CASES: &[Case] = &[
         reads: &[("/api/v1/repos/o/r/actions/runs/6442", RUN)],
         git: checkout,
     },
+    // ------------------------------------------------------------------------------- runner
+    Case { argv: &["runner", "create", "builder", "-R", "o/r"], reads: &[], git: checkout },
+    Case {
+        argv: &["runner", "delete", "id:3", "--yes", "--user"],
+        reads: &[("/api/v1/user/actions/runners/3", r#"{"id":3,"name":"builder","owner_id":1}"#)],
+        git: no_checkout,
+    },
+    // Reading the token makes one when there is none.
+    Case { argv: &["runner", "token", "-R", "o/r"], reads: &[], git: checkout },
     // ----------------------------------------------------------------------------------- ci
     Case { argv: &["ci", "rerun", SHA, "-R", "o/r"], reads: RERUN_FAILED, git: checkout },
     // ----------------------------------------------------------------------------- workflow

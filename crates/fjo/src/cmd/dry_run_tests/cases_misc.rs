@@ -18,6 +18,8 @@ const RUNNING: &str = r#"[{"issue_index":4,"issue_title":"t","repo_name":"r","re
 
 const QUOTA_RULE: &str = r#"{"name":"small","limit":1073741824,"subjects":["size:all"]}"#;
 
+const RUNNERS: &str = r#"[{"id":3,"name":"builder"}]"#;
+
 pub const CASES: &[Case] = &[
     // admin
     Case { argv: &["admin", "adopt", "adopt", "o/r"], reads: &[], git: no_checkout },
@@ -33,7 +35,11 @@ pub const CASES: &[Case] = &[
         git: no_checkout,
     },
     Case { argv: &["admin", "repo", "create", "--owner", "u", "r"], reads: &[], git: no_checkout },
-    Case { argv: &["admin", "runner", "delete", "3", "--yes"], reads: &[], git: no_checkout },
+    Case {
+        argv: &["admin", "runner", "delete", "3", "--yes"],
+        reads: &[("/api/v1/admin/actions/runners", RUNNERS)],
+        git: no_checkout,
+    },
     Case {
         argv: &["admin", "user", "create", "--email", "u@forge.test", "--password", "pw", "u"],
         reads: &[],
