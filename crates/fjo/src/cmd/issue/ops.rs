@@ -1299,9 +1299,13 @@ mod tests {
             }
             let buf = Arc::new(Mutex::new(Vec::new()));
             let globals = GlobalOpts::default();
-            let cx = cx(Arc::new(fake), &buf, &globals, crate::output::Term::piped());
+            let fake = Arc::new(fake);
+            let cx = cx(fake.clone(), &buf, &globals, crate::output::Term::piped());
             let done = edit(&cx, &remove_label(name)).await;
             assert_eq!((done.is_ok(), *gone.lock().unwrap()), (*goes, *goes), "{repo:?}: {done:?}");
+            // A number that is another label's name is not sent at all.
+            let by_id = format!("{base}/issues/42/labels/{id}");
+            assert_eq!(testing::calls(&fake, "DELETE", &by_id).len(), usize::from(*goes));
         }
     }
 

@@ -1128,14 +1128,39 @@ fn silent_host(url: &str) -> tempfile::TempDir {
     dir
 }
 
-/// Bug this prevents: `auth token` with no login linking to a page that is not there, on an
-/// instance under a path or reached over http.
+/// Bug this prevents: `auth token` and `auth status` with no login, or with one whose token is
+/// gone, linking to a page that is not there on an instance under a path or reached over http.
 #[test]
-fn auth_token_without_a_login_links_to_the_hosts_own_token_page() {
+fn a_missing_token_links_to_the_hosts_own_token_page() {
     let dir = silent_host("http://127.0.0.1:1/forge");
-    let out = cmd(dir.path()).args(["auth", "token"]).assert().code(4);
-    let said = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
-    assert!(said.contains("http://127.0.0.1:1/forge/user/settings/applications"), "{said}");
+    let login =
+        "active_login = \"me\"\ncredential_store = \"file\"\n[[hosts.logins]]\nuser = \"me\"\n";
+    for more in ["", login] {
+        let hosts = dir.path().join("hosts.toml");
+        let text = std::fs::read_to_string(&hosts).unwrap() + more;
+        std::fs::write(&hosts, text).unwrap();
+        for command in ["token", "status"] {
+            let out = cmd(dir.path()).args(["auth", command]).assert().code(4);
+            let said = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
+            let page = "http://127.0.0.1:1/forge/user/settings/applications";
+            assert!(said.contains(page), "{command} {more}: {said}");
+        }
+    }
+}
+
+/// Bug this prevents: the retry a failed `issue create` prints creating the issue on whichever
+/// instance and repository the next directory is about.
+#[test]
+fn the_retry_of_an_issue_names_its_instance_and_repository() {
+    let (dir, drafts) = (silent_host("http://127.0.0.1:1"), tmp());
+    let mut c = cmd(dir.path());
+    c.env("FJO_TOKEN", "t").env("TMPDIR", drafts.path());
+    let out = c.args(["issue", "create", "--title", "x", "-b", "y", "-R", "o/r", "--no-retry"]);
+    let said = String::from_utf8_lossy(&out.assert().failure().get_output().stderr).into_owned();
+    let retry = said.split("retry with `").nth(1).and_then(|s| s.split('`').next());
+    let retry = retry.unwrap_or_else(|| panic!("{said}"));
+    assert!(retry.starts_with("fjo issue create --recover "), "{retry}");
+    assert!(retry.contains("--host 127.0.0.1:1") && retry.contains("-R o/r"), "{retry}");
 }
 
 /// Bug this prevents: `raw --debug` printing the password of a URL given as a name, which the

@@ -278,6 +278,8 @@ fn a_workflow_that_is_not_there_is_never_a_pass() {
     let contents = "/api/v1/repos/o/r/contents/.forgejo/workflows";
     let files = r#"[{"name":"ci.yml","path":".forgejo/workflows/ci.yml","type":"file"},
         {"name":"docs.yml","path":".forgejo/workflows/docs.yml","type":"file"}]"#;
+    let on_default =
+        r#"[{"name":"target.yml","path":".forgejo/workflows/target.yml","type":"file"}]"#;
     for (verb, given, code) in [
         ("status", "ci.yml", 1),
         ("status", "./.forgejo/workflows/ci.yml", 1),
@@ -291,12 +293,17 @@ fn a_workflow_that_is_not_there_is_never_a_pass() {
         // It is there, and did not run on this commit.
         ("status", "docs.yml", 0),
         ("rerun", "docs.yml", 0),
+        // It is on the default branch alone, as one for `pull_request_target` may be.
+        ("status", "target.yml", 0),
     ] {
         let fake = FakeTransport::new().fallback(Canned::json(404, "{}"));
         let fake =
             on(fake, "GET", RUNS, Canned::json(200, runs_body(&[run(1, "ci.yml", "failure")])));
         let fake = on(fake, "GET", &jobs_path(1), Canned::json(200, "[]"));
-        let fake = on(fake, "GET", contents, Canned::json(200, files));
+        let fake = on_fn(fake, "GET", contents, move |call| {
+            let at_the_commit = call.query.contains(SHA);
+            Canned::json(200, if at_the_commit { files } else { on_default })
+        });
         let argv = ["ci", verb, SHA, "--workflow", given, "-R", "o/r"];
         let result = testing::run_argv(&argv, Arc::new(fake), testing::checkout);
         let got = result.as_ref().map_or_else(forgejo_core::Error::exit_code, |()| 0);

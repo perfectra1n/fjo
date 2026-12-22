@@ -376,6 +376,7 @@ fn a_card_is_an_issue_or_a_pull_request() {
         ("/o/r/pulls/5", false),
         ("/o/other/pulls/4", false),
         ("https://evil.example/o/r/pulls/4", false),
+        ("/user/settings/security", false),
     ] {
         let fake = ["/o/r/pulls/4", "/o/r/pulls/5", "/o/other/pulls/4"]
             .into_iter()
@@ -386,6 +387,15 @@ fn a_card_is_an_issue_or_a_pull_request() {
         assert_eq!(done.result.is_ok(), works, "{to}: {:?}", done.result);
         let wrote = done.sent.iter().any(|s| s.starts_with("POST"));
         assert_eq!(wrote, works, "{to}: {:?}", done.sent);
+        if let Err(e) = done.result {
+            let forgejo_core::ErrorKind::WebRefused { answer, .. } = e.kind() else {
+                panic!("{e}")
+            };
+            let forgejo_core::error::WebAnswer::Redirected { account, .. } = answer else {
+                panic!("{e}")
+            };
+            assert_eq!(*account, to.starts_with("/user/"), "{to}: whose settings to look at");
+        }
     }
 }
 
