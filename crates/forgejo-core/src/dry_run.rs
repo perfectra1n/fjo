@@ -397,7 +397,7 @@ impl<G: GitCtx> DryRunGit<G> {
             // `@` elsewhere (`user.email=a@b`, a ref) is not one to mask.
             args: args
                 .iter()
-                .map(|a| redact::url_or_urls_in(&a.to_string_lossy()).into_owned())
+                .map(|a| redact::argument(&a.to_string_lossy()).into_owned())
                 .collect(),
         }))
     }
