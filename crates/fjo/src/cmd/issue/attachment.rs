@@ -324,9 +324,10 @@ impl Host<'_> {
         }
     }
 
-    /// The one attachment called `name`: that name exactly, or else ignoring case.
+    /// The one attachment called exactly `name`, for a command that changes or deletes it: typed
+    /// again, `delete a.txt` would otherwise take `A.txt`.
     fn named<'a>(&self, there: &'a [Attachment], name: &str) -> Result<&'a Attachment> {
-        resolve::pick(there, name, |a| a.name.as_str(), Matching::IgnoreCase).map_err(|miss| {
+        resolve::pick(there, name, |a| a.name.as_str(), Matching::Exact).map_err(|miss| {
             match miss {
                 Miss::Ambiguous { hits } => {
                     let ids: Vec<String> = hits.iter().map(|a| a.id.to_string()).collect();
@@ -861,6 +862,17 @@ mod tests {
         let e = ran.expect_err("two are left");
         let ErrorKind::PartlyDone { retry, .. } = e.kind() else { panic!("{e:?}") };
         assert_eq!(retry.len(), 2, "{retry:?}");
+    }
+
+    /// Bug this prevents: `attachment delete a.txt` typed a second time deleting `A.txt`.
+    #[test]
+    fn a_file_is_changed_by_its_exact_name_only() {
+        for args in [&["delete", "4", "A.TXT", "--yes"][..], &["edit", "4", "A.TXT", "--name", "x"]]
+        {
+            let argv: Vec<&str> = ["issue", "attachment"].iter().chain(args).copied().collect();
+            let said = refused(&argv);
+            assert!(said.contains(r#"did you mean "a.txt"?"#), "{argv:?}: {said}");
+        }
     }
 
     /// Two of one name are told apart by their ids alone.

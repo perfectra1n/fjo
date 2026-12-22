@@ -660,7 +660,7 @@ fn joined(names: &[String]) -> Option<String> {
 /// The refusal of a name `slug` does not have, among the `known` ones: the ones close to it, or
 /// else all of them.
 fn unknown_in(slug: &RepoSlug, noun: Noun, name: &str, known: Vec<&str>) -> Error {
-    match close(name, &known) {
+    match resolve::near(name, &known) {
         Some(near) => usage(format!(
             "{slug} has no {} {} {:?}; did you mean {near}? Upper and lower case differ in this \
              filter",
@@ -676,22 +676,13 @@ fn unknown_in(slug: &RepoSlug, noun: Noun, name: &str, known: Vec<&str>) -> Erro
     }
 }
 
-/// The names of `known` that differ from `name` only in case, quoted.
-fn close(name: &str, known: &[&str]) -> Option<String> {
-    let mut near: Vec<String> =
-        known.iter().filter(|k| same_name_ci(k, name)).map(|k| format!("{k:?}")).collect();
-    near.sort_unstable();
-    near.dedup();
-    (!near.is_empty()).then(|| near.join(" or "))
-}
-
 /// No label or milestone has any of `names`, so the server searched without that filter. `found`,
 /// what it answered, may hold one that is close.
 fn unknown(noun: &str, names: &[String], found: &[Issue]) -> Error {
     let quoted: Vec<String> = names.iter().map(|n| format!("{:?}", redact::name(n))).collect();
     let there: Vec<&str> = found.iter().flat_map(|i| &i.labels).map(|l| l.name.as_str()).collect();
     let near = match noun {
-        "label" => names.iter().find_map(|n| close(n, &there)),
+        "label" => names.iter().find_map(|n| resolve::near(n, &there)),
         _ => None,
     };
     usage(format!(

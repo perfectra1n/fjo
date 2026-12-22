@@ -15,7 +15,7 @@ use clap::{Args as ClapArgs, Subcommand};
 use forgejo_client::Api;
 use forgejo_core::error::Result;
 use forgejo_core::types::RepoSlug;
-use forgejo_core::types::ids::IssueIndex;
+use forgejo_core::types::ids::{IssueIndex, MilestoneId};
 use forgejo_model::{
     CreateMilestoneOption, CreateMilestoneOptionState, Issue, Milestone, StateType,
 };
@@ -28,6 +28,7 @@ use crate::cmd::support;
 use crate::cmd::support::emit::{Emit, FieldTable, Prepared};
 use crate::cmd::support::interact::{self, Holds};
 use crate::cmd::support::render::Blank;
+use crate::cmd::support::resolve::Matching;
 use crate::cmd::support::targets::Plan;
 use crate::cmd::support::value_file::{self, FileArg, Shape};
 use crate::global::GlobalOpts;
@@ -318,11 +319,12 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
     let slug = cx.repo()?.clone();
     let all = support::resolve::milestones(&cx.api, &slug).await?;
     let there = match all.iter().any(|m| m.title == title) {
-        true => Some(support::resolve::milestone_among(&all, &slug, title)?),
+        true => Some(support::resolve::milestone_among(&all, &slug, title, Matching::Exact)?),
         false => None,
     };
     let due_on = due_on_server(cx, a.deadline, &all).await?;
     let Some(there) = there else {
+        warn_near(&all, &slug, title, None);
         let body = CreateMilestoneOption {
             title: Some(title.to_owned()),
             description: a.description.text(cx, None)?,
@@ -357,6 +359,18 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
     let milestone = shared::patch_milestone(cx, there.id, &patch).await?;
     interact::delivered();
     emit(cx, &milestone, "Updated")
+}
+
+/// Say that `title`, which `slug` is about to have, differs only in case from that of another than
+/// the milestone `renamed`: Forgejo keeps the two apart, and so do `edit` and `delete`.
+fn warn_near(all: &[Milestone], slug: &RepoSlug, title: &str, renamed: Option<MilestoneId>) {
+    let others = all.iter().filter(|m| Some(m.id) != renamed);
+    let others: Vec<&str> = others.map(|m| m.title.as_str()).collect();
+    if let Some(near) = support::resolve::near(title, &others) {
+        support::warn(&format!(
+            "{slug} also has the milestone {near}, whose title differs from {title:?} only in case"
+        ));
+    }
 }
 
 /// `due` for the server that `all` its milestones, or else the repository, come from.
@@ -404,7 +418,7 @@ async fn edit(cx: &mut Cx, a: &EditArgs) -> Result<()> {
 
     let slug = cx.repo()?.clone();
     let all = support::resolve::milestones(&cx.api, &slug).await?;
-    let there = support::resolve::milestone_among(&all, &slug, &a.target.title)?;
+    let there = support::resolve::milestone_among(&all, &slug, &a.target.title, Matching::Exact)?;
     patch.due_on = due_on_server(cx, a.deadline, &all).await?.map(Deadline::instant);
     if let Some(title) = title
         && let Some(other) = all.iter().find(|m| m.title == title && m.id != there.id)
@@ -416,13 +430,16 @@ async fn edit(cx: &mut Cx, a: &EditArgs) -> Result<()> {
         )));
     }
     patch.description = a.description.text(cx, Some(there))?;
+    if let Some(title) = title {
+        warn_near(&all, &slug, title, Some(there.id));
+    }
     let milestone = shared::patch_milestone(cx, there.id, &patch).await?;
     interact::delivered();
     emit(cx, &milestone, "Updated")
 }
 
 async fn set_state(cx: &mut Cx, a: &TitleArgs, state: OpenClosed) -> Result<()> {
-    let plan = titled(cx, &a.title).await?;
+    let plan = titled(cx, &a.title, Matching::IgnoreCase).await?;
     // A sparse patch: `EditMilestoneOption` would also send `description:""`, erasing it, and
     // `title:""`, which Forgejo rejects outright.
     let patch = MilestonePatch { state: Some(state), ..MilestonePatch::default() };
@@ -438,7 +455,7 @@ async fn set_state(cx: &mut Cx, a: &TitleArgs, state: OpenClosed) -> Result<()> 
 }
 
 async fn delete(cx: &mut Cx, a: &DeleteArgs) -> Result<()> {
-    let plan = titled(cx, &a.target.title).await?;
+    let plan = titled(cx, &a.target.title, Matching::Exact).await?;
     let repo = cx.repo()?.to_string();
     plan.confirm(a.yes, |existing| {
         format!(
@@ -477,10 +494,14 @@ async fn delete_once(api: &Api, slug: &RepoSlug, milestone: &Milestone) -> Resul
 }
 
 /// Every milestone named, looked up by title before any is changed.
-async fn titled(cx: &Cx, title: &str) -> Result<Plan<Milestone>> {
+async fn titled(cx: &Cx, title: &str, rule: Matching) -> Result<Plan<Milestone>> {
+    let slug = cx.repo()?;
     Plan::resolve(
         &[title],
-        async |title: &&str| support::resolve::milestone(&cx.api, cx.repo()?, title).await,
+        async |title: &&str| {
+            let all = support::resolve::milestones(&cx.api, slug).await?;
+            support::resolve::milestone_among(&all, slug, title, rule).cloned()
+        },
         |milestone| milestone.id,
     )
     .await
@@ -493,7 +514,9 @@ async fn issues(cx: &mut Cx, globals: &GlobalOpts, a: &IssuesArgs) -> Result<()>
     // empty list that looks like a finished milestone.
     let slug = cx.repo()?.clone();
     let all = support::resolve::milestones(&cx.api, &slug).await?;
-    let milestone = support::resolve::milestone_among(&all, &slug, &a.target.title)?.clone();
+    let milestone =
+        support::resolve::milestone_among(&all, &slug, &a.target.title, Matching::IgnoreCase)?
+            .clone();
 
     // Forgejo splits the value at its commas, looks each part up as a title and then as an id, and
     // drops what it does not find; with nothing left it lists the whole repository. A title with a
@@ -1052,6 +1075,30 @@ mod writes {
         assert_eq!(sent, "", "it is due that day already");
         assert!(run("milestone list").1.contains("2026-12-31"));
         assert!(run("milestone view Beta").1.contains("2026-12-31"));
+    }
+
+    /// Bug this prevents: `milestone delete v2` typed a second time deleting `V2`, which is another
+    /// milestone.
+    #[test]
+    fn what_changes_a_milestone_for_good_takes_its_exact_title() {
+        for argv in [&["delete", "beta", "--yes"][..], &["edit", "beta", "--description", "x"]] {
+            let (ran, _, writes) = run(argv, true);
+            let e = ran.expect_err("not the title of any");
+            assert_eq!((e.exit_code(), writes.len()), (2, 0), "{argv:?}: {e:?}");
+            assert!(e.to_string().contains(r#"did you mean "Beta"?"#), "{e}");
+        }
+        let warned = |argv: &str| {
+            let argv: Vec<&str> = argv.split(' ').chain(["-R", "o/r"]).collect();
+            let said = t::run_both(&argv, &Arc::new(forge(true)), t::checkout);
+            said.result.unwrap_or_else(|e| panic!("{argv:?}: {e:?}"));
+            said.err
+        };
+        let said = warned("milestone create beta");
+        assert!(said.contains(r#"also has the milestone "Beta","#), "{said}");
+        // 1.0 has no case, and a title of its own is nobody else's.
+        assert_eq!(warned("milestone create 1.1"), "");
+        assert_eq!(warned("milestone edit Beta --title BETA"), "");
+        assert_eq!(warned("milestone edit Beta --title gamma"), "");
     }
 
     /// Bug this prevents: a second milestone of one title, which every later look by that title

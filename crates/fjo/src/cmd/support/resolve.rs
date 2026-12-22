@@ -142,10 +142,14 @@ impl<T> Miss<'_, T> {
     ) -> Error {
         let name = redact::name(name);
         match self {
+            // Only a lookup by the exact name leaves one behind.
             Miss::None { mut known } => {
                 known.sort_unstable();
+                let near = near(&name, &known).map_or_else(String::new, |near| {
+                    format!(" (did you mean {near}? Upper and lower case differ here)")
+                });
                 usage(format!(
-                    "{place} has no {} {} {name:?}; it has: {}",
+                    "{place} has no {} {} {name:?}{near}; it has: {}",
                     noun.one,
                     noun.called,
                     if known.is_empty() { "none".to_owned() } else { known.join(", ") }
@@ -166,6 +170,18 @@ impl<T> Miss<'_, T> {
             }
         }
     }
+}
+
+/// The names of `known` that differ from `name` only in case, quoted.
+pub fn near(name: &str, known: &[&str]) -> Option<String> {
+    let mut near: Vec<String> = known
+        .iter()
+        .filter(|k| **k != name && same_name_ci(k, name))
+        .map(|k| format!("{k:?}"))
+        .collect();
+    near.sort_unstable();
+    near.dedup();
+    (!near.is_empty()).then(|| near.join(" or "))
 }
 
 /// The way out of two items sharing a name: rename or delete one by its id, at `collection`,
@@ -479,16 +495,19 @@ pub async fn milestones(api: &Api, slug: &RepoSlug) -> Result<Vec<Milestone>> {
 /// object.
 pub async fn milestone(api: &Api, slug: &RepoSlug, title: &str) -> Result<Milestone> {
     let all = milestones(api, slug).await?;
-    milestone_among(&all, slug, title).cloned()
+    milestone_among(&all, slug, title, Matching::IgnoreCase).cloned()
 }
 
-/// [`milestone`] among `all` of `slug`'s, for a command that asks more of them.
+/// [`milestone`] among `all` of `slug`'s, for a command that asks more of them. One that deletes
+/// or changes it takes the exact title: done again once the milestone is gone, it would otherwise
+/// be done to one whose title differs only in case.
 pub fn milestone_among<'a>(
     all: &'a [Milestone],
     slug: &RepoSlug,
     title: &str,
+    rule: Matching,
 ) -> Result<&'a Milestone> {
-    pick(all, title, milestone_title, Matching::IgnoreCase).map_err(|miss| {
+    pick(all, title, milestone_title, rule).map_err(|miss| {
         miss.into_error(MILESTONE, title, slug, &milestones_route(slug), |m| m.id.to_string())
     })
 }
