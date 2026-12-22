@@ -553,34 +553,53 @@ fn explicit_or(
     }
 }
 
-/// Refuses `remote` when it is on another instance than the one `--host` or `$FJO_HOST` names: a
-/// saved one, or any that its `http(s)` URL gives a different address.
-///
-/// The host of an SSH remote that is not a saved one says nothing. It may be an alias in
-/// `~/.ssh/config`, or the separate name an instance serves SSH under.
+/// Where a remote is, as far as its URLs say, against one instance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoteOn {
+    /// That instance.
+    This,
+    /// Another one, called this: a saved one, or any that an `http(s)` URL gives a different
+    /// address.
+    Another(String),
+    /// They do not say. The host of an SSH remote that is not a saved one may be an alias in
+    /// `~/.ssh/config`, or the separate name an instance serves SSH under.
+    Unsaid,
+}
+
+/// Whether `remote` is on `instance`.
+pub fn remote_on(hosts: &Hosts, instance: &HostKey, remote: &Remote) -> RemoteOn {
+    let keys = hosts.keys();
+    let mut on = RemoteOn::Unsaid;
+    for url in remote.urls() {
+        match remote_url::resolve(url, &keys) {
+            Resolution::Matched { host, .. } | Resolution::NotARepoPath { host, .. } => {
+                if !hosts.same_instance(instance, host) {
+                    return RemoteOn::Another(host.to_string());
+                }
+                on = RemoteOn::This;
+            }
+            Resolution::UnknownHost { host } => {
+                if remote_url::parse(url).is_some_and(|u| u.is_http()) {
+                    return RemoteOn::Another(host);
+                }
+            }
+            Resolution::Unparseable => {}
+        }
+    }
+    on
+}
+
+/// Refuses `remote` when it is on another instance than the one `--host` or `$FJO_HOST` names.
 fn not_elsewhere(
     hosts: &Hosts,
     pref: &Option<(String, &'static str)>,
     remote: &Remote,
 ) -> Result<()> {
     let Some((from_host, label)) = pref else { return Ok(()) };
-    let asked = hosts.lookup(from_host)?;
-    let keys = hosts.keys();
-    for url in remote.urls() {
-        let there = match remote_url::resolve(url, &keys) {
-            Resolution::Matched { host, .. } | Resolution::NotARepoPath { host, .. } => {
-                (!hosts.same_instance(&asked, host)).then(|| host.to_string())
-            }
-            Resolution::UnknownHost { host } => {
-                remote_url::parse(url).is_some_and(|u| u.is_http()).then_some(host)
-            }
-            Resolution::Unparseable => None,
-        };
-        if let Some(there) = there {
-            return Err(remote_elsewhere(&remote.name, &there, label, from_host));
-        }
+    match remote_on(hosts, &hosts.lookup(from_host)?, remote) {
+        RemoteOn::Another(there) => Err(remote_elsewhere(&remote.name, &there, label, from_host)),
+        RemoteOn::This | RemoteOn::Unsaid => Ok(()),
     }
-    Ok(())
 }
 
 fn remote_elsewhere(remote: &str, there: &str, label: &str, from_host: &str) -> Error {

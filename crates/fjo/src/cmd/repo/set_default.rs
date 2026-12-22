@@ -21,7 +21,7 @@
 
 use clap::Args as ClapArgs;
 use forgejo_core::context::{
-    RESOLVED_BASE, RESOLVED_NONE, RESOLVED_SUFFIX, remote_score, resolved_key,
+    RESOLVED_BASE, RESOLVED_NONE, RESOLVED_SUFFIX, RemoteOn, remote_score, resolved_key,
 };
 use forgejo_core::http::redact;
 use forgejo_core::types::RepoSlug;
@@ -64,6 +64,8 @@ pub(crate) struct Candidate {
     pub slug: Option<RepoSlug>,
     pub url: String,
     pub score: u8,
+    /// Whether it is on the instance the choice is about.
+    pub on: RemoteOn,
 }
 
 impl Candidate {
@@ -141,7 +143,13 @@ fn candidates(rt: &Runtime) -> Result<Vec<Candidate>> {
             remote_url::Resolution::Matched { slug, .. } => Some(slug),
             _ => None,
         });
-        out.push(Candidate { score: remote_score(&remote.name), remote: remote.name, slug, url });
+        out.push(Candidate {
+            score: remote_score(&remote.name),
+            on: rt.remote_on(&remote),
+            remote: remote.name,
+            slug,
+            url,
+        });
     }
     // Same ordering as the resolver's, so the picker's first entry is the one that would have been
     // chosen automatically. A picker that offered them in a different order would quietly teach the
@@ -153,9 +161,11 @@ fn candidates(rt: &Runtime) -> Result<Vec<Candidate>> {
 /// Write the choice for `slug`, using the narrowest form that works.
 ///
 /// `base` when a remote's URL already names the repository — self-maintaining, because it keeps
-/// working after `git remote set-url`. The literal `owner/name` only when no remote's URL parses,
-/// which is the SSH-alias case; then it goes on the best-scoring remote, because the resolver walks
-/// remotes in score order and would otherwise never reach it.
+/// working after `git remote set-url`. Else the name goes on a remote: `owner/name` on one that is
+/// on this instance, which is where such a name is looked up, and `host/owner/name` on one whose
+/// URL does not say where it is, which is the SSH-alias case. Of several, the best-scoring one,
+/// because the resolver walks remotes in score order. Never on a remote of another instance, where
+/// the name would be another repository's.
 pub(crate) fn record(rt: &Runtime, candidates: &[Candidate], slug: &RepoSlug) -> Result<()> {
     let git = rt.git();
     if let Some(c) = candidates.iter().find(|c| c.slug.as_ref() == Some(slug)) {
@@ -167,12 +177,20 @@ pub(crate) fn record(rt: &Runtime, candidates: &[Candidate], slug: &RepoSlug) ->
         return Ok(());
     }
 
-    let Some(fallback) = candidates.first() else {
+    if candidates.is_empty() {
         return Err(usage(format!(
             "this checkout has no Git remotes. Add one or pass -R {slug} with each command."
         )));
+    }
+    let on = |on: RemoteOn| candidates.iter().find(|c| c.on == on);
+    let (fallback, value) = if let Some(c) = on(RemoteOn::This) {
+        (c, slug.to_string())
+    } else if let Some(c) = on(RemoteOn::Unsaid) {
+        (c, format!("{}/{slug}", rt.host().key()))
+    } else {
+        return Err(no_remote_there(rt.host().key(), candidates, slug));
     };
-    git.config_set_local(&resolved_key(&fallback.remote), &slug.to_string())?;
+    git.config_set_local(&resolved_key(&fallback.remote), &value)?;
     support::note(
         rt.term(),
         &format!(
@@ -229,6 +247,26 @@ fn pick(rt: &Runtime, candidates: &[Candidate]) -> Result<()> {
     }
 }
 
+fn no_remote_there(
+    host: &forgejo_core::config::HostKey,
+    candidates: &[Candidate],
+    slug: &RepoSlug,
+) -> Error {
+    let theirs: Vec<String> = candidates
+        .iter()
+        .filter_map(|c| match &c.on {
+            RemoteOn::Another(there) => Some(format!("{} is on {there}", c.remote)),
+            RemoteOn::This | RemoteOn::Unsaid => None,
+        })
+        .collect();
+    let each = forgejo_core::error::render::command("<command>", Some(host.as_str()), Some(slug));
+    usage(format!(
+        "no remote of this checkout is on {host} ({}), so {slug} there cannot be its default; add \
+         a remote for it, or name it with each command, as in `{each}`",
+        theirs.join(", ")
+    ))
+}
+
 fn no_repository(chosen: &Candidate, host: &forgejo_core::config::HostKey) -> Error {
     usage(format!(
         "remote {} ({}) does not identify a repository on {host}. Run `fjo repo set-default \
@@ -248,6 +286,7 @@ mod tests {
             slug: slug.map(|s| s.parse().expect("a slug")),
             url: format!("https://git.example.org/{}", slug.unwrap_or("weird/thing")),
             score: remote_score(remote),
+            on: RemoteOn::This,
         }
     }
 

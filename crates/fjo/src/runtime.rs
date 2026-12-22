@@ -44,7 +44,7 @@ use forgejo_core::config::{
 };
 use forgejo_core::context::git::TrustedRoots;
 use forgejo_core::context::{
-    GitCli, GitCtx, RepoContext, RepoSource, ResolveOptions, resolve_repo,
+    GitCli, GitCtx, RemoteOn, RepoContext, RepoSource, ResolveOptions, resolve_repo,
 };
 use forgejo_core::dry_run::DryRunGit;
 use forgejo_core::error::{Error, ErrorKind, Result, TokenSource, render};
@@ -297,6 +297,11 @@ impl Runtime {
     /// what a URL or `host/owner/name` on the command line is held against.
     pub fn host(&self) -> &Instance {
         &self.host
+    }
+
+    /// Whether `remote` is on the instance this command talks to.
+    pub fn remote_on(&self, remote: &forgejo_core::context::Remote) -> RemoteOn {
+        forgejo_core::context::remote_on(&self.hosts, self.host.key(), remote)
     }
 
     pub fn term(&self) -> &Term {

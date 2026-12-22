@@ -743,3 +743,58 @@ fn a_repository_on_another_instance_than_the_named_one_is_refused_before_any_req
     c.env("FJO_REPO", &named).assert().success();
     assert_eq!(world.receivers(), [On::Active]);
 }
+
+/// Bug this prevents: `repo set-default p/q --host B` in a checkout of A writing a bare `p/q`, which
+/// every later command there reads as A's repository of that name.
+#[test]
+fn a_default_is_saved_only_for_the_instance_it_is_on() {
+    let world = World::new(Layout::OwnAddress);
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(world.checkout.path())
+            .args(args)
+            .output()
+            .expect("git runs");
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+    let other = world.other.url();
+    let set_default = |on: &Instance| {
+        let mut c = world.command(&world.hosts, Way::Remote, false, Some("env"), Whose::Users);
+        c.args(["repo", "set-default", "p/q", "--host", &on.url()]);
+        let out = c.output().expect("runs");
+        let said = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert_eq!(world.receivers(), [], "nothing has to be asked");
+        let saved = git(&["config", "remote.origin.fjo-resolved"]);
+        if !saved.is_empty() {
+            let mut c = world.command(&world.hosts, Way::Remote, false, Some("env"), Whose::Users);
+            c.args(["raw", "repo", "get"]).assert().success();
+            let asked = if on.name() == world.other.name() { On::Other } else { On::Active };
+            assert_eq!(world.receivers(), [asked], "{saved} is read back where it was saved for");
+        }
+        let _ = git(&["config", "--unset", "remote.origin.fjo-resolved"]);
+        (out.status.code(), saved, said)
+    };
+    let qualified = |on: &Instance| format!("{}/p/q", on.name());
+    for (remote, on_active, on_other) in [
+        // On one of the two: a name for it, and none for the other one.
+        (format!("{other}/o/r.git"), None, Some("p/q".to_owned())),
+        // On neither: for a host fjo does not know there is no telling the repository.
+        ("https://unknown.example/o/r.git".to_owned(), None, None),
+        // An SSH alias does not say, so what is saved does.
+        (
+            "git@work-forge:o/r.git".to_owned(),
+            Some(qualified(&world.active)),
+            Some(qualified(&world.other)),
+        ),
+    ] {
+        git(&["config", "remote.origin.url", &remote]);
+        for (on, expected) in [(&world.active, &on_active), (&world.other, &on_other)] {
+            let (code, saved, said) = set_default(on);
+            assert_eq!(code, Some(if expected.is_some() { 0 } else { 2 }), "{remote}: {said}");
+            assert_eq!(&saved, expected.as_deref().unwrap_or(""), "{remote}: {said}");
+            if expected.is_none() {
+                assert!(said.contains("origin is on") && said.contains(&on.name()), "{said}");
+            }
+        }
+    }
+}
