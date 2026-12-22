@@ -56,6 +56,7 @@ pub mod protection;
 pub mod quota;
 pub mod reaction;
 pub mod release;
+pub(crate) mod renamed;
 pub mod repo;
 pub mod run;
 pub mod runner;

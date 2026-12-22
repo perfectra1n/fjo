@@ -170,6 +170,11 @@ pub const CASES: &[Case] = &[
         reads: &[("/api/v1/orgs/acme/members/u", "")],
         git: no_checkout,
     },
+    Case {
+        argv: &["org", "rename", "acme", "corp", "--yes"],
+        reads: &[("/api/v1/orgs/acme", r#"{"id":3,"username":"acme"}"#)],
+        git: no_checkout,
+    },
     // team
     Case {
         argv: &["team", "create", "acme", "devs", "--unit", "code=read"],

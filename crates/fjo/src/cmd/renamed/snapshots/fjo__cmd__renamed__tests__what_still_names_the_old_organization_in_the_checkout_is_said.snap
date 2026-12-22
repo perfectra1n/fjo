@@ -1,0 +1,8 @@
+---
+source: crates/fjo/src/cmd/renamed/tests.rs
+expression: said.err
+---
+remote origin still names acme; `git remote set-url origin https://forge.test/corp/r.git` changes it
+remote hub names acme too, if it is on forge.test; `git remote set-url hub git@github.com:corp/r.git` changes it
+remote secret still names acme; change acme to corp in its address with `git remote set-url secret URL`
+the default repository saved in this checkout is still acme/r; `fjo repo set-default corp/r --host forge.test` changes it

@@ -26,10 +26,13 @@
 use clap::{Args as ClapArgs, Subcommand};
 use forgejo_client::{Api, query};
 use forgejo_core::error::{ErrorKind, Result};
-use forgejo_model::{CreateOrgOption, EditOrgOption, Organization, User, VisibilityMode};
+use forgejo_model::{
+    CreateOrgOption, EditOrgOption, Organization, RenameOrgOption, User, VisibilityMode,
+};
 
 use crate::args::{Switch, UserArg, YesArg, known_enum};
 use crate::cmd::avatar;
+use crate::cmd::renamed;
 use crate::cmd::support;
 use crate::cmd::support::render::YesNo;
 use crate::cmd::support::usage;
@@ -53,6 +56,8 @@ pub enum Cmd {
     Create(CreateArgs),
     /// Change an organization's details
     Edit(EditArgs),
+    // Its help is on `RenameArgs`: a line here would hide the longer text there.
+    Rename(RenameArgs),
     /// Delete an organization and everything in it
     Delete(DeleteArgs),
     /// Set or remove an organization's avatar
@@ -161,6 +166,26 @@ pub struct EditArgs {
     pub no_repo_admins_change_team_access: bool,
 }
 
+/// Rename an organization; its repositories move with it
+#[derive(Debug, ClapArgs)]
+#[command(long_about = "\
+Rename an organization; its repositories move with it.
+
+The old name leads to the new one, on the web, in the API and for git over HTTPS, until somebody
+else takes it. Git over SSH does not follow it, so a remote with an SSH address stops working.
+In a checkout, the remotes and the saved default repository that still name the organization as
+it was are listed, with the command that changes each.")]
+pub struct RenameArgs {
+    /// The organization's name
+    #[arg(value_name = "ORG", value_parser = crate::args::account_name)]
+    pub org: String,
+    /// The name it should have
+    #[arg(value_name = "NEW-NAME", value_parser = crate::args::account_name)]
+    pub new_name: String,
+    #[command(flatten)]
+    pub yes: YesArg,
+}
+
 #[derive(Debug, ClapArgs)]
 pub struct DeleteArgs {
     /// The organization's name
@@ -227,6 +252,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             Cmd::View(a) => view(emit, &api, a).await,
             Cmd::Create(a) => create(rt, emit, &api, a).await,
             Cmd::Edit(a) => edit(emit, &api, a).await,
+            Cmd::Rename(a) => rename(rt, emit, &api, a, support::Reach::of(globals)).await,
             Cmd::Delete(a) => delete(rt, &api, a).await,
             Cmd::Avatar(cmd) => {
                 let image = cmd.image()?;
@@ -250,7 +276,8 @@ fn fields_for(cmd: &Cmd) -> FieldTable {
         Cmd::List(_) => FieldTable::Op("orgGetAll"),
         Cmd::View(_) | Cmd::Create(_) | Cmd::Edit(_) => FieldTable::Op("orgGet"),
         Cmd::Member(MemberCmd::List(_)) => FieldTable::Op("orgListMembers"),
-        Cmd::Delete(_)
+        Cmd::Rename(_)
+        | Cmd::Delete(_)
         | Cmd::Avatar(_)
         | Cmd::Member(
             MemberCmd::Add(_)
@@ -367,6 +394,38 @@ fn merge_edit(args: &EditArgs, current: Organization) -> EditOrgOption {
             .unwrap_or(current.repo_admin_change_team_access),
         ),
     }
+}
+
+async fn rename(
+    rt: &Runtime,
+    emit: &Emit,
+    api: &Api,
+    args: &RenameArgs,
+    reach: support::Reach<'_>,
+) -> Result<()> {
+    // The organization as the server spells it: a former name leads to it, and Forgejo answers a
+    // rename to the name it has with a success that changes nothing.
+    let old = api.org().get(&args.org).await?.username;
+    let new = &args.new_name;
+    if old == *new {
+        return Err(usage(format!(
+            "{old} is already called that; give the name it should have instead"
+        )));
+    }
+    if !args.yes.given() {
+        let repos = renamed::repository_count(api, &old).await?;
+        support::confirm(
+            args.yes,
+            support::Action::Fragment(&format!(
+                "rename the organization {old} to {new}; {repos} move to {new}/…"
+            )),
+        )?;
+    }
+    let body = RenameOrgOption { new_name: new.clone() };
+    api.org().rename_org(&old, &body).await.map_err(|e| renamed::refused(e, new))?;
+    emit.done(&renamed::done(&old, new));
+    renamed::warn_of_old_name(rt, &old, new, reach);
+    Ok(())
 }
 
 async fn delete(rt: &Runtime, api: &Api, args: &DeleteArgs) -> Result<()> {

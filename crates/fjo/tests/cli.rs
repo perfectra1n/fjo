@@ -711,6 +711,7 @@ const TYPED_LEAVES: &[&[&str]] = &[
     &["org", "delete"],
     &["org", "edit"],
     &["org", "member", "remove"],
+    &["org", "rename"],
     &["package", "delete"],
     &["package", "files"],
     &["package", "list"],
