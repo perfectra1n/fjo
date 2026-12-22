@@ -1123,6 +1123,7 @@ async fn upload(
         }
     }
 
+    let mut previewed = false;
     for (i, &checked) in to_send.iter().enumerate() {
         // Read again right before the PUT: what is sent is the file as it is now, and the
         // recovery check after a failed PUT compares the version with that, not with the
@@ -1153,7 +1154,10 @@ async fn upload(
         match rt.client().root_empty(Method::PUT, &path, body, WRITE_PACKAGE, STORED).await {
             Ok(()) => {}
             // A dry run withholds each PUT; carry on so the report lists every one.
-            Err(e) if forgejo_core::dry_run::withheld(&e) => continue,
+            Err(e) if forgejo_core::dry_run::withheld(&e) => {
+                previewed = true;
+                continue;
+            }
             Err(e) => {
                 // Whatever failed, the version may hold the file anyway (a proxy timing out on
                 // a PUT that landed): read what it holds before saying what happened.
@@ -1186,6 +1190,10 @@ async fn upload(
             target.describe()
         ));
         done.push(format!("stored {}", file.name));
+    }
+    // The address is that of a version that holds the files, which a preview makes no claim to.
+    if previewed {
+        return Ok(());
     }
     let address = support::WebUrl::root(rt)
         .segment(target.owner)?
@@ -3026,6 +3034,29 @@ mod whole_package {
         let (result, fake) = run(&argv, fake);
         result.unwrap();
         assert_eq!(t::requests(&fake), ["GET /api/v1/packages/acme/generic/tool/1.0/files"]);
+    }
+
+    /// Bug this prevents: a preview printing the address of a version it did not make. A re-run
+    /// with nothing left to send prints it, previewed or not: the version is there.
+    #[test]
+    fn only_a_version_that_holds_the_files_has_its_address_printed() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = files_in(&dir, &["a.bin"]);
+        for (listing, dry, printed) in [
+            (Canned::json(404, NO_VERSION), true, false),
+            (Canned::json(404, NO_VERSION), false, true),
+            (Canned::json(200, holding("a.bin")), false, true),
+        ] {
+            let path = "/api/v1/packages/acme/generic/tool/1.0/files";
+            let fake = t::on(t::transport(), "GET", path, listing);
+            let put = "/api/packages/acme/generic/tool/1.0/a.bin";
+            let fake = Arc::new(t::on(fake, "PUT", put, Canned::new(201)));
+            let mut argv = upload_argv(&files);
+            argv.extend(dry.then_some("--dry-run"));
+            let (result, out) = t::run_captured(&argv, fake, FakeGit::not_a_repo);
+            result.unwrap();
+            assert_eq!(out.contains("/acme/-/packages/generic/tool/1.0"), printed, "{dry}: {out}");
+        }
     }
 }
 
