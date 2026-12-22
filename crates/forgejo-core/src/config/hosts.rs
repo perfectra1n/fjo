@@ -29,7 +29,8 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use super::save::write_atomic;
 use super::secrets::CredentialStore;
 use super::settings::{
-    HeaderSpec, Insecure, InstanceKey, InstanceSettings, PemPath, SshHost, holds_private_key,
+    HeaderSpec, Insecure, InstanceKey, InstanceSettings, PemPath, SshHost, Unread,
+    holds_private_key,
 };
 use super::{Env, HOSTS_FILE, invalid_toml, save};
 use crate::context::remote_url::RemoteTarget;
@@ -610,9 +611,9 @@ pub struct HostEntry {
     /// run only ([`Hosts::adopt_env_host`]).
     #[serde(skip)]
     pub origin: Origin,
-    /// Settings the file has that no request could use, left out when it was loaded.
+    /// Settings the file has that no request could use, which a save writes back.
     #[serde(skip)]
-    dropped: Vec<InstanceKey>,
+    unread: Vec<Unread>,
 }
 
 /// Where a [`HostEntry`] came from.
@@ -642,7 +643,7 @@ impl HostEntry {
             extra: toml::Table::new(),
             logins: Vec::new(),
             origin: Origin::File,
-            dropped: Vec::new(),
+            unread: Vec::new(),
         })
     }
 
@@ -769,23 +770,15 @@ impl HostsFile {
     /// The file at `path` holding `text`, as fjo uses it, with what is wrong with it added to
     /// `warnings`.
     fn read(path: &Path, text: &str, warnings: &mut Vec<ErrorKind>) -> Result<Self> {
-        // One bad instance setting must not lock the user out of every command: drop it
-        // with a warning and read the rest. A file that still does not read is reported
-        // as its text reads, which locates and masks what the error quotes.
-        let mut table: toml::Table =
-            toml::from_str(text).map_err(|e| invalid_toml(path, text, &e))?;
-        let dropped = super::settings::repair(&mut table, warnings);
-        let mut data = match table.try_into::<HostsFile>() {
-            Ok(mut file) => {
-                for (at, k) in dropped {
-                    file.hosts[at].dropped.push(k);
-                }
-                file
-            }
+        // A file that does not read, bad settings aside, is reported as its text reads, which
+        // locates and masks what the error quotes.
+        let table: toml::Table = toml::from_str(text).map_err(|e| invalid_toml(path, text, &e))?;
+        let mut data = match Self::of(table, warnings) {
+            Ok(file) => file,
             Err(_) => {
                 return Err(match toml::from_str::<HostsFile>(text) {
                     Err(e) => invalid_toml(path, text, &e),
-                    // Only dropping settings, the repair cannot be what broke it; said
+                    // Only leaving settings out, the repair cannot be what broke it; said
                     // without quoting anything all the same.
                     Ok(_) => usage(format!("{} could not be read", path.display())),
                 });
@@ -875,7 +868,21 @@ impl HostsFile {
         Ok(data)
     }
 
-    /// What a save writes. Only what came from the file, or was added to it: a host adopted from
+    /// `table`, but for the settings that are of no use: one bad one must not lock the user out of
+    /// every command. Each is a warning, and is kept as it is.
+    fn of(
+        mut table: toml::Table,
+        warnings: &mut Vec<ErrorKind>,
+    ) -> std::result::Result<Self, toml::de::Error> {
+        let unread = super::settings::repair(&mut table, warnings);
+        let mut file: Self = table.try_into()?;
+        for (at, setting) in unread {
+            file.hosts[at].unread.push(setting);
+        }
+        Ok(file)
+    }
+
+    /// What a save writes, but for [`HostEntry::unread`]. Only what came from the file, or was added to it: a host adopted from
     /// the environment is for this run alone.
     fn saved(&self) -> SavedHosts<'_> {
         SavedHosts {
@@ -886,12 +893,23 @@ impl HostsFile {
     }
 
     fn to_text(&self) -> Result<String> {
-        toml::to_string_pretty(&self.saved())
-            .map_err(|e| local_failure("cannot serialize hosts", e))
+        let text = match self.hosts.iter().all(|h| h.unread.is_empty()) {
+            true => toml::to_string_pretty(&self.saved()),
+            false => toml::to_string_pretty(&self.to_table()?),
+        };
+        text.map_err(|e| local_failure("cannot serialize hosts", e))
     }
 
     fn to_table(&self) -> Result<toml::Table> {
-        toml::Table::try_from(self.saved()).map_err(|e| local_failure("cannot serialize hosts", e))
+        let saved = self.saved();
+        let mut table = toml::Table::try_from(&saved)
+            .map_err(|e| local_failure("cannot serialize hosts", e))?;
+        let hosts = table.get_mut("hosts").and_then(toml::Value::as_array_mut);
+        for (host, entry) in hosts.into_iter().flatten().zip(&saved.hosts) {
+            let Some(host) = host.as_table_mut() else { continue };
+            entry.unread.iter().for_each(|setting| setting.restore(host));
+        }
+        Ok(table)
     }
 
     /// Have `active` and each host's active login name one that is there, after `ours` was put
@@ -1172,9 +1190,8 @@ impl Hosts {
         }
         let (table, mut lost) =
             save::merged(&base.to_table()?, &ours.to_table()?, theirs.to_table()?);
-        let mut file: HostsFile = table
-            .try_into()
-            .map_err(|e: toml::de::Error| local_failure("cannot save hosts.toml", e.message()))?;
+        let mut file = HostsFile::of(table, &mut Vec::new())
+            .map_err(|e| local_failure("cannot save hosts.toml", e.message()))?;
         // A login is made to be used, so what it chose holds even where it was chosen before.
         if let Some((host, _)) = self.made.last() {
             let chosen = |f: &HostsFile| f.hosts.iter().position(|h| h.name == *host);
@@ -1448,7 +1465,10 @@ impl Hosts {
                 settings.client_key = Some(path);
             }
             InstanceKey::Headers => {
-                if settings.headers.remove_stored(value).is_none() {
+                // `NAME:` takes out one that is only in the file, whatever its name.
+                let unread = value.trim_end().ends_with(':')
+                    && entry.unread.iter().any(|u| u.replaced_by(k, value));
+                if !unread && settings.headers.remove_stored(value).is_none() {
                     settings.headers.set(value.parse::<HeaderSpec>()?);
                 }
             }
@@ -1461,6 +1481,15 @@ impl Hosts {
         }
         if let Some(entry) = self.get_mut(key) {
             entry.settings = settings;
+            entry.unread.retain(|u| !u.replaced_by(k, value));
+            // One without a certificate belonged to none that is known, so not to this one.
+            let keys = entry.unread.len();
+            if k == InstanceKey::ClientCert {
+                entry.unread.retain(|u| u.key != InstanceKey::ClientKey);
+            }
+            if entry.unread.len() < keys {
+                cleared.push(InstanceKey::ClientKey);
+            }
         }
         Ok(cleared)
     }
@@ -1532,6 +1561,9 @@ impl Hosts {
         if let Some(entry) = self.get_mut(key) {
             entry.settings.client_cert = Some(cert);
             entry.settings.client_key = Some(private_key);
+            entry
+                .unread
+                .retain(|u| !matches!(u.key, InstanceKey::ClientCert | InstanceKey::ClientKey));
         }
         Ok(())
     }
@@ -1544,13 +1576,13 @@ impl Hosts {
             return Err(Error::new(ErrorKind::UnknownHost { given: key.to_string(), known }));
         };
         let settings = &mut entry.settings;
-        let dropped = &mut entry.dropped;
+        let unread = &mut entry.unread;
         let mut removed = Vec::new();
         let mut take = |k: InstanceKey, had: bool| {
             // One left out on load is in the file all the same.
-            let unread = dropped.contains(&k);
-            dropped.retain(|d| *d != k);
-            if had || unread {
+            let kept = unread.len();
+            unread.retain(|u| u.key != k);
+            if had || unread.len() < kept {
                 removed.push(k);
             }
         };
@@ -3437,7 +3469,7 @@ kind = "pat"
     /// Bug this prevents: one hand-edited setting (`insecure = "yes"`, a number for a path)
     /// making hosts.toml unloadable, so no command runs, `fjo config unset` included.
     #[test]
-    fn a_bad_instance_setting_is_dropped_with_a_warning_not_a_load_failure() {
+    fn a_bad_instance_setting_is_left_out_with_a_warning_not_a_load_failure() {
         let dir = tempfile::tempdir().unwrap();
         let text = V026.replace(
             "credential_store = \"file\"\n",
@@ -3460,15 +3492,9 @@ kind = "pat"
                 _ => None,
             })
             .collect();
-        assert_eq!(
-            named,
-            [
-                InstanceKey::Insecure,
-                InstanceKey::CaFile,
-                InstanceKey::SshHost,
-                InstanceKey::Headers
-            ]
-        );
+        assert_eq!(named, [InstanceKey::Insecure, InstanceKey::CaFile, InstanceKey::SshHost,]);
+        let alone = |w: &ErrorKind| matches!(w, ErrorKind::Warning { fix: WarningFix::RemoveHeader { header, again: true, .. }, .. } if header == "x-bad");
+        assert!(h.warnings().iter().any(alone), "{:?}", h.warnings());
         assert!(entry.settings.ssh_host.is_none());
         // A relative path, which `config set` never stores, is dropped the same way.
         let relative = V026.replace(
@@ -3519,7 +3545,7 @@ kind = "pat"
     /// certificate first, or nothing for a header that cannot be configured), and the host's
     /// connection then builds.
     #[test]
-    fn a_lone_client_key_and_a_bad_header_are_dropped_on_load() {
+    fn a_lone_client_key_and_a_bad_header_are_left_out_on_load() {
         let dir = tempfile::tempdir().unwrap();
         let key = HostKey::parse("git.example.org").unwrap();
         // Each dropped setting's fix, by name: set it again, set the certificate first, or none
@@ -3534,8 +3560,12 @@ kind = "pat"
                     ErrorKind::Warning { fix: WarningFix::SetCertFirst { .. }, .. } => {
                         Some("cert first".to_owned())
                     }
-                    ErrorKind::Warning { fix: WarningFix::NotConfigurable { header }, .. } => {
-                        Some(format!("not configurable {header}"))
+                    ErrorKind::Warning {
+                        fix: WarningFix::RemoveHeader { header, again, .. },
+                        ..
+                    } => {
+                        let what = if *again { "again" } else { "not configurable" };
+                        Some(format!("{what} {header}"))
                     }
                     _ => None,
                 })
@@ -3594,9 +3624,70 @@ kind = "pat"
         // A name that cannot be configured has nothing to set again; a bad value can be.
         assert_eq!(
             dropped(&h),
-            ["not configurable authorization", "not configurable x ok", "again headers"]
+            ["not configurable authorization", "not configurable x ok", "again x-bad-value"]
         );
         builds(&h).unwrap();
+    }
+
+    /// Bug this prevents: fixing one bad setting, or logging in, deleting every other one the user
+    /// had still to fix, a header's value among them.
+    #[test]
+    fn a_setting_that_cannot_be_read_stays_as_it_is_until_it_is_set_or_unset() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = HostKey::parse("git.example.org").unwrap();
+        let bad = "ca_file = \"ca.pem\"\nclient_key = \"/k/me.key\"\ninsecure = \"yes\"\n\
+                   ssh_host = 2222\n\n[hosts.headers]\nX-Bad = 7\nx-ok = \"1\"\nx-worse = 8\n";
+        let text = V026.replace(
+            "credential_store = \"file\"\n",
+            &format!("credential_store = \"file\"\n{bad}"),
+        );
+        let host = |text: &str| {
+            let file: toml::Table = toml::from_str(text).unwrap();
+            file["hosts"].as_array().unwrap()[0].as_table().unwrap().clone()
+        };
+        let mut want = host(&text);
+        let mut h = load_text(&dir, &text);
+        assert!(!format!("{:?}", h.get(&key)).contains("me.key"));
+        let saved = |h: &mut Hosts, want: &toml::Table| {
+            assert_eq!(host(&save_text(h)), *want);
+            // Also onto a file that another fjo changed meanwhile.
+            let theirs = std::fs::read_to_string(h.path()).unwrap();
+            let new = format!("future{} = 1\n{theirs}", theirs.len());
+            std::fs::write(h.path(), new).unwrap();
+            h.get_mut(&key).unwrap();
+            assert_eq!(host(&save_text(h)), *want);
+            *h = Hosts::load_at(h.path()).unwrap();
+        };
+        let cwd = Path::new("/");
+        h.instance_set(&key, InstanceKey::Insecure, "false", cwd).unwrap();
+        want.remove("insecure");
+        saved(&mut h, &want);
+
+        for (set, now) in [("x-bad: 9", Some("9")), ("X-Worse :", None)] {
+            h.instance_set(&key, InstanceKey::Headers, set, cwd).unwrap();
+            let headers = want["headers"].as_table_mut().unwrap();
+            headers.remove(if now.is_some() { "X-Bad" } else { "x-worse" });
+            if let Some(value) = now {
+                headers.insert("x-bad".to_owned(), value.into());
+            }
+            saved(&mut h, &want);
+        }
+
+        // A key belongs to a certificate, and not to one set after it.
+        let cert = tls_fixtures().join("client.pem");
+        let cert = cert.to_str().unwrap();
+        let cleared = h.instance_set(&key, InstanceKey::ClientCert, cert, cwd).unwrap();
+        assert_eq!(cleared, [InstanceKey::ClientKey]);
+        want.remove("client_key");
+        want.insert("client_cert".to_owned(), cert.into());
+        saved(&mut h, &want);
+
+        for k in [InstanceKey::CaFile, InstanceKey::SshHost] {
+            assert_eq!(h.instance_unset(&key, k).unwrap(), [k]);
+            want.remove(k.as_str());
+            saved(&mut h, &want);
+        }
+        assert!(h.warnings().is_empty(), "{:?}", h.warnings());
     }
 
     #[test]

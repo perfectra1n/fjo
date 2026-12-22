@@ -2639,15 +2639,11 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
         Warning { fix: WarningFix::SetAgain { key, host }, .. } => {
             let set = Line::text("set it again, if you want it: ")
                 .and_cmd(command(&format!("config set {key} VALUE"), Some(host), None));
-            match key {
-                // `unset headers` would take the working ones too.
-                InstanceKey::Headers => a.todo(set),
-                _ => a.todo(set).todo(Line::text("or remove it: ").and_cmd(command(
-                    &format!("config unset {key}"),
-                    Some(host),
-                    None,
-                ))),
-            }
+            a.todo(set).todo(Line::text("or remove it: ").and_cmd(command(
+                &format!("config unset {key}"),
+                Some(host),
+                None,
+            )))
         }
         Warning { fix: WarningFix::SetPref { edit: Some(path), .. }, .. } => a.todo(
             Line::text("correct it in, or delete it from, ")
@@ -2668,9 +2664,21 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(Line::text("set the certificate first, then its key, if you want them:"))
             .todo(Line::step(1, command("config set client_cert FILE", Some(host), None)))
             .todo(Line::step(2, command("config set client_key FILE", Some(host), None))),
-        Warning { fix: WarningFix::NotConfigurable { header }, .. } => a.todo(Line::text(format!(
-            "nothing to set again: {header} cannot be configured, and the next save leaves it out."
-        ))),
+        // `unset headers` would take the working ones too.
+        Warning { fix: WarningFix::RemoveHeader { header, host, again }, .. } => a
+            .todos(again.then(|| {
+                let set = command_with(
+                    "config set headers",
+                    &[&format!("{header}: VALUE")],
+                    Some(host),
+                    None,
+                );
+                Line::text("set it again, if you want it: ").and_cmd(set.to_string())
+            }))
+            .todo(
+                Line::text(if *again { "or remove it: " } else { "it cannot be configured. Remove it: " })
+                    .and_cmd(drop_header(header, host)),
+            ),
         Warning { fix: WarningFix::SetOrDropHeader { var, header, host }, .. } => a
             .todo(Line::text(format!("export {var} before running fjo, or stop sending the header:")))
             .todo(Line::text("").and_cmd(drop_header(header, host))),
@@ -4855,7 +4863,7 @@ mod tests {
             SetAgain { .. } => "SetAgain",
             SetPref { .. } => "SetPref",
             SetCertFirst { .. } => "SetCertFirst",
-            NotConfigurable { .. } => "NotConfigurable",
+            RemoveHeader { .. } => "RemoveHeader",
             SetForHost { .. } => "SetForHost",
         }
     }
@@ -4895,7 +4903,11 @@ mod tests {
                 edit: None,
             },
             SetCertFirst { host: "git.example.org".into() },
-            NotConfigurable { header: "authorization".into() },
+            RemoveHeader {
+                header: "authorization".into(),
+                host: "git.example.org".into(),
+                again: false,
+            },
             SetOrDropHeader {
                 var: "PROXY_TOKEN".into(),
                 header: "x-proxy".into(),
@@ -5124,15 +5136,11 @@ mod tests {
             // So too a listing that never ended with no request to name: its remedy is the
             // user's own command with --limit.
             // So too a command cancelled before it sent anything.
-            // So too a header dropped on load that cannot be configured: there is nothing to run,
-            // which is what its remedy says.
-            // And several targets' failure when the command could not be named: its remedy is
+            // So too several targets' failure when the command could not be named: its remedy is
             // the user's own command, whole or with only the failed targets, said in words.
             let own_command = matches!(
                 kind,
-                ErrorKind::DryRunWithheld { .. }
-                    | ErrorKind::Cancelled { after_write: false }
-                    | ErrorKind::Warning { fix: WarningFix::NotConfigurable { .. }, .. }
+                ErrorKind::DryRunWithheld { .. } | ErrorKind::Cancelled { after_write: false }
             ) || matches!(&kind, ErrorKind::TargetsFailed { retry, .. } if retry.is_empty())
                 || (ctx.path.is_none()
                     && matches!(kind, ErrorKind::PaginationDidNotTerminate { .. }));
@@ -5314,9 +5322,21 @@ mod tests {
              2. fjo config set client_key FILE --host git.example.org",
         );
         ends(
-            WarningFix::NotConfigurable { header: "authorization".into() },
-            "  nothing to set again: authorization cannot be configured, and the next save\n  \
-             leaves it out.",
+            WarningFix::RemoveHeader {
+                header: "x-ok".into(),
+                host: "git.example.org".into(),
+                again: true,
+            },
+            "  set it again, if you want it: fjo config set headers 'x-ok: VALUE' --host git.example.org\n  \
+             or remove it: fjo config set headers x-ok: --host git.example.org",
+        );
+        ends(
+            WarningFix::RemoveHeader {
+                header: "authorization".into(),
+                host: "git.example.org".into(),
+                again: false,
+            },
+            "  it cannot be configured. Remove it: fjo config set headers authorization: --host git.example.org",
         );
     }
 

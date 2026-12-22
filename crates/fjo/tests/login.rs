@@ -1268,7 +1268,14 @@ fn a_setting_too_broken_to_use_can_be_unset() {
         let gone = if key == "client_cert" { "client_key" } else { key };
         assert!(said.contains("fjo config unset ca_file --host h.example"), "the way out: {said}");
         assert!(!hosts_toml(dir.path()).contains(gone), "{key}");
-        assert_eq!(unset(key), "", "nothing left to warn about");
+        let left = unset(key);
+        assert!(
+            !left.contains(&format!("the {gone} setting")),
+            "nothing left to warn about: {left}"
+        );
+        // Fixing one is no reason to delete the others.
+        let others = ["ca_file", "ssh_host", "client_key"].into_iter().filter(|k| *k != gone);
+        others.for_each(|k| assert!(hosts_toml(dir.path()).contains(k), "{key}: {k}"));
     }
 }
 

@@ -7,12 +7,12 @@
 //! certificate it demands, headers an access proxy in front of it wants. Both kinds are edited
 //! with `fjo config set KEY VALUE --host H`; [`InstanceKey`] names the ones that live here.
 //!
-//! # Checked when set; dropped, never refused, when loaded
+//! # Checked when set; left out, never refused, when loaded
 //!
 //! A setting a hand edit got wrong must not lock the user out of `fjo config unset`, which has
 //! to load `hosts.toml` to fix it, nor fail every command that reaches the host. So loading
-//! drops, with a warning naming the setting and how to set it again, any setting no request
-//! could use: a value of the wrong type, a relative path, an `ssh_host` that is not a host, a
+//! leaves out, with a warning naming the setting and how to set it again, any setting no request
+//! could use, and a save writes it back as it was ([`Unread`]): a value of the wrong type, a relative path, an `ssh_host` that is not a host, a
 //! `client_key` with no `client_cert`, and a header with an invalid or reserved name or a
 //! literal value no request can carry. `fjo config set` refuses bad input. What only a run can tell (a file gone
 //! or unparsable, a `$NAME` header value) is reported by building a connection
@@ -142,16 +142,15 @@ impl InstanceSettings {
 ///
 /// `insecure` is a bool, or the strings `"true"`/`"false"`; a path is an absolute one; a
 /// `client_key` has its `client_cert`; `headers` is a table of strings a request can carry.
-/// Anything else is removed, with a warning naming the setting and the way back: set it again,
-/// set the certificate first, or nothing for a header that cannot be configured. The next save
-/// then leaves it out. Returns what was removed, by the host's place in the file: `config unset`
-/// of one has something to remove.
+/// Anything else is taken out, with a warning naming the setting and the way back: set it again,
+/// set the certificate first, or nothing for a header that cannot be configured. Returns what was
+/// taken out, by the host's place in the file.
 pub(crate) fn repair(
     file: &mut toml::Table,
     warnings: &mut Vec<ErrorKind>,
-) -> Vec<(usize, InstanceKey)> {
-    let mut dropped = Vec::new();
-    let Some(toml::Value::Array(hosts)) = file.get_mut("hosts") else { return dropped };
+) -> Vec<(usize, Unread)> {
+    let mut unread = Vec::new();
+    let Some(toml::Value::Array(hosts)) = file.get_mut("hosts") else { return unread };
     for (at, host) in hosts.iter_mut().enumerate() {
         let Some(host) = host.as_table_mut() else { continue };
         let name = host.get("name").and_then(toml::Value::as_str).unwrap_or("?").to_owned();
@@ -159,13 +158,11 @@ pub(crate) fn repair(
         // A name a hand edit put a password in is said masked.
         let shown = crate::http::redact::typed(&name);
         let mut drop = |table: &mut toml::Table, key: &str, k: InstanceKey, reason: &str, fix| {
-            table.remove(key);
-            dropped.push((at, k));
+            let Some(value) = table.remove(key) else { return };
+            let header = (k == InstanceKey::Headers && key != k.as_str()).then(|| key.to_owned());
+            unread.push((at, Unread { key: k, header, value }));
             warnings.push(ErrorKind::Warning {
-                problem: format!(
-                    "the {k} setting for {shown} in hosts.toml is ignored, and dropped on the \
-                     next save: {reason}"
-                ),
+                problem: format!("the {k} setting for {shown} in hosts.toml is ignored: {reason}"),
                 fix,
             });
         };
@@ -184,7 +181,7 @@ pub(crate) fn repair(
         // `config set` stores a path absolute; a relative one, hand-written, would be read
         // against wherever fjo runs, and by git against the checkout: two different files.
         // Each goes alone: a bad key leaves the certificate waiting for one, as `config set
-        // client_cert` does, and a bad certificate leaves its key alone, dropped below.
+        // client_cert` does, and a bad certificate leaves its key alone, taken out below.
         for k in [InstanceKey::CaFile, InstanceKey::ClientCert, InstanceKey::ClientKey] {
             let why = match host.get(k.as_str()).map(toml::Value::as_str) {
                 None => continue,
@@ -219,17 +216,16 @@ pub(crate) fn repair(
                     .filter_map(|(n, v)| header_problem(n, v).map(|why| (n.clone(), why)))
                     .collect();
                 for (header, problem) in bad {
-                    let (why, fix) = match problem {
-                        HeaderProblem::NotText => ("is not text".to_owned(), again(headers_key)),
+                    let (why, again) = match problem {
+                        HeaderProblem::NotText => ("is not text".to_owned(), true),
                         HeaderProblem::Value => (
                             "has a value no request can carry (a control character)".to_owned(),
-                            again(headers_key),
+                            true,
                         ),
-                        HeaderProblem::Name(why) => (
-                            format!("cannot be sent: {why}"),
-                            WarningFix::NotConfigurable { header: header.clone() },
-                        ),
+                        HeaderProblem::Name(why) => (format!("cannot be sent: {why}"), false),
                     };
+                    let (header_name, host) = (header.clone(), name.clone());
+                    let fix = WarningFix::RemoveHeader { header: header_name, host, again };
                     drop(headers, &header, headers_key, &format!("header {header} {why}"), fix);
                 }
             }
@@ -239,7 +235,46 @@ pub(crate) fn repair(
             }
         }
     }
-    dropped
+    unread
+}
+
+/// A setting of a host as `hosts.toml` has it, which no request could use. Another setting, a
+/// login or a logout is no reason to delete it, so it stays until it is set or unset.
+pub(crate) struct Unread {
+    pub(crate) key: InstanceKey,
+    /// The one header of [`InstanceKey::Headers`] it is, or `None` for the whole setting.
+    header: Option<String>,
+    value: toml::Value,
+}
+
+/// Without the value: a header's can be a secret.
+impl fmt::Debug for Unread {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.key)
+    }
+}
+
+impl Unread {
+    /// Whether setting `key` to `value` replaces it: a header, only the one that is set.
+    pub(crate) fn replaced_by(&self, key: InstanceKey, value: &str) -> bool {
+        let named = value.split_once(':').map_or(value, |(name, _)| name).trim();
+        self.key == key && self.header.as_ref().is_none_or(|h| h.eq_ignore_ascii_case(named))
+    }
+
+    /// Put it back in `host`, a host as it is saved, unless what it was is set there now.
+    pub(crate) fn restore(&self, host: &mut toml::Table) {
+        let key = self.key.as_str();
+        let Some(header) = &self.header else {
+            host.entry(key).or_insert_with(|| self.value.clone());
+            return;
+        };
+        let headers = host.entry(key).or_insert_with(|| toml::Table::new().into());
+        if let Some(headers) = headers.as_table_mut()
+            && !headers.keys().any(|k| k.eq_ignore_ascii_case(header))
+        {
+            headers.insert(header.clone(), self.value.clone());
+        }
+    }
 }
 
 /// Why a stored header cannot be sent, as [`repair`] says it and offers a way back.
@@ -837,8 +872,8 @@ mod tests {
     }
 
     /// A stored `ssh_host` reads back as it was set, and one that does not parse is never an
-    /// `SshHost`: [`repair`] drops it, with a warning, before the file is read into settings
-    /// (`a_bad_instance_setting_is_dropped_with_a_warning_not_a_load_failure`).
+    /// `SshHost`: [`repair`] takes it out, with a warning, before the file is read into settings
+    /// (`a_bad_instance_setting_is_left_out_with_a_warning_not_a_load_failure`).
     #[test]
     fn a_stored_ssh_host_round_trips_and_an_unparseable_one_is_refused() {
         assert!(toml::from_str::<InstanceSettings>("ssh_host = \"git@Forge\"").is_err());

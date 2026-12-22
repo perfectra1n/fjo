@@ -825,19 +825,19 @@ pub enum WarningFix {
     /// A configured header's value is `$var`, unset in this environment, so the header was not
     /// sent to `host`: export `var`, or drop `header` from the host's settings.
     SetOrDropHeader { var: String, header: String, host: String },
-    /// An instance setting `hosts.toml` holds in a form fjo cannot use was dropped on load: set
+    /// An instance setting `hosts.toml` holds in a form fjo cannot use, left out: set
     /// `key` again for `host` if it is wanted.
     SetAgain { key: crate::config::InstanceKey, host: String },
     /// A preference `config.toml` holds in a form fjo cannot use: set `key` again, for `host` when
     /// it is a host's own, or unset it. `edit` is the file to correct where no command reaches the
     /// setting: a host's section whose name `--host` does not take.
     SetPref { key: crate::config::PrefKey, host: Option<String>, edit: Option<PathBuf> },
-    /// A `client_key` with no `client_cert` was dropped on load: a key is set after its
+    /// A `client_key` with no `client_cert`, left out: a key is set after its
     /// certificate, so the way back is `client_cert` first, then `client_key`, for `host`.
     SetCertFirst { host: String },
-    /// A header no request may carry (fjo sets it itself, or it is no header name) was dropped
-    /// on load. There is nothing to set again: it cannot be configured.
-    NotConfigurable { header: String },
+    /// A header of `host`'s settings no request can carry, left out: remove it, or set it `again`
+    /// when it is the value that is wrong rather than the name.
+    RemoveHeader { header: String, host: String, again: bool },
 }
 
 /// A single field-level complaint from a 422 response.
