@@ -897,7 +897,7 @@ fn a_runner_is_created_named_and_unregistered_at_the_scope_it_belongs_to() {
     // One of the instance: the repository can use it, so it is listed there, and only `--admin`
     // unregisters it.
     let shared = inst.unique_repo_name("shared-runner");
-    inst.fjo(["runner", "create", &shared, "--admin"]).assert_ok("fjo runner create --admin");
+    inst.fjo(["runner", "register", &shared, "--admin"]).assert_ok("fjo runner register --admin");
     inst.fjo(["runner", "list", "-R", &slug]).assert_ok("fjo runner list").assert_says(&shared);
     inst.fjo(["runner", "delete", &shared, "--yes", "-R", &slug])
         .assert_code(USAGE, "fjo runner delete of the instance's runner, from a repository")
