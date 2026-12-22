@@ -5,7 +5,7 @@
 //! refused. `--kind` asks for them.
 
 use forgejo_client::query::IssueListIssuesQuery;
-use forgejo_core::error::Result;
+use forgejo_core::error::{Error, Result};
 use forgejo_model::Issue;
 use futures::TryStreamExt;
 
@@ -13,6 +13,7 @@ use super::ListArgs;
 use super::shared::Cx;
 use crate::args::{IssueKind, UserArg, check_window, resolve_users};
 use crate::cmd::support;
+use crate::cmd::support::filters::{self, RepoFilters, UsersInQuery};
 use crate::cmd::support::render::Blank;
 use crate::global::GlobalOpts;
 use crate::output::Term;
@@ -23,7 +24,11 @@ pub async fn list(cx: &mut Cx, globals: &GlobalOpts, a: &ListArgs) -> Result<()>
     if a.web {
         return open_list(cx, a).await;
     }
-    let query = list_query(cx, a).await?;
+    let words = UsersInQuery::of(a.search.as_slice());
+    words.look_up(&cx.api).await?;
+    let named = RepoFilters::resolve(&cx.api, cx.repo()?, &a.label, &a.milestone).await?;
+    let users = Users::of(cx, a).await?;
+    let query = list_query(a, &users, &named);
     let window = support::Window::new(globals);
     let (owner, name, ops) = (cx.owner()?, cx.name()?, cx.api.issue());
     let stream = ops.list_issues(owner, name, &query);
@@ -36,7 +41,17 @@ pub async fn list(cx: &mut Cx, globals: &GlobalOpts, a: &ListArgs) -> Result<()>
         support::fetch(globals, window, stream, |p| ops.list_issues_page(owner, name, &query, p))
             .await
     };
-    let support::Fetched { items: issues, total, window } = fetched?;
+    let support::Fetched { items, total, window } = match fetched {
+        Ok(fetched) => fetched,
+        Err(e) => return Err(users.blamed_for(cx, e).await),
+    };
+    // Forgejo leaves out a filter it does not understand, and says nothing: what it answered is
+    // held against what was asked.
+    if let Some(login) = &users.author {
+        filters::by_author(&cx.api, login, &items).await?;
+    }
+    let items = words.kept(&cx.api, a.search.as_deref(), items).await?;
+    let issues = named.kept(&cx.api, a.search.as_deref(), items).await?;
     cx.trace(&format!("{} issue(s) after a cap of {}", issues.len(), window.cap()));
 
     if cx.emit.machine() {
@@ -91,28 +106,52 @@ async fn open_list(cx: &Cx, a: &ListArgs) -> Result<()> {
     cx.interact.open(&cx.web.clone().repo(cx.repo()?)?.segment(page)?.query(&query))
 }
 
+/// The logins the user filters name, `@me` looked up.
+struct Users {
+    assignee: Option<String>,
+    author: Option<String>,
+    mention: Option<String>,
+}
+
+impl Users {
+    async fn of(cx: &Cx, a: &ListArgs) -> Result<Self> {
+        // One `GET /user` however many of these say `@me`.
+        let wanted = [a.assignee.clone(), a.author.clone(), a.mention.clone()];
+        let given: Vec<UserArg> = wanted.iter().flatten().cloned().collect();
+        let mut logins = resolve_users(&cx.api, &given).await?.into_iter();
+        let [assignee, author, mention] = wanted.map(|user| user.and_then(|_| logins.next()));
+        Ok(Self { assignee, author, mention })
+    }
+
+    /// `e`, or that one of these users does not exist when that may be what a 404 was about.
+    async fn blamed_for(&self, cx: &Cx, e: Error) -> Error {
+        if e.answered_not_found() {
+            for login in [&self.assignee, &self.author, &self.mention].into_iter().flatten() {
+                if let Err(missing) = filters::exists(&cx.api, login).await {
+                    return missing;
+                }
+            }
+        }
+        e
+    }
+}
+
 /// The `GET /issues` query `a`'s filters describe.
-async fn list_query(cx: &Cx, a: &ListArgs) -> Result<IssueListIssuesQuery> {
-    // One `GET /user` however many of these say `@me`.
-    let wanted = [a.assignee.clone(), a.author.clone(), a.mention.clone()];
-    let given: Vec<UserArg> = wanted.iter().flatten().cloned().collect();
-    let mut logins = resolve_users(&cx.api, &given).await?.into_iter();
-    let [assignee, author, mention] = wanted.map(|user| user.and_then(|_| logins.next()));
-    let any = |names: &[String]| (!names.is_empty()).then(|| names.join(","));
-    Ok(IssueListIssuesQuery {
+fn list_query(a: &ListArgs, users: &Users, named: &RepoFilters) -> IssueListIssuesQuery {
+    IssueListIssuesQuery {
         state: Some(a.state.as_query().to_owned()),
         r#type: a.kind.as_query().map(str::to_owned),
-        labels: any(&a.label),
-        milestones: any(&a.milestone),
+        labels: named.labels(),
+        milestones: named.milestones(),
         // Both compare the time an issue was last updated.
         since: a.since.map(|t| t.0),
         before: a.until.map(|t| t.0),
         q: a.search.clone(),
-        assigned_by: assignee,
-        created_by: author,
-        mentioned_by: mention,
+        assigned_by: users.assignee.clone(),
+        created_by: users.author.clone(),
+        mentioned_by: users.mention.clone(),
         ..IssueListIssuesQuery::default()
-    })
+    }
 }
 
 /// `issues` as rows of `table`, with a `KIND` column when the list holds both kinds.
@@ -161,6 +200,8 @@ mod tests {
         by: &'static str,
         assigned: &'static [&'static str],
         labels: &'static [&'static str],
+        /// A label the search index still finds it by.
+        indexed: &'static [&'static str],
         milestone: Option<(i64, &'static str)>,
         pull: bool,
     }
@@ -171,6 +212,7 @@ mod tests {
             by: "Bob",
             assigned: &["ada"],
             labels: &["a", "b"],
+            indexed: &[],
             milestone: Some((7, "v1")),
             pull: false,
         },
@@ -179,10 +221,19 @@ mod tests {
             by: "ada",
             assigned: &[],
             labels: &["a"],
+            indexed: &["b"],
             milestone: Some((8, "V2")),
             pull: false,
         },
-        Held { number: 6, by: "ada", assigned: &[], labels: &[], milestone: None, pull: true },
+        Held {
+            number: 6,
+            by: "ada",
+            assigned: &[],
+            labels: &[],
+            indexed: &[],
+            milestone: None,
+            pull: true,
+        },
     ];
 
     impl Held {
@@ -221,9 +272,11 @@ mod tests {
         let found: Vec<_> = HELD
             .iter()
             .filter(|h| {
-                labels.iter().all(|l| h.labels.contains(&l.as_str()))
-                    && (milestones.is_empty()
-                        || h.milestone.is_some_and(|(_, t)| milestones.iter().any(|m| m == t)))
+                labels.iter().all(|l| {
+                    h.labels.contains(&l.as_str())
+                        || (c.query_param("q").is_some() && h.indexed.contains(&l.as_str()))
+                }) && (milestones.is_empty()
+                    || h.milestone.is_some_and(|(_, t)| milestones.iter().any(|m| m == t)))
                     && author.is_none_or(|login| same_name_ci(h.by, login))
                     && assignee.is_none_or(|login| h.assigned.contains(&login))
                     && match c.query_param("type") {
@@ -241,9 +294,19 @@ mod tests {
         let settings = Canned::json(200, r#"{"max_response_items":50}"#);
         let fake = t::on(t::transport(), "GET", "/api/v1/settings/api", settings);
         let fake = t::on_fn(fake, "GET", ISSUES, listed);
+        let fake = t::on_fn(fake, "GET", "/api/v1/repos/o/r/labels", |c| {
+            t::paged(c, r#"[{"id":1,"name":"a"},{"id":2,"name":"b"}]"#)
+        });
         let fake = t::on_fn(fake, "GET", "/api/v1/repos/o/r/milestones", |c| {
             t::paged(c, r#"[{"id":7,"title":"v1"},{"id":8,"title":"V2"}]"#)
         });
+        let missing = || Canned::json(404, r#"{"message":"no such name"}"#);
+        let mut fake = t::on(fake, "GET", "/api/v1/orgs/o/labels", missing());
+        for user in ["bob", "ada"] {
+            let body = format!(r#"{{"id":2,"login":"{user}"}}"#);
+            fake = t::on(fake, "GET", &format!("/api/v1/users/{user}"), Canned::json(200, body));
+        }
+        fake = t::on(fake, "GET", "/api/v1/users/typo", missing());
         let me = Canned::json(200, r#"{"id":2,"login":"ada"}"#);
         Arc::new(t::on(fake, "GET", "/api/v1/user", me))
     }
@@ -276,6 +339,51 @@ mod tests {
         ] {
             assert_eq!(run(flags).0.unwrap(), found, "{flags:?}");
         }
+    }
+
+    /// Bug this prevents: Forgejo leaving out a label or milestone it does not know, whose name
+    /// may only be written in another case, and every issue printed as if it matched.
+    #[test]
+    fn a_name_that_does_not_exist_is_refused_before_anything_is_listed() {
+        for (flags, says) in [
+            (&["-l", "a", "-l", "typo"][..], "it has: a, b"),
+            (&["-l", "A"], "did you mean \"a\"?"),
+            (&["-m", "v9"], "it has: V2, v1"),
+            (&["-m", "V1"], "did you mean \"v1\"?"),
+            (&["-l", ""], "no name"),
+        ] {
+            let (result, _, fake) = run(flags);
+            let e = result.expect_err("refused");
+            assert_eq!(e.exit_code(), 2, "{flags:?}: {e}");
+            assert!(e.to_string().contains(says), "{flags:?}: {e}");
+            assert!(t::calls(&fake, "GET", ISSUES).is_empty(), "{flags:?}");
+        }
+    }
+
+    #[test]
+    fn a_user_who_does_not_exist_is_named() {
+        for flags in [
+            &["-A", "typo"][..],
+            &["-a", "typo"],
+            &["--mention", "typo"],
+            // One that exists does not hide the other.
+            &["-A", "ada", "--mention", "typo"],
+            // Forgejo skips an unknown login in a query, and answers with everything.
+            &["-S", "assignee:typo"],
+            &["-S", "mentions:typo"],
+        ] {
+            let e = run(flags).0.expect_err("refused");
+            assert_eq!(e.exit_code(), 5, "{flags:?}: {e}");
+            assert!(e.to_string().contains("typo"), "{flags:?}: {e}");
+        }
+    }
+
+    /// The search index is behind when a label was just taken off: that issue is left out.
+    #[test]
+    fn an_issue_that_no_longer_matches_is_left_out() {
+        let (found, said, _) = run(&["-l", "b", "-S", "broke"]);
+        assert_eq!(found.unwrap(), [4]);
+        assert!(said.contains("left out 1"), "{said}");
     }
 
     #[test]

@@ -414,6 +414,52 @@ fn a_timeline_longer_than_a_page_is_shown_to_its_end() {
     inst.fjo(["pr", "timeline", &pr, "-R", &slug]).assert_says("pushed 1 commit");
 }
 
+/// What only the server can say: that it lists everything for a label or a milestone it does not
+/// know, and answers a user it does not know with an error that does not name them.
+#[test]
+fn a_list_is_not_filtered_by_a_name_nobody_has() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["issue list", "pr list"]);
+    let repo = TestRepo::create_initialized(inst, "filters");
+    let slug = repo.slug();
+    let (one, two) = (seed_issue(&repo, "one"), seed_issue(&repo, "two"));
+    let label = sent(&repo, "POST", "labels", &json!({"name": "Bug", "color": "#ff0000"}));
+    let milestone = sent(&repo, "POST", "milestones", &json!({"title": "v1, final"}));
+    sent(&repo, "POST", &format!("issues/{one}/labels"), &json!({"labels": [label["id"]]}));
+    sent(&repo, "PATCH", &format!("issues/{two}"), &json!({"milestone": milestone["id"]}));
+    for ignored in ["labels=bug", "milestones=v9"] {
+        let all = read(&repo, &format!("issues?type=issues&{ignored}"));
+        assert_eq!(all.as_array().expect("a list").len(), 2, "{ignored} is ignored");
+    }
+
+    let list = |what: &str, flags: &[&str]| {
+        inst.fjo([&[what, "list", "-R", &slug, "--jq", ".[].number"], flags].concat())
+    };
+    for (flags, found) in [
+        (&["-l", "Bug"][..], &one),
+        (&["-m", "v1, final"], &two),
+        (&["-A", &inst.user, "-l", "Bug"], &one),
+    ] {
+        let run = list("issue", flags);
+        run.assert_ok("issue list");
+        assert_eq!(run.stdout.trim(), found, "{flags:?}");
+    }
+    for (what, flags, exit, says) in [
+        ("issue", ["-l", "bug"], 2, "did you mean \"Bug\""),
+        ("issue", ["-m", "v9"], 2, "v1, final"),
+        ("issue", ["-A", "nobody-has-this"], 5, "nobody-has-this"),
+        ("issue", ["-a", "nobody-has-this"], 5, "nobody-has-this"),
+        ("issue", ["--mention", "nobody-has-this"], 5, "nobody-has-this"),
+        ("issue", ["-S", "author:nobody-has-this"], 5, "nobody-has-this"),
+        ("pr", ["-A", "nobody-has-this"], 5, "nobody-has-this"),
+        ("pr", ["-a", "nobody-has-this"], 5, "nobody-has-this"),
+    ] {
+        let run = list(what, &flags);
+        assert_eq!(run.code, Some(exit), "{what} {flags:?}: {}", run.stderr);
+        assert!(run.stderr.contains(says) && run.stdout.is_empty(), "{flags:?}: {}", run.stderr);
+    }
+}
+
 /// What only the server can say: that a due date made and one edited are the same instant, that a
 /// dependency sent twice is refused, which `edit` therefore does not do, and that the pull request
 /// route does not clear a milestone.

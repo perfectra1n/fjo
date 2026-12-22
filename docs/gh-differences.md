@@ -255,6 +255,7 @@ Visibility follows `fjo repo create`: `--public` or `--private`, or the prompt, 
 
 ## 15. Issues and pull requests
 
+- **A filter on a name that does not exist is an error.** Forgejo leaves out a label or milestone it does not know and answers with every issue. So `fjo issue list` looks the names of `-l` and `-m` up first, and refuses one that is not there (exit 2). Upper and lower case differ in both filters, and the error says which name is close. A user who does not exist is an error too (exit 5), also for `fjo pr list`.
 - **`--kind issues|pulls|all`** on `fjo issue list`. Forgejo's issue route holds pull requests too; `fjo issue list` leaves them out unless asked. With `all`, a `KIND` column tells them apart. `gh` has `is:pr` in its search syntax, which Forgejo's does not know.
 - **`--no-assignee`** has no filter on the server, so `fjo` applies it while it reads: `-L 5 --no-assignee` is five unassigned issues.
 - **`--since` and `--until`** compare the time an issue was last updated, the only time Forgejo filters by. A bare date given to `--until` includes that day.

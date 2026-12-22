@@ -371,6 +371,16 @@ pub async fn blame_the_author(api: &Api, e: Error, login: &str) -> Error {
     }
 }
 
+/// Refuse a login that no list can be filtered by, one nobody has first of all. A lookup that
+/// fails says nothing.
+pub async fn exists(api: &Api, login: &str) -> Result<()> {
+    match look_up(api, login).await {
+        Account::Missing => Err(no_user(login)),
+        Account::Refused(why) => Err(why),
+        Account::Exists | Account::Unknown(_) => Ok(()),
+    }
+}
+
 /// What a user is to an item in Forgejo's query language.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Role {
