@@ -739,6 +739,28 @@ fn a_rule_an_older_glob_comes_before_is_refused_even_on_request() {
     }
 }
 
+/// Bug this prevents: being told that a rule of its own would be a glob, when there is that rule
+/// already and it is the one that never applies.
+#[test]
+fn a_rule_there_is_that_never_applies_is_said_to() {
+    let own = MAIN_RULE.replace(r#""main""#, r#""release/\\{a\\}""#);
+    let rules = Canned::json(200, format!("[{RELEASE_RULE},{own}]"));
+    let fake = t::on(t::transport(), "GET", "/api/v1/repos/o/r/branch_protections", rules);
+    let path = "/api/v1/repos/o/r/branches/release%2F%7Ba%7D";
+    let there = Canned::json(200, ruled_by("release/{a}", "release/*"));
+    let fake = Arc::new(server_from(t::on(fake, "GET", path, there)));
+    for flags in [&["--separate-rule"][..], &["--required-approvals", "2"]] {
+        let argv = [&["branch", "protect", "release/{a}"], flags].concat();
+        let err = t::run_captured(&argv, fake.clone(), t::checkout).0.expect_err("never applies");
+        assert_eq!(err.exit_code(), 2, "{}", rendered(&err));
+        let text = rendered(&err);
+        for says in [r"rule release/\{a\}", "never applies", "release/* comes first", "--pattern"] {
+            assert!(text.contains(says), "{says}: {text}");
+        }
+    }
+    assert!(writes(&fake).is_empty(), "{:?}", writes(&fake));
+}
+
 /// Bug this prevents: "Protected feature" for a rule Forgejo does not apply to `feature`, because
 /// another was made meanwhile or reads differently than `fjo` thought.
 #[test]
@@ -756,6 +778,8 @@ fn a_rule_the_server_does_not_apply_is_partly_done() {
         assert_eq!(err.exit_code(), 1);
         let text = rendered(&err);
         assert!(text.contains("the rule feature was created") && text.contains(why), "{text}");
+        let undo = "fjo branch unprotect feature --host forge.test -R o/r";
+        assert!(text.contains(undo), "{text}");
         assert_eq!(writes(&fake).len(), 1);
     }
 }
@@ -800,6 +824,14 @@ fn duplicate_targets_act_once() {
     let (result, _, fake) = run(&["branch", "protect", "feature", "feature"]);
     result.unwrap();
     assert_eq!(writes(&fake), ["POST /api/v1/repos/o/r/branch_protections"]);
+
+    // Forgejo compares names ignoring case, so this is one rule as well.
+    let there = Canned::json(200, ruled_by("Feature", ""));
+    let fake = t::on(server(), "GET", "/api/v1/repos/o/r/branches/Feature", there);
+    let fake = Arc::new(fake);
+    let argv = ["branch", "protect", "feature", "Feature"];
+    t::run_captured(&argv, fake.clone(), t::checkout).0.unwrap();
+    assert_eq!(writes(&fake).len(), 1, "{:?}", writes(&fake));
 
     let fake = Arc::new(t::on(
         server_with_rule(r#"{"rule_name":"feat\\{a,b\\}"}"#),
