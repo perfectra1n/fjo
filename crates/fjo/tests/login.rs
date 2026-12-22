@@ -802,6 +802,15 @@ fn a_login_with_a_key_another_host_has_names_that_host() {
     let one = format!("{}/one", server.base.trim_start_matches("http://"));
     assert!(second.contains(&format!("this key also signs for {one}")), "{second}");
     assert!(!second.contains("plain http"), "loopback is on no network: {second}");
+
+    // What is not known is not taken for a no.
+    let file = dir.path().join("hosts.toml");
+    let hosts = std::fs::read_to_string(&file).unwrap();
+    let hosts = hosts.lines().filter(|l| !l.starts_with("token = ")).collect::<Vec<_>>();
+    std::fs::write(&file, hosts.join("\n")).unwrap();
+    let third = login("three");
+    let both = format!("the login on {one}, {}", one.replace("/one", "/two"));
+    assert!(third.contains(&both) && third.contains("could not be read"), "{third}");
 }
 
 /// Bug this prevents: a login saved for a key Forgejo does not know. It answers a signature it

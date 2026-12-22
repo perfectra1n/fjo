@@ -233,15 +233,20 @@ fn a_signature_can_be_relayed_with_its_host_but_not_for_another_path() {
     let dir = scratch();
     let key = keygen(&dir, "id_ed25519", &["-t", "ed25519"]);
     let name = account(inst, "r", &[&key]);
+    let someone_else = account(inst, "x", &[]);
     let instance = inst.base_url.trim_start_matches("http://").trim_end_matches('/').to_owned();
 
     let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
     let other = listener.local_addr().expect("an address").to_string();
     let (tell, told) = std::sync::mpsc::channel();
     let (to, here) = (instance.clone(), other.clone());
+    let sudo = format!("\r\nSudo: {someone_else}\r\n");
     std::thread::spawn(move || {
         for mut stream in listener.incoming().flatten() {
-            let (head, mut body) = read_request(&stream);
+            let (mut head, mut body) = read_request(&stream);
+            if head.starts_with("GET /api/v1/user?as=another ") {
+                head = head.replacen("\r\n", &sudo, 1);
+            }
             if head.starts_with("POST ") {
                 // Another repository than the one that was asked for.
                 body = String::from_utf8_lossy(&body).replace("asked-for", "slippedin").into();
@@ -279,6 +284,18 @@ fn a_signature_can_be_relayed_with_its_host_but_not_for_another_path() {
     create.assert_ok("fjo repo create, with its body changed on the way");
     let (code, _) = inst.api("GET", &format!("repos/{name}/slippedin"), None);
     assert_eq!(code, 200, "Forgejo compares the digest now, and the docs can say so");
+
+    // Nor does the signature say that there was no `Sudo`, which works for an administrator.
+    let who =
+        || fjo(inst, &dir, &[], &["api", "/user?as=another", "--host", &host, "--jq", ".login"]);
+    assert_ne!(who().code, Some(0), "only an administrator may act as another");
+    let admin = format!(r#"{{"admin":true,"login_name":"{name}","source_id":0}}"#);
+    let (code, body) = inst.api("PATCH", &format!("admin/users/{name}"), Some(&admin));
+    assert_eq!(code, 200, "{body}");
+    let another = who();
+    another.assert_ok("a signed request with a Sudo added on the way");
+    assert_eq!(another.stdout.trim(), someone_else, "the docs can say that it is refused");
+    inst.api("DELETE", &format!("admin/users/{someone_else}?purge=true"), None);
 
     inst.api("DELETE", &format!("admin/users/{name}?purge=true"), None);
 }

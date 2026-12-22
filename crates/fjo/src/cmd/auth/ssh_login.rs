@@ -127,26 +127,43 @@ pub(super) fn run(
         out.line(&format!("Logged in to {key} as {}", me.login))?;
         out.line(&format!("Signing with {} ({})", stored.key_id, stored.describe()))?;
         out.line(&format!("Login recorded in {}", common::stored_in(&source)))?;
-        let shared = also_signs_for(&mut setup, key, &stored.key_id);
+        let Reuse { shared, unread } = also_signs_for(&mut setup, key, &stored.key_id);
         support::warn(&if shared.is_empty() {
             format!(
                 "note: use a key that is only on {key}: a server you log in to with a key can use \
-                 its signatures on any other instance that has the key"
+                 its signatures on any other instance that has the key, as you, or as anyone where \
+                 you are a site administrator"
             )
         } else {
             format!(
                 "warning: this key also signs for {}: each of these servers can use a signature \
-                 it is sent on the others, as you; use a key of its own for each",
+                 it is sent on the others, as you, or as anyone where you are a site \
+                 administrator; use a key of its own for each",
                 shared.join(", ")
             )
         });
+        if !unread.is_empty() {
+            support::warn(&format!(
+                "warning: the login on {} signs with an SSH key too, and which one could not be \
+                 read; it must not be this one",
+                unread.join(", ")
+            ));
+        }
         Ok(())
     })
 }
 
-/// The other hosts with a login that signs with the key `id`, by what is stored for them. One
-/// whose credential cannot be read is passed over: this is for a warning.
-fn also_signs_for(setup: &mut Setup, key: &HostKey, id: &KeyId) -> Vec<String> {
+/// The other hosts with a login that signs with an SSH key.
+#[derive(Default)]
+struct Reuse {
+    /// With the same key.
+    shared: Vec<String>,
+    /// With one that cannot be read, in a locked keyring for example.
+    unread: Vec<String>,
+}
+
+/// The other hosts with a login that signs with the key `id`, by what is stored for them.
+fn also_signs_for(setup: &mut Setup, key: &HostKey, id: &KeyId) -> Reuse {
     let signing: Vec<(HostKey, String)> = setup
         .hosts
         .keys()
@@ -157,16 +174,22 @@ fn also_signs_for(setup: &mut Setup, key: &HostKey, id: &KeyId) -> Vec<String> {
         .filter(|(_, login)| login.kind.as_deref() == Some(common::SIGNED_KIND))
         .map(|(host, login)| (host, login.user.clone()))
         .collect();
-    let mut shared = Vec::new();
+    let mut reuse = Reuse::default();
     for (host, login) in signing {
         let stored =
             setup.credentials(&host, EnvSecrets::default()).token(&mut setup.hosts, &host, &login);
         let signer = stored.ok().flatten().and_then(|t| StoredSigner::parse(t.expose()));
-        if signer.is_some_and(|s| s.key_id == *id) {
-            shared.push(host.to_string());
+        let hosts = match signer {
+            None => &mut reuse.unread,
+            Some(s) if s.key_id == *id => &mut reuse.shared,
+            Some(_) => continue,
+        };
+        let host = host.to_string();
+        if !hosts.contains(&host) {
+            hosts.push(host);
         }
     }
-    shared
+    reuse
 }
 
 /// A path as typed, against the shell's directory (not `--cwd`), absolute for later runs.

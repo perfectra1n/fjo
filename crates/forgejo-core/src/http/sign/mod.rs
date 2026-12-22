@@ -39,13 +39,15 @@
 //!   path and query, with any body. One made too slowly is made again, and an answer whose `Date`
 //!   shows a clock too far off is an error (`check_clock`): neither is an answer to a login.
 //! * `sudo` and `x-forgejo-otp` are covered whenever they are sent, since they change who the
-//!   request acts as.
+//!   request acts as. One that was not sent can be added on the way: the verifier rebuilds only
+//!   what `headers` lists, and Forgejo's `Sudo` (`routers/api/v1/api.go`) is not among it.
 //!
 //! # What a server can do with a signature it is sent
 //!
 //! Pass it on, with the `Host` it came with, to any other Forgejo that has the same key on an
-//! account, and act there as that account for that one method, path and query. (`live_httpsig.rs`
-//! does it to a real one.) So fjo lets no server choose a path or query that is signed: a redirect
+//! account, and act there as that account for that one method, path and query, with a body of its
+//! own. Where the account is a site administrator's, it can add a `Sudo` and act as anyone.
+//! (`live_httpsig.rs` does both to a real one.) So fjo lets no server choose a path or query that is signed: a redirect
 //! is signed only when it asks for the same again ([`super::transport`]), and a page is asked for
 //! by number, never by the address a `Link` header gives. What is left is the requests the user
 //! makes themselves, which is why a login says to use a key that is on one instance only.
