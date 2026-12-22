@@ -165,9 +165,9 @@ fn first_word(s: &str) -> &str {
 // ------------------------------------------------------------------------------ HttpTimeout
 
 /// `http_timeout`: the longest a request may go with nothing moving in either direction before it
-/// fails, the wait for the answer included. Not a whole-request deadline, so an upload or a
-/// download that keeps moving is never cut off; a request the server is silent on for longer, such
-/// as a large migration, is. `None` waits as long as it takes, which is the default.
+/// fails, the wait for the answer included. Not a whole-request deadline: an upload or a download
+/// may take as long as it keeps moving, and a request the server is silent on for longer, such as a
+/// large migration, is cut off. `None` waits as long as it takes, which is the default.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct HttpTimeout(Option<Duration>);
 

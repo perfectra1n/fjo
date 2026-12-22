@@ -81,9 +81,10 @@ git_protocol (https or ssh, default https) is the URL repo clone, repo fork
 and repo create give the remotes they add; --ssh or --https overrides it.
 
 http_timeout is how long a request may go with nothing moving in either
-direction before it fails: 30s, 2m, or 0 for no limit (the default). An upload
-or download that keeps moving is never cut off; the wait for an answer is, so
-leave time for the server's slowest work, such as a migration.
+direction before it fails: 30s, 2m, or 0 for no limit (the default). It is not a
+limit on an upload or download as a whole. A few seconds can still be too short
+for one on a very slow line, and for the server's slowest work, such as a
+migration, since the wait for its answer counts.
 
 `config get` prints the stored value, or nothing if unset; --show-source
 prints the value in effect (default included) and where it comes from: host,

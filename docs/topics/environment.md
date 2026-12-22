@@ -181,8 +181,9 @@ stored in hosts.toml. `fjo config get headers` shows `$NAME`, or `<set>`, never 
 
 `http_timeout` in config.toml (globally or per host) is how long a request may go with
 nothing moving in either direction before it fails: `30s`, `2m`, or `0` for no limit, the
-default. An upload or download that keeps moving is never cut off; the wait for the answer,
-which starts when the request is sent, is. A read that ran into it is tried again as after
+default. It is not a limit on an upload or download as a whole. A few seconds can still be too
+short for one on a very slow line, where the system holds what it has taken for as long before
+it takes more, and for slow work on the server, since the wait for the answer counts. A read that ran into it is tried again as after
 any lost connection, and fjo says so each time.
 
 ### Several fjo at once
