@@ -81,6 +81,12 @@ pub fn date(ts: Option<&Timestamp>, blank: Blank) -> String {
     )
 }
 
+/// A due date as the day it is on for the server, which is the day somebody chose, or `blank` when
+/// absent or unset. Its UTC day is another one for a server west of UTC.
+pub fn due(ts: Option<&Timestamp>, blank: Blank) -> String {
+    set(ts).map_or_else(|| blank.as_str().to_owned(), |t| t.day().to_string())
+}
+
 /// `2026-09-12 14:03` in `tz`, or `blank` when absent or unset.
 ///
 /// The zone is a parameter so the formatting is testable: a test that went through the system

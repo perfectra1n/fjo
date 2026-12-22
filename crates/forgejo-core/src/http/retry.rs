@@ -15,6 +15,9 @@
 //! rejection happens *before* the handler runs, so the request provably was not processed.
 //! That is a property of how rate limiting works, not an optimistic assumption.
 //!
+//! A `DELETE` whose second sending may do something else follows the same rule: see
+//! [`RetryPolicy::for_route`].
+//!
 //! Someone will eventually propose retrying `POST` on a connect error, reasoning that nothing
 //! could have been sent yet. Resist it: reqwest reports connection-pool and HTTP/2 stream
 //! failures the same way, and those can occur after the bytes are on the wire.
@@ -51,6 +54,8 @@ pub struct RetryPolicy {
     /// Cap on an honoured `Retry-After`. A misconfigured instance can send `Retry-After: 3600`;
     /// blocking a CLI for an hour is worse than failing with the number in the message.
     pub max_retry_after: Duration,
+    /// Repeat a request of any method as a `POST`: only after a `429`.
+    pub only_refused: bool,
 }
 
 impl Default for RetryPolicy {
@@ -61,6 +66,7 @@ impl Default for RetryPolicy {
             jitter: 0.3,
             max_backoff: Duration::from_secs(30),
             max_retry_after: Duration::from_secs(120),
+            only_refused: false,
         }
     }
 }
@@ -126,6 +132,23 @@ impl RetryPolicy {
         Self { max: 1, ..Self::default() }
     }
 
+    /// The policy for `method` on `path`, a path of the API with or without its prefix.
+    ///
+    /// `DELETE /repos/{owner}/{repo}/milestones/{id}` is not idempotent, whatever HTTP says:
+    /// Forgejo takes the number for an id and, when no milestone has it, for a title. Sent again
+    /// after it was carried out, it deletes the milestone titled with that number.
+    pub fn for_route(self, method: &Method, path: &str) -> Self {
+        let path = path.split(['?', '#']).next().unwrap_or_default();
+        let parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
+        let once = *method == Method::DELETE
+            && matches!(parts.as_slice(), [.., "repos", _, _, "milestones", _]);
+        Self { only_refused: self.only_refused || once, ..self }
+    }
+
+    fn repeats(&self, method: &Method) -> bool {
+        is_idempotent(method) && !self.only_refused
+    }
+
     /// Decide what to do about a response status.
     ///
     /// `attempt` is 1-based and names the attempt that just produced `status`. `replayable`
@@ -155,7 +178,7 @@ impl RetryPolicy {
 
             // 5xx: the request may well have been processed before the server fell over, so
             // this is idempotent-only. See the module comment before relaxing it.
-            500..=599 if is_idempotent(method) => Decision::Retry {
+            500..=599 if self.repeats(method) => Decision::Retry {
                 after: retry_after
                     .map(|d| d.min(self.max_retry_after))
                     .unwrap_or_else(|| self.backoff(attempt, jitter_sample)),
@@ -179,7 +202,7 @@ impl RetryPolicy {
         replayable: bool,
         jitter_sample: f64,
     ) -> Decision {
-        if attempt >= self.max || !replayable || !is_idempotent(method) {
+        if attempt >= self.max || !replayable || !self.repeats(method) {
             return Decision::Fail;
         }
         if transport_retryable(kind) {
@@ -405,6 +428,32 @@ mod tests {
                 phase: Phase::Headers,
             };
             assert_eq!(p.on_transport(&m, &kind, 1, true, MID), Decision::Fail, "{m} timeout");
+        }
+    }
+
+    /// Bug this prevents: the deletion of milestone 7, sent again after its answer was lost,
+    /// deleting the milestone titled `7`.
+    #[test]
+    fn a_milestone_is_deleted_by_the_rule_for_post() {
+        let once = |method: Method, path: &str| {
+            let p = RetryPolicy::default().for_route(&method, path);
+            let dns = ErrorKind::Dns { host: "h".into() };
+            let after_failure = p.on_status(&method, 502, None, 1, true, MID).is_retry();
+            assert_eq!(p.on_transport(&method, &dns, 1, true, MID).is_retry(), after_failure);
+            assert!(p.on_status(&method, 429, None, 1, true, MID).is_retry(), "{path}");
+            !after_failure
+        };
+        for path in [
+            "/repos/o/r/milestones/7",
+            "repos/o/r/milestones/7/",
+            "/api/v1/repos/o/r/milestones/7?x=1",
+        ] {
+            assert!(once(Method::DELETE, path), "{path}");
+            assert!(!once(Method::GET, path), "{path}");
+        }
+        for path in ["/repos/o/r/labels/7", "/repos/o/milestones/labels/7", "/repos/o/r/milestones"]
+        {
+            assert!(!once(Method::DELETE, path), "{path}");
         }
     }
 

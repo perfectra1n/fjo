@@ -15,6 +15,7 @@
 use clap::Args as ClapArgs;
 use forgejo_client::Api;
 use forgejo_core::Result;
+use forgejo_core::error::ErrorKind;
 use forgejo_core::types::RepoSlug;
 use forgejo_core::types::ids::LabelId;
 use forgejo_model::PullRequest;
@@ -22,6 +23,7 @@ use futures::{StreamExt, TryStreamExt};
 
 use super::common;
 use crate::args::{PrState, PrStateFilter, UserArg};
+use crate::cmd::support::filters;
 use crate::cmd::support::resolve::same_name_ci;
 use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
@@ -186,7 +188,20 @@ async fn fetch(
         .list_pull_requests(&slug.owner, &slug.name, &query)
         .take(scan)
         .try_filter(|pr| std::future::ready(keep(pr, args, assignee.as_deref())));
-    window.drain(found).await
+    let found = window.drain(found).await;
+    match (&found, &author, &assignee) {
+        // Forgejo's bare 400 for an author nobody has (`ListPullRequests`).
+        (Err(e), Some(login), _)
+            if matches!(e.kind(), ErrorKind::Validation { status: 400, .. }) =>
+        {
+            filters::exists(api, login).await?;
+        }
+        // It has no filter for assignees, so a login nobody has would read as somebody without
+        // pull requests.
+        (Ok(prs), _, Some(login)) if prs.is_empty() => filters::exists(api, login).await?,
+        _ => {}
+    }
+    found
 }
 
 /// The client-side half of the filter.
@@ -342,6 +357,33 @@ mod tests {
     async fn paginate_lists_every_pull_request() {
         let all = GlobalOpts { paginate: true, ..GlobalOpts::default() };
         assert_eq!(numbers(&["x"], all).await.len(), 60);
+    }
+
+    /// Bug this prevents: `-a typo` answering "no open pull requests", as if there were somebody
+    /// of that name without any, and `-A typo` answering Forgejo's bare 400.
+    #[test]
+    fn a_user_who_does_not_exist_is_an_error() {
+        use crate::cmd::support::testing as t;
+        use forgejo_core::http::transport::Canned;
+        let run = |argv: &[&str]| {
+            let fake = t::on_fn(t::transport(), "GET", "/api/v1/repos/o/r/pulls", |c| {
+                match c.query_param("poster") {
+                    Some("typo") => Canned::json(400, r#"{"message":"user does not exist"}"#),
+                    _ => t::one_page("[]"),
+                }
+            });
+            let fake = t::on(fake, "GET", "/api/v1/users/typo", Canned::json(404, "{}"));
+            let ada = Canned::json(200, r#"{"id":2,"login":"ada"}"#);
+            let fake = std::sync::Arc::new(t::on(fake, "GET", "/api/v1/users/ada", ada));
+            t::run_captured(&[&["pr", "list"], argv].concat(), fake, t::checkout)
+        };
+        for flag in ["-a", "-A"] {
+            let (result, out) = run(&[flag, "typo"]);
+            let e = result.expect_err(flag);
+            assert_eq!((e.exit_code(), out.as_str()), (5, ""), "{flag}: {e}");
+            assert!(e.to_string().contains("typo"), "{flag}: {e}");
+            run(&[flag, "ada"]).0.expect(flag);
+        }
     }
 
     #[test]

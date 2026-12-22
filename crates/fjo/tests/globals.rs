@@ -11,6 +11,9 @@ use assert_cmd::Command;
 use predicates::prelude::PredicateBooleanExt;
 use predicates::str::contains;
 
+mod common;
+use common::kept_in;
+
 /// An empty configuration, with every variable that could select a host or token removed —
 /// including the last-resort names, which would otherwise leak a developer's (or a Forgejo
 /// Actions runner's) setup into the test.
@@ -18,7 +21,7 @@ fn cmd(dir: &std::path::Path) -> Command {
     let mut c = Command::from_std(fjo_testenv::command(env!("CARGO_BIN_EXE_fjo")));
     // Never the checkout the tests are run from: a command could act on it and its remotes.
     c.current_dir(dir);
-    c.env("FJO_CONFIG_DIR", dir).env("FJO_CREDENTIAL_STORE", "env");
+    c.env("FJO_CONFIG_DIR", dir).env("FJO_CREDENTIAL_STORE", "env").envs(kept_in(dir));
     for var in [
         "FJO_HOST",
         "FORGEJO_HOST",
@@ -1556,6 +1559,13 @@ fn an_output_that_cannot_be_written_is_refused_before_anything_is_sent() {
                 .stderr(contains(format!("cannot write --output {}: ", path.display())));
         }
     }
+    // Or it stays when the rest of the directory is removed.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let writable = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(dir.path().join("locked"), writable).expect("chmod");
+    }
     std::thread::sleep(std::time::Duration::from_millis(100));
     assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 0, "nothing was sent");
 
@@ -1706,6 +1716,38 @@ fn a_write_whose_answer_cannot_be_printed_says_what_it_made() {
                 "{words:?} {ending:?}: {said}"
             );
         }
+    }
+}
+
+/// Bug this prevents: every run of these tests leaving the drafts of its failed creates in the
+/// machine's temporary directory, among a user's own.
+#[test]
+fn a_draft_a_test_leaves_is_in_the_tests_own_directory() {
+    let dir = tmp();
+    let create = ["issue", "create", "-R", "o/r", "--title", "t", "--body", "b", "--no-retry"];
+    let failed = cmd(dir.path())
+        .env("FJO_HOST", "http://127.0.0.1:9")
+        .env("FJO_TOKEN", "t")
+        .args(create)
+        .assert()
+        .failure();
+    let names = std::fs::read_dir(dir.path()).expect("the directory").flatten();
+    let names: Vec<_> = names.map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    let draft = names.iter().find(|name| name.starts_with("fjo-issue-draft-"));
+    let draft = draft.unwrap_or_else(|| panic!("no draft in {names:?}"));
+    let said = String::from_utf8_lossy(&failed.get_output().stderr).into_owned();
+    assert!(said.contains(draft.as_str()), "{said}");
+
+    // Every other file here that runs the built `fjo` does it the same way.
+    let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    for file in std::fs::read_dir(tests).expect("the tests").flatten() {
+        let Ok(text) = std::fs::read_to_string(file.path()) else { continue };
+        let runs = ["cargo_bin(\"fjo\")", "env!(\"CARGO_BIN_EXE_fjo\")"];
+        assert!(
+            !runs.iter().any(|run| text.contains(run)) || text.contains(".envs(kept_in("),
+            "{} runs fjo without common::kept_in",
+            file.path().display()
+        );
     }
 }
 
@@ -2307,6 +2349,7 @@ fn a_failure_after_the_editor_closed_keeps_what_was_typed() {
         (&["pr", "comment", "5", "-e"], TYPED, "--body-file"),
         (&["pr", "review", "5", "--approve", "-e"], TYPED, "--body-file"),
         (&["pr", "reply", "5", "--to", "123", "-e"], TYPED, "--body-file"),
+        (&["milestone", "create", "1.0", "-e"], TYPED, "`--description-file"),
         (&["wiki", "create", "-e"], TYPED, "`'First line' --body-file"),
         (&["wiki", "create", "New", "-e"], TYPED, "--body-file"),
         (&["wiki", "edit", "Home", "-e"], TYPED, "--body-file"),

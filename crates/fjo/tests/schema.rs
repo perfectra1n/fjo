@@ -5,6 +5,9 @@
 //! table to the answers: a command that lists fields must have a row, and the row must list the
 //! same names in the same order. A row for a command that lists none is a failure too.
 
+mod common;
+use common::kept_in;
+
 /// A porcelain leaf, or a group that is a command itself: its words, and the arguments that make
 /// a line of it clap accepts ([`required_args`]).
 struct Leaf {
@@ -76,6 +79,12 @@ fn required_args(cmd: &clap::Command) -> Vec<String> {
             None => out.push(value),
         }
     }
+    // Clap does not tell which are required unless another is given (a NAME, or its --id).
+    let argv = ["fjo".to_owned()].into_iter().chain(out.clone());
+    let refused = cmd.clone().try_get_matches_from(argv).err();
+    if refused.is_some_and(|e| e.kind() == clap::error::ErrorKind::MissingRequiredArgument) {
+        out.push("1".to_owned());
+    }
     out
 }
 
@@ -98,7 +107,10 @@ fn every_commands_placeholder_arguments_parse() {
 /// `fjo <leaf> <its placeholders> <flags>` in a sandbox with no host, no token and no terminal.
 fn answer(leaf: &Leaf, flags: &[&str], dir: &std::path::Path) -> std::process::Output {
     let mut c = fjo_testenv::command(env!("CARGO_BIN_EXE_fjo"));
-    c.current_dir(dir).env("FJO_CONFIG_DIR", dir).env("FJO_CREDENTIAL_STORE", "env");
+    c.current_dir(dir)
+        .env("FJO_CONFIG_DIR", dir)
+        .env("FJO_CREDENTIAL_STORE", "env")
+        .envs(kept_in(dir));
     for var in ["FJO_HOST", "FORGEJO_HOST", "FJ_FALLBACK_HOST", "FJO_TOKEN", "FORGEJO_TOKEN"] {
         c.env_remove(var);
     }

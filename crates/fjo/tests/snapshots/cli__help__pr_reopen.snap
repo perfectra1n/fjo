@@ -2,13 +2,19 @@
 source: crates/fjo/tests/cli.rs
 expression: help
 ---
-Reopen a closed pull request
+Reopen closed pull requests.
 
-Usage: fjo pr reopen [OPTIONS] [PR]
+Merged pull requests cannot be reopened. Every pull request named is found
+before any is reopened; with none named, the branch you are on picks it.
+
+  fjo pr reopen 42
+  fjo pr reopen 42 43
+
+Usage: fjo pr reopen [OPTIONS] [PR]...
 
 Arguments:
-  [PR]
-          Pull request number, URL, or branch. Defaults to the branch you are on
+  [PR]...
+          Pull request numbers, URLs, or branches. Defaults to the branch you are on
 
 Options:
   -h, --help
