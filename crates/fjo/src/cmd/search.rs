@@ -519,7 +519,7 @@ async fn issues(
             if let Some(Author::Login(login)) = &author {
                 filters::by_author(api, login, &found).await?;
             }
-            named.kept(api, &q, window, found).await?
+            named.kept(api, &q, found).await?
         }
         Where::Repo(slug) => {
             filters::users_in_query(api, &args.query).await?;
@@ -535,7 +535,7 @@ async fn issues(
             if let Some(Author::Login(login)) = &author {
                 filters::by_author(api, login, &found).await?;
             }
-            named.kept(found)?
+            named.kept(q.q.as_deref(), found)?
         }
     };
 
@@ -842,11 +842,26 @@ mod tests {
     ];
     const MILESTONES: &[(i64, &str)] =
         &[(7, "v1"), (8, "V2"), (9, "twice"), (10, "twice"), (11, "x,y")];
-    const LABELS: &[&str] = &["a", "b"];
+    /// `rare` is on no issue.
+    const LABELS: &[&str] = &["a", "b", "rare"];
+
+    /// What a query looks for besides its filters. Forgejo answers one without any from its
+    /// database, and any other from the search index.
+    fn text(q: &[(String, String)]) -> Vec<&str> {
+        let words = param(q, "q").unwrap_or_default().split(' ');
+        words.filter(|w| !w.is_empty() && !w.contains(':')).collect()
+    }
 
     impl Held {
-        fn has(&self, label: &str) -> bool {
-            self.labels.contains(&label) || self.indexed == Some(label)
+        /// Whether a search for `text` finds it by `label`.
+        fn has(&self, label: &str, text: &[&str]) -> bool {
+            self.labels.contains(&label) || (!text.is_empty() && self.indexed == Some(label))
+        }
+
+        /// Whether it is what `text` looks for: every issue is, but for a number (`#6`).
+        fn reads(&self, text: &[&str]) -> bool {
+            let numbers: Vec<_> = text.iter().filter_map(|w| w.strip_prefix('#')).collect();
+            numbers.is_empty() || numbers.contains(&self.number.to_string().as_str())
         }
 
         fn json(&self) -> serde_json::Value {
@@ -899,7 +914,8 @@ mod tests {
             .and_then(|q| q.split(' ').find_map(|w| w.strip_prefix("author:")))
             .filter(|login| ["bob", "ada"].iter().any(|u| same_name_ci(u, login)));
         listed(c, |h| {
-            (labels.is_empty() || labels.iter().any(|l| h.has(l)))
+            h.reads(&text(&q))
+                && (labels.is_empty() || labels.iter().any(|l| h.has(l, &text(&q))))
                 && (milestones.is_empty()
                     || h.milestone
                         .is_some_and(|(_, t)| milestones.iter().any(|m| same_name_ci(m, t))))
@@ -925,7 +941,8 @@ mod tests {
             return Canned::json(404, r#"{"message":"The target couldn't be found."}"#);
         }
         listed(c, |h| {
-            labels.iter().all(|l| h.has(l))
+            h.reads(&text(&q))
+                && labels.iter().all(|l| h.has(l, &text(&q)))
                 && (milestones.is_empty()
                     || h.milestone.is_some_and(|(id, _)| milestones.contains(&id)))
                 && author.is_none_or(|login| same_name_ci(h.by, login))
@@ -1064,9 +1081,48 @@ mod tests {
         refused(&on(&["-m", "v9"]), 2, "v9");
         // An id is a milestone's name only in one repository.
         refused(&on(&["-m", "7"]), 2, "\"7\"");
-        // A full page is not all there is: both searches are counted.
-        let fake = refused(&on(&["-l", "typo", "-L", "2"]), 2, "typo");
-        assert_eq!(t::calls(&fake, "GET", "/api/v1/repos/issues/search").len(), 3);
+        let searches = |fake: &FakeTransport| t::calls(fake, "GET", "/api/v1/repos/issues/search");
+        // Without words the database answers: what it lists shows by itself that the name was
+        // ignored, however many there are.
+        for window in [&["-L", "2"][..], &["-L", "2", "--page", "2"], &[]] {
+            for word in [&[][..], &["author:ada"], &["is:all"], &["--", "sort:x", "-is:closed"]] {
+                let argv = [&on(&["-l", "typo"])[..], window, word].concat();
+                let fake = refused(&argv, 2, "there is no label called \"typo\"");
+                assert_eq!(searches(&fake).len(), 1, "{argv:?}");
+            }
+        }
+        // With words the index may be behind, so the name is asked for alone.
+        for (words, more, says) in [
+            ("heavy", &["-l", "typo"][..], "no label called \"typo\""),
+            ("heavy", &["-l", "A"], "did you mean \"a\"?"),
+            ("heavy", &["-m", "v9"], "no milestone called \"v9\""),
+            // As many as without the label, and each of them has one.
+            ("#4", &["-l", "typo"], "no label called \"typo\""),
+        ] {
+            let fake = refused(&on(&[&[words], more].concat()), 2, says);
+            let asked = searches(&fake);
+            assert_eq!(asked.len(), 2, "{words} {more:?}");
+            let alone = params(&asked[1].query);
+            assert_eq!(param(&alone, "q"), None, "{alone:?}");
+            assert_eq!(param(&alone, "state"), Some("all"), "{alone:?}");
+        }
+        // The repositories searched stay the ones asked for.
+        let fake = refused(&on(&["heavy", "-l", "typo", "--owner", "o", "--team", "x"]), 2, "typo");
+        let alone = params(&searches(&fake)[1].query);
+        assert_eq!((param(&alone, "owner"), param(&alone, "team")), (Some("o"), Some("x")));
+        // Text as Forgejo reads it, though each looks like a filter.
+        for text in ["\"is:open\"", "-author:ada", "author:", "-is:all", "is:draft", "-x"] {
+            let fake = refused(&["search", "issues", "-l", "typo", "--", text], 2, "typo");
+            assert_eq!(searches(&fake).len(), 2, "{text}");
+        }
+        // Each of several names is decided by itself, and only the one nobody has is named.
+        for (more, says) in [
+            (&["-l", "a,typo"][..], "no label called \"typo\";"),
+            (&["heavy", "-l", "typo", "-l", "b"], "no label called \"typo\";"),
+            (&["-m", "V1,v9"], "no milestone called \"v9\";"),
+        ] {
+            refused(&on(more), 2, says);
+        }
         // A variable that was not set filters nothing either.
         for flag in ["-l", "-m"] {
             for place in [&[][..], &["-R", "o/r"]] {
@@ -1080,12 +1136,34 @@ mod tests {
             let got = numbers(&on(more), &fake).unwrap_or_else(|e| panic!("{more:?}: {e}"));
             (got, t::calls(&fake, "GET", "/api/v1/repos/issues/search").len())
         };
-        // One known label among several does: any of them will do. A milestone matches in any case.
-        for (more, found) in [(&["-l", "a,typo"][..], &[4, 5, 6][..]), (&["-m", "V1"], &[4])] {
+        for (more, found, requests) in [
+            // A milestone matches in any case.
+            (&["-m", "V1"][..], &[4][..], 1),
+            (&["-l", "a", "-l", "b"], &[4, 5, 6], 1),
+            // Nothing carries this one, which exists.
+            (&["-l", "a,rare"], &[4, 5, 6], 2),
+            (&["-l", "rare"], &[], 1),
+            (&["heavy", "-l", "rare", "-l", "b", "-L", "2"], &[4, 5], 2),
+        ] {
             let ((numbers, said), asked) = ok(more);
             assert_eq!(numbers, found, "{more:?}");
             assert_eq!(said, "", "{more:?}");
-            assert_eq!(asked, 1, "{more:?}: nothing to check costs nothing");
+            assert_eq!(asked, requests, "{more:?}");
+        }
+    }
+
+    /// A database set up to ignore case finds `a` for `-l A`: filtered, in spite of the name.
+    #[test]
+    fn a_database_that_ignores_case_has_filtered() {
+        for words in [&[][..], &["heavy"]] {
+            let settings = Canned::json(200, r#"{"max_response_items":50}"#);
+            let fake = t::on(t::transport(), "GET", "/api/v1/settings/api", settings);
+            let fake = t::on_fn(fake, "GET", "/api/v1/repos/issues/search", |c| {
+                listed(c, |h| h.labels.contains(&"a"))
+            });
+            let argv = [&["search", "issues", "-l", "A"][..], words].concat();
+            let (found, said) = numbers(&argv, &Arc::new(fake)).unwrap();
+            assert_eq!((found.as_slice(), said.as_str()), (&[4, 5, 6][..], ""), "{argv:?}");
         }
     }
 
@@ -1110,17 +1188,40 @@ mod tests {
 
     /// The search index is written behind the database's back, so an issue whose label was just
     /// taken off is still found by it. It is left out; the search is not refused for it.
+    ///
+    /// Bug this prevents: a label every hit has taken for one that was ignored, because as many
+    /// were found without it.
     #[test]
     fn a_stale_search_result_is_left_out() {
-        for (more, asked) in
-            [(&["-l", "b"][..], 2), (&["-l", "b", "-L", "3"], 3), (&["-l", "b", "-R", "o/r"], 1)]
-        {
+        for (words, more, found) in [
+            ("heavy", &["-l", "b"][..], &[4, 5][..]),
+            ("heavy", &["-l", "b", "-L", "3"], &[4, 5]),
+            ("heavy", &["-l", "b", "-R", "o/r"], &[4, 5]),
+            ("#5 #6", &["-l", "b"], &[5]),
+            ("#5 #6", &["-l", "b", "-R", "o/r"], &[5]),
+        ] {
             let fake = issue_server();
-            let (found, said) = numbers(&[&["search", "issues"], more].concat(), &fake).unwrap();
-            assert_eq!(found, [4, 5], "{more:?}");
-            assert!(said.contains("left out 1"), "{more:?}: {said}");
+            let argv = [&["search", "issues", words][..], more].concat();
+            let (numbers, said) = numbers(&argv, &fake).unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+            assert_eq!(numbers, found, "{argv:?}");
+            assert!(said.contains("left out 1 that no longer matches: the server's search index"));
             let searches = t::requests(&fake).iter().filter(|r| r.contains("/issues")).count();
-            assert_eq!(searches, asked, "{more:?}: {:?}", t::requests(&fake));
+            assert_eq!(searches, 1, "{argv:?}: {:?}", t::requests(&fake));
+        }
+        // The database, which answers a search without words, is never behind.
+        for words in [&[][..], &["author:ada"], &["is:open", "sort:updated:desc"]] {
+            let argv = [&["search", "issues", "-l", "a"][..], words].concat();
+            let (_, said) = numbers(&argv, &issue_server()).unwrap();
+            assert_eq!(said, "", "{argv:?}");
+        }
+    }
+
+    /// Bug this prevents: an empty list, exit 0, when everything found was left out.
+    #[test]
+    fn a_search_whose_every_result_is_stale_is_not_an_empty_success() {
+        for place in [&[][..], &["-R", "o/r"]] {
+            let argv = [&["search", "issues", "#6", "-l", "b"][..], place].concat();
+            refused(&argv, 2, "the server's search index is behind. Try again in a moment");
         }
     }
 

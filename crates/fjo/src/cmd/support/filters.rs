@@ -7,11 +7,15 @@
 //! * in one repository, the names are looked up first ([`RepoFilters::resolve`]), and one that is
 //!   not there is refused before anything is listed;
 //! * across an instance there is nowhere to look a label up, so the answer is held against the
-//!   filter ([`InstanceFilters::kept`]), as it always is against an author ([`by_author`]).
+//!   filter ([`InstanceFilters::kept`]), as it always is against an author ([`by_author`]). What
+//!   the items carry decides: one that carries a name shows that the name exists. How many there
+//!   are shows nothing, since every hit may well carry the label, and one may be opened between
+//!   two counts.
 //!
-//! What was filtered can still hold an item that does not match: the search index is written from
-//! a queue, and an issue whose label was just taken off is found by it a moment longer. Such an
-//! item is left out, with a note.
+//! What was filtered can still hold an item that does not match. A search for text is answered by
+//! an index written from a queue, and an issue whose label was just taken off is found by it a
+//! moment longer. Such an item is left out, with a note. A search without text is answered by the
+//! database (`modules/indexer/issues/indexer.go`, `SearchIssues`), which is never behind.
 
 use forgejo_client::{Api, query};
 use forgejo_core::error::{Error, ErrorKind, Resource, Result, usage};
@@ -19,9 +23,9 @@ use forgejo_core::http::{Paging, redact};
 use forgejo_core::types::{RepoSlug, same_name_ci};
 use forgejo_model::{Issue, Label, Milestone};
 
-use super::page::Window;
 use super::resolve::{self, LABEL, MILESTONE, Matching, Noun, pick};
 use super::warn;
+use crate::args::StateFilter;
 
 /// The names a `-l` or `-m` list holds, as Forgejo reads it: the routes take one comma-separated
 /// value, so `-l a,b` is two names, as `-l a -l b` is. A space around a name is not part of it
@@ -140,8 +144,8 @@ impl RepoFilters {
         joined(&self.milestones)
     }
 
-    /// The items of `found` that match, saying how many did not.
-    pub fn kept(&self, found: Vec<Issue>) -> Result<Vec<Issue>> {
+    /// The items of `found`, what the search `q` answered, that match, saying how many did not.
+    pub fn kept(&self, q: Option<&str>, found: Vec<Issue>) -> Result<Vec<Issue>> {
         let labelled =
             |i: &Issue| self.labels.iter().all(|name| i.labels.iter().any(|l| l.name == *name));
         if let Some((name, why)) = &self.unread
@@ -153,7 +157,7 @@ impl RepoFilters {
             self.milestone_ids.is_empty()
                 || i.milestone.as_ref().is_some_and(|m| self.milestone_ids.contains(&m.id.get()))
         };
-        Ok(without_stale(found, |i| labelled(i) && in_one(i)))
+        without_stale(q, found, |i| labelled(i) && in_one(i))
     }
 }
 
@@ -187,70 +191,118 @@ impl InstanceFilters {
         self.labels.len() > 1
     }
 
-    /// The items of `found`, `window` of what `asked` answered, that match the filters.
+    /// The items of `found`, which `asked` answered, that match the filters.
     ///
-    /// When one does not, the same search is counted without that filter: the same number of
-    /// results says that Forgejo left it out, which is an error naming what does not exist. It
-    /// costs nothing while every item matches.
+    /// An error names what does not exist, which Forgejo left out of the filter. It costs nothing
+    /// while every name is seen on an item; one that is not may take one more request.
     pub async fn kept(
         &self,
         api: &Api,
         asked: &query::IssueSearchIssuesQuery,
-        window: Window,
         found: Vec<Issue>,
     ) -> Result<Vec<Issue>> {
-        let whole = !window.skips() && found.len() < window.cap();
-        let known = whole.then_some(found.len() as u64);
-        let exact =
-            |i: &Issue| self.labels.iter().any(|name| i.labels.iter().any(|l| l.name == *name));
-        if !self.labels.is_empty() && !found.iter().all(exact) {
-            let without = query::IssueSearchIssuesQuery { labels: None, ..asked.clone() };
-            if ignored(api, asked, &without, known).await? {
-                return Err(unknown("label", &self.labels, &found));
-            }
-        }
-        let in_one = |i: &Issue| {
-            self.milestones.is_empty()
-                || i.milestone
-                    .as_ref()
-                    .is_some_and(|m| self.milestones.iter().any(|n| same_name_ci(&m.title, n)))
+        let label = Wanted {
+            noun: "label",
+            names: &self.labels,
+            carried: |i, name| i.labels.iter().any(|l| l.name == name),
+            alike: |i, name| i.labels.iter().any(|l| same_name_ci(&l.name, name)),
+            only: |name| query::IssueSearchIssuesQuery { labels: Some(name), ..Default::default() },
         };
-        if !found.iter().all(in_one) {
-            let without = query::IssueSearchIssuesQuery { milestones: None, ..asked.clone() };
-            if ignored(api, asked, &without, known).await? {
-                return Err(unknown("milestone", &self.milestones, &found));
-            }
-        }
-        // A database that ignores case found `bug` for `Bug`: filtered all the same.
-        let labelled = |i: &Issue| {
-            self.labels.is_empty()
-                || i.labels.iter().any(|l| self.labels.iter().any(|n| same_name_ci(&l.name, n)))
+        let in_milestone = |i: &Issue, name: &str| {
+            i.milestone.as_ref().is_some_and(|m| same_name_ci(&m.title, name))
         };
-        Ok(without_stale(found, |i| labelled(i) && in_one(i)))
+        let milestone = Wanted {
+            noun: "milestone",
+            names: &self.milestones,
+            carried: in_milestone,
+            alike: in_milestone,
+            only: |name| query::IssueSearchIssuesQuery {
+                milestones: Some(name),
+                ..Default::default()
+            },
+        };
+        label.exist(api, asked, &found).await?;
+        milestone.exist(api, asked, &found).await?;
+        without_stale(asked.q.as_deref(), found, |i| label.matches(i) && milestone.matches(i))
     }
 }
 
-/// Whether `asked` finds as much as it does `without` one of its filters. `known` is how much it
-/// finds, when that has been counted.
-///
-/// A count the server does not give is taken as the same: a filter nobody can see working is not
-/// passed off as one that did.
-async fn ignored(
-    api: &Api,
-    asked: &query::IssueSearchIssuesQuery,
-    without: &query::IssueSearchIssuesQuery,
-    known: Option<u64>,
-) -> Result<bool> {
-    let count = async |q| {
-        let (_, info) = api.issue().search_issues_page(q, Paging::limit(1)).await?;
-        Ok::<_, Error>(info.total_count)
-    };
-    let with = match known {
-        Some(n) => Some(n),
-        None => count(asked).await?,
-    };
-    let all = count(without).await?;
-    Ok(with.zip(all).is_none_or(|(with, all)| with >= all))
+/// One filter of a search across an instance: any of `names` will do.
+struct Wanted<'a> {
+    noun: &'static str,
+    names: &'a [String],
+    /// Whether an item carries a name as Forgejo compares it: it exists, then.
+    carried: fn(&Issue, &str) -> bool,
+    /// Whether it does ignoring case, as a database set up that way compares every name: `bug`
+    /// was found for `Bug`.
+    alike: fn(&Issue, &str) -> bool,
+    /// The search by one name alone.
+    only: fn(String) -> query::IssueSearchIssuesQuery,
+}
+
+impl Wanted<'_> {
+    fn matches(&self, i: &Issue) -> bool {
+        self.names.is_empty() || self.names.iter().any(|name| (self.alike)(i, name))
+    }
+
+    /// Refuse the names nothing is called, going by `found`, which `asked` answered.
+    ///
+    /// A name one item carries exists, so the filter was applied. When no item carries any, and
+    /// the database answered, it was not. Otherwise the index may be behind, or only that name
+    /// may have no match here, and [`Wanted::exists`] asks.
+    async fn exist(
+        &self,
+        api: &Api,
+        asked: &query::IssueSearchIssuesQuery,
+        found: &[Issue],
+    ) -> Result<()> {
+        let unseen: Vec<&String> = self
+            .names
+            .iter()
+            .filter(|name| !found.iter().any(|i| (self.carried)(i, name)))
+            .collect();
+        // Nothing found is right with the filter and without it.
+        if found.is_empty() || unseen.is_empty() {
+            return Ok(());
+        }
+        if unseen.len() == self.names.len() {
+            if found.iter().all(|i| self.matches(i)) {
+                return Ok(());
+            }
+            if !asked.q.as_deref().is_some_and(searches_text) {
+                return Err(unknown(self.noun, self.names, found));
+            }
+        }
+        let mut missing = Vec::new();
+        for name in unseen {
+            if !self.exists(api, asked, name).await? {
+                missing.push(name.clone());
+            }
+        }
+        match missing.is_empty() {
+            true => Ok(()),
+            false => Err(unknown(self.noun, &missing, found)),
+        }
+    }
+
+    /// Whether something is called `name`: one item of the repositories `asked` searched, by that
+    /// name alone. Without text the database answers, so the item carries the name, or the name
+    /// was ignored. None at all means that it was not: `asked` found something to list.
+    async fn exists(
+        &self,
+        api: &Api,
+        asked: &query::IssueSearchIssuesQuery,
+        name: &str,
+    ) -> Result<bool> {
+        let q = query::IssueSearchIssuesQuery {
+            state: Some(StateFilter::All.as_query().to_owned()),
+            owner: asked.owner.clone(),
+            team: asked.team.clone(),
+            ..(self.only)(name.to_owned())
+        };
+        let (one, _) = api.issue().search_issues_page(&q, Paging::limit(1)).await?;
+        Ok(one.iter().all(|i| (self.carried)(i, name)))
+    }
 }
 
 /// Refuse `found` unless every item is by `login`: nothing is found late under another author, so
@@ -313,8 +365,39 @@ pub fn names_an_author(words: &[String]) -> bool {
 }
 
 /// The terms of `query` that Forgejo reads as a filter if they look like one: not those in
-/// quotes, and not those `-` leaves out (`modules/indexer/issues/internal/qstring.go`).
+/// quotes, and not those `-` leaves out.
 fn terms(query: &str) -> Vec<String> {
+    tokens(query).into_iter().filter(|t| !t.quoted && !t.negated).map(|t| t.term).collect()
+}
+
+/// Whether `query` holds text to look for, and not only filters: what the search index answers,
+/// and the database does not.
+fn searches_text(query: &str) -> bool {
+    const FILTERS: &[&str] =
+        &["sort:", "modified:", "author:", "assignee:", "review:", "mentions:"];
+    tokens(query).iter().any(|t| {
+        let filter = match t.term.as_str() {
+            _ if t.quoted => false,
+            "is:open" | "is:closed" => true,
+            _ if t.negated => false,
+            "is:all" => true,
+            term => FILTERS.iter().any(|f| term.strip_prefix(f).is_some_and(|v| !v.is_empty())),
+        };
+        !filter
+    })
+}
+
+/// One term of a query.
+struct Token {
+    term: String,
+    quoted: bool,
+    /// Left out with `-`.
+    negated: bool,
+}
+
+/// The terms of `query` as Forgejo splits it (`modules/indexer/issues/internal/qstring.go`),
+/// without the empty ones, which it skips.
+fn tokens(query: &str) -> Vec<Token> {
     let mut found = Vec::new();
     let mut chars = query.chars().peekable();
     loop {
@@ -343,8 +426,8 @@ fn terms(query: &str) -> Vec<String> {
                 _ => term.push(c),
             }
         }
-        if !negated && !quoted {
-            found.push(term);
+        if !term.is_empty() {
+            found.push(Token { term, quoted, negated });
         }
     }
 }
@@ -376,18 +459,32 @@ pub fn no_user(login: &str) -> Error {
     })
 }
 
-/// `found` without the items the search index has not caught up with, saying how many those are.
-fn without_stale(mut found: Vec<Issue>, matches: impl Fn(&Issue) -> bool) -> Vec<Issue> {
+/// `found`, what the search `q` answered, without the items that do not match, saying how many
+/// those are.
+///
+/// An error when none does: an empty list would say that there is nothing to find.
+fn without_stale(
+    q: Option<&str>,
+    mut found: Vec<Issue>,
+    matches: impl Fn(&Issue) -> bool,
+) -> Result<Vec<Issue>> {
     let before = found.len();
     found.retain(matches);
     let gone = before - found.len();
-    if gone > 0 {
-        warn(&format!(
-            "left out {gone} that no longer match{}: the server's search index is behind",
-            if gone == 1 { "es" } else { "" }
-        ));
+    let (behind, again) = match q.is_some_and(searches_text) {
+        true => (": the server's search index is behind", ". Try again in a moment"),
+        false => ("", ""),
+    };
+    if gone > 0 && found.is_empty() {
+        return Err(usage(format!(
+            "none of the {before} results matches the filters any more{behind}{again}"
+        )));
     }
-    found
+    if gone > 0 {
+        let es = if gone == 1 { "es" } else { "" };
+        warn(&format!("left out {gone} that no longer match{es}{behind}"));
+    }
+    Ok(found)
 }
 
 fn joined(names: &[String]) -> Option<String> {
