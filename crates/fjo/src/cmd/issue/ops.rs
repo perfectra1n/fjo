@@ -371,6 +371,9 @@ async fn create_option(cx: &Cx, draft: &Draft) -> Result<forgejo_model::CreateIs
     let label_ids = resolved.0?;
     let milestone = resolved.1?;
     let assignees = resolved.2?;
+    if let Some(name) = &draft.refers_to {
+        name.check(&cx.api, cx.repo()?).await?;
+    }
 
     Ok(forgejo_model::CreateIssueOption {
         assignees: Some(assignees),
@@ -627,6 +630,9 @@ async fn apply_edit(cx: &mut Cx, rt: &mut Runtime, a: &EditArgs) -> Result<(Issu
     }
 
     patch.due = a.due.change();
+    if let Some(name) = &a.refers_to.set {
+        name.check(&cx.api, cx.repo()?).await?;
+    }
     patch.r#ref = a.refers_to.change();
 
     let names = SetEdit::new(&a.add_label, &a.remove_label);

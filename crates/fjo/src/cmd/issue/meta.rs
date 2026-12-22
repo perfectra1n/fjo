@@ -98,6 +98,36 @@ impl IssueRef {
     }
 }
 
+impl IssueRef {
+    /// Refuse a ref that names no branch or tag of `slug`: Forgejo stores whatever it is given, and
+    /// links the issue to a page that is not there. A caller who may not read the code is not told.
+    pub async fn check(&self, api: &Api, slug: &RepoSlug) -> Result<()> {
+        let (owner, repo, api) = (&slug.owner, &slug.name, api.repo());
+        let missing = |what: &str, list: &str| {
+            let list = support::command(list).with_repo(slug);
+            support::usage(format!("{slug} has no {what} called {:?}; see `{list}`", self.0))
+        };
+        if let Some(tag) = self.0.strip_prefix("refs/tags/") {
+            return match api.get_tag(owner, repo, tag).await {
+                Err(e) if e.answered_not_found() => Err(missing("tag", "tag list")),
+                _ => Ok(()),
+            };
+        }
+        let branch = self.0.strip_prefix("refs/heads/");
+        match api.get_branch(owner, repo, branch.unwrap_or(&self.0)).await {
+            Err(e) if e.answered_not_found() => {}
+            _ => return Ok(()),
+        }
+        if branch.is_none() && api.get_tag(owner, repo, &self.0).await.is_ok() {
+            return Err(support::usage(format!(
+                "{0:?} is a tag of {slug} and not a branch; give it as --ref refs/tags/{0}",
+                self.0
+            )));
+        }
+        Err(missing("branch", "branch list"))
+    }
+}
+
 impl FromStr for IssueRef {
     type Err = Refusal;
 
@@ -886,6 +916,45 @@ mod tests {
         assert_eq!(" main ".parse::<IssueRef>().unwrap().as_str(), "main");
         assert_eq!(RefEdit { set: None, remove_ref: true }.change().as_deref(), Some(""));
         assert_eq!(RefEdit::default().change(), None);
+    }
+
+    /// Bug this prevents: an issue linked to a branch that is not there, since Forgejo stores
+    /// whatever it is given.
+    #[test]
+    fn a_ref_that_names_nothing_is_refused_before_anything_is_written() {
+        let create = &["issue", "create", "--title", "T", "-b", "x"][..];
+        let edit = &["issue", "edit", "5", "--title", "N"][..];
+        for (name, says) in [
+            ("nope", "has no branch called \"nope\"; see `fjo branch list"),
+            ("refs/heads/nope", "no branch called"),
+            ("refs/tags/nope", "has no tag called"),
+            ("v1", "--ref refs/tags/v1"),
+            ("main", ""),
+            ("refs/heads/main", ""),
+            ("refs/tags/v1", ""),
+            // Not told apart from one that is there.
+            ("closed", ""),
+        ] {
+            for command in [create, edit] {
+                let there = |path: &str| format!("/api/v1/repos/o/r/{path}");
+                let fake = t::on(server(), "GET", &there("branches/main"), Canned::json(200, "{}"));
+                let fake = t::on(fake, "GET", &there("tags/v1"), Canned::json(200, "{}"));
+                let fake = t::on(fake, "GET", &there("branches/closed"), Canned::json(403, "{}"));
+                let made = Canned::json(201, r#"{"id":90,"number":9,"title":"T"}"#);
+                let fake = Arc::new(t::on(fake, "POST", ISSUES, made));
+                let argv: Vec<&str> =
+                    command.iter().copied().chain(["--ref", name, "-R", "o/r"]).collect();
+                let ran = t::run_said(&argv, fake.clone(), t::checkout).0;
+                assert_eq!(writes(&fake).len(), usize::from(says.is_empty()), "{argv:?}");
+                match ran {
+                    Ok(()) => assert!(says.is_empty(), "{argv:?}"),
+                    Err(e) => {
+                        assert_eq!(e.exit_code(), 2, "{e:?}");
+                        assert!(e.to_string().contains(says) && !says.is_empty(), "{argv:?}: {e}");
+                    }
+                }
+            }
+        }
     }
 
     /// Bug this prevents: a dependency already there sent again, which Forgejo answers with a 500;
