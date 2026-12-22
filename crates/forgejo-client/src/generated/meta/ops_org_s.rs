@@ -44,5 +44,6 @@ pub(super) const OP_SEARCH_RUN_JOBS: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:organization"),
+    answers_secret: false,
     deprecated: None,
 };

@@ -56,6 +56,7 @@ pub(super) const OP_DELETE: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:issue"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_DELETE_COMMENT: OpMeta = OpMeta {
@@ -108,6 +109,7 @@ pub(super) const OP_DELETE_COMMENT: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:issue"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_DELETE_COMMENT_DEPRECATED: OpMeta = OpMeta {
@@ -172,6 +174,7 @@ pub(super) const OP_DELETE_COMMENT_DEPRECATED: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:issue"),
+    answers_secret: false,
     deprecated: Some(
         "deprecated by the Forgejo API; see the endpoint's documentation for the replacement",
     ),
@@ -239,6 +242,7 @@ pub(super) const OP_DELETE_COMMENT_REACTION: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:issue"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_DELETE_ISSUE_ATTACHMENT: OpMeta = OpMeta {
@@ -303,6 +307,7 @@ pub(super) const OP_DELETE_ISSUE_ATTACHMENT: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:issue"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_DELETE_ISSUE_COMMENT_ATTACHMENT: OpMeta = OpMeta {
@@ -367,6 +372,7 @@ pub(super) const OP_DELETE_ISSUE_COMMENT_ATTACHMENT: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:issue"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_DELETE_ISSUE_REACTION: OpMeta = OpMeta {
@@ -432,6 +438,7 @@ pub(super) const OP_DELETE_ISSUE_REACTION: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:issue"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_DELETE_LABEL: OpMeta = OpMeta {
@@ -484,6 +491,7 @@ pub(super) const OP_DELETE_LABEL: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:issue"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_DELETE_MILESTONE: OpMeta = OpMeta {
@@ -536,6 +544,7 @@ pub(super) const OP_DELETE_MILESTONE: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:issue"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_DELETE_STOP_WATCH: OpMeta = OpMeta {
@@ -588,6 +597,7 @@ pub(super) const OP_DELETE_STOP_WATCH: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:issue"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_DELETE_SUBSCRIPTION: OpMeta = OpMeta {
@@ -652,6 +662,7 @@ pub(super) const OP_DELETE_SUBSCRIPTION: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:issue"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_DELETE_TIME: OpMeta = OpMeta {
@@ -716,5 +727,6 @@ pub(super) const OP_DELETE_TIME: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:issue"),
+    answers_secret: false,
     deprecated: None,
 };

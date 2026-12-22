@@ -151,6 +151,73 @@ pub fn is_sensitive_body_key(key: &str, value: Option<&str>) -> bool {
     !(about || setting)
 }
 
+/// `text` with the value of every JSON field named for a secret masked, for an answer that is
+/// quoted in an error: [`is_sensitive_body_key`], and `sha1`, which is where Forgejo answers a
+/// token.
+///
+/// Read off the text, since the answers that are quoted are the ones that do not parse. A value
+/// runs to its closing quote, or to the end of the text where that is missing; one that is no
+/// string to the next `,`, `}` or `]`; a list to its `]`. The fields of an object are read on
+/// their own.
+pub fn secrets_in_json(text: &str) -> Cow<'_, str> {
+    let mut out = String::new();
+    let mut kept = 0;
+    let mut at = 0;
+    while let Some(open) = text[at..].find('"').map(|i| at + i) {
+        let key_end = string_end(text, open);
+        at = key_end;
+        let key = text[open + 1..key_end].trim_end_matches('"');
+        let rest = text[key_end..].trim_start();
+        let Some(value) = rest.strip_prefix(':').map(str::trim_start) else { continue };
+        let start = text.len() - value.len();
+        let end = match value.as_bytes().first() {
+            Some(b'"') => string_end(text, start),
+            Some(b'[') => text[start..].find(']').map_or(text.len(), |i| start + i + 1),
+            Some(b'{') | None => continue,
+            Some(_) => text[start..].find([',', '}', ']']).map_or(text.len(), |i| start + i),
+        };
+        let bare = text[start..end].trim().trim_matches('"');
+        let secret = key.eq_ignore_ascii_case("sha1")
+            || (!key.eq_ignore_ascii_case("code") && is_sensitive_body_key(key, Some(bare)));
+        if !secret || bare.is_empty() || bare == "null" {
+            continue;
+        }
+        out.push_str(&text[kept..start]);
+        out.push_str(MASK);
+        kept = end;
+        at = end;
+    }
+    if kept == 0 {
+        return Cow::Borrowed(text);
+    }
+    out.push_str(&text[kept..]);
+    Cow::Owned(out)
+}
+
+/// The end of the JSON string whose opening quote is at `open`: past its closing quote, or the
+/// end of the text.
+fn string_end(text: &str, open: usize) -> usize {
+    let mut escaped = false;
+    for (i, c) in text[open + 1..].char_indices() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' => escaped = true,
+            '"' => return open + 1 + i + 1,
+            _ => {}
+        }
+    }
+    text.len()
+}
+
+/// A `serde_json` complaint without the value it found: `invalid type: string "…", expected i64`
+/// is `expected i64`.
+pub(crate) fn without_found(complaint: &str) -> String {
+    match complaint.rsplit_once(", expected ") {
+        Some((_, expected)) => format!("expected {expected}"),
+        None => complaint.to_owned(),
+    }
+}
+
 /// Where a request body is going: what [`body_value`] needs beyond a key and a value.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct BodyContext<'a> {
@@ -1073,6 +1140,36 @@ pub fn text<'a>(s: &'a str, secrets: &[&str]) -> Cow<'a, str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: a token in an answer that broke off, or that is not JSON throughout,
+    /// quoted because nothing could parse it.
+    #[test]
+    fn the_secrets_of_an_answer_are_masked_however_it_is_broken() {
+        for (text, masked) in [
+            (
+                r#"{"id":1,"sha1":"s3cret","name":"ci"}"#,
+                r#"{"id":1,"sha1":<redacted>,"name":"ci"}"#,
+            ),
+            (r#"{"sha1" : "s3c\"ret"}"#, r#"{"sha1" : <redacted>}"#),
+            (r#"{"token":"s3cr"#, r#"{"token":<redacted>"#),
+            (r#"{"token":"s3cret\"#, r#"{"token":<redacted>"#),
+            (r#"[{"client_secret":"s3cret""#, r#"[{"client_secret":<redacted>"#),
+            (r#"{"token":s3cret,"a":1}"#, r#"{"token":<redacted>,"a":1}"#),
+            (r#"{"tokens":["s3cret","s3cret"],"a":1}"#, r#"{"tokens":<redacted>,"a":1}"#),
+            (r#"{"token":{"sha1":"s3cret","a":1}}"#, r#"{"token":{"sha1":<redacted>,"a":1}}"#),
+        ] {
+            assert_eq!(secrets_in_json(text), masked);
+        }
+        for kept in [
+            r#"{"code":"E1","token":null,"sha1":"","sha":"abc","a":"sha1"}"#,
+            r#"{"has_token":true,"a":"b"#,
+            r#""token" is missing"#,
+            "\"",
+            "",
+        ] {
+            assert!(matches!(secrets_in_json(kept), Cow::Borrowed(same) if same == kept), "{kept}");
+        }
+    }
 
     /// Bug this prevents: a crash on a path with a character of several bytes before a `//`, as
     /// in `fjo api 'repos/o/r/contents/日本a//b%20c'`. Everything here cuts strings at places it

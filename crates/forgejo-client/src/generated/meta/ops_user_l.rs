@@ -44,6 +44,7 @@ pub(super) const OP_LIST_ACTIONS_SECRETS: OpMeta = OpMeta {
     pagination: Pagination::Paged,
     produces: Produces::Json,
     scope: Some("read:user"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_LIST_ACTIVITY_FEEDS: OpMeta = OpMeta {
@@ -120,6 +121,7 @@ pub(super) const OP_LIST_ACTIVITY_FEEDS: OpMeta = OpMeta {
     pagination: Pagination::Paged,
     produces: Produces::Json,
     scope: Some("read:user"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_LIST_BLOCKED_USERS: OpMeta = OpMeta {
@@ -160,6 +162,7 @@ pub(super) const OP_LIST_BLOCKED_USERS: OpMeta = OpMeta {
     pagination: Pagination::Paged,
     produces: Produces::Json,
     scope: Some("read:user"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_LIST_EMAILS: OpMeta = OpMeta {
@@ -175,6 +178,7 @@ pub(super) const OP_LIST_EMAILS: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:user"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_LIST_FOLLOWERS: OpMeta = OpMeta {
@@ -227,6 +231,7 @@ pub(super) const OP_LIST_FOLLOWERS: OpMeta = OpMeta {
     pagination: Pagination::Paged,
     produces: Produces::Json,
     scope: Some("read:user"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_LIST_FOLLOWING: OpMeta = OpMeta {
@@ -279,6 +284,7 @@ pub(super) const OP_LIST_FOLLOWING: OpMeta = OpMeta {
     pagination: Pagination::Paged,
     produces: Produces::Json,
     scope: Some("read:user"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_LIST_GPG_KEYS: OpMeta = OpMeta {
@@ -331,6 +337,7 @@ pub(super) const OP_LIST_GPG_KEYS: OpMeta = OpMeta {
     pagination: Pagination::Paged,
     produces: Produces::Json,
     scope: Some("read:user"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_LIST_HOOKS: OpMeta = OpMeta {
@@ -371,6 +378,7 @@ pub(super) const OP_LIST_HOOKS: OpMeta = OpMeta {
     pagination: Pagination::Paged,
     produces: Produces::Json,
     scope: Some("read:user"),
+    answers_secret: true,
     deprecated: None,
 };
 pub(super) const OP_LIST_KEYS: OpMeta = OpMeta {
@@ -435,6 +443,7 @@ pub(super) const OP_LIST_KEYS: OpMeta = OpMeta {
     pagination: Pagination::Paged,
     produces: Produces::Json,
     scope: Some("read:user"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_LIST_OAUTH2_APPLICATIONS: OpMeta = OpMeta {
@@ -475,6 +484,7 @@ pub(super) const OP_LIST_OAUTH2_APPLICATIONS: OpMeta = OpMeta {
     pagination: Pagination::Paged,
     produces: Produces::Json,
     scope: Some("read:user"),
+    answers_secret: true,
     deprecated: None,
 };
 pub(super) const OP_LIST_QUOTA_ARTIFACTS: OpMeta = OpMeta {
@@ -515,6 +525,7 @@ pub(super) const OP_LIST_QUOTA_ARTIFACTS: OpMeta = OpMeta {
     pagination: Pagination::Paged,
     produces: Produces::Json,
     scope: Some("read:user"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_LIST_QUOTA_ATTACHMENTS: OpMeta = OpMeta {
@@ -555,6 +566,7 @@ pub(super) const OP_LIST_QUOTA_ATTACHMENTS: OpMeta = OpMeta {
     pagination: Pagination::Paged,
     produces: Produces::Json,
     scope: Some("read:user"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_LIST_QUOTA_PACKAGES: OpMeta = OpMeta {
@@ -595,6 +607,7 @@ pub(super) const OP_LIST_QUOTA_PACKAGES: OpMeta = OpMeta {
     pagination: Pagination::Paged,
     produces: Produces::Json,
     scope: Some("read:user"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_LIST_REPOS: OpMeta = OpMeta {
@@ -647,6 +660,7 @@ pub(super) const OP_LIST_REPOS: OpMeta = OpMeta {
     pagination: Pagination::Paged,
     produces: Produces::Json,
     scope: Some("read:user"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_LIST_STARRED: OpMeta = OpMeta {
@@ -699,6 +713,7 @@ pub(super) const OP_LIST_STARRED: OpMeta = OpMeta {
     pagination: Pagination::Paged,
     produces: Produces::Json,
     scope: Some("read:user"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_LIST_SUBSCRIPTIONS: OpMeta = OpMeta {
@@ -751,6 +766,7 @@ pub(super) const OP_LIST_SUBSCRIPTIONS: OpMeta = OpMeta {
     pagination: Pagination::Paged,
     produces: Produces::Json,
     scope: Some("read:user"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_LIST_TEAMS: OpMeta = OpMeta {
@@ -791,5 +807,6 @@ pub(super) const OP_LIST_TEAMS: OpMeta = OpMeta {
     pagination: Pagination::Paged,
     produces: Produces::Json,
     scope: Some("read:user"),
+    answers_secret: false,
     deprecated: None,
 };

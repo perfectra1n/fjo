@@ -32,6 +32,7 @@ impl super::Org<'_> {
     ) -> Result<forgejo_model::Hook> {
         let req = Request::patch(format!("/orgs/{}/hooks/{}", encode::seg(org)?, id))
             .scope("write:organization")
+            .answers_secret()
             .json_body(body)?;
         self.client.json(req).await
     }

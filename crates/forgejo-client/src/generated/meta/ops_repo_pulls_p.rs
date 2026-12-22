@@ -56,5 +56,6 @@ pub(super) const OP_PULL_REQUEST_IS_MERGED: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("read:repository"),
+    answers_secret: false,
     deprecated: None,
 };

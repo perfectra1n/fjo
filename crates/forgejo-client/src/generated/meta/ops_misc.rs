@@ -19,6 +19,7 @@ pub(super) const OP_GET_ACTIONS_RUN: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:misc"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_GET_GITIGNORE_TEMPLATE_INFO: OpMeta = OpMeta {
@@ -45,6 +46,7 @@ pub(super) const OP_GET_GITIGNORE_TEMPLATE_INFO: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:misc"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_GET_LABEL_TEMPLATE_INFO: OpMeta = OpMeta {
@@ -71,6 +73,7 @@ pub(super) const OP_GET_LABEL_TEMPLATE_INFO: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:misc"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_GET_LICENSE_TEMPLATE_INFO: OpMeta = OpMeta {
@@ -97,6 +100,7 @@ pub(super) const OP_GET_LICENSE_TEMPLATE_INFO: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:misc"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_GET_NODE_INFO: OpMeta = OpMeta {
@@ -112,6 +116,7 @@ pub(super) const OP_GET_NODE_INFO: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:misc"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_GET_SIGNING_KEY: OpMeta = OpMeta {
@@ -127,6 +132,7 @@ pub(super) const OP_GET_SIGNING_KEY: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Text,
     scope: Some("read:misc"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_GET_SSH_SIGNING_KEY: OpMeta = OpMeta {
@@ -142,6 +148,7 @@ pub(super) const OP_GET_SSH_SIGNING_KEY: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Text,
     scope: Some("read:misc"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_GET_VERSION: OpMeta = OpMeta {
@@ -157,6 +164,7 @@ pub(super) const OP_GET_VERSION: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:misc"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_LIST_GITIGNORES_TEMPLATES: OpMeta = OpMeta {
@@ -172,6 +180,7 @@ pub(super) const OP_LIST_GITIGNORES_TEMPLATES: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:misc"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_LIST_LABEL_TEMPLATES: OpMeta = OpMeta {
@@ -187,6 +196,7 @@ pub(super) const OP_LIST_LABEL_TEMPLATES: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:misc"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_LIST_LICENSE_TEMPLATES: OpMeta = OpMeta {
@@ -202,6 +212,7 @@ pub(super) const OP_LIST_LICENSE_TEMPLATES: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:misc"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_RENDER_MARKDOWN: OpMeta = OpMeta {
@@ -256,6 +267,7 @@ pub(super) const OP_RENDER_MARKDOWN: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Html,
     scope: Some("write:misc"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_RENDER_MARKDOWN_RAW: OpMeta = OpMeta {
@@ -277,6 +289,7 @@ pub(super) const OP_RENDER_MARKDOWN_RAW: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Html,
     scope: Some("write:misc"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_RENDER_MARKUP: OpMeta = OpMeta {
@@ -347,5 +360,6 @@ pub(super) const OP_RENDER_MARKUP: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Html,
     scope: Some("write:misc"),
+    answers_secret: false,
     deprecated: None,
 };

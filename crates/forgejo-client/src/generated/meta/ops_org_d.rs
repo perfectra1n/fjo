@@ -30,6 +30,7 @@ pub(super) const OP_DELETE: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:organization"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_DELETE_AVATAR: OpMeta = OpMeta {
@@ -56,6 +57,7 @@ pub(super) const OP_DELETE_AVATAR: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:organization"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_DELETE_HOOK: OpMeta = OpMeta {
@@ -96,6 +98,7 @@ pub(super) const OP_DELETE_HOOK: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:organization"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_DELETE_LABEL: OpMeta = OpMeta {
@@ -136,6 +139,7 @@ pub(super) const OP_DELETE_LABEL: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:organization"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_DELETE_MEMBER: OpMeta = OpMeta {
@@ -176,6 +180,7 @@ pub(super) const OP_DELETE_MEMBER: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:organization"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_DELETE_ORG_RUNNER: OpMeta = OpMeta {
@@ -216,6 +221,7 @@ pub(super) const OP_DELETE_ORG_RUNNER: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:organization"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_DELETE_ORG_SECRET: OpMeta = OpMeta {
@@ -256,6 +262,7 @@ pub(super) const OP_DELETE_ORG_SECRET: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:organization"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_DELETE_ORG_VARIABLE: OpMeta = OpMeta {
@@ -296,6 +303,7 @@ pub(super) const OP_DELETE_ORG_VARIABLE: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:organization"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_DELETE_TEAM: OpMeta = OpMeta {
@@ -322,5 +330,6 @@ pub(super) const OP_DELETE_TEAM: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:organization"),
+    answers_secret: false,
     deprecated: None,
 };

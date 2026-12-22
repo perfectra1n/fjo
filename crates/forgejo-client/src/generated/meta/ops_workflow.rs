@@ -87,5 +87,6 @@ pub(super) const OP_DISPATCH: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("write:repository"),
+    answers_secret: false,
     deprecated: None,
 };

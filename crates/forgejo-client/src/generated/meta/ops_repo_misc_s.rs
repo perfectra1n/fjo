@@ -227,6 +227,7 @@ pub(super) const OP_SEARCH: OpMeta = OpMeta {
     pagination: Pagination::Paged,
     produces: Produces::Json,
     scope: Some("read:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_SIGNING_KEY: OpMeta = OpMeta {
@@ -267,6 +268,7 @@ pub(super) const OP_SIGNING_KEY: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Text,
     scope: Some("read:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_SYNC_FORK_BRANCH: OpMeta = OpMeta {
@@ -319,6 +321,7 @@ pub(super) const OP_SYNC_FORK_BRANCH: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_SYNC_FORK_BRANCH_INFO: OpMeta = OpMeta {
@@ -371,6 +374,7 @@ pub(super) const OP_SYNC_FORK_BRANCH_INFO: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_SYNC_FORK_DEFAULT: OpMeta = OpMeta {
@@ -411,6 +415,7 @@ pub(super) const OP_SYNC_FORK_DEFAULT: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_SYNC_FORK_DEFAULT_INFO: OpMeta = OpMeta {
@@ -451,5 +456,6 @@ pub(super) const OP_SYNC_FORK_DEFAULT_INFO: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:repository"),
+    answers_secret: false,
     deprecated: None,
 };

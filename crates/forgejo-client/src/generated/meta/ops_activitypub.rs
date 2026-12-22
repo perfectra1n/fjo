@@ -19,6 +19,7 @@ pub(super) const OP_INSTANCE_ACTOR: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:activitypub"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_INSTANCE_ACTOR_INBOX: OpMeta = OpMeta {
@@ -34,6 +35,7 @@ pub(super) const OP_INSTANCE_ACTOR_INBOX: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:activitypub"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_INSTANCE_ACTOR_OUTBOX: OpMeta = OpMeta {
@@ -49,6 +51,7 @@ pub(super) const OP_INSTANCE_ACTOR_OUTBOX: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::LdJson,
     scope: Some("write:activitypub"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_PERSON: OpMeta = OpMeta {
@@ -75,6 +78,7 @@ pub(super) const OP_PERSON: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:activitypub"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_PERSON_ACTIVITY: OpMeta = OpMeta {
@@ -115,6 +119,7 @@ pub(super) const OP_PERSON_ACTIVITY: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:activitypub"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_PERSON_ACTIVITY_NOTE: OpMeta = OpMeta {
@@ -155,6 +160,7 @@ pub(super) const OP_PERSON_ACTIVITY_NOTE: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:activitypub"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_PERSON_FEED: OpMeta = OpMeta {
@@ -181,6 +187,7 @@ pub(super) const OP_PERSON_FEED: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:activitypub"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_PERSON_INBOX: OpMeta = OpMeta {
@@ -207,6 +214,7 @@ pub(super) const OP_PERSON_INBOX: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:activitypub"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_REPOSITORY: OpMeta = OpMeta {
@@ -233,6 +241,7 @@ pub(super) const OP_REPOSITORY: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:activitypub"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_REPOSITORY_INBOX: OpMeta = OpMeta {
@@ -265,6 +274,7 @@ pub(super) const OP_REPOSITORY_INBOX: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:activitypub"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_REPOSITORY_OUTBOX: OpMeta = OpMeta {
@@ -291,5 +301,6 @@ pub(super) const OP_REPOSITORY_OUTBOX: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::LdJson,
     scope: Some("write:activitypub"),
+    answers_secret: false,
     deprecated: None,
 };

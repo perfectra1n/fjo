@@ -44,6 +44,7 @@ pub(super) const OP_REJECT_REPO_TRANSFER: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("write:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_REPLACE_ALL_FLAGS: OpMeta = OpMeta {
@@ -97,5 +98,6 @@ pub(super) const OP_REPLACE_ALL_FLAGS: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:repository"),
+    answers_secret: false,
     deprecated: None,
 };

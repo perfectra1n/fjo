@@ -44,6 +44,7 @@ pub(super) const OP_DELETE: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_DELETE_ALL_FLAGS: OpMeta = OpMeta {
@@ -84,6 +85,7 @@ pub(super) const OP_DELETE_ALL_FLAGS: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_DELETE_AVATAR: OpMeta = OpMeta {
@@ -124,6 +126,7 @@ pub(super) const OP_DELETE_AVATAR: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_DELETE_FLAG: OpMeta = OpMeta {
@@ -176,6 +179,7 @@ pub(super) const OP_DELETE_FLAG: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_DELETE_PUSH_MIRROR: OpMeta = OpMeta {
@@ -228,6 +232,7 @@ pub(super) const OP_DELETE_PUSH_MIRROR: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_DELETE_TAG_PROTECTION: OpMeta = OpMeta {
@@ -280,5 +285,6 @@ pub(super) const OP_DELETE_TAG_PROTECTION: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:repository"),
+    answers_secret: false,
     deprecated: None,
 };

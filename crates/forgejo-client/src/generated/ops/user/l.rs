@@ -285,7 +285,7 @@ impl super::User<'_> {
         query: &crate::query::UserListHooksQuery,
     ) -> ItemStream<forgejo_model::Hook> {
         crate::items(self.client, "page", || {
-            Ok(query.apply(Request::get("/user/hooks").scope("read:user")))
+            Ok(query.apply(Request::get("/user/hooks").scope("read:user").answers_secret()))
         })
     }
     /// List the authenticated user's webhooks
@@ -301,7 +301,7 @@ impl super::User<'_> {
         paging: Paging,
     ) -> Result<(Vec<forgejo_model::Hook>, PageInfo)> {
         let req = crate::page_request(
-            query.apply(Request::get("/user/hooks").scope("read:user")),
+            query.apply(Request::get("/user/hooks").scope("read:user").answers_secret()),
             paging,
         );
         self.client.page(req).await
@@ -365,7 +365,9 @@ impl super::User<'_> {
         query: &crate::query::UserGetOAuth2ApplicationsQuery,
     ) -> ItemStream<forgejo_model::OAuth2Application> {
         crate::items(self.client, "page", || {
-            Ok(query.apply(Request::get("/user/applications/oauth2").scope("read:user")))
+            Ok(query.apply(
+                Request::get("/user/applications/oauth2").scope("read:user").answers_secret(),
+            ))
         })
     }
     /// List the authenticated user's oauth2 applications
@@ -381,7 +383,9 @@ impl super::User<'_> {
         paging: Paging,
     ) -> Result<(Vec<forgejo_model::OAuth2Application>, PageInfo)> {
         let req = crate::page_request(
-            query.apply(Request::get("/user/applications/oauth2").scope("read:user")),
+            query.apply(
+                Request::get("/user/applications/oauth2").scope("read:user").answers_secret(),
+            ),
             paging,
         );
         self.client.page(req).await

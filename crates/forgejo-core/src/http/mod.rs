@@ -241,6 +241,10 @@ pub struct Request {
     /// see the 403 arm of [`crate::error::classify::classify`], where the server's message
     /// decides that and this only decides what to call it.
     pub scope: Option<&'static str>,
+    /// The answer holds a credential: a token just made, an OAuth client secret. An error about
+    /// it then says what was wrong and quotes nothing of the body, which can be the credential
+    /// in a form nobody can tell for one. Codegen sets it from the models that hold one.
+    pub answers_secret: bool,
 }
 
 impl Request {
@@ -349,6 +353,21 @@ impl Request {
     pub fn scope(mut self, scope: &'static str) -> Self {
         self.scope = Some(scope);
         self
+    }
+
+    /// Say that the answer holds a credential. See [`Request::answers_secret`].
+    #[must_use]
+    pub fn answers_secret(mut self) -> Self {
+        self.answers_secret = true;
+        self
+    }
+
+    /// What an error may quote of the answer to this request.
+    fn quote(&self, body: &[u8]) -> String {
+        if self.answers_secret && !body.is_empty() {
+            return classify::WITHHELD.to_owned();
+        }
+        excerpt(&String::from_utf8_lossy(body))
     }
 }
 
@@ -718,6 +737,8 @@ impl Client {
         let (mut req, url) = self.web_request(Method::POST, url)?;
         req.accept = Accept::Json;
         req.body = Body::Form(fields);
+        // The token endpoint, which answers the tokens.
+        req.answers_secret = true;
         Ok((req, url))
     }
 
@@ -1274,6 +1295,7 @@ impl Client {
             instance: self.cached_caps().and_then(|c| c.instance_label()),
             repo_probe: RepoProbe::NotAttempted,
             uploading: None,
+            answers_secret: req.answers_secret,
         }
         // The authoritative scope, when the caller had one: generated code passes the value
         // codegen derived, layer 2 passes `OpMeta::scope`. `with_op_scope` treats `None` and a
@@ -1354,7 +1376,7 @@ impl Client {
         Err(Error::new(ErrorKind::Decode {
             pointer: "/".to_owned(),
             expected: "a JSON array of items".to_owned(),
-            body_excerpt: excerpt(&String::from_utf8_lossy(bytes)),
+            body_excerpt: req.quote(bytes),
         })
         .with_ctx(self.ctx(req, None)))
     }
@@ -1366,10 +1388,11 @@ impl Client {
         e: &serde_path_to_error::Error<E>,
         bytes: &[u8],
     ) -> Error {
+        let said = e.inner().to_string();
         Error::new(ErrorKind::Decode {
             pointer: pointer.to_owned(),
-            expected: e.inner().to_string(),
-            body_excerpt: excerpt(&String::from_utf8_lossy(bytes)),
+            expected: if req.answers_secret { redact::without_found(&said) } else { said },
+            body_excerpt: req.quote(bytes),
         })
         .with_ctx(self.ctx(req, None))
     }
@@ -2001,6 +2024,10 @@ mod tests {
     fn json_pointer_escapes_rfc_6901_specials() {
         // Exercised via the public behaviour above; this pins the escaping rule itself.
         assert_eq!(excerpt("  hi  "), "hi");
+        // A secret by its name, and before the cut that would leave half of it.
+        let long = format!(r#"{{"pad":"{}","sha1":"s3cret"#, "x".repeat(5000));
+        assert!(!excerpt(r#"{"sha1":"s3cret"#).contains("s3cret"));
+        assert!(!excerpt(&long).contains("s3c"));
     }
 
     #[tokio::test]
@@ -2844,6 +2871,50 @@ mod tests {
             "a token exchange must not present a credential: {:?}",
             call.headers
         );
+    }
+
+    /// Bug this prevents: a token printed by the error about the answer that brought it, whatever
+    /// became of the answer: cut short, of another shape, plain text, or a success of another
+    /// kind. Forgejo shows a token once, and an error is what gets pasted.
+    #[tokio::test]
+    async fn an_answer_that_holds_a_credential_is_never_quoted() {
+        #[derive(Debug, serde::Deserialize)]
+        struct Made {
+            #[allow(dead_code)]
+            sha1: i64,
+        }
+        let ask = |status: u16, body: &'static str| async move {
+            let t = FakeTransport::new().fallback(Canned::new(status).with_body(body));
+            let req = Request::post("/users/ada/tokens").answers_secret();
+            client(t).json::<Made>(req).await.unwrap_err()
+        };
+        for (status, body) in [
+            (201, r#"{"id":7,"sha1":"s3cret"}"#),
+            (201, r#"{"id":7,"sha1":"s3cret"#),
+            (201, r#""s3cret""#),
+            (201, "s3cret"),
+            (201, "sha1=s3cret"),
+            (302, r#"{"sha1":"s3cret"}"#),
+            (302, r#"{"message":"s3cret"}"#),
+            (418, r#"{"odd":["s3cret"]}"#),
+        ] {
+            let e = ask(status, body).await;
+            let said = format!("{e:?}");
+            assert!(!said.contains("s3cret"), "{status} {body}: {said}");
+        }
+        assert!(format!("{:?}", ask(201, "{").await).contains("can hold a credential"));
+        // What the server says when it refuses is still said.
+        let e = ask(400, r#"{"message":"access token name has been used already"}"#).await;
+        assert!(format!("{e:?}").contains("used already"), "{e:?}");
+    }
+
+    /// The OAuth token endpoint answers tokens too.
+    #[tokio::test]
+    async fn a_token_endpoint_answer_is_never_quoted() {
+        let url = "https://git.example.org/login/oauth/access_token";
+        let c = client(FakeTransport::new().fallback(Canned::new(200).with_body("gto_s3cret")));
+        let e = c.web_form::<serde_json::Value>(url, Vec::new()).await.unwrap_err();
+        assert!(!format!("{e:?}").contains("s3cret"), "{e:?}");
     }
 
     /// The host check belongs to every web-root method, not just the one it was written for.

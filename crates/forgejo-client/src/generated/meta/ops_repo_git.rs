@@ -80,6 +80,7 @@ pub(super) const OP_COMPARE_DIFF: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_CREATE_KEY: OpMeta = OpMeta {
@@ -151,6 +152,7 @@ pub(super) const OP_CREATE_KEY: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("write:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_DELETE_KEY: OpMeta = OpMeta {
@@ -203,6 +205,7 @@ pub(super) const OP_DELETE_KEY: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_DOWNLOAD_COMMIT_DIFF_OR_PATCH: OpMeta = OpMeta {
@@ -267,6 +270,7 @@ pub(super) const OP_DOWNLOAD_COMMIT_DIFF_OR_PATCH: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Text,
     scope: Some("read:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_GET_ALL_COMMITS: OpMeta = OpMeta {
@@ -403,6 +407,7 @@ pub(super) const OP_GET_ALL_COMMITS: OpMeta = OpMeta {
     pagination: Pagination::Paged,
     produces: Produces::Json,
     scope: Some("read:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_GET_COMBINED_STATUS_BY_REF: OpMeta = OpMeta {
@@ -479,6 +484,7 @@ pub(super) const OP_GET_COMBINED_STATUS_BY_REF: OpMeta = OpMeta {
     pagination: Pagination::Paged,
     produces: Produces::Json,
     scope: Some("read:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_GET_COMMIT_PULL_REQUEST: OpMeta = OpMeta {
@@ -531,6 +537,7 @@ pub(super) const OP_GET_COMMIT_PULL_REQUEST: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_GET_KEY: OpMeta = OpMeta {
@@ -583,6 +590,7 @@ pub(super) const OP_GET_KEY: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_GET_NOTE: OpMeta = OpMeta {
@@ -659,6 +667,7 @@ pub(super) const OP_GET_NOTE: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_GET_SINGLE_COMMIT: OpMeta = OpMeta {
@@ -747,6 +756,7 @@ pub(super) const OP_GET_SINGLE_COMMIT: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_LIST_ALL_GIT_REFS: OpMeta = OpMeta {
@@ -787,6 +797,7 @@ pub(super) const OP_LIST_ALL_GIT_REFS: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_LIST_GIT_REFS: OpMeta = OpMeta {
@@ -839,6 +850,7 @@ pub(super) const OP_LIST_GIT_REFS: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_LIST_KEYS: OpMeta = OpMeta {
@@ -927,6 +939,7 @@ pub(super) const OP_LIST_KEYS: OpMeta = OpMeta {
     pagination: Pagination::Paged,
     produces: Produces::Json,
     scope: Some("read:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_LIST_STATUSES_BY_REF: OpMeta = OpMeta {
@@ -1027,6 +1040,7 @@ pub(super) const OP_LIST_STATUSES_BY_REF: OpMeta = OpMeta {
     pagination: Pagination::Paged,
     produces: Produces::Json,
     scope: Some("read:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_REMOVE_NOTE: OpMeta = OpMeta {
@@ -1079,6 +1093,7 @@ pub(super) const OP_REMOVE_NOTE: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_SET_NOTE: OpMeta = OpMeta {
@@ -1144,5 +1159,6 @@ pub(super) const OP_SET_NOTE: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("write:repository"),
+    answers_secret: false,
     deprecated: None,
 };

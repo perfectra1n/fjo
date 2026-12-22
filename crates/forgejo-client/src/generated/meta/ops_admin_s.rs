@@ -56,6 +56,7 @@ pub(super) const OP_SEARCH_EMAILS: OpMeta = OpMeta {
     pagination: Pagination::Paged,
     produces: Produces::Json,
     scope: Some("read:admin"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_SEARCH_RUN_JOBS: OpMeta = OpMeta {
@@ -82,6 +83,7 @@ pub(super) const OP_SEARCH_RUN_JOBS: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:admin"),
+    answers_secret: false,
     deprecated: Some(
         "deprecated by the Forgejo API; see the endpoint's documentation for the replacement",
     ),
@@ -179,6 +181,7 @@ pub(super) const OP_SEARCH_USERS: OpMeta = OpMeta {
     pagination: Pagination::Paged,
     produces: Produces::Json,
     scope: Some("read:admin"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_SET_USER_QUOTA_GROUPS: OpMeta = OpMeta {
@@ -218,5 +221,6 @@ pub(super) const OP_SET_USER_QUOTA_GROUPS: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:admin"),
+    answers_secret: false,
     deprecated: None,
 };

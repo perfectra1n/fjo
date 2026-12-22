@@ -172,6 +172,9 @@ pub struct ClassifyCtx {
     pub repo_probe: RepoProbe,
     /// What was being uploaded, for a `413`.
     pub uploading: Option<String>,
+    /// The answer can hold a credential: see [`crate::http::Request::answers_secret`]. A refusal
+    /// then says what its known fields say, and any other body stays unquoted.
+    pub answers_secret: bool,
 }
 
 impl ClassifyCtx {
@@ -386,10 +389,15 @@ fn as_message(v: &serde_json::Value) -> Option<String> {
     }
 }
 
-/// The start of a body, for an error that quotes it. Its URLs lose their credentials before it is
-/// cut: in half a userinfo nothing says that it is one.
+/// What an error says for the body of an answer that can hold a credential.
+pub(crate) const WITHHELD: &str = "(not shown: this answer can hold a credential)";
+
+/// The start of a body, for an error that quotes it. Its URLs lose their credentials, and its
+/// fields named for a secret their values, before it is cut: in half a userinfo nothing says that
+/// it is one.
 pub fn excerpt(body: &str) -> String {
-    let s = &*redact::urls_in_text(body.trim());
+    let s = redact::urls_in_text(body.trim());
+    let s = &*redact::secrets_in_json(&s);
     if s.chars().count() <= EXCERPT {
         return s.to_owned();
     }
@@ -399,7 +407,10 @@ pub fn excerpt(body: &str) -> String {
 
 /// Classify a non-2xx response.
 pub fn classify(status: u16, headers: &HeaderMap, body: &[u8], ctx: &ClassifyCtx) -> ErrorKind {
-    let sb = parse_body(headers, body);
+    let mut sb = parse_body(headers, body);
+    if ctx.answers_secret && !sb.raw.is_empty() {
+        sb.raw = WITHHELD.to_owned();
+    }
     let msg = sb.best_message();
     let path = route_of(&ctx.path);
 
@@ -528,7 +539,14 @@ pub fn classify(status: u16, headers: &HeaderMap, body: &[u8], ctx: &ClassifyCtx
 
         _ => ErrorKind::UnexpectedStatus {
             status,
-            body_excerpt: if msg.is_empty() { sb.raw.clone() } else { msg },
+            // No complaint is read out of the fields of an answer that is no refusal: they are
+            // the answer, a token's `sha1` among them.
+            body_excerpt: match &sb.message {
+                None if status < 400 || ctx.answers_secret => sb.raw.clone(),
+                Some(_) if status < 400 && ctx.answers_secret => sb.raw.clone(),
+                _ if msg.is_empty() => sb.raw.clone(),
+                _ => msg,
+            },
         },
     }
 }

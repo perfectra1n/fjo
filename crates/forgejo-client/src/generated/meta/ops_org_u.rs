@@ -44,6 +44,7 @@ pub(super) const OP_UNBLOCK_USER: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:organization"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_UPDATE_AVATAR: OpMeta = OpMeta {
@@ -83,6 +84,7 @@ pub(super) const OP_UPDATE_AVATAR: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:organization"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_UPDATE_ORG_SECRET: OpMeta = OpMeta {
@@ -136,6 +138,7 @@ pub(super) const OP_UPDATE_ORG_SECRET: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:organization"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_UPDATE_ORG_VARIABLE: OpMeta = OpMeta {
@@ -199,5 +202,6 @@ pub(super) const OP_UPDATE_ORG_VARIABLE: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:organization"),
+    answers_secret: false,
     deprecated: None,
 };

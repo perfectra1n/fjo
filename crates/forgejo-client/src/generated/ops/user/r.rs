@@ -15,7 +15,10 @@ impl super::User<'_> {
         &self,
         body: &forgejo_model::RegisterRunnerOptions,
     ) -> Result<forgejo_model::RegisterRunnerResponse> {
-        let req = Request::post("/user/actions/runners").scope("write:user").json_body(body)?;
+        let req = Request::post("/user/actions/runners")
+            .scope("write:user")
+            .answers_secret()
+            .json_body(body)?;
         self.client.json(req).await
     }
 }

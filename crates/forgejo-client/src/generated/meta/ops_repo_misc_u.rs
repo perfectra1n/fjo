@@ -57,5 +57,6 @@ pub(super) const OP_UPDATE_AVATAR: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:repository"),
+    answers_secret: false,
     deprecated: None,
 };

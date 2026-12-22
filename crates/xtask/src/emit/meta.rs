@@ -403,6 +403,7 @@ fn op_const(op: &Operation, enums: &EnumTable) -> Result<TokenStream> {
     };
     let produces = produces(op)?;
     let scope = opt_str(op.scope.as_deref());
+    let answers_secret = op.answers_secret;
     let deprecated = opt_str(op.deprecated.as_deref());
 
     Ok(quote! {
@@ -419,6 +420,7 @@ fn op_const(op: &Operation, enums: &EnumTable) -> Result<TokenStream> {
             pagination: #pagination,
             produces: #produces,
             scope: #scope,
+            answers_secret: #answers_secret,
             deprecated: #deprecated,
         };
     })

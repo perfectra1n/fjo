@@ -44,6 +44,7 @@ pub(super) const OP_IS_MEMBER: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("read:organization"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_IS_PUBLIC_MEMBER: OpMeta = OpMeta {
@@ -84,5 +85,6 @@ pub(super) const OP_IS_PUBLIC_MEMBER: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("read:organization"),
+    answers_secret: false,
     deprecated: None,
 };

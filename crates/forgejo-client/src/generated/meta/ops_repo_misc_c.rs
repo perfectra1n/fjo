@@ -56,6 +56,7 @@ pub(super) const OP_CHECK_FLAG: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("read:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_CONVERT: OpMeta = OpMeta {
@@ -96,6 +97,7 @@ pub(super) const OP_CONVERT: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("write:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_CREATE_CURRENT_USER_REPO: OpMeta = OpMeta {
@@ -214,6 +216,7 @@ pub(super) const OP_CREATE_CURRENT_USER_REPO: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("write:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_CREATE_FORK: OpMeta = OpMeta {
@@ -277,6 +280,7 @@ pub(super) const OP_CREATE_FORK: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("write:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_CREATE_STATUS: OpMeta = OpMeta {
@@ -368,6 +372,7 @@ pub(super) const OP_CREATE_STATUS: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("write:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_CREATE_TAG_PROTECTION: OpMeta = OpMeta {
@@ -439,5 +444,6 @@ pub(super) const OP_CREATE_TAG_PROTECTION: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("write:repository"),
+    answers_secret: false,
     deprecated: None,
 };

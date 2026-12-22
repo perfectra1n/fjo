@@ -44,6 +44,7 @@ pub(super) const OP_DELETE_ACCESS_TOKEN: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:user"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_DELETE_AVATAR: OpMeta = OpMeta {
@@ -59,6 +60,7 @@ pub(super) const OP_DELETE_AVATAR: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:user"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_DELETE_EMAIL: OpMeta = OpMeta {
@@ -87,6 +89,7 @@ pub(super) const OP_DELETE_EMAIL: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:user"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_DELETE_HOOK: OpMeta = OpMeta {
@@ -113,6 +116,7 @@ pub(super) const OP_DELETE_HOOK: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:user"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_DELETE_OAUTH2_APPLICATION: OpMeta = OpMeta {
@@ -139,6 +143,7 @@ pub(super) const OP_DELETE_OAUTH2_APPLICATION: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:user"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_DELETE_USER_RUNNER: OpMeta = OpMeta {
@@ -165,6 +170,7 @@ pub(super) const OP_DELETE_USER_RUNNER: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:user"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_DELETE_USER_SECRET: OpMeta = OpMeta {
@@ -191,6 +197,7 @@ pub(super) const OP_DELETE_USER_SECRET: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:user"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_DELETE_USER_VARIABLE: OpMeta = OpMeta {
@@ -217,5 +224,6 @@ pub(super) const OP_DELETE_USER_VARIABLE: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:user"),
+    answers_secret: false,
     deprecated: None,
 };

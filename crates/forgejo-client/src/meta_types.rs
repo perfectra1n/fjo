@@ -173,6 +173,8 @@ pub struct OpMeta {
     /// tag and HTTP method. Lets a 403 name a scope that actually exists in Forgejo's
     /// `read:`/`write:` vocabulary rather than guessing at GitHub's.
     pub scope: Option<&'static str>,
+    /// Whether the answer holds a credential, so that no error quotes it.
+    pub answers_secret: bool,
     /// Set when the spec marks the operation deprecated, carrying the note.
     pub deprecated: Option<&'static str>,
 }
@@ -312,6 +314,7 @@ mod tests {
             pagination: Pagination::None,
             produces: Produces::Json,
             scope: None,
+            answers_secret: false,
             deprecated: None,
         }
     }

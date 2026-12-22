@@ -68,6 +68,7 @@ pub(super) const OP_UN_DISMISS_PULL_REVIEW: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("write:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_UPDATE_PULL_REQUEST: OpMeta = OpMeta {
@@ -132,5 +133,6 @@ pub(super) const OP_UPDATE_PULL_REQUEST: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:repository"),
+    answers_secret: false,
     deprecated: None,
 };

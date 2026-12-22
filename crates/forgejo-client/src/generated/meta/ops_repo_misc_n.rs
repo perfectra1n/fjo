@@ -44,5 +44,6 @@ pub(super) const OP_NEW_PIN_ALLOWED: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:repository"),
+    answers_secret: false,
     deprecated: None,
 };

@@ -708,6 +708,39 @@ fn a_password_that_makes_no_token_says_why_and_saves_nothing() {
     assert!(!dir.path().join("hosts.toml").exists());
 }
 
+/// Bug this prevents: the token printed by the error about an answer that could not be read, by
+/// each command that asks for one.
+#[test]
+fn a_token_in_an_unreadable_answer_is_not_printed() {
+    let dir = tmp();
+    let server = Server::start(|asked| match asked.method.as_str() {
+        "POST" => Answer(201, Vec::new(), r#"{"id":"seven","sha1":"made-token","name":"ci"#.into()),
+        _ => Answer::user("ada"),
+    });
+    let host = ["--host", &server.base];
+    let makes: [&[&str]; 3] = [
+        &["auth", "login", "--with-password", "--create-token", "--login", "ada"],
+        &["user", "token", "create", "ci", "--username", "ada", "--scope", "read:user"],
+        &["raw", "user", "create-token", "ada", "--name", "ci"],
+    ];
+    for args in makes {
+        let mut run = cmd(dir.path());
+        if args[0] != "auth" {
+            run.env("FORGEJO_TOKEN", "tok");
+        }
+        run.args(args)
+            .args(host)
+            .arg("--debug")
+            .write_stdin("hunter2\n")
+            .assert()
+            .failure()
+            .stdout("")
+            .stderr(contains("can hold a credential"))
+            .stderr(contains("made-token").not())
+            .stderr(contains("hunter2").not());
+    }
+}
+
 /// Bug this prevents: a flag that means nothing alone ignored, or `--scope`, the spelling `user
 /// token create` has, refused or dropping what `--scopes` named.
 #[test]

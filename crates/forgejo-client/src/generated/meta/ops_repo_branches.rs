@@ -75,6 +75,7 @@ pub(super) const OP_CREATE_BRANCH: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("write:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_CREATE_BRANCH_PROTECTION: OpMeta = OpMeta {
@@ -322,6 +323,7 @@ pub(super) const OP_CREATE_BRANCH_PROTECTION: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("write:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_DELETE_BRANCH: OpMeta = OpMeta {
@@ -374,6 +376,7 @@ pub(super) const OP_DELETE_BRANCH: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_DELETE_BRANCH_PROTECTION: OpMeta = OpMeta {
@@ -426,6 +429,7 @@ pub(super) const OP_DELETE_BRANCH_PROTECTION: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_EDIT_BRANCH_PROTECTION: OpMeta = OpMeta {
@@ -669,6 +673,7 @@ pub(super) const OP_EDIT_BRANCH_PROTECTION: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("write:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_GET_BRANCH: OpMeta = OpMeta {
@@ -721,6 +726,7 @@ pub(super) const OP_GET_BRANCH: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_GET_BRANCH_PROTECTION: OpMeta = OpMeta {
@@ -773,6 +779,7 @@ pub(super) const OP_GET_BRANCH_PROTECTION: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_LIST_BRANCH_PROTECTION: OpMeta = OpMeta {
@@ -813,6 +820,7 @@ pub(super) const OP_LIST_BRANCH_PROTECTION: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_LIST_BRANCHES: OpMeta = OpMeta {
@@ -877,6 +885,7 @@ pub(super) const OP_LIST_BRANCHES: OpMeta = OpMeta {
     pagination: Pagination::Paged,
     produces: Produces::Json,
     scope: Some("read:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_UPDATE_BRANCH: OpMeta = OpMeta {
@@ -942,5 +951,6 @@ pub(super) const OP_UPDATE_BRANCH: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:repository"),
+    answers_secret: false,
     deprecated: None,
 };

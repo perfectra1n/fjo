@@ -56,6 +56,7 @@ pub(super) const OP_PIN_ISSUE: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:issue"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_POST_COMMENT_REACTION: OpMeta = OpMeta {
@@ -121,6 +122,7 @@ pub(super) const OP_POST_COMMENT_REACTION: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("write:issue"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_POST_ISSUE_REACTION: OpMeta = OpMeta {
@@ -186,5 +188,6 @@ pub(super) const OP_POST_ISSUE_REACTION: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("write:issue"),
+    answers_secret: false,
     deprecated: None,
 };

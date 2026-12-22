@@ -80,5 +80,6 @@ pub(super) const OP_SEARCH: OpMeta = OpMeta {
     pagination: Pagination::Paged,
     produces: Produces::Json,
     scope: Some("read:organization"),
+    answers_secret: false,
     deprecated: None,
 };

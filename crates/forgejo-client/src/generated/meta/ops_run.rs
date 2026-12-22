@@ -92,6 +92,7 @@ pub(super) const OP_ARTIFACTS: OpMeta = OpMeta {
     pagination: Pagination::Paged,
     produces: Produces::Json,
     scope: Some("read:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_CANCEL: OpMeta = OpMeta {
@@ -144,6 +145,7 @@ pub(super) const OP_CANCEL: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_DELETE: OpMeta = OpMeta {
@@ -196,6 +198,7 @@ pub(super) const OP_DELETE: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_JOBS: OpMeta = OpMeta {
@@ -248,6 +251,7 @@ pub(super) const OP_JOBS: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_LIST: OpMeta = OpMeta {
@@ -393,6 +397,7 @@ pub(super) const OP_LIST: OpMeta = OpMeta {
     pagination: Pagination::Paged,
     produces: Produces::Json,
     scope: Some("read:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_RERUN: OpMeta = OpMeta {
@@ -445,6 +450,7 @@ pub(super) const OP_RERUN: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_VIEW: OpMeta = OpMeta {
@@ -497,5 +503,6 @@ pub(super) const OP_VIEW: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:repository"),
+    answers_secret: false,
     deprecated: None,
 };

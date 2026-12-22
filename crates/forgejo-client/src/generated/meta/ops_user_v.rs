@@ -42,5 +42,6 @@ pub(super) const OP_VERIFY_GPG_KEY: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("write:user"),
+    answers_secret: false,
     deprecated: None,
 };

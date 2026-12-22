@@ -41,7 +41,7 @@ impl super::User<'_> {
     ///
     /// `GET /user/hooks/{id}` — needs the `read:user` token scope.
     pub async fn get_hook(&self, id: i64) -> Result<forgejo_model::Hook> {
-        let req = Request::get(format!("/user/hooks/{}", id)).scope("read:user");
+        let req = Request::get(format!("/user/hooks/{}", id)).scope("read:user").answers_secret();
         self.client.json(req).await
     }
     /// Get an OAuth2 application
@@ -51,7 +51,9 @@ impl super::User<'_> {
         &self,
         id: i64,
     ) -> Result<forgejo_model::OAuth2Application> {
-        let req = Request::get(format!("/user/applications/oauth2/{}", id)).scope("read:user");
+        let req = Request::get(format!("/user/applications/oauth2/{}", id))
+            .scope("read:user")
+            .answers_secret();
         self.client.json(req).await
     }
     /// Get quota information for the authenticated user
@@ -69,7 +71,9 @@ impl super::User<'_> {
         note = "deprecated by the Forgejo API; see the endpoint's documentation for the replacement"
     )]
     pub async fn get_runner_registration_token(&self) -> Result<forgejo_model::RegistrationToken> {
-        let req = Request::get("/user/actions/runners/registration-token").scope("read:user");
+        let req = Request::get("/user/actions/runners/registration-token")
+            .scope("read:user")
+            .answers_secret();
         self.client.json(req).await
     }
     /// Get list of all existing stopwatches
@@ -128,7 +132,8 @@ impl super::User<'_> {
         crate::items(self.client, "page", || {
             Ok(query.apply(
                 Request::get(format!("/users/{}/tokens", encode::seg(username)?))
-                    .scope("read:user"),
+                    .scope("read:user")
+                    .answers_secret(),
             ))
         })
     }
@@ -148,7 +153,8 @@ impl super::User<'_> {
         let req = crate::page_request(
             query.apply(
                 Request::get(format!("/users/{}/tokens", encode::seg(username)?))
-                    .scope("read:user"),
+                    .scope("read:user")
+                    .answers_secret(),
             ),
             paging,
         );

@@ -244,6 +244,7 @@ pub fn build_request(plan: &PlannedRequest) -> Result<Request> {
     // every pull-request route. Assigned rather than built with `Request::scope` because
     // `OpMeta::scope` is already an `Option`.
     req.scope = plan.op.scope;
+    req.answers_secret = plan.op.answers_secret;
     for (key, value) in &plan.query {
         req = req.query(key.clone(), value.clone());
     }
