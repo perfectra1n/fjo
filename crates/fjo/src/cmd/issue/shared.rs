@@ -474,7 +474,8 @@ pub async fn release_for(cx: &Cx, tag: Option<&str>) -> Result<Release> {
         ))
     })?;
     // Not only on a terminal: a script that left the tag out has to be able to tell.
-    support::warn(&format!("using the latest release, {}", latest.tag_name));
+    let tag = crate::output::escape::shown_text(&cx.term, &latest.tag_name);
+    support::warn(&format!("using the latest release, {tag}"));
     Ok(latest)
 }
 
