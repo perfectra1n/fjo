@@ -541,6 +541,7 @@ pub fn args(taken: &BTreeSet<String>) -> Vec<Arg> {
             .long_help(
                 "Do not verify the Forgejo instance's TLS certificate, for this command only: its \
                  API and web routes, and git's clone, fetch and push of its repositories. \
+                 A proxy with an https:// address is not verified either. \
                  Other hosts are still verified, and git follows no redirect unless your git \
                  configuration turns redirects on for a more specific URL. Not honoured by the \
                  git credential helper (which git runs, not fjo) or by `fjo upgrade`. Prefer trusting the \

@@ -267,7 +267,7 @@ impl Connection {
     /// Whether some of this is what no other host may be shown or vouched for by: the instance's
     /// own CA, or a client certificate.
     pub(crate) fn for_instance_only(&self) -> bool {
-        !self.roots.is_empty() || self.identity.is_some()
+        self.has_roots() || self.has_identity()
     }
 
     /// Whether another host may be reached this way too: nothing in it is about the instance.
@@ -301,6 +301,11 @@ impl Connection {
     /// redirect; never their values.
     pub fn header_names(&self) -> impl Iterator<Item = &HeaderName> {
         self.headers.keys()
+    }
+
+    /// Whether the instance's own CA is configured.
+    pub(crate) fn has_roots(&self) -> bool {
+        !self.roots.is_empty()
     }
 
     /// Whether a client identity is configured.

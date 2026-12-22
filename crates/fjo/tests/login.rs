@@ -792,6 +792,73 @@ fn a_token_that_may_have_been_made_is_named_and_never_saved_empty() {
     }
 }
 
+/// Bug this prevents: an instance's `insecure`, CA or client certificate applied to the proxy in
+/// front of it, which was then not verified, vouched for by the instance's CA, or handed the
+/// client certificate: one TLS configuration serves both.
+#[test]
+fn a_hosts_tls_settings_are_not_taken_to_an_https_proxy() {
+    let dir = tmp();
+    let server = Server::of("ada");
+    let plain = Server::of("ada");
+    // Hangs up on whoever connects, and counts them.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = listener.local_addr().unwrap();
+    let met = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = met.clone();
+    std::thread::spawn(move || {
+        for _ in listener.incoming() {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    let met = || met.swap(0, std::sync::atomic::Ordering::SeqCst);
+    cmd(dir.path())
+        .args(["auth", "login", "--host", &server.base, "--with-token"])
+        .write_stdin("tok\n")
+        .assert()
+        .success();
+    let (_, host) = server.base.split_once("://").unwrap();
+    let run = |proxy: &str, args: &[&str]| {
+        let mut c = cmd(dir.path());
+        c.args(args).env("HTTP_PROXY", proxy).env_remove("NO_PROXY").env_remove("no_proxy");
+        c.write_stdin("hunter2\n").assert()
+    };
+    let user = ["api", "user"];
+    let https = format!("https://me:s3cret@{at}");
+    let refused = format!("{host} has insecure set");
+    // Nothing of the instance's is set: the proxy is reached.
+    run(&https, &user).code(6);
+    assert!(met() > 0);
+    cmd(dir.path()).args(["config", "set", "insecure", "true", "--host", host]).assert().success();
+    server.take();
+    // The web session is a client of its own.
+    let web = ["auth", "login", "--with-password", "--login", "ada", "--host", host];
+    for args in [&user[..], &web] {
+        run(&https, args)
+            .code(2)
+            .stderr(contains(&refused))
+            .stderr(contains(format!("https://{at}")))
+            .stderr(contains("s3cret").not());
+    }
+    let ca = concat!(env!("CARGO_MANIFEST_DIR"), "/../forgejo-core/tests/fixtures/tls/ca.pem");
+    cmd(dir.path()).args(["config", "set", "ca_file", ca, "--host", host]).assert().success();
+    run(&https, &user).code(2).stderr(contains("has ca_file and insecure set"));
+    assert!(met() == 0 && server.take().is_empty());
+
+    // An http:// proxy has no TLS to share, and a host kept from the proxy does not meet it.
+    run(&plain.base, &user).success();
+    assert_eq!(plain.take().len(), 1);
+    let mut direct = cmd(dir.path());
+    direct.args(user).env("HTTP_PROXY", &https).env("NO_PROXY", "127.0.0.1").assert().success();
+    assert_eq!(server.take().len(), 1);
+
+    // The flag is for the command, the proxy included, and says so.
+    cmd(dir.path()).args(["config", "unset", "ca_file", "--host", host]).assert().success();
+    run(&https, &["--insecure-skip-tls-verify", "api", "user"])
+        .code(6)
+        .stderr(contains("a proxy with an https:// address"));
+    assert!(met() > 0);
+}
+
 /// Bug this prevents: a flag that means nothing alone ignored, or `--scope`, the spelling `user
 /// token create` has, refused or dropping what `--scopes` named.
 #[test]

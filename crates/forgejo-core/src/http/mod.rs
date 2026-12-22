@@ -29,6 +29,7 @@ pub mod encode;
 pub mod instance;
 pub mod multipart;
 pub mod paginate;
+mod proxy;
 pub mod redact;
 pub mod retry;
 pub mod root_path;

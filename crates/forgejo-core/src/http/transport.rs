@@ -47,6 +47,7 @@ use super::auth::SUDO_QUERY;
 use super::connection::Connection;
 use super::instance::{InstanceRoot, is_upgrade, origin_of};
 use super::multipart::{self, Part, Progress};
+use super::proxy::ProxyGuard;
 use super::sign::{self, SshSigner};
 use super::{Source, encode, redact, stall};
 use crate::config::hosts;
@@ -302,6 +303,8 @@ pub struct ReqwestTransport {
     follow: Option<Follow>,
     /// How long a request may go without moving: see [`super::stall`].
     stall: Option<Duration>,
+    /// Keeps the instance's own TLS settings from a proxy, when it has any.
+    proxy: Option<ProxyGuard>,
 }
 
 /// How [`ReqwestTransport`] follows a redirect.
@@ -372,12 +375,21 @@ impl ReqwestTransport {
             inner: reqwest_client(user_agent, connection)?,
             follow: Some(Follow { insecure, elsewhere }),
             stall: connection.stall_timeout(),
+            proxy: ProxyGuard::of(connection),
         })
     }
 
     /// A transport over a client of the caller's own making, under whose redirect policy it is.
     pub fn from_client(inner: reqwest::Client) -> Self {
-        Self { inner, follow: None, stall: None }
+        Self { inner, follow: None, stall: None, proxy: None }
+    }
+
+    /// Refuse to take `connection`'s own TLS settings to a proxy: what the client given to
+    /// [`ReqwestTransport::from_client`] was configured with.
+    #[must_use]
+    pub(crate) fn guarding(mut self, connection: &Connection) -> Self {
+        self.proxy = ProxyGuard::of(connection);
+        self
     }
 
     /// Give up on a request once nothing of it has moved, in either direction, for `limit`.
@@ -391,6 +403,9 @@ impl ReqwestTransport {
     /// led it off the instance: it goes without the instance's CA and client certificate, and a
     /// TLS failure there is about that host.
     async fn send(&self, req: HttpRequest, left: bool) -> Result<Response> {
+        if let Some(proxy) = self.proxy.as_ref().filter(|_| !left) {
+            proxy.check(&req.url)?;
+        }
         let client = match &self.follow {
             Some(Follow { elsewhere: Some(elsewhere), .. }) if left => elsewhere.client()?,
             _ => &self.inner,

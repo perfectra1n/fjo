@@ -1415,6 +1415,7 @@ dependencies = [
  "getrandom 0.4.3",
  "http",
  "http-body",
+ "hyper-util",
  "insta",
  "jiff",
  "keyring",

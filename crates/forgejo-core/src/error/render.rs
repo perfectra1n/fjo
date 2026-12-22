@@ -2691,6 +2691,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
 
         TlsVerificationDisabled { source: InsecureSource::Flag } => a
             .fact("risk", "anything on the network path can read your token")
+            .fact("covers", "the instance, and a proxy with an https:// address")
             .todo(Line::text(
                 "add the instance's CA certificate to your operating system's trust store, then \
                  drop --insecure-skip-tls-verify.",

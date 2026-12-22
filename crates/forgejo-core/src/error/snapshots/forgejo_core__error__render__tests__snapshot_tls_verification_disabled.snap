@@ -1,10 +1,11 @@
 ---
 source: crates/forgejo-core/src/error/render.rs
-expression: "snap(ErrorKind::TlsVerificationDisabled, RequestCtx::default())"
+expression: "snap(ErrorKind::TlsVerificationDisabled { source: InsecureSource::Flag },\nRequestCtx::default())"
 ---
 error: TLS certificate verification is off for this command
 
-  risk: anything on the network path can read your token
+  risk:   anything on the network path can read your token
+  covers: the instance, and a proxy with an https:// address
 
 what to do:
   add the instance's CA certificate to your operating system's trust store, then

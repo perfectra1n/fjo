@@ -137,6 +137,14 @@ follows no redirect at all for an instance with a certificate setting, since it 
 take the setting along; update a remote that still uses a renamed repository's old
 address.
 
+A proxy (`HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, or the system's) with an `https://`
+address is reached over TLS too, and fjo has one TLS configuration for a request. A host
+with `ca_file`, `client_cert` or `insecure` set is therefore refused through one, rather
+than have the proxy vouched for or handed the client certificate: give the proxy an
+`http://` address, or list the host in `NO_PROXY`. `--insecure-skip-tls-verify` covers
+the proxy as well. git keeps a proxy's TLS settings apart (`http.proxySSLCAInfo` and the
+rest).
+
 git takes `ca_file` differently from fjo: as its whole CA bundle for the instance
 (`http.<root>.sslCAInfo`), in place of the system's CAs rather than beside them. A file
 holding only a private CA is enough for fjo's own requests, but for git it must hold

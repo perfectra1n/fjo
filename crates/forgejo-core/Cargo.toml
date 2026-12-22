@@ -29,6 +29,7 @@ tokio-util.workspace = true
 futures.workspace = true
 http.workspace = true
 http-body.workspace = true
+hyper-util.workspace = true
 url.workspace = true
 jiff.workspace = true
 secrecy.workspace = true
