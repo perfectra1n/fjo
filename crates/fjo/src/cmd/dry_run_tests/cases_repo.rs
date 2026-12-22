@@ -6,12 +6,17 @@ use super::{Case, checkout, no_checkout};
 const KEY_FILE: &str =
     concat!(env!("CARGO_MANIFEST_DIR"), "/src/cmd/dry_run_tests/fixtures/deploy_key.pub");
 
+/// A label file for `label import`.
+const LABEL_FILE: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/src/cmd/dry_run_tests/fixtures/labels.txt");
+
 /// Any readable file will do as a release asset; nothing is uploaded.
 const ASSET: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
 
 const REPO: &str = r#"{"id":1,"name":"r","full_name":"o/r","clone_url":"https://forge.test/o/r.git","owner":{"login":"o"}}"#;
 const RELEASE: &str = r#"{"id":5,"tag_name":"v1","name":"v1","assets":[{"id":9,"name":"a.bin"}]}"#;
-const LABELS: &str = r#"[{"id":1,"name":"bug","color":"ff0000"}]"#;
+const LABELS: &str =
+    r#"[{"id":1,"name":"bug","color":"ff0000"},{"id":2,"name":"docs","color":"00ff00"}]"#;
 const MILESTONES: &str = r#"[{"id":1,"title":"v1","state":"open"}]"#;
 /// The board every `project` case names: the one in the captured page [`BOARD_PAGE`].
 pub const BOARD_TITLE: &str = "Fixture Kanban Board";
@@ -91,17 +96,27 @@ pub const CASES: &[Case] = &[
     },
     Case {
         argv: &["label", "create", "bug", "-c", "ff0000", "-R", "o/r"],
-        reads: &[],
+        reads: &[("/api/v1/repos/o/r/labels", "[]")],
         git: checkout,
     },
     Case {
-        argv: &["label", "delete", "bug", "--yes", "-R", "o/r"],
+        argv: &["label", "create", "bug", "-c", "00ff00", "--update-existing", "-R", "o/r"],
+        reads: &[("/api/v1/repos/o/r/labels", LABELS)],
+        git: checkout,
+    },
+    Case {
+        argv: &["label", "delete", "bug", "docs", "--yes", "-R", "o/r"],
         reads: &[("/api/v1/repos/o/r/labels", LABELS)],
         git: checkout,
     },
     Case {
         argv: &["label", "edit", "bug", "--name", "x", "-R", "o/r"],
         reads: &[("/api/v1/repos/o/r/labels", LABELS)],
+        git: checkout,
+    },
+    Case {
+        argv: &["label", "import", LABEL_FILE, "-R", "o/r"],
+        reads: &[("/api/v1/repos/o/r/labels", "[]")],
         git: checkout,
     },
     // ----------------------------------------------------------------------- milestone

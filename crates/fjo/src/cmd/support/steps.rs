@@ -428,7 +428,24 @@ mod tests {
                 ],
                 &["label bug was updated"],
                 "copy label to do",
-                &["fjo label clone x/y -R o/r --overwrite"],
+                &["fjo label clone x/y -R o/r --update-existing"],
+            ),
+            (
+                &[
+                    "label",
+                    "import",
+                    "src/cmd/dry_run_tests/fixtures/labels.txt",
+                    "--update-existing",
+                ],
+                &[
+                    ("GET repos/o/r/labels", 200, r#"[{"id":1,"name":"bug","color":"000000"}]"#),
+                    ("PATCH repos/o/r/labels/1", 200, r#"{"id":1,"name":"bug"}"#),
+                    ("POST repos/o/r/labels", 403, NO),
+                ],
+                &["label bug was updated"],
+                "import label feature",
+                &["fjo label import src/cmd/dry_run_tests/fixtures/labels.txt -R o/r \
+                   --update-existing"],
             ),
             (
                 &["repo", "create", "r", "--private", "--source", "/nonexistent/src", "--push"],

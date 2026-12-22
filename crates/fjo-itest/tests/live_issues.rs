@@ -633,6 +633,154 @@ fn issue_labels_can_be_added_replaced_removed_and_cleared() {
     assert_eq!(code, 404, "the label survived its own deletion");
 }
 
+/// Label files against a real Forgejo: `export` writes what `import` reads, re-importing is a
+/// no-op, `--update-existing` rewrites a colour, and the list filters and bulk delete address the
+/// labels they name.
+///
+/// What it pins about the server: an exported row (colour, description and the `exclusive`
+/// flag) creates an identical label elsewhere, so the format loses nothing Forgejo stores.
+#[test]
+fn labels_export_import_filter_and_delete_in_bulk() {
+    let inst = instance_or_skip!();
+    cover!(
+        porcelain: [
+            "label export",
+            "label import",
+            "label list",
+            "label delete",
+            "label create"
+        ],
+        hits: ["issueListLabels", "issueCreateLabel", "issueEditLabel", "issueDeleteLabel"]
+    );
+    let source = TestRepo::create(inst, "labelfile-src");
+    let target = TestRepo::create(inst, "labelfile-dst");
+    let scratch = Scratch::new("labelfile");
+
+    for (name, color, description) in
+        [("bug", "e11d21", "Something is broken"), ("docs", "0075ca", ""), ("bugfix", "00ff00", "")]
+    {
+        inst.fjo(["label", "create", name, "-c", color, "-d", description, "-R", &source.slug()])
+            .assert_ok("fjo label create");
+    }
+    inst.fjo(["label", "create", "scope/one", "--exclusive", "-R", &source.slug()])
+        .assert_ok("fjo label create --exclusive");
+    // A taken name is refused, then updated with --update-existing.
+    let taken = inst.fjo(["label", "create", "BUG", "-c", "000000", "-R", &source.slug()]);
+    assert_eq!(taken.code, Some(2), "a taken name must be refused: {}", taken.stderr);
+    inst.fjo(["label", "create", "bug", "-c", "b60205", "--update-existing", "-R", &source.slug()])
+        .assert_ok("fjo label create --update-existing");
+
+    let exported = inst.fjo(["label", "export", "-R", &source.slug()]);
+    exported.assert_ok("fjo label export");
+    assert!(exported.stdout.contains("#b60205 bug ;Something is broken\n"), "{}", exported.stdout);
+    assert!(exported.stdout.contains(" scope/one ; ;exclusive\n"), "{}", exported.stdout);
+    let file = scratch.file("labels.txt", exported.stdout.as_bytes());
+    let file_arg = file.to_string_lossy().into_owned();
+
+    let imported = inst.fjo(["label", "import", &file_arg, "-R", &target.slug(), "--json", "name"]);
+    imported.assert_ok("fjo label import");
+    assert_eq!(names(&imported.json(), "name"), ["bug", "bugfix", "docs", "scope/one"]);
+    let one = label_named(&target, "scope/one");
+    assert_eq!(one["exclusive"], true, "the exclusive flag did not survive: {one}");
+
+    let again = inst.fjo(["label", "import", &file_arg, "-R", &target.slug(), "--json", "name"]);
+    again.assert_ok("fjo label import, again");
+    assert_eq!(names(&again.json(), "name"), Vec::<String>::new(), "re-importing wrote labels");
+
+    std::fs::write(&file, exported.stdout.replace("#0075ca docs", "#123456 docs"))
+        .expect("edit the label file");
+    let updated = inst.fjo([
+        "label",
+        "import",
+        &file_arg,
+        "--update-existing",
+        "-R",
+        &target.slug(),
+        "--json",
+        "name,color",
+    ]);
+    updated.assert_ok("fjo label import --update-existing");
+    let docs = updated
+        .json()
+        .as_array()
+        .and_then(|a| a.iter().find(|l| l["name"] == "docs"))
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(docs["color"].as_str().map(|c| c.trim_start_matches('#')), Some("123456"));
+
+    let found = inst.fjo([
+        "label",
+        "list",
+        "-S",
+        "BUG",
+        "--sort",
+        "name",
+        "--order",
+        "desc",
+        "-R",
+        &target.slug(),
+        "--json",
+        "name",
+    ]);
+    found.assert_ok("fjo label list -S --sort --order");
+    let order: Vec<String> = found
+        .json()
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .map(|l| l["name"].as_str().unwrap_or_default().to_owned())
+        .collect();
+    assert_eq!(order, ["bugfix", "bug"], "{}", found.stdout);
+
+    // Forgejo takes a label out of the archive on any edit that does not say otherwise.
+    inst.fjo(["label", "edit", "docs", "--archived", "true", "-R", &target.slug()])
+        .assert_ok("fjo label edit --archived");
+    let (from, to) = (source.slug(), target.slug());
+    for update in [["label", "import", &file_arg], ["label", "clone", &from]] {
+        let recoloured = [&update[..], &["--update-existing", "-R", &to]].concat();
+        inst.fjo(["label", "edit", "docs", "-c", "abcdef", "-R", &target.slug()])
+            .assert_ok("fjo label edit -c");
+        inst.fjo(recoloured).assert_ok(update[1]);
+        let docs = label_named(&target, "docs");
+        assert_ne!(docs["color"], "abcdef", "{update:?} updated nothing: {docs}");
+        assert_eq!(docs["is_archived"], true, "{update:?} took it out of the archive: {docs}");
+    }
+
+    // One unknown name deletes nothing.
+    let refused = inst.fjo(["label", "delete", "docs", "nope", "--yes", "-R", &target.slug()]);
+    // The failed check's own code: an unknown name is a usage error.
+    assert_eq!(refused.code, Some(2), "{}", refused.stderr);
+    inst.fjo(["label", "delete", "docs", "bugfix", "--yes", "-R", &target.slug()])
+        .assert_ok("fjo label delete with two names");
+    let (_, body) = target.api("GET", "labels", None);
+    let left: serde_json::Value = serde_json::from_str(&body).expect("a label list");
+    assert_eq!(names(&left, "name"), ["bug", "scope/one"], "{body}");
+
+    // Forgejo keeps the spaces inside a name, and spells a short colour out.
+    let odd = scratch.file("odd.txt", b"#abc two  spaces\n");
+    let odd = odd.to_string_lossy().into_owned();
+    for _ in 0..2 {
+        let import = ["label", "import", &odd, "--update-existing", "-R", &to, "--json", "name"];
+        let run = inst.fjo(import);
+        run.assert_ok("fjo label import of an odd name");
+        assert_eq!(names(&run.json(), "name"), ["two  spaces"], "{}", run.stdout);
+    }
+    let (_, body) = target.api("GET", "labels", None);
+    let all: serde_json::Value = serde_json::from_str(&body).expect("a label list");
+    assert_eq!(names(&all, "name").len(), 3, "the second import made another: {body}");
+    assert_eq!(label_named(&target, "two  spaces")["color"], "aabbcc");
+}
+
+/// What the server has for the label of `repo` called `name`.
+fn label_named(repo: &TestRepo<'_>, name: &str) -> serde_json::Value {
+    let (code, body) = repo.api("GET", "labels", None);
+    assert_eq!(code, 200, "{body}");
+    let labels: Vec<serde_json::Value> = serde_json::from_str(&body).expect("a label list");
+    let found = labels.into_iter().find(|l| l["name"] == name);
+    found.unwrap_or_else(|| panic!("no label {name}: {body}"))
+}
+
 /// The `label` porcelain takes **names** where the API takes ids, so `edit`, `delete` and `clone`
 /// each begin with a listing whose result decides what the write addresses. A mock chooses that
 /// listing's answer for itself, so it proves the calls happen in order and nothing about whether
@@ -708,7 +856,7 @@ fn the_label_porcelain_resolves_names_to_ids_for_edit_delete_and_clone() {
         .expect("the pre-existing label");
     assert_eq!(
         kept["description"], "mine",
-        "clone overwrote a label that already existed, which is what --overwrite is for"
+        "clone overwrote a label that already existed, which is what --update-existing is for"
     );
 
     inst.fjo(["label", "delete", "housekeeping", "--yes", "-R", &source.slug()])
