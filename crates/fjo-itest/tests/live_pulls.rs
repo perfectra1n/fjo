@@ -1291,6 +1291,42 @@ fn a_review_request_is_refused_for_somebody_who_cannot_see_the_repository() {
     );
 }
 
+/// `requested_reviewers` keeps whoever gave a verdict, so a second request withdrawn from them
+/// leaves them in it. The list of reviews is what says whether they are asked.
+#[test]
+fn a_review_asked_for_again_can_be_withdrawn_from_someone_who_approved() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["pr edit", "pr review"], hits: ["repoListPullReviews"]);
+    let repo = TestRepo::create_initialized(inst, "pr-rereq");
+    let scratch = Scratch::new("rereq");
+    let idx = open_pull_request(&repo, scratch.path(), "feature", "f.txt", "again").to_string();
+    let member = collaborator(inst, &repo, "prrereq");
+    let slug = repo.slug();
+    let edit = |flag: &str| inst.fjo(["pr", "edit", &idx, flag, &member.name, "-R", &slug]);
+    let asked = || {
+        let list = inst.fjo(["pr", "review", "list", &idx, "-R", &slug, "--json", "state"]);
+        list.assert_ok("the reviews");
+        list.stdout.matches("REQUEST_REVIEW").count()
+    };
+
+    inst.fjo_as(&member.token, ["pr", "review", &idx, "--approve", "-b", "ok", "-R", &slug])
+        .assert_ok("an approval");
+    edit("--remove-reviewer").assert_ok("there is no request");
+    edit("--add-reviewer").assert_ok("asked again");
+    assert_eq!(asked(), 1);
+    edit("--remove-reviewer").assert_ok("the request is withdrawn, the approval stays");
+    assert_eq!(asked(), 0);
+    assert_eq!(requested_reviewers(&repo, idx.parse().expect("a number")), [member.name]);
+
+    // The author cannot review what they open: nothing is opened.
+    let me = &inst.user;
+    inst.fjo([
+        "pr", "create", "-B", "main", "-H", "feature", "--title", "t", "-b", "", "-r", me, "-R",
+        &slug,
+    ])
+    .assert_code(2, "the author as reviewer");
+}
+
 // ------------------------------------------------------------------- what the pull request touches
 
 /// The three views of the same change — the file table, the diff, and the commits — have to agree,

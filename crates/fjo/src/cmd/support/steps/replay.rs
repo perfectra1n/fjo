@@ -181,7 +181,10 @@ impl Forge {
                 (201, json!([]))
             }
             ("GET", ["repos", "o", "r", "pulls", "6", "reviews"]) => {
-                (200, json!([{"id": 9, "state": "COMMENT", "comments_count": 2}]))
+                let asked = s["pull"]["requested_reviewers"].as_array().into_iter().flatten();
+                let asked = asked.map(|u| json!({"id": 1, "state": "REQUEST_REVIEW", "user": u}));
+                let review = json!({"id": 9, "state": "COMMENT", "comments_count": 2});
+                (200, std::iter::once(review).chain(asked).collect())
             }
             ("GET", ["repos", "o", "r", "pulls", "6", "reviews", "9", "comments"]) => {
                 let thread = |id: i64, path: &str| json!({"id": id, "pull_request_review_id": 9, "path": path, "position": id});
@@ -832,7 +835,7 @@ fn the_commands_a_partly_done_report_prints_finish_what_the_command_began() {
         (&["pr", "close", "6", "-c", "done", "-d"], clone),
         (
             &[
-                "pr", "create", "-B", "main", "-H", "fix/a", "--title", "T", "-b", "", "-r", "@me",
+                "pr", "create", "-B", "main", "-H", "fix/a", "--title", "T", "-b", "", "-r", "cy",
                 "-r", "bob",
             ],
             clone,

@@ -4,13 +4,19 @@
 //! separate fields of one request, the teams by their bare names. On a repository that a user owns
 //! it passes over the teams and answers with a success, and it looks a team up only once it has
 //! asked the users, so the teams are checked before anything is written.
+//!
+//! Who is still to review is in the list of reviews, as those of state `REQUEST_REVIEW`. The
+//! `requested_reviewers` of a pull request are everyone whose last review asked for a review,
+//! approved or requested changes (`GetReviewsByIssueID` in `models/issues/review_list.go`), so
+//! they still name someone whose request was withdrawn after a verdict.
 
 use forgejo_client::Api;
 use forgejo_core::Result;
 use forgejo_core::error::render::Command;
 use forgejo_core::types::RepoSlug;
 use forgejo_core::types::ids::IssueIndex;
-use forgejo_model::{PullRequest, PullReviewRequestOptions, Team};
+use forgejo_model::{PullRequest, PullReviewRequestOptions, ReviewStateType, Team};
+use futures::TryStreamExt;
 
 use crate::args::{Principal, UserArg, resolve_users};
 use crate::cmd::issue::meta::{At, Rest};
@@ -90,23 +96,132 @@ impl Reviewers {
         api.delete_pull_review_requests(&slug.owner, &slug.name, index.get(), &self.body()).await
     }
 
-    /// Those of them `pr` is waiting for (`asked`), or is not. An account named by its email
-    /// address, which Forgejo takes, is in neither: `pr` has its login.
-    pub fn that_are(&self, asked: bool, pr: &PullRequest, slug: &RepoSlug) -> Vec<String> {
-        let users =
-            self.users.iter().filter(|u| !u.contains('@')).filter(|u| {
-                pr.requested_reviewers.iter().any(|r| same_name_ci(&r.login, u)) == asked
-            });
-        let teams = self.teams.iter().filter(|t| {
-            pr.requested_reviewers_teams.iter().any(|r| same_name_ci(&r.name, t)) == asked
-        });
-        users.cloned().chain(teams.map(|t| format!("{}/{t}", slug.owner))).collect()
+    /// Refuse the author of the pull request, whom Forgejo asks for no review of their own.
+    pub fn without_author(&self, author: &str) -> Result<()> {
+        if self.users.iter().any(|user| same_name_ci(user, author)) {
+            return Err(usage(format!(
+                "{author} opens the pull request, and nobody can be asked to review their own"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Whether any is a user, not a team.
+    pub fn has_users(&self) -> bool {
+        !self.users.is_empty()
+    }
+
+    /// Those of them a review is `asked` of, or is not. An account named by its email address,
+    /// which Forgejo takes, is in neither: the requests have its login.
+    fn that_are(&self, asked: bool, waiting: &Waiting) -> Self {
+        let is_in = |names: &[String], name: &String| names.iter().any(|n| same_name_ci(n, name));
+        let users = self.users.iter().filter(|u| !u.contains('@'));
+        let users = users.filter(|u| is_in(&waiting.users, u) == asked).cloned().collect();
+        let teams = self.teams.iter().filter(|t| is_in(&waiting.teams, t) == asked);
+        Self { users, teams: teams.cloned().collect() }
+    }
+
+    /// Those of them that are not in `others`.
+    fn except(&self, others: &Self) -> Self {
+        let left = |all: &[String], others: &[String]| {
+            all.iter().filter(|name| !others.contains(name)).cloned().collect()
+        };
+        Self { users: left(&self.users, &others.users), teams: left(&self.teams, &others.teams) }
+    }
+
+    /// Those of them there is a request to take back, and who there is none to, as they are typed.
+    pub async fn asked_before(
+        self,
+        api: &Api,
+        slug: &RepoSlug,
+        index: IssueIndex,
+    ) -> Result<(Self, Vec<String>)> {
+        if self.is_empty() {
+            return Ok((self, Vec::new()));
+        }
+        let never = self.that_are(false, &Waiting::read(api, slug, index).await?);
+        Ok((self.except(&never), never.names(slug)))
+    }
+}
+
+/// Who a review of a pull request is asked of and has not given one since.
+#[derive(Debug, Default)]
+struct Waiting {
+    users: Vec<String>,
+    teams: Vec<String>,
+}
+
+impl Waiting {
+    async fn read(api: &Api, slug: &RepoSlug, index: IssueIndex) -> Result<Self> {
+        let query = forgejo_client::query::RepoListPullReviewsQuery::default();
+        let api = api.repo();
+        let mut reviews = api.list_pull_reviews(&slug.owner, &slug.name, index.get(), &query);
+        let mut waiting = Self::default();
+        while let Some(review) = reviews.try_next().await? {
+            if review.state != ReviewStateType::RequestReview {
+                continue;
+            }
+            // The team's request has a user too: the ghost that stands for nobody.
+            match (review.team, review.user) {
+                (Some(team), _) => waiting.teams.push(team.name),
+                (None, Some(user)) => waiting.users.push(user.login),
+                (None, None) => {}
+            }
+        }
+        Ok(waiting)
+    }
+}
+
+/// One of the two requests [`write`] makes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Way {
+    Ask,
+    Withdraw,
+}
+
+impl Way {
+    /// It as a step that was done for `who`.
+    fn done(self, number: IssueIndex, who: &[String]) -> String {
+        let who = who.join(", ");
+        match self {
+            Self::Ask => format!("a review of #{number} was asked of {who}"),
+            Self::Withdraw => {
+                format!("the request for a review of #{number} by {who} was withdrawn")
+            }
+        }
+    }
+
+    fn step(self, who: &[String]) -> String {
+        let who = who.join(", ");
+        match self {
+            Self::Ask => format!("ask {who} to review"),
+            Self::Withdraw => format!("withdraw the review request of {who}"),
+        }
+    }
+
+    /// Why it did nothing for `who`, of a request that was answered with a success.
+    fn passed_over(self, who: &[String]) -> String {
+        let who = who.join(", ");
+        match self {
+            Self::Ask => format!("Forgejo accepted it, and shows no request to {who}"),
+            Self::Withdraw => format!("Forgejo accepted it, and still shows the request to {who}"),
+        }
+    }
+
+    fn flag(self) -> &'static str {
+        match self {
+            Self::Ask => "--add-reviewer",
+            Self::Withdraw => "--remove-reviewer",
+        }
     }
 }
 
 /// Request the reviews of `ask` and take back those of `withdraw`, with each in `rest`, and answer
-/// `pr` as it then is. Forgejo passes over some requests with a success, so it is read again,
-/// as `view` does.
+/// `pr` as it then is.
+///
+/// Forgejo passes over some requests with a success, and one it refuses can have reached some of
+/// those it names: it asks one after another, and the teams after the users. So who is asked is
+/// read afterwards either way.
 pub async fn write(
     at: At<'_>,
     pr: PullRequest,
@@ -116,77 +231,74 @@ pub async fn write(
 ) -> Result<PullRequest> {
     let At { api, slug, .. } = at;
     let number = pr.number;
-    let asked = |who: &[String]| format!("a review of #{number} was asked of {}", who.join(", "));
-    let withdrawn = |who: &[String]| {
-        format!("the request for a review of #{number} by {} was withdrawn", who.join(", "))
+    let mut wrote = false;
+    for (way, who) in [(Way::Ask, ask), (Way::Withdraw, withdraw)] {
+        if who.is_empty() {
+            continue;
+        }
+        let sent = match way {
+            Way::Ask => who.ask(api, slug, number).await,
+            Way::Withdraw => who.withdraw(api, slug, number).await,
+        };
+        wrote |= settle(at, number, (way, who), sent, &view, rest).await?;
+    }
+    if !wrote {
+        return Ok(pr);
+    }
+    match api.repo().get_pull_request(&slug.owner, &slug.name, number.get()).await {
+        Ok(now) => Ok(now),
+        Err(e) => {
+            // The requests are made. What is not known is the pull request to print.
+            rest.failed_apart(&format!("read #{number} back"), e, Some(view.into()))?;
+            Ok(pr)
+        }
+    }
+}
+
+/// Put in `rest` what the request `way` for `who`, answered with `sent`, came to. Whether it did
+/// anything.
+async fn settle(
+    At { api, slug, .. }: At<'_>,
+    number: IssueIndex,
+    (way, who): (Way, &Reviewers),
+    sent: Result<()>,
+    view: &Command,
+    rest: &mut Rest,
+) -> Result<bool> {
+    let held = sent.as_ref().is_err_and(forgejo_core::dry_run::withheld);
+    let waiting = if held { Ok(None) } else { Waiting::read(api, slug, number).await.map(Some) };
+    let missed = match (waiting, &sent) {
+        (Ok(Some(waiting)), Ok(())) => who.that_are(way == Way::Withdraw, &waiting),
+        (Ok(Some(waiting)), Err(_)) => {
+            // An email address is in no answer, so of a request that failed it is taken as missed.
+            who.except(&who.that_are(way == Way::Ask, &waiting))
+        }
+        // Nothing is known beyond the answer.
+        (Ok(None) | Err(_), Err(_)) => who.clone(),
+        (Err(e), Ok(())) => {
+            rest.done(way.done(number, &who.names(slug)));
+            let step = format!("read who is asked to review #{number}");
+            rest.failed_apart(&step, e, Some(view.clone().into()))?;
+            return Ok(true);
+        }
+        (Ok(None), Ok(())) => Reviewers::default(),
     };
-    let mut sent = false;
-    if !ask.is_empty() {
-        let names = ask.names(slug);
-        match ask.ask(api, slug, number).await {
+    let made = who.except(&missed);
+    if !made.is_empty() {
+        rest.done(way.done(number, &made.names(slug)));
+    }
+    if !missed.is_empty() {
+        let names = missed.names(slug);
+        match sent {
             Ok(()) => {
-                rest.done(asked(&names));
-                sent = true;
+                rest.failed_apart(&way.step(&names), usage(way.passed_over(&names)), None)?;
             }
-            Err(e) => rest.failed(format!("ask {} to review", names.join(", ")), e, |cmd| {
-                ask.flags(cmd, slug)
+            Err(e) => rest.failed(way.step(&names), e, |cmd| {
+                names.iter().fold(cmd, |cmd, name| cmd.flag_value(way.flag(), name))
             })?,
         }
     }
-    if !withdraw.is_empty() {
-        let names = withdraw.names(slug);
-        match withdraw.withdraw(api, slug, number).await {
-            Ok(()) => {
-                rest.done(withdrawn(&names));
-                sent = true;
-            }
-            Err(e) => {
-                let step = format!("withdraw the review request of {}", names.join(", "));
-                rest.failed(step, e, |cmd| {
-                    names.iter().fold(cmd, |cmd, name| cmd.flag_value("--remove-reviewer", name))
-                })?;
-            }
-        }
-    }
-    if !sent {
-        return Ok(pr);
-    }
-    let now = match api.repo().get_pull_request(&slug.owner, &slug.name, number.get()).await {
-        Ok(now) => now,
-        Err(e) => {
-            // The requests were accepted. What is not known is whether each was taken.
-            rest.failed_apart(&format!("read #{number} back"), e, Some(view.into()))?;
-            return Ok(pr);
-        }
-    };
-    let missed = ask.that_are(false, &now, slug);
-    let step = format!("ask {} to review", missed.join(", "));
-    let why = format!("Forgejo accepted it, and shows no request to {}", missed.join(", "));
-    correct(rest, &asked, (ask.names(slug), missed), &step, &why)?;
-    let missed = withdraw.that_are(true, &now, slug);
-    let step = format!("withdraw the review request of {}", missed.join(", "));
-    let why = format!("Forgejo accepted it, and still shows the request to {}", missed.join(", "));
-    correct(rest, &withdrawn, (withdraw.names(slug), missed), &step, &why)?;
-    Ok(now)
-}
-
-/// Where a step that was `done` for `all` did nothing for those `missed`, report it so.
-fn correct(
-    rest: &mut Rest,
-    done: &dyn Fn(&[String]) -> String,
-    (all, missed): (Vec<String>, Vec<String>),
-    step: &str,
-    why: &str,
-) -> Result<()> {
-    if missed.is_empty() || !rest.did(&done(&all)) {
-        return Ok(());
-    }
-    rest.not_done(&done(&all));
-    let made: Vec<String> = all.into_iter().filter(|name| !missed.contains(name)).collect();
-    if !made.is_empty() {
-        rest.done(done(&made));
-    }
-    rest.failed_apart(step, usage(why), None)
+    Ok(!made.is_empty())
 }
 
 /// Who `pr` is waiting for: the users, then the teams as `ORG/TEAM`.
@@ -217,6 +329,7 @@ mod tests {
     const AT: &str = "/api/v1/repos/acme/r/pulls/5";
     const OPEN: &str = "/api/v1/repos/acme/r/pulls";
     const REQUESTS: &str = "/api/v1/repos/acme/r/pulls/5/requested_reviewers";
+    const REVIEWS: &str = "/api/v1/repos/acme/r/pulls/5/reviews";
     const ISSUE: &str = "/api/v1/repos/acme/r/issues/5";
 
     /// #5 in `acme/r`, with `fields` over what it has: a review asked of `ann`, the label `bug` and
@@ -235,6 +348,20 @@ mod tests {
             pr[name] = value.clone();
         }
         pr.to_string()
+    }
+
+    /// The reviews of `pr`: its `reviews`, or else a request to each it says is asked.
+    fn reviews(pr: &str) -> String {
+        let pr: Value = serde_json::from_str(pr).unwrap_or_default();
+        if pr["reviews"].is_array() {
+            return pr["reviews"].to_string();
+        }
+        let of = |field: &str, key: &str| -> Vec<Value> {
+            let asked = pr[field].as_array().into_iter().flatten();
+            asked.map(|who| json!({"id": 1, "state": "REQUEST_REVIEW", key: who})).collect()
+        };
+        let teams = of("requested_reviewers_teams", "team");
+        Value::Array([of("requested_reviewers", "user"), teams].concat()).to_string()
     }
 
     /// Forgejo with #5 as `before`, and as `after` once anything was written, which is also what
@@ -268,11 +395,13 @@ mod tests {
             post(c);
             Canned::json(201, "[]")
         });
-        t::on_fn(fake, "GET", AT, move |_| {
-            let now =
-                if wrote.load(std::sync::atomic::Ordering::Relaxed) { &after } else { &before };
-            Canned::json(200, now.clone())
-        })
+        let now = move || {
+            let wrote = wrote.load(std::sync::atomic::Ordering::Relaxed);
+            if wrote { after.clone() } else { before.clone() }
+        };
+        let listed = now.clone();
+        let fake = t::on_fn(fake, "GET", REVIEWS, move |_| t::one_page(&reviews(&listed())));
+        t::on_fn(fake, "GET", AT, move |_| Canned::json(200, now()))
     }
 
     struct Ran {
@@ -384,6 +513,71 @@ mod tests {
         let ran = run(&argv, forge(&pr(json!({})), &pr(json!({}))));
         assert_eq!(ran.code, 2, "{}", ran.out);
         assert!(ran.said.contains("still shows the request to ann"), "{}", ran.said);
+    }
+
+    /// Bug this prevents: `requested_reviewers` read as who is still asked. Someone who gave a
+    /// verdict stays in it, so withdrawing their next request was reported as failed.
+    #[test]
+    fn a_verdict_is_no_request_to_withdraw() {
+        let ann = |state: &str| json!({"id": 1, "state": state, "user": {"login": "ann"}});
+        let gave = |states: &[&str]| {
+            pr(json!({"reviews": states.iter().map(|s| ann(s)).collect::<Vec<_>>()}))
+        };
+        let argv = ["pr", "edit", "5", "--remove-reviewer", "ann"];
+        let again = gave(&["APPROVED", "REQUEST_REVIEW"]);
+        let ran = run(&argv, forge(&again, &gave(&["APPROVED"])));
+        assert_eq!((ran.code, ran.writes.len()), (0, 1), "{}", ran.said);
+
+        // Their request ended with the verdict, and there is no other.
+        let said = t::run_both(
+            &[&argv[..], &["-R", "acme/r"]].concat(),
+            &Arc::new(forge(&gave(&["APPROVED"]), &gave(&["APPROVED"]))),
+            t::checkout,
+        );
+        assert!(said.result.is_ok(), "{}", said.err);
+
+        // Nor is it a request that was made.
+        let argv = ["pr", "edit", "5", "--add-reviewer", "ann"];
+        let ran = run(&argv, forge(&gave(&["APPROVED"]), &gave(&["APPROVED"])));
+        assert!(ran.said.contains("shows no request to ann"), "{}", ran.said);
+    }
+
+    /// Bug this prevents: "nobody was asked" of a request Forgejo refused at its team, once it had
+    /// asked the users.
+    #[test]
+    fn a_failed_request_reports_whom_it_reached() {
+        let failing = |status: u16, after: Value| {
+            let before = pr(asked(&[], &[]));
+            let fake = t::on(t::transport(), "GET", AT, Canned::json(200, before));
+            let team = t::one_page(r#"[{"id":7,"name":"core"}]"#);
+            let org = Canned::json(200, r#"{"id":1,"name":"acme"}"#);
+            let fake = t::on(fake, "GET", "/api/v1/orgs/acme", org);
+            let fake = t::on(fake, "GET", "/api/v1/orgs/acme/teams", team);
+            let fake = t::on(fake, "GET", REVIEWS, t::one_page(&reviews(&pr(after))));
+            t::on(fake, "POST", REQUESTS, Canned::json(status, r#"{"message":"no team"}"#))
+        };
+        let argv = ["pr", "edit", "5", "--add-reviewer", "bob", "--add-reviewer", "acme/core"];
+        let ran = run(&argv, failing(422, asked(&["bob"], &[])));
+        assert_eq!(ran.code, 1, "{}", ran.said);
+        assert!(ran.said.contains("a review of #5 was asked of bob, but"), "{}", ran.said);
+        assert!(ran.said.contains("-R acme/r --add-reviewer acme/core"), "{}", ran.said);
+        assert!(!ran.said.contains("--add-reviewer bob"), "{}", ran.said);
+
+        // It reached nobody: the command's own failure. It reached all: none.
+        let ran = run(&argv, failing(422, asked(&[], &[])));
+        assert!(ran.code != 0 && !ran.said.contains("was asked"), "{}", ran.said);
+        let ran = run(&argv, failing(500, asked(&["bob"], &["core"])));
+        assert_eq!(ran.code, 0, "{}", ran.said);
+    }
+
+    #[test]
+    fn the_author_is_refused_before_the_pull_request_is_opened() {
+        for me in ["@me", "ME"] {
+            let argv: Vec<&str> = CREATE.into_iter().chain(["-r", "bob", "-r", me]).collect();
+            let ran = run(&argv, forge("", &pr(json!({}))));
+            assert_eq!((ran.code, ran.writes.len()), (2, 0), "{}", ran.said);
+            assert!(ran.said.contains("review their own"), "{}", ran.said);
+        }
     }
 
     /// A team that cannot be asked, or that there is not, costs no pull request, no title and no

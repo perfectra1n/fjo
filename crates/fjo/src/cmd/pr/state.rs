@@ -741,6 +741,7 @@ async fn edit(
     let (milestone, labels, assignees) = (resolved.0?, resolved.1?, resolved.2?);
     let links = Links::find(&api, &found.slug, Some(found.pr.number), links).await?;
     let (ask, withdraw) = asked_reviews(&api, &found.slug, reviewers).await?;
+    let (withdraw, never) = withdraw.asked_before(&api, &found.slug, found.pr.number).await?;
     let allow = Switch::from_flags(args.maintainer_edit, args.no_maintainer_edit).get();
     let board = Move::asked(rt, &found.slug, &args.board).await?;
     let issue = issue_id(&api, &found, board.as_ref()).await?;
@@ -756,7 +757,12 @@ async fn edit(
     let body = edit_body(texts, set, due.as_ref(), assignees.as_deref());
 
     let nothing = !relabels && body.is_empty() && milestone.is_none() && allow.is_none();
-    if nothing && ask.is_empty() && withdraw.is_empty() && links.is_empty() && board.is_none() {
+    if nothing
+        && ask.is_empty()
+        && reviewers.remove.is_empty()
+        && links.is_empty()
+        && board.is_none()
+    {
         return Err(usage(
             "no changes specified; see `fjo pr edit --help` for settings".to_owned(),
         ));
@@ -790,7 +796,7 @@ async fn edit(
         board.write(rt, slug, (number, id), &mut rest).await?;
     }
     let mut notes = labels.notes;
-    for name in withdraw.that_are(false, &updated, slug) {
+    for name in never {
         notes.push(format!("{name} was not asked to review; nothing to withdraw"));
     }
     if let Some(allow) = allow {

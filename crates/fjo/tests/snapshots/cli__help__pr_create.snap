@@ -79,8 +79,8 @@ Options:
           Put it on this project board, by title: the repository's, or else its owner's
 
   -r, --reviewer <USER|ORG/TEAM>
-          Request a review from a user or a team of the repository's organization. Repeatable; `@me`
-          is you
+          Request a review from a user or a team of the repository's organization. Repeatable. Not
+          from yourself: nobody reviews their own pull request
 
       --maintainer-edit
           Let who may write to the base repository push to the head branch

@@ -156,8 +156,8 @@ pub struct Args {
     #[arg(short = 'p', long, value_name = "TITLE")]
     pub project: Option<String>,
 
-    /// Request a review from a user or a team of the repository's organization. Repeatable;
-    /// `@me` is you
+    /// Request a review from a user or a team of the repository's organization. Repeatable. Not
+    /// from yourself: nobody reviews their own pull request
     #[arg(short = 'r', long, value_name = "USER|ORG/TEAM")]
     pub reviewer: Vec<Principal>,
 
@@ -439,6 +439,13 @@ impl Opening<'_> {
         let who: Vec<_> = args.reviewer.iter().collect();
         reviewers::check(self.api, self.slug, &who).await?;
         let reviewers = Reviewers::resolve(self.api, &args.reviewer).await?;
+        // Forgejo refuses the author too, once the pull request is open. A token that may not read
+        // whose it is leaves that to Forgejo.
+        if reviewers.has_users()
+            && let Ok(author) = crate::args::user::me(self.api).await
+        {
+            reviewers.without_author(&author)?;
+        }
         let links = Links::find(self.api, self.slug, None, args.links.links()?).await?;
         let route = match self.head {
             None => self.agit_route(remote)?,

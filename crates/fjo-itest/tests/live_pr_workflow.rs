@@ -1236,6 +1236,21 @@ fn pr_reviewers_are_added_to_and_include_teams() {
     run(&["pr", "edit", "1", "--remove-reviewer", &team]).assert_ok("the team alone");
     assert_eq!((teams(), users()), (vec![], vec![reader.name.clone()]));
 
+    // Forgejo refuses a team that cannot read the repository once it has asked the users.
+    run(&["pr", "edit", "1", "--remove-reviewer", &reader.name]).assert_ok("nobody is asked");
+    make(
+        &format!("orgs/{}/teams", org.name),
+        r#"{"name":"Blind","permission":"read","units":["repo.pulls"]}"#,
+    );
+    let (code, _) = inst.api("PATCH", &format!("repos/{slug}"), Some(r#"{"private":true}"#));
+    assert_eq!(code, 200);
+    let blind = format!("{}/Blind", org.name);
+    run(&["pr", "edit", "1", "--add-reviewer", &reader.name, "--add-reviewer", &blind])
+        .assert_code(1, "a team that cannot read the repository")
+        .assert_says(&format!("was asked of {}, but", reader.name))
+        .assert_says(&format!("--add-reviewer {blind}"));
+    assert_eq!((teams(), users()), (vec![], vec![reader.name.clone()]));
+
     let own = TestRepo::create_initialized(inst, "prteams-user");
     let dir = tempfile::tempdir().expect("a scratch directory");
     let index = open_pull_request(&own, &dir.path().join("clone"), "feature", "f.txt").to_string();

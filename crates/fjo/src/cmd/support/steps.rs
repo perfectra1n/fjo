@@ -369,7 +369,7 @@ mod tests {
             (
                 &[
                     "pr", "create", "-B", "main", "-H", "fix/a", "--title", "T", "-b", "", "-r",
-                    "@me", "-r", "bob",
+                    "cy", "-r", "bob",
                 ],
                 &[
                     ("GET user", 200, r#"{"login":"ann"}"#),
@@ -377,8 +377,8 @@ mod tests {
                     ("POST repos/o/r/pulls/5/requested_reviewers", 403, NO),
                 ],
                 &["#5 was opened (https://forge.test/o/r/pulls/5)"],
-                "ask ann, bob to review",
-                &["fjo pr edit 5 -R o/r --add-reviewer ann --add-reviewer bob"],
+                "ask cy, bob to review",
+                &["fjo pr edit 5 -R o/r --add-reviewer cy --add-reviewer bob"],
             ),
             (
                 &["pr", "reply", "5", "--to", "123", "-b", "ok", "--resolve"],
