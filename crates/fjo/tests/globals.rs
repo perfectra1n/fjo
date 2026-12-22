@@ -2119,7 +2119,7 @@ fn web_names_the_flags_its_page_cannot_be_given() {
         (&["pr", "list", "--web"], &["-s", "closed"], "--state closed"),
         (&["repo", "list", "acme", "--web"], &["--topic", "cli"], "--topic"),
         (&form, &["-b", "text", "-l", "bug"], "--label, --body"),
-        (&form, &["-F", "Cargo.toml"], "--body-file"),
+        (&form, &["-F", concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")], "--body-file"),
         (&compare, &["--title", "t", "-b", "b", "--draft"], "--title, --body, --draft"),
         (&["pr", "list", "--web"], &["-s", "merged", "-B", "main"], "--state merged, --base"),
         (&["issue", "create", "--web"], &["-l", "bug", "-a", "@me"], "--label, --assignee"),

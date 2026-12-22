@@ -58,6 +58,8 @@ use forgejo_client::Api;
 use forgejo_core::context::RepoContext;
 use forgejo_core::context::git::{AgitPush, AgitRef, FetchSpec, GitCtx};
 use forgejo_core::dry_run::shell_word;
+use forgejo_core::error::render::Carried;
+use forgejo_core::http::encode;
 use forgejo_core::types::RepoSlug;
 use forgejo_core::types::ids::LabelId;
 use forgejo_core::{Error, Result};
@@ -68,6 +70,7 @@ use super::common;
 use crate::args::{StateFilter, UserArg, resolve_users};
 
 use crate::cmd::support::resolve::IdFallback;
+use crate::cmd::support::steps::Steps;
 use crate::cmd::support::{self, BodyOpts, Emit, usage};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
@@ -227,6 +230,8 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
 
     let draft = Draft::assemble(rt, args, &slug, &base, remote.as_deref(), server_base.as_deref())?;
 
+    // `@me` is looked up before anything is sent too.
+    let reviewers = resolve_users(&api, &args.reviewer).await?;
     // Written before anything is sent, so a 422 five lines below cannot destroy an editor
     // session. Removed again on success. A dry run sends nothing and so has nothing to lose.
     let recovery = match crate::session::dry_run() {
@@ -256,7 +261,11 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
         let _ = std::fs::remove_file(path);
     }
 
-    request_reviews(&api, args, &slug, &pr).await?;
+    request_reviews(&api, &reviewers, &slug, &pr).await.map_err(|e| {
+        let mut steps = Steps::default();
+        steps.done(format!("#{} was opened ({})", pr.number, pr.html_url));
+        steps.failed("request the reviews", e, ask_reviewers(&reviewers, &slug, &pr))
+    })?;
     emit.one_text(&pr, |_| format!("{}\n", pr.html_url))
 }
 
@@ -568,14 +577,31 @@ fn head_for(rt: &Runtime, repo: &RepoContext, args: &Args) -> Result<String> {
     support::resolve::current_branch_of(rt.git(), repo, "-H/--head")
 }
 
-async fn request_reviews(api: &Api, args: &Args, slug: &RepoSlug, pr: &PullRequest) -> Result<()> {
-    if args.reviewer.is_empty() || pr.number.get() == 0 {
+/// The request [`request_reviews`] sends, as a command: no other one asks for a review. `None`
+/// for a repository no path can hold, which no request held either.
+fn ask_reviewers(reviewers: &[String], slug: &RepoSlug, pr: &PullRequest) -> Option<Carried> {
+    let (owner, name) = (encode::seg(&slug.owner).ok()?, encode::seg(&slug.name).ok()?);
+    let path = format!("repos/{owner}/{name}/pulls/{}/requested_reviewers", pr.number);
+    let mut cmd = support::command("api -X POST").operand(&path);
+    for user in reviewers {
+        cmd = cmd.flag_value("-f", &format!("reviewers[]={user}"));
+    }
+    Some(cmd.into())
+}
+
+async fn request_reviews(
+    api: &Api,
+    reviewers: &[String],
+    slug: &RepoSlug,
+    pr: &PullRequest,
+) -> Result<()> {
+    if reviewers.is_empty() || pr.number.get() == 0 {
         return Ok(());
     }
     // A separate endpoint: `CreatePullRequestOption` has no reviewers field, so this is the second
     // call that makes `-r` work at all — the kind of orchestration layer 3 exists for.
     let body = PullReviewRequestOptions {
-        reviewers: Some(resolve_users(api, &args.reviewer).await?),
+        reviewers: Some(reviewers.to_vec()),
         team_reviewers: Some(Vec::new()),
     };
     api.repo()

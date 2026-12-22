@@ -24,6 +24,7 @@ use forgejo_core::types::ids::{IssueId, IssueIndex, ProjectId};
 pub use parse::{Board, Card, Column, ProjectRef, parse_board, parse_index, parse_issue_id};
 
 use crate::args::{ColorEdit, StateFilter, YesArg};
+use crate::cmd::support::steps::Steps;
 use crate::cmd::support::targets::Plan;
 use crate::cmd::support::{self, Emit, FieldTable, Prepared, Shown, Window};
 use crate::global::GlobalOpts;
@@ -542,11 +543,30 @@ async fn cmd_card(
             let scope = Scope::resolve(rt, globals, a.scope.owner.as_deref())?;
             let found = ops::find(rt, &scope, &a.project, None).await?;
             let internal = internal_id(rt, globals, a.issue).await?;
+            // Found before the issue is put on the board, so a mistyped column changes nothing.
+            let column = match &a.column {
+                Some(col) => {
+                    let board = ops::view(rt, &scope, found.id).await?;
+                    Some((col, ops::column_of(&board, col)?.id))
+                }
+                None => None,
+            };
             ops::add_cards(rt, &scope, found.id, &[internal]).await?;
-            if let Some(col) = &a.column {
-                let board = ops::view(rt, &scope, found.id).await?;
-                let column = ops::column_of(&board, col)?.id;
-                ops::move_cards(rt, &scope, found.id, column, &[internal]).await?;
+            if let Some((col, id)) = column {
+                ops::move_cards(rt, &scope, found.id, id, &[internal]).await.map_err(|e| {
+                    let mut steps = Steps::default();
+                    steps.done(format!("#{} was put on {:?}", a.issue, found.title));
+                    let retry = support::Reach::of(globals)
+                        .typed("project card move")
+                        .operand(&a.issue.to_string())
+                        .flag_value("--project", &a.project)
+                        .flag_value("--to", col);
+                    let retry = match a.scope.owner.as_deref() {
+                        Some(owner) => retry.flag_value("--owner", owner),
+                        None => retry,
+                    };
+                    steps.failed(format!("move it to column {col:?}"), e, [retry.into()])
+                })?;
             }
             emit.line(&format!("✓ put #{} on {:?}", a.issue, found.title))
         }

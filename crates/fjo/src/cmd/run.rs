@@ -61,6 +61,7 @@ use crate::cmd::run_ref::{Fallback, JobRef, RunRef, job_at, repo_of, resolve_job
 
 use crate::args::{ActionsOutcome, OwnerScope, RunStatusFilter, Verdict, YesArg};
 use crate::cmd::support;
+use crate::cmd::support::steps::Steps;
 use crate::cmd::support::targets::Plan;
 use crate::cmd::support::{Emit, FieldTable, Prepared, Shown};
 
@@ -582,16 +583,13 @@ pub(crate) async fn request_rerun(
         Rerun::Failed => {
             let FailedRerun { reran, error } = rerun_failed_jobs(api, slug, run).await?;
             if let Some(e) = error {
-                // Say what did go through before the one that was refused, so a retry is not
-                // run blind.
-                if !reran.is_empty() {
-                    support::warn(&format!(
-                        "reran {} of run {} before the server refused the next job",
-                        reran.join(", "),
-                        run.id
-                    ));
+                let mut steps = Steps::default();
+                for job in &reran {
+                    steps.done(format!("job {job} of run {} was rerun", run.id));
                 }
-                return Err(e);
+                // A job already rerun is no longer a failed one, so this leaves it alone.
+                let retry = here.command_with("run rerun", &[&run.id.to_string()]).flag("--failed");
+                return Err(steps.failed("rerun the other failed jobs", e, [retry.into()]));
             }
             if reran.is_empty() {
                 return Err(support::usage(format!(

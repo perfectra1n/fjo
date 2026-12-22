@@ -51,6 +51,7 @@ use forgejo_core::error::Result;
 use forgejo_core::types::RepoSlug;
 
 use crate::args::YesArg;
+use crate::cmd::support::steps::Steps;
 use crate::cmd::support::{self, Emit, FieldTable, Prepared, Window};
 use crate::global::GlobalOpts;
 
@@ -130,16 +131,18 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 show(emit, window, &fetch(&api, &slug, window).await?)
             }
             Cmd::Add(_) => {
-                for name in &names {
-                    api.repo().add_topic(&slug.owner, &slug.name, name).await?;
-                }
+                each(&slug, &names, ("add", "added"), async |name| {
+                    api.repo().add_topic(&slug.owner, &slug.name, name).await
+                })
+                .await?;
                 emit.done(&plural("added", &names));
                 show(emit, Window::ALL, &fetch(&api, &slug, Window::ALL).await?)
             }
             Cmd::Remove(_) => {
-                for name in &names {
-                    api.repo().delete_topic(&slug.owner, &slug.name, name).await?;
-                }
+                each(&slug, &names, ("remove", "removed"), async |name| {
+                    api.repo().delete_topic(&slug.owner, &slug.name, name).await
+                })
+                .await?;
                 emit.done(&plural("removed", &names));
                 show(emit, Window::ALL, &fetch(&api, &slug, Window::ALL).await?)
             }
@@ -157,6 +160,27 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             }
         }
     })
+}
+
+/// `act` on each of `names`, one request each: the first that fails ends the command, with the
+/// names before it said to be done and a command for the rest. `verb` is the subcommand, and
+/// what it does to a topic.
+async fn each(
+    slug: &RepoSlug,
+    names: &[String],
+    (verb, done): (&str, &str),
+    act: impl AsyncFn(&str) -> Result<()>,
+) -> Result<()> {
+    let mut steps = Steps::default();
+    for (i, name) in names.iter().enumerate() {
+        act(name).await.map_err(|e| {
+            let retry = support::command(&format!("topic {verb}")).with_repo(slug);
+            let retry = names[i..].iter().fold(retry, |cmd, name| cmd.operand(name));
+            steps.failed(format!("{verb} topic {name}"), e, [retry.into()])
+        })?;
+        steps.done(format!("topic {name} was {done}"));
+    }
+    Ok(())
 }
 
 /// The repository's topics, as the API returns them.

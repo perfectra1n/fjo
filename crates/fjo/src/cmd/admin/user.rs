@@ -41,6 +41,7 @@ use forgejo_core::http::{Request, encode};
 use serde_json::{Map, Value};
 
 use crate::args::{UserArg, UserSort, YesArg, open_enum};
+use crate::cmd::support::steps::Steps;
 use crate::cmd::support::{self, Emit, FieldTable};
 use crate::global::GlobalOpts;
 use crate::output::Table;
@@ -339,7 +340,12 @@ async fn create(api: &Api, emit: &mut Emit, args: &CreateArgs) -> Result<()> {
     if args.admin {
         let mut patch = Map::new();
         patch.insert("admin".to_owned(), Value::Bool(true));
-        user = send_patch(api, &args.username, patch).await?;
+        user = send_patch(api, &args.username, patch).await.map_err(|e| {
+            let mut steps = Steps::default();
+            steps.done(format!("account {} was created", user.login));
+            let retry = support::command("admin user edit").operand(&user.login).flag("--admin");
+            steps.failed("make it a site administrator", e, [retry.into()])
+        })?;
         emit.done(&format!("made {} a site administrator", user.login));
     }
 

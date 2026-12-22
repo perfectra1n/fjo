@@ -17,9 +17,10 @@ use forgejo_client::query::{
     IssueGetCommentsQuery, IssueListBlocksQuery, IssueListIssueDependenciesQuery,
     IssueListIssuesQuery,
 };
+use forgejo_core::error::render::Command;
 use forgejo_core::error::{Error, Result};
 use forgejo_core::types::ids::{CommentId, IssueIndex, LabelId};
-use forgejo_model::{Comment, Issue};
+use forgejo_model::{Comment, Issue, Label};
 use futures::TryStreamExt;
 
 use crate::args::{OpenClosed, UserArg, resolve_users};
@@ -36,6 +37,7 @@ use crate::cmd::support::editor::BodySource;
 use crate::cmd::support::emit::{Emit, FieldTable, Prepared};
 use crate::cmd::support::interact::Needed;
 use crate::cmd::support::resolve::{IdFallback, Matching, Miss, pick};
+use crate::cmd::support::steps::Steps;
 use crate::cmd::support::targets::Plan;
 use crate::cmd::support::{self, Compare, SetEdit};
 
@@ -536,6 +538,7 @@ async fn all_comments(cx: &Cx, index: IssueIndex) -> Result<Vec<Comment>> {
 async fn close(cx: &mut Cx, target: &TargetArgs, comment_text: Option<&str>) -> Result<()> {
     let plan = numbered(&target.number).await?;
     plan.run(async |index| {
+        let mut steps = Steps::default();
         // The comment goes first: closing and *then* failing to explain why is the worse order.
         if let Some(text) = comment_text {
             let body = forgejo_model::CreateIssueCommentOption {
@@ -543,9 +546,13 @@ async fn close(cx: &mut Cx, target: &TargetArgs, comment_text: Option<&str>) -> 
                 ..forgejo_model::CreateIssueCommentOption::default()
             };
             cx.api.issue().create_comment(cx.owner()?, cx.name()?, index.get(), &body).await?;
+            steps.done(format!("the comment was added to #{index}"));
         }
         let patch = IssuePatch { state: Some(OpenClosed::Closed), ..IssuePatch::default() };
-        let issue = shared::patch_issue(cx, index, &patch).await?;
+        let issue = shared::patch_issue(cx, index, &patch).await.map_err(|e| {
+            let retry = cx.command("issue close").operand(&index.to_string());
+            steps.failed(format!("close #{index}"), e, [retry.into()])
+        })?;
         emit_issue(cx, &issue, "Closed")
     })
     .await
@@ -703,14 +710,65 @@ async fn apply_edit(cx: &mut Cx, a: &EditArgs) -> Result<(Issue, Vec<String>)> {
         patch.assignees = Some(edited_assignees(cx, &assignees, &mut current).await?);
     }
 
-    let labels = edit_labels(cx, a, &mut current).await?;
+    let mut steps = Steps::default();
+    let labels = edit_labels(cx, a, &mut current, &patch, &mut steps).await?;
 
+    let number = a.target.number;
     let issue = if patch.is_empty() {
-        shared::get_issue(cx, a.target.number).await?
+        shared::get_issue(cx, number).await.map_err(|e| {
+            let retry = cx.command("issue view").operand(&number.to_string());
+            steps.failed(format!("read #{number} back"), e, [retry.into()])
+        })?
     } else {
-        shared::patch_issue(cx, a.target.number, &patch).await?
+        let issue = shared::patch_issue(cx, number, &patch).await.map_err(|e| {
+            let retry = rest_of_edit(cx, a, &[], &patch);
+            steps.failed(format!("make the other changes to #{number}"), e, [retry.into()])
+        })?;
+        steps.done(format!("the other changes were made to #{number}"));
+        issue
     };
-    Ok((detach_missed(cx, a.target.number, issue, &labels.detached).await?, labels.notes))
+    Ok((detach_missed(cx, number, issue, &labels.detached, &mut steps).await?, labels.notes))
+}
+
+/// `label` coming off, as the [`Steps`] of an edit name it.
+fn label_removed(label: &Label) -> String {
+    format!("label {} was removed", label.name)
+}
+
+/// The command that does what is left of the edit `a` once its new labels are on: take `labels`
+/// off, and make the changes of `patch`. A body that is not on the command line or in a file (it
+/// came from the editor or a pipe, or has several lines) is left for the user to name.
+fn rest_of_edit(cx: &Cx, a: &EditArgs, labels: &[&Label], patch: &IssuePatch) -> Command {
+    let mut cmd = cx.command("issue edit").operand(&a.target.number.to_string());
+    for label in labels {
+        cmd = cmd.flag_value("--remove-label", &label.name);
+    }
+    if let Some(title) = &patch.title {
+        cmd = cmd.flag_value("--title", title);
+    }
+    if let Some(body) = &patch.body {
+        let file = a.body_file.as_deref().filter(|f| *f != "-" && !a.editor);
+        cmd = match file {
+            Some(file) => cmd.flag_value("--body-file", file),
+            None if a.body.is_some() && !a.editor && !body.contains('\n') => {
+                cmd.flag_value("--body", body)
+            }
+            None => cmd.flag("--body-file FILE"),
+        };
+    }
+    if let Some(title) = &a.milestone {
+        cmd = cmd.flag_value("--milestone", title);
+    }
+    if a.remove_milestone {
+        cmd = cmd.flag("--remove-milestone");
+    }
+    for user in &a.add_assignee {
+        cmd = cmd.flag_value("--add-assignee", user.as_ref());
+    }
+    for user in &a.remove_assignee {
+        cmd = cmd.flag_value("--remove-assignee", user.as_ref());
+    }
+    cmd
 }
 
 /// Refuse an `edit` that names nothing to change, or one value on both sides of a set, and
@@ -793,7 +851,16 @@ async fn edited_assignees(
 /// Add and remove the named labels through the label endpoints. `PUT /labels` would replace the
 /// set, which is exactly the silent data loss `--add-label` exists to avoid. Every name is
 /// resolved before the first write, so a typo in the second name changes nothing.
-async fn edit_labels(cx: &Cx, a: &EditArgs, current: &mut Current) -> Result<LabelEdit> {
+///
+/// What goes through is recorded in `steps`; `patch` is the rest of the edit, for the command
+/// that finishes it when a removal fails.
+async fn edit_labels(
+    cx: &Cx,
+    a: &EditArgs,
+    current: &mut Current,
+    patch: &IssuePatch,
+    steps: &mut Steps,
+) -> Result<LabelEdit> {
     let labels = SetEdit::new(&a.add_label, &a.remove_label);
     if labels.is_empty() {
         return Ok(LabelEdit::default());
@@ -803,9 +870,15 @@ async fn edit_labels(cx: &Cx, a: &EditArgs, current: &mut Current) -> Result<Lab
         support::resolve::plan_label_change(&cx.api, cx.repo()?, &attached, labels).await?;
     if !change.add.is_empty() {
         shared::add_labels(cx, a.target.number, &change.add).await?;
+        steps.done(format!("the new labels were added to #{}", a.target.number));
     }
-    for label in attached.iter().filter(|l| change.remove.contains(&l.id)) {
-        shared::detach_label(cx, a.target.number, label, &attached).await?;
+    let removing: Vec<&Label> = attached.iter().filter(|l| change.remove.contains(&l.id)).collect();
+    for (i, label) in removing.iter().enumerate() {
+        shared::detach_label(cx, a.target.number, label, &attached).await.map_err(|e| {
+            let retry = rest_of_edit(cx, a, &removing[i..], patch);
+            steps.failed(format!("remove label {}", label.name), e, [retry.into()])
+        })?;
+        steps.done(label_removed(label));
     }
     Ok(LabelEdit { detached: change.remove, notes })
 }
@@ -827,6 +900,7 @@ async fn detach_missed(
     index: IssueIndex,
     issue: Issue,
     detached: &[LabelId],
+    steps: &mut Steps,
 ) -> Result<Issue> {
     let left = |issue: &Issue| -> Vec<forgejo_model::Label> {
         issue.labels.iter().filter(|l| detached.contains(&l.id)).cloned().collect()
@@ -836,13 +910,30 @@ async fn detach_missed(
         return Ok(issue);
     }
     for label in &missed {
-        if !shared::detach_label_by_id(cx, index, label).await? {
-            return Err(shared::still_attached(cx, index, label));
+        steps.not_done(&label_removed(label));
+    }
+    let failed = |steps: &mut Steps, label: &Label, e: Error| {
+        steps.failed(format!("remove label {}", label.name), e, [])
+    };
+    for label in &missed {
+        match shared::detach_label_by_id(cx, index, label).await {
+            Ok(true) => steps.done(label_removed(label)),
+            Ok(false) => {
+                let e = shared::still_attached(cx, index, label);
+                return Err(failed(steps, label, e));
+            }
+            Err(e) => return Err(failed(steps, label, e)),
         }
     }
-    let issue = shared::get_issue(cx, index).await?;
+    let issue = shared::get_issue(cx, index).await.map_err(|e| {
+        let retry = cx.command("issue view").operand(&index.to_string());
+        steps.failed(format!("read #{index} back"), e, [retry.into()])
+    })?;
     match left(&issue).first() {
-        Some(label) => Err(shared::still_attached(cx, index, label)),
+        Some(label) => {
+            steps.not_done(&label_removed(label));
+            Err(failed(steps, label, shared::still_attached(cx, index, label)))
+        }
         None => Ok(issue),
     }
 }
@@ -884,9 +975,12 @@ async fn pin(cx: &mut Cx, a: &PinArgs) -> Result<()> {
     // --position 1` on an already-pinned issue is a completely reasonable thing to type. One
     // read makes it work instead of failing on the first of two calls.
     let issue = shared::get_issue(cx, a.target.number).await?;
+    let mut steps = Steps::default();
+    let number = a.target.number;
     let mut wrote = false;
     if issue.pin_order == 0 {
-        cx.api.issue().pin_issue(cx.owner()?, cx.name()?, a.target.number.get()).await?;
+        cx.api.issue().pin_issue(cx.owner()?, cx.name()?, number.get()).await?;
+        steps.done(format!("#{number} was pinned"));
         wrote = true;
     } else {
         cx.trace(&format!("#{} is already pinned at {}", issue.number, issue.pin_order));
@@ -894,15 +988,29 @@ async fn pin(cx: &mut Cx, a: &PinArgs) -> Result<()> {
     if let Some(position) = a.position {
         cx.api
             .issue()
-            .move_issue_pin(cx.owner()?, cx.name()?, a.target.number.get(), position)
-            .await?;
+            .move_issue_pin(cx.owner()?, cx.name()?, number.get(), position)
+            .await
+            .map_err(|e| {
+                // It is pinned by now, so this only moves it.
+                let retry = cx.command("issue pin").operand(&number.to_string());
+                let retry = retry.flag_value("--position", &position.to_string());
+                steps.failed(format!("move the pin to position {position}"), e, [retry.into()])
+            })?;
+        steps.done(format!("the pin of #{number} was moved to position {position}"));
         wrote = true;
     }
     // `pin_issue` and `move_issue_pin` both answer with no body, so a `pin_order` that reflects
     // the write has to come from a fresh read. When nothing was written — an issue that was
     // already pinned and no `--position` to move it to — the issue already in hand *is* the
     // current one, and re-reading it is a round trip that can only answer with what we have.
-    let issue = if wrote { shared::get_issue(cx, a.target.number).await? } else { issue };
+    let issue = if wrote {
+        shared::get_issue(cx, number).await.map_err(|e| {
+            let retry = cx.command("issue view").operand(&number.to_string());
+            steps.failed(format!("read #{number} back"), e, [retry.into()])
+        })?
+    } else {
+        issue
+    };
     emit_issue(cx, &issue, "Pinned")
 }
 

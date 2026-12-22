@@ -49,6 +49,7 @@ use clap::Args as ClapArgs;
 use forgejo_client::Api;
 use forgejo_core::config::Instance;
 use forgejo_core::error::Resource;
+use forgejo_core::error::render::Carried;
 use forgejo_core::http::{Method, redact};
 use forgejo_core::types::ids::{CommentId, IssueIndex};
 use forgejo_core::types::{OnInstance, RepoSlug, written_as_url};
@@ -61,6 +62,7 @@ use super::common;
 use super::diff::Look;
 use crate::args::{PrRef, PrSelector};
 use crate::cmd::support::render::Blank;
+use crate::cmd::support::steps::Steps;
 use crate::cmd::support::{self, BodyOpts, Emit};
 use crate::global::GlobalOpts;
 use crate::output::Term;
@@ -215,7 +217,12 @@ pub(crate) async fn run_reply(
         .await?;
 
     if args.resolve {
-        set_resolved(rt, &found.slug, thread, true).await?;
+        set_resolved(rt, &found.slug, thread, true).await.map_err(|e| {
+            let mut steps = Steps::default();
+            steps.done(format!("the reply was added ({})", reply.html_url));
+            let retry = resolving(globals, &found, true, &[thread]);
+            steps.failed(format!("resolve the thread of comment {}", root.id), e, [retry])
+        })?;
     }
 
     if emit.machine() {
@@ -285,13 +292,35 @@ pub(crate) async fn run_resolve(
     }
     // The threads are independent, so a dry run previews every one of them.
     let mut withheld = None;
-    for thread in chosen {
+    let mut steps = Steps::default();
+    let (verb, done) = if resolve { ("resolve", "resolved") } else { ("reopen", "reopened") };
+    for (i, thread) in chosen.iter().enumerate() {
+        let id = thread.root().id;
         match set_resolved(rt, &found.slug, thread, resolve).await {
+            Ok(()) => steps.done(format!("the thread of comment {id} is {done}")),
             Err(e) if forgejo_core::dry_run::withheld(&e) => withheld = withheld.or(Some(e)),
-            other => other?,
+            Err(e) => {
+                let retry = resolving(globals, &found, resolve, &chosen[i..]);
+                return Err(steps.failed(format!("{verb} the thread of comment {id}"), e, [retry]));
+            }
         }
     }
     withheld.map_or(Ok(()), Err)
+}
+
+/// The command that resolves (or reopens) `threads` of the pull request `found`.
+fn resolving(
+    globals: &GlobalOpts,
+    found: &common::Found,
+    resolve: bool,
+    threads: &[&Thread],
+) -> Carried {
+    let words = if resolve { "pr resolve" } else { "pr unresolve" };
+    let cmd = support::Reach::of(globals)
+        .in_repo(words, &found.slug)
+        .operand(&found.pr.number.to_string());
+    let ids = threads.iter().map(|t| t.root().id.to_string());
+    ids.fold(cmd, |cmd, id| cmd.flag_value("--comment", &id)).into()
 }
 
 /// A reply: a comment in the thread's review, on the thread's line and side.

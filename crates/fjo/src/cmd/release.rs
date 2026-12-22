@@ -28,7 +28,7 @@ use clap::{Args as ClapArgs, Subcommand};
 use forgejo_client::query::RepoCompareDiffQuery;
 use forgejo_core::error::{Error, Result};
 use forgejo_core::http::{Part, Progress};
-use forgejo_core::types::ids::ReleaseId;
+
 use forgejo_core::types::sha::abbreviate;
 use forgejo_core::types::{CommitSha, RepoSlug};
 use forgejo_model::{Attachment, AttachmentType, Release};
@@ -40,6 +40,7 @@ use crate::cmd::support;
 use crate::cmd::support::editor::{BodyNames, BodySource};
 use crate::cmd::support::emit::{Emit, FieldTable, Prepared};
 use crate::cmd::support::render::Blank;
+use crate::cmd::support::steps::{self, Steps};
 use crate::cmd::support::targets::Plan;
 use crate::global::GlobalOpts;
 use crate::output::{self, Dest, Table, Term, escape};
@@ -429,14 +430,18 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
     };
     let release = cx.api.repo().create_release(cx.owner()?, cx.name()?, &body).await?;
 
-    let mut uploaded = Vec::new();
-    for path in &a.assets {
-        uploaded.push(upload_one(cx, release.id, path, None, false, &[]).await?);
-    }
+    let mut steps = Steps::default();
+    steps.done(format!("release {} was created ({})", release.tag_name, release.html_url));
+    let to = Upload { release: &release, rename: None, clobber: false };
+    let uploaded = upload_all(cx, &to, &a.assets, &mut steps).await?;
 
     if cx.emit.machine() {
         // The release as it is *after* the uploads, so `--json assets` is not empty.
-        let full = cx.api.repo().get_release(cx.owner()?, cx.name()?, release.id.get()).await?;
+        let full = cx.api.repo().get_release(cx.owner()?, cx.name()?, release.id.get()).await;
+        let full = full.map_err(|e| {
+            let retry = cx.command("release view").operand(&release.tag_name);
+            steps.failed("read the release back", e, [retry.into()])
+        })?;
         return cx.emit.json(&full);
     }
     let mut text =
@@ -602,7 +607,13 @@ async fn delete(cx: &mut Cx, a: &DeleteArgs) -> Result<()> {
     plan.run(async |release| {
         cx.api.repo().delete_release(cx.owner()?, cx.name()?, release.id.get()).await?;
         if a.cleanup_tag {
-            cx.api.repo().delete_tag(cx.owner()?, cx.name()?, &release.tag_name).await?;
+            let tag = &release.tag_name;
+            cx.api.repo().delete_tag(cx.owner()?, cx.name()?, tag).await.map_err(|e| {
+                let mut steps = Steps::default();
+                steps.done(format!("release {tag} was deleted"));
+                let retry = cx.repo().ok().and_then(|r| steps::delete_by_api(r, "tags", tag));
+                steps.failed(format!("delete the git tag {tag}"), e, retry)
+            })?;
         }
         cx.emit.one_text(&release, |_| format!("Deleted release {}{tag}\n", release.tag_name))
     })
@@ -658,13 +669,12 @@ async fn upload(cx: &mut Cx, a: &UploadArgs) -> Result<()> {
         check_readable(path)?;
     }
     let release = shared::release_by_tag(cx, &a.target.tag).await?;
-
-    let mut uploaded = Vec::new();
+    let to = Upload { release: &release, rename: a.name.as_deref(), clobber: a.clobber };
+    // Every name is checked before the first upload, so one already taken changes nothing.
     for path in &a.assets {
-        uploaded.push(
-            upload_one(cx, release.id, path, a.name.as_deref(), a.clobber, &release.assets).await?,
-        );
+        to.replaces(path)?;
     }
+    let uploaded = upload_all(cx, &to, &a.assets, &mut Steps::default()).await?;
 
     cx.emit.one_text(&uploaded, |_| {
         uploaded
@@ -676,28 +686,32 @@ async fn upload(cx: &mut Cx, a: &UploadArgs) -> Result<()> {
     })
 }
 
-/// Upload one file, streaming it, with a progress bar on a terminal.
-///
-/// **Errors are returned untouched.** A 413 here is `ErrorKind::QuotaExceeded`, which the
-/// renderer turns into a message naming the quota and what to delete; replacing it with
-/// "could not upload asset.tar.gz" would discard the only useful part.
-async fn upload_one(
-    cx: &Cx,
-    release: ReleaseId,
-    path: &Path,
-    rename: Option<&str>,
+/// Where `release upload` and `release create` put files, and under which names.
+struct Upload<'a> {
+    release: &'a Release,
+    rename: Option<&'a str>,
     clobber: bool,
-    existing: &[Attachment],
-) -> Result<Attachment> {
-    let name = match rename {
-        Some(n) => n.to_owned(),
-        None => path.file_name().map(|n| n.to_string_lossy().into_owned()).ok_or_else(|| {
-            support::usage(format!("{} has no file name to use as the asset name", path.display()))
-        })?,
-    };
+}
 
-    if let Some(old) = existing.iter().find(|a| a.name == name) {
-        if !clobber {
+impl Upload<'_> {
+    /// The asset name `path` is uploaded as.
+    fn name(&self, path: &Path) -> Result<String> {
+        match self.rename {
+            Some(n) => Ok(n.to_owned()),
+            None => path.file_name().map(|n| n.to_string_lossy().into_owned()).ok_or_else(|| {
+                support::usage(format!(
+                    "{} has no file name to use as the asset name",
+                    path.display()
+                ))
+            }),
+        }
+    }
+
+    /// The asset that `path` replaces, which only `--clobber` allows.
+    fn replaces(&self, path: &Path) -> Result<Option<&Attachment>> {
+        let name = self.name(path)?;
+        let old = self.release.assets.iter().find(|a| a.name == name);
+        if old.is_some() && !self.clobber {
             // `Usage`, not `ErrorKind::Conflict`: nothing has been sent, so a headline saying
             // the *server* refused a conflict would point at the wrong place.
             return Err(support::usage(format!(
@@ -706,12 +720,64 @@ async fn upload_one(
                 path.display()
             )));
         }
+        Ok(old)
+    }
+}
+
+/// Upload each of `paths`, in order. One that fails ends the command, with what `steps` holds by
+/// then said to be done and a command for the files left.
+async fn upload_all(
+    cx: &Cx,
+    to: &Upload<'_>,
+    paths: &[PathBuf],
+    steps: &mut Steps,
+) -> Result<Vec<Attachment>> {
+    let mut uploaded = Vec::new();
+    for (i, path) in paths.iter().enumerate() {
+        match upload_one(cx, to, path, steps).await {
+            Ok(asset) => {
+                steps.done(format!("{} was uploaded", asset.name));
+                uploaded.push(asset);
+            }
+            Err(e) => {
+                let mut retry = cx.command("release upload").operand(&to.release.tag_name);
+                for left in &paths[i..] {
+                    retry = retry.operand(&left.to_string_lossy());
+                }
+                if let Some(name) = to.rename {
+                    retry = retry.flag_value("--name", name);
+                }
+                if to.clobber {
+                    retry = retry.flag("--clobber");
+                }
+                return Err(steps.failed(format!("upload {}", path.display()), e, [retry.into()]));
+            }
+        }
+    }
+    Ok(uploaded)
+}
+
+/// Upload one file, streaming it, with a progress bar on a terminal.
+///
+/// **Errors are returned untouched.** A 413 here is `ErrorKind::QuotaExceeded`, which the
+/// renderer turns into a message naming the quota and what to delete; replacing it with
+/// "could not upload asset.tar.gz" would discard the only useful part.
+async fn upload_one(
+    cx: &Cx,
+    to: &Upload<'_>,
+    path: &Path,
+    steps: &mut Steps,
+) -> Result<Attachment> {
+    let name = to.name(path)?;
+    let release = to.release.id;
+    if let Some(old) = to.replaces(path)? {
         // Deleted first: Forgejo happily accepts two assets with the same name, and a release
         // with two `fjo-x86_64.tar.gz` files is worse than a failed upload.
         cx.api
             .repo()
             .delete_release_attachment(cx.owner()?, cx.name()?, release.get(), old.id.get())
             .await?;
+        steps.done(format!("the old {name} was deleted"));
     }
 
     let bar =

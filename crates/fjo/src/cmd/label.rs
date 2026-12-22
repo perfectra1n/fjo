@@ -21,7 +21,7 @@
 //! with existing names skipped so that re-running it is safe.
 
 use clap::{Args as ClapArgs, Subcommand};
-use forgejo_core::error::Result;
+use forgejo_core::error::{Error, Result};
 use forgejo_core::types::{HexColor, RepoSlug};
 use forgejo_model::Label;
 
@@ -30,6 +30,7 @@ use crate::cmd::issue::shared::{self, Cx, LabelPatch};
 use crate::cmd::support;
 use crate::cmd::support::emit::{Emit, FieldTable, Prepared};
 use crate::cmd::support::resolve::{self, LabelScope};
+use crate::cmd::support::steps::Steps;
 use crate::cmd::support::targets::Plan;
 use crate::global::GlobalOpts;
 
@@ -392,6 +393,17 @@ async fn clone_from(
     }
     let existing = resolve::labels(&cx.api, scope).await?;
 
+    let mut steps = Steps::default();
+    let stopped = |steps: &Steps, label: &Label, e: Error| {
+        let retry = support::command("label clone").operand(&source.to_string());
+        let retry = match scope {
+            LabelScope::Repo(slug) => retry.with_repo(slug),
+            LabelScope::Org(org) => retry.flag_value("--org", org),
+        };
+        // Neither form writes a label already copied again: it is there, and the same.
+        let retry = if a.overwrite { retry.flag("--overwrite") } else { retry };
+        steps.failed(format!("copy label {}", label.name), e, [retry.into()])
+    };
     let mut created: Vec<Label> = Vec::new();
     let mut skipped: Vec<String> = Vec::new();
     let mut updated: Vec<Label> = Vec::new();
@@ -401,6 +413,8 @@ async fn clone_from(
             // Left alone by default: a label already in use carries meaning that the source
             // repository's colour and description should not silently replace.
             (Some(_), false) => skipped.push(label.name.clone()),
+            // Already what the source has, so there is nothing to send.
+            (Some(target), true) if copied(label, target) => updated.push(target.clone()),
             (Some(target), true) => {
                 let patch = LabelPatch {
                     color: Some(shown(&label.color)),
@@ -408,7 +422,12 @@ async fn clone_from(
                     exclusive: Some(label.exclusive),
                     ..LabelPatch::default()
                 };
-                updated.push(shared::patch_label(cx, scope, target, &patch).await?);
+                updated.push(
+                    shared::patch_label(cx, scope, target, &patch)
+                        .await
+                        .map_err(|e| stopped(&steps, label, e))?,
+                );
+                steps.done(format!("label {} was updated", label.name));
             }
             (None, _) => {
                 let body = forgejo_model::CreateLabelOption {
@@ -418,18 +437,27 @@ async fn clone_from(
                     exclusive: Some(label.exclusive),
                     is_archived: Some(label.is_archived),
                 };
-                created.push(match scope {
+                let made = match scope {
                     LabelScope::Repo(slug) => {
-                        cx.api.issue().create_label(&slug.owner, &slug.name, &body).await?
+                        cx.api.issue().create_label(&slug.owner, &slug.name, &body).await
                     }
-                    LabelScope::Org(org) => cx.api.org().create_label(org, &body).await?,
-                });
+                    LabelScope::Org(org) => cx.api.org().create_label(org, &body).await,
+                };
+                created.push(made.map_err(|e| stopped(&steps, label, e))?);
+                steps.done(format!("label {} was created", label.name));
             }
         }
     }
 
     let touched: Vec<&Label> = created.iter().chain(updated.iter()).collect();
     cx.emit.one_text(&touched, |_| clone_summary(source, scope, touched.len(), &skipped))
+}
+
+/// Whether `target` already has everything `label clone --overwrite` copies from `label`.
+fn copied(label: &Label, target: &Label) -> bool {
+    shown(&label.color).eq_ignore_ascii_case(&shown(&target.color))
+        && label.description == target.description
+        && label.exclusive == target.exclusive
 }
 
 /// What `label clone` did, for a human: how many it copied, and what it left alone.

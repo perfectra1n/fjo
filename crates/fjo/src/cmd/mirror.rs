@@ -40,6 +40,7 @@ use futures::StreamExt;
 
 use crate::args::{YesArg, duration};
 use crate::cmd::support::render::YesNo;
+use crate::cmd::support::steps::Steps;
 use crate::cmd::support::{self, Emit, FieldTable, Prepared, Shown, Window};
 use crate::global::GlobalOpts;
 use crate::output::{Table, Term};
@@ -383,6 +384,7 @@ async fn sync(
         )));
     }
 
+    let mut steps = Steps::default();
     if do_pull {
         if !repo.mirror {
             return Err(support::usage(format!(
@@ -390,6 +392,7 @@ async fn sync(
             )));
         }
         api.repo().mirror_sync(&slug.owner, &slug.name).await.map_err(explain)?;
+        steps.done(format!("a pull-mirror sync of {slug} was queued"));
         support::note(
             rt.term(),
             &format!(
@@ -399,7 +402,10 @@ async fn sync(
         );
     }
     if do_push {
-        api.repo().push_mirror_sync(&slug.owner, &slug.name).await.map_err(explain)?;
+        api.repo().push_mirror_sync(&slug.owner, &slug.name).await.map_err(|e| {
+            let retry = reach.in_repo("mirror sync --push", slug);
+            steps.failed("push to the push mirrors", explain(e), [retry.into()])
+        })?;
         support::note(
             rt.term(),
             &format!(

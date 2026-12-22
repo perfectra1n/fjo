@@ -30,6 +30,7 @@ use serde_json::{Map, Value};
 use super::common;
 use crate::args::{PrSelector, UserArg, resolve_users};
 use crate::cmd::support::resolve::IdFallback;
+use crate::cmd::support::steps::{self, Steps};
 use crate::cmd::support::targets::Plan;
 use crate::cmd::support::{self, BodyOpts, Compare, Emit, SetEdit, usage};
 use crate::global::GlobalOpts;
@@ -91,6 +92,8 @@ pub async fn run_close(rt: &Runtime, globals: &GlobalOpts, args: &CloseArgs) -> 
     )
     .await?;
     plan.run(async |found| {
+        let mut steps = Steps::default();
+        let number = found.pr.number;
         // The comment goes first, so a failure to close does not leave an explanation for
         // something that is still open — and so the explanation is never lost to a failed close.
         if let Some(text) = &args.comment {
@@ -98,12 +101,22 @@ pub async fn run_close(rt: &Runtime, globals: &GlobalOpts, args: &CloseArgs) -> 
             api.issue()
                 .create_comment(&found.slug.owner, &found.slug.name, found.index(), &body)
                 .await?;
+            steps.done(format!("the comment was added to #{number}"));
         }
-        patch(rt, &found.slug, found.index(), serde_json::json!({ "state": "closed" })).await?;
-        support::note(rt.term(), &format!("Closed #{}", found.pr.number));
+        patch(rt, &found.slug, found.index(), serde_json::json!({ "state": "closed" }))
+            .await
+            .map_err(|e| {
+                let retry = support::Reach::of(globals)
+                    .in_repo("pr close", &found.slug)
+                    .operand(&number.to_string());
+                let retry = if args.delete_branch { retry.flag("--delete-branch") } else { retry };
+                steps.failed(format!("close #{number}"), e, [retry.into()])
+            })?;
+        support::note(rt.term(), &format!("Closed #{number}"));
+        steps.done(format!("#{number} was closed"));
 
         if args.delete_branch {
-            delete_head_branch(rt, &api, &found.slug, &found.pr).await;
+            delete_head_branch(rt, &api, &found.slug, &found.pr, &steps).await?;
         }
         Ok(())
     })
@@ -148,24 +161,33 @@ impl std::fmt::Display for Named<'_> {
     }
 }
 
-/// Delete the head branch on the server after closing. Best-effort and quiet.
+/// Delete the head branch on the server after closing, which `steps` says was done.
 ///
 /// An AGit pull request has no branch, and a fork's branch is not ours to delete — so both are
 /// skipped with a note rather than producing a 403 that looks like a failure of the close.
-async fn delete_head_branch(rt: &Runtime, api: &Api, slug: &RepoSlug, pr: &PullRequest) {
+async fn delete_head_branch(
+    rt: &Runtime,
+    api: &Api,
+    slug: &RepoSlug,
+    pr: &PullRequest,
+    steps: &Steps,
+) -> Result<()> {
     if common::is_agit(pr) {
         support::note(rt.term(), "no head branch to delete: this pull request arrived over AGit");
-        return;
+        return Ok(());
     }
-    let Some(head) = pr.head.as_ref() else { return };
+    let Some(head) = pr.head.as_ref() else { return Ok(()) };
     if !common::head_in_repo(slug, pr) {
         support::note(rt.term(), "the head branch is in another repository, so it was left alone");
-        return;
+        return Ok(());
     }
-    match api.repo().delete_branch(&slug.owner, &slug.name, &head.r#ref).await {
-        Ok(()) => support::note(rt.term(), &format!("deleted branch {}", head.r#ref)),
-        Err(e) => support::note(rt.term(), &format!("could not delete branch {}: {e}", head.r#ref)),
-    }
+    let branch = &head.r#ref;
+    api.repo().delete_branch(&slug.owner, &slug.name, branch).await.map_err(|e| {
+        let retry = steps::delete_by_api(slug, "branches", branch);
+        steps.failed(format!("delete branch {branch}"), e, retry)
+    })?;
+    support::note(rt.term(), &format!("deleted branch {branch}"));
+    Ok(())
 }
 
 // ------------------------------------------------------------------------------------------ ready

@@ -65,6 +65,7 @@ pub mod poll;
 pub mod render;
 pub mod resolve;
 pub mod set_edit;
+pub mod steps;
 pub mod targets;
 #[cfg(test)]
 pub mod testing;
