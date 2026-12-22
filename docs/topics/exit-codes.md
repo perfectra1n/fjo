@@ -16,6 +16,7 @@
          --timeout before any check answered; wait and retry
     130  interrupted with Ctrl-C, also at a prompt
 
-0, 1, 2 and 4 match `gh`. An empty list is success, so `if fjo pr list …` tests
+`fjo status` prints the sections it could read and exits with the code of the first one it
+could not. 0, 1, 2 and 4 match `gh`. An empty list is success, so `if fjo pr list …` tests
 reachability rather than emptiness. With `FJO_ERROR_FORMAT=json` the same code is in
 the `code` field of the JSON on stderr (see `fjo help environment`).
