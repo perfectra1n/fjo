@@ -2598,6 +2598,38 @@ fn a_password_nobody_can_type_is_piped_into_the_command_that_ran() {
         ));
 }
 
+/// Bug this prevents: `fjo --cwd OTHER` from a git alias or a hook acting on the repository that
+/// git names in the environment, which is the one the alias was run in.
+#[test]
+fn cwd_is_another_repository_than_the_one_the_environment_names() {
+    let dir = tmp();
+    let repo = |name: &str| {
+        let at = dir.path().join(name);
+        std::fs::create_dir(&at).unwrap();
+        let url = format!("{NOWHERE}/o/{name}.git");
+        for args in [&["init", "-q"][..], &["remote", "add", "origin", &url]] {
+            let out = fjo_testenv::git().current_dir(&at).args(args).output().unwrap();
+            assert!(out.status.success());
+        }
+        at
+    };
+    let (here, other) = (repo("here"), repo("other"));
+    let deleted = |args: &[&str]| {
+        let mut c = cmd(&here);
+        c.env("FJO_HOST", NOWHERE).env("FJO_TOKEN", "t").env("GIT_DIR", here.join(".git"));
+        c.args(args).args(["api", "-X", "DELETE", "repos/{owner}/{repo}", "--dry-run"]);
+        let out = c.output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let there = deleted(&["--cwd", other.to_str().unwrap()]);
+    assert!(there.contains("/repos/o/other"), "{there}");
+    for same in [&[][..], &["--cwd", "."]] {
+        let said = deleted(same);
+        assert!(said.contains("/repos/o/here"), "{said}");
+    }
+}
+
 /// The rule docs/output.md and `fjo help environment` state: `--cwd` moves git, and no file.
 #[test]
 fn files_are_relative_to_the_shell_and_not_to_cwd() {
