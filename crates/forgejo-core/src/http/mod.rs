@@ -215,6 +215,8 @@ pub struct Request {
     /// Byte counter for uploads. Default counts nothing.
     pub progress: Progress,
     pub timeout: Option<Duration>,
+    /// Take a redirect as the answer: see [`Client::root_empty`].
+    pub no_redirects: bool,
     /// The token scope this operation is documented to need, e.g. `write:repository`.
     ///
     /// This is the *authoritative* value: codegen derives it from the specification's `tags[0]`
@@ -722,7 +724,12 @@ impl Client {
 
     /// Send `method` with `body` to a web-root route outside `/api/v1` — the package registry's
     /// `/api/packages/{owner}/{type}/…` — with the client's credential, error classification,
-    /// redaction and dry-run seam. Any 2xx is success and its body is drained.
+    /// redaction and dry-run seam.
+    ///
+    /// Only `stored` is success: the one status the route answers when it did the write. Any
+    /// other 2xx came from something else on the way (a login page, a proxy), and a redirect is
+    /// not followed, since a 303 is followed with a `GET` whose 200 says nothing was refused and
+    /// nothing was written. Both are failures that say so.
     ///
     /// Sent **once, never retried**: a registry `PUT` is not idempotent (a second attempt after
     /// one that landed is a 409 for a file that is there), so the caller decides what a failure
@@ -738,6 +745,7 @@ impl Client {
         path: &RootPath,
         body: Body,
         scope: &'static str,
+        stored: u16,
     ) -> Result<()> {
         if let Some(user) = &self.inner.creds.sudo {
             return Err(usage(format!(
@@ -749,9 +757,29 @@ impl Client {
         let (mut req, url) = self.web_request(method, &self.root_url(path))?;
         req.body = body;
         req.scope = Some(scope);
-        let resp = self.once().web_send(&req, &url).await?;
-        resp.bytes().await?;
-        Ok(())
+        req.no_redirects = true;
+        let once = self.once();
+        let resp = once.dispatch(&req, Some(url.as_str())).await.map_err(|e| on_web(&req, e))?.resp;
+        let (status, headers, body) = resp.into_parts();
+        let bytes = collect(body).await;
+        if status.as_u16() == stored {
+            return bytes.map(drop).map_err(|e| on_web(&req, e));
+        }
+        let e = once.error_from(&req, status.as_u16(), &headers, &bytes.unwrap_or_default()).await;
+        let e = on_web(&req, e);
+        let to = headers.get(http::header::LOCATION).and_then(|to| to.to_str().ok());
+        Err(match to {
+            _ if status.is_success() => e.with_hint(format!(
+                "the registry answers {stored} for a file it stored, so something in front of it \
+                 may have answered instead"
+            )),
+            Some(to) if status.is_redirection() => e.with_hint(format!(
+                "the server redirected the upload to {}, and fjo does not follow a redirect of \
+                 one; use the address the instance itself uses, or ask its administrator",
+                redact::url(to)
+            )),
+            _ => e,
+        })
     }
 
     /// The same client — instance, credential, transport — that sends each request once, with
@@ -1114,6 +1142,7 @@ impl Client {
             body,
             timeout: req.timeout,
             instance: Some(self.inner.root.clone()),
+            no_redirects: req.no_redirects,
         })
     }
 
@@ -2701,6 +2730,9 @@ mod tests {
         assert_eq!(log.entries().len(), 1);
     }
 
+    /// What the generic registry answers for a file it stored.
+    const CREATED: u16 = 201;
+
     /// Bug this prevents: `--sudo bob package upload` storing the file as the admin, because the
     /// registry ignores `Sudo`. Refused before anything is sent.
     #[tokio::test]
@@ -2712,7 +2744,10 @@ mod tests {
             .build()
             .unwrap();
         let path = RootPath::new(["api", "packages", "acme", "generic", "t", "1", "f"]).unwrap();
-        let e = c.root_empty(Method::PUT, &path, Body::None, "write:package").await.unwrap_err();
+        let e = c
+            .root_empty(Method::PUT, &path, Body::None, "write:package", CREATED)
+            .await
+            .unwrap_err();
         assert!(e.to_string().contains("--sudo"), "{e}");
         assert!(fake.calls().is_empty());
     }
@@ -2735,7 +2770,7 @@ mod tests {
             mime: "application/octet-stream".to_owned(),
             src: Source::Path("/nonexistent/f.bin".into()),
         };
-        c.root_empty(Method::PUT, &path, body, "write:package").await.unwrap();
+        c.root_empty(Method::PUT, &path, body, "write:package", CREATED).await.unwrap();
 
         let call = &t.calls()[0];
         assert_eq!(call.url, "https://git.example.org/api/packages/o/generic/n/1.0/f.bin");
@@ -2758,8 +2793,72 @@ mod tests {
             .build()
             .unwrap();
         let path = RootPath::new(["api", "packages", "o", "generic", "n", "1.0", "f.bin"]).unwrap();
-        c.root_empty(Method::PUT, &path, Body::None, "write:package").await.unwrap_err();
+        c.root_empty(Method::PUT, &path, Body::None, "write:package", CREATED).await.unwrap_err();
         assert_eq!(t.call_count(), 1, "the PUT was retried");
+    }
+
+    /// Bug this prevents: a login page (200) or a 303, followed with a `GET`, taken as an upload
+    /// that was stored. Only the registry's own 201 is.
+    #[tokio::test]
+    async fn only_the_registrys_own_answer_is_an_upload_stored() {
+        let path = RootPath::new(["api", "packages", "o", "generic", "n", "1.0", "f.bin"]).unwrap();
+        for (answer, says) in [
+            (Canned::html(200, "<h1>Sign in</h1>"), "answers 201"),
+            (Canned::new(202), "answers 201"),
+            (Canned::new(204), "answers 201"),
+            (
+                Canned::new(303).with_header("location", "https://u:hunter2@sso.example.org/in"),
+                "sso.example.org/in",
+            ),
+            (Canned::new(307).with_header("location", "/elsewhere"), "/elsewhere"),
+        ] {
+            let status = answer.status.as_u16();
+            let t = Arc::new(FakeTransport::new().fallback_fn(move |_| answer.clone()));
+            let c = Client::builder("https://git.example.org", Auth::token("tok"))
+                .transport(t.clone())
+                .build()
+                .unwrap();
+            let e = c
+                .root_empty(Method::PUT, &path, Body::None, "write:package", CREATED)
+                .await
+                .expect_err("not stored");
+            assert_eq!(e.ctx.status, Some(status), "{e:?}");
+            assert_eq!(e.ctx.path.as_deref(), Some("/api/packages/o/generic/n/1.0/f.bin"));
+            let hint = e.ctx.hint.as_deref().unwrap_or_default();
+            assert!(hint.contains(says) && !hint.contains("hunter2"), "{status}: {hint}");
+            assert_eq!(t.call_count(), 1);
+        }
+    }
+
+    /// The same against a server that redirects: the production transport must not follow it.
+    #[tokio::test]
+    async fn an_upload_is_not_sent_after_a_redirect() {
+        use std::io::{BufRead, BufReader, Write};
+        for status in ["303 See Other", "307 Temporary Redirect", "302 Found"] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let asked = Arc::new(Mutex::new(Vec::new()));
+            let seen = Arc::clone(&asked);
+            std::thread::spawn(move || {
+                for mut stream in listener.incoming().flatten() {
+                    let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+                    let first = lines.next().and_then(std::result::Result::ok).unwrap_or_default();
+                    while lines.next().is_some_and(|l| l.is_ok_and(|l| !l.is_empty())) {}
+                    let answer = if first.contains("/login") { "201 Created" } else { status };
+                    seen.lock().unwrap().push(first);
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 {answer}\r\nLocation: /login\r\nContent-Length: 0\r\n\
+                         Connection: close\r\n\r\n"
+                    );
+                }
+            });
+            let c = Client::builder(&base, Auth::token("tok")).build().unwrap();
+            let path = RootPath::new(["api", "packages", "o", "generic", "n", "1", "f"]).unwrap();
+            let sent = c.root_empty(Method::PUT, &path, Body::None, "write:package", CREATED).await;
+            assert!(sent.is_err(), "{status}: {:?}", asked.lock().unwrap());
+            assert_eq!(asked.lock().unwrap().len(), 1, "{status}");
+        }
     }
 
     /// A failure names the route that was really asked for, and the scope the route needs.
@@ -2771,8 +2870,10 @@ mod tests {
             Canned::json(403, r#"{"message":"token does not have required scope"}"#),
         ));
         let path = RootPath::new(["api", "packages", "o", "generic", "n", "1.0", "f.bin"]).unwrap();
-        let e =
-            c.root_empty(Method::PUT, &path, Body::None, "write:package").await.expect_err("a 403");
+        let e = c
+            .root_empty(Method::PUT, &path, Body::None, "write:package", CREATED)
+            .await
+            .expect_err("a 403");
         assert_eq!(e.ctx.path.as_deref(), Some("/api/packages/o/generic/n/1.0/f.bin"));
         assert!(
             matches!(e.kind(), ErrorKind::InsufficientScope { needed, .. } if needed == &["write:package"]),
@@ -2794,7 +2895,7 @@ mod tests {
                 let path =
                     RootPath::new(["api", "packages", "acme", "generic", "n", "1.0", "f"]).unwrap();
                 let e = c
-                    .root_empty(Method::PUT, &path, Body::None, "write:package")
+                    .root_empty(Method::PUT, &path, Body::None, "write:package", CREATED)
                     .await
                     .expect_err("a 404");
                 assert_eq!(e.to_string(), want, "{base}");
@@ -2821,7 +2922,7 @@ mod tests {
             mime: "application/octet-stream".to_owned(),
             src: Source::Path(file.clone()),
         };
-        let e = c.root_empty(Method::PUT, &path, body, "write:package").await.unwrap_err();
+        let e = c.root_empty(Method::PUT, &path, body, "write:package", CREATED).await.unwrap_err();
         assert!(crate::dry_run::withheld(&e), "{e:?}");
         assert_eq!(fake.call_count(), 0);
         let entries = log.entries();

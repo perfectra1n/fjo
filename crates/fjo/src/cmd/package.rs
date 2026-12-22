@@ -1105,7 +1105,7 @@ async fn upload(
         };
         // Sent once (`root_empty` never retries a registry PUT): what a failure means is decided
         // here, against the registry's own listing.
-        match rt.client().root_empty(Method::PUT, &path, body, WRITE_PACKAGE).await {
+        match rt.client().root_empty(Method::PUT, &path, body, WRITE_PACKAGE, STORED).await {
             Ok(()) => {}
             // A dry run withholds each PUT; carry on so the report lists every one.
             Err(e) if forgejo_core::dry_run::withheld(&e) => continue,
@@ -1442,6 +1442,8 @@ async fn resolve(
 
 /// The registry's own path pieces of a package — `generic` is the only type `upload` speaks.
 const GENERIC: &str = "generic";
+/// What the generic registry answers for a file it stored, and for nothing else.
+const STORED: u16 = 201;
 /// The scope every registry write needs.
 const WRITE_PACKAGE: &str = "write:package";
 
@@ -2460,6 +2462,31 @@ mod whole_package {
         let (result, fake) = run(&upload_argv(&files), fake);
         result.unwrap();
         assert_eq!(t::calls(&fake, "PUT", "/api/packages/acme/generic/tool/1.0/a.bin").len(), 1);
+    }
+
+    /// Bug this prevents: a 200 or a redirect from something in front of the registry printed as
+    /// an upload, for a file the version does not hold.
+    #[test]
+    fn an_answer_other_than_created_is_not_an_upload() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = files_in(&dir, &["a.bin"]);
+        for answer in [
+            Canned::html(200, "<h1>Sign in</h1>"),
+            Canned::new(303).with_header("location", "https://sso.example.org/in"),
+        ] {
+            let fake = t::on(
+                t::transport(),
+                "GET",
+                "/api/v1/packages/acme/generic/tool/1.0/files",
+                Canned::json(404, NO_VERSION),
+            );
+            let fake = t::on(fake, "PUT", "/api/packages/acme/generic/tool/1.0/a.bin", answer);
+            let (result, out) =
+                t::run_captured(&upload_argv(&files), Arc::new(fake), FakeGit::not_a_repo);
+            let err = result.unwrap_err();
+            assert_eq!(err.exit_code(), 1, "{err:?}");
+            assert!(out.is_empty(), "{out}");
+        }
     }
 
     /// Bug this prevents: the recovery check comparing the listing with the SHA-256 read before
