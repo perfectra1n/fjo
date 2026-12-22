@@ -500,8 +500,8 @@ pub struct Login {
     /// "OAuth session" while the keyring is locked, and so someone reading this file can see why
     /// a login has no token line.
     ///
-    /// Nothing may depend on it, because a `fjo` older than the catch-all on `Login` (0.2.x)
-    /// silently drops it when it saves the file.
+    /// Nothing may depend on it: fjo 0.3.5 and older drop every key they do not know when they
+    /// save the file, and one of them may share it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
     /// The web-session credential document, when the file store holds it.
@@ -511,8 +511,8 @@ pub struct Login {
     /// cookie sent to the web root, which is the only way to reach a route Forgejo never gave an
     /// API (see `forgejo_core::web`). A login may hold one, both, or neither.
     ///
-    /// Carries the same caveat as `kind`: a `fjo` older than the catch-all on `Login` **drops
-    /// this field** when it saves the file. The consequence is one re-login, not a corrupt file,
+    /// Carries the same caveat as `kind`: a `fjo` that does not know the field **drops it** when
+    /// it saves the file. The consequence is one re-login, not a corrupt file,
     /// and `auth status` reports the slot as empty rather than broken.
     #[serde(default, skip_serializing_if = "Option::is_none", with = "opt_secret")]
     pub web_session: Option<SecretString>,
@@ -598,7 +598,7 @@ pub struct HostEntry {
     #[serde(flatten)]
     pub settings: InstanceSettings,
     /// Keys this build does not know, written by a newer fjo, kept so a save does not drop
-    /// them. Declared after `settings` so serde hands this only what nothing else claimed.
+    /// them, as fjo 0.3.5 and older drop these settings. Declared after `settings` so serde hands this only what nothing else claimed.
     #[serde(flatten)]
     extra: toml::Table,
     /// Serialized last so the TOML emitter puts the `[[hosts.logins]]` sub-tables after
@@ -755,6 +755,9 @@ struct HostsFile {
     active: Option<HostKey>,
     #[serde(default)]
     hosts: Vec<HostEntry>,
+    /// Keys this build does not know, kept as [`HostEntry`] keeps its own.
+    #[serde(flatten)]
+    extra: toml::Table,
 }
 
 impl HostsFile {
@@ -800,6 +803,8 @@ impl HostsFile {
 struct SavedHosts<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     active: Option<&'a HostKey>,
+    #[serde(flatten)]
+    extra: &'a toml::Table,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     hosts: Vec<&'a HostEntry>,
 }
@@ -999,6 +1004,7 @@ impl Hosts {
         // is for this run alone.
         let saved = SavedHosts {
             active: self.data.active.as_ref(),
+            extra: &self.data.extra,
             hosts: self.data.hosts.iter().filter(|h| h.origin == Origin::File).collect(),
         };
         let text = toml::to_string_pretty(&saved)
@@ -2909,6 +2915,7 @@ kind = "pat"
                 "credential_store = \"file\"\nfuture_host = 7\n",
             )
             .replace("kind = \"pat\"\n", "kind = \"pat\"\nfuture_login = \"x\"\n");
+        let text = format!("future_file = 1\n{text}\n[future_table]\na = 2\n");
         let mut h = load_text(&dir, &text);
         let key = HostKey::parse("git.example.org").unwrap();
         let unknown: Vec<&str> = h.get(&key).unwrap().unknown_keys().collect();
@@ -2917,6 +2924,10 @@ kind = "pat"
         let saved = save_text(&mut h);
         assert!(saved.contains("future_host = 7"), "{saved}");
         assert!(saved.contains("future_login = \"x\""), "{saved}");
+        assert!(saved.contains("future_file = 1"), "{saved}");
+        let again = load_text(&dir, &saved);
+        assert_eq!(again.data.extra["future_table"]["a"].as_integer(), Some(2), "{saved}");
+        assert_eq!(again.hosts().len(), 1, "{saved}");
     }
 
     /// Bug this prevents: two hosts given one SSH name, after which no remote on it says which.

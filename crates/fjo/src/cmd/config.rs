@@ -72,6 +72,8 @@ Instance settings live on the host's entry in hosts.toml and always need --host:
                writes keep the instance's SSH port unless it names one (ALIAS:22)
 Files are checked when set and stored as absolute paths. Header values are
 never printed: `config get headers` shows <set>, or the $NAME they come from.
+fjo 0.3.5 and older drop these settings when they save hosts.toml: upgrade every
+copy that shares the configuration.
 
 git_protocol (https or ssh, default https) is the URL repo clone, repo fork
 and repo create give the remotes they add; --ssh or --https overrides it.

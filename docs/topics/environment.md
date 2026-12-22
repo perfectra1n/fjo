@@ -168,6 +168,18 @@ default. An upload or download that keeps moving is never cut off; the wait for 
 which starts when the request is sent, is. A read that ran into it is tried again as after
 any lost connection, and fjo says so each time.
 
+### Beside an older fjo
+
+fjo 0.3.5 and older keep only the keys they know when they save hosts.toml, which a login,
+a logout or a switch does. The settings above are then gone, and this fjo reaches the
+instance as though they had never been set. Upgrade every copy that shares the
+configuration, or set them again. config.toml keeps what an older fjo does not know, and
+from this version on so does hosts.toml.
+
+An older fjo does not know a login that signs with an SSH key either. It sends what is
+stored for it, the key file's path and the key's fingerprint, to that instance as if it
+were a token, or hands it to git as the password, and is refused. Neither is a secret.
+
 ## Environment variables
 
 An empty variable counts as unset, so an empty `FJO_HOST` falls through to `FORGEJO_HOST`.

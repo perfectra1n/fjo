@@ -2,8 +2,9 @@
 //!
 //! It sits in the login's API slot, where a token would, and is told apart the way
 //! [`crate::oauth::StoredOauth`] is: a JSON object with a `kind`, which no token ever parses as.
-//! An older fjo, which knows no such document, sends it as a token and gets a clear 401.
-//! Nothing in it is secret: a key file's path, or the fact that ssh-agent holds the key, and
+//! fjo 0.3.5 and older know no such document: one that shares the store sends it to the login's own
+//! host as a token, or gives it to git as the password, and is refused there. That gives nothing
+//! away, since nothing in it is secret: a key file's path, or the fact that ssh-agent holds the key, and
 //! the key's fingerprint.
 
 use std::path::PathBuf;
