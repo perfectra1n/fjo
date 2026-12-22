@@ -2324,6 +2324,27 @@ fn a_failure_after_the_editor_closed_keeps_what_was_typed() {
     }
 }
 
+/// Bug this prevents: a wiki page that comes back from a failed `wiki create -e` without the blank
+/// lines and the comment it began with, and a title the shell or fjo would read as a flag.
+#[cfg(unix)]
+#[test]
+fn a_wiki_page_is_kept_byte_for_byte_and_any_title_can_be_given_again() {
+    let page = "\n\n<!-- fjo: kept -->\n  text  \n\n";
+    for (argv, first, title) in [
+        (&["wiki", "create", "-e"][..], "First line", "'First line' --body-file "),
+        (&["wiki", "create", "-e"], "-x y", " and `-- '-x y'` at its end"),
+        (&["issue", "edit", "5", "-e"], "-x y", "`--title='-x y' --body-file "),
+    ] {
+        let dir = tmp();
+        let (said, _) = write_in_an_editor(dir.path(), argv, &format!("{first}\n{page}"));
+        assert!(said.contains(title), "{argv:?}: {said}");
+        let from = dir.path().join("fjo-body").display().to_string();
+        let path = said.split(['`', ' ']).find(|w| w.starts_with(&from)).expect("a path");
+        let kept = std::fs::read_to_string(path).expect("the text");
+        assert!(argv[0] != "wiki" || kept == page, "{argv:?}: {kept:?}");
+    }
+}
+
 /// Bug this prevents: "was not sent" and "retry with" said of a text the server may have taken
 /// before the connection was lost, so that sending it as told posts it twice.
 #[cfg(unix)]

@@ -1162,7 +1162,7 @@ impl Command {
 
 /// `name value`, the value quoted where a shell would split it, or `name=value` for one that
 /// starts with `-`: see [`Command::flag_value`].
-fn flag_and_value(name: &str, value: &str) -> String {
+pub fn flag_and_value(name: &str, value: &str) -> String {
     let gap = if value.starts_with('-') { '=' } else { ' ' };
     format!("{name}{gap}{}", crate::dry_run::shell_word(value))
 }
@@ -2956,7 +2956,8 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             let names = || {
                 let quoted: Vec<String> =
                     failed.iter().map(|(target, _)| crate::dry_run::shell_word(target)).collect();
-                quoted.join(" ")
+                let dashed = failed.iter().any(|(target, _)| target.starts_with('-'));
+                format!("{}{}", if dashed { "-- " } else { "" }, quoted.join(" "))
             };
             match (phase, retry) {
                 (TargetsPhase::Check, Some(cmd)) => a
@@ -5041,6 +5042,22 @@ mod tests {
             },
             RequestCtx::default()
         ));
+    }
+
+    /// Bug this prevents: a target pasted back being read as a flag.
+    #[test]
+    fn a_failed_target_that_starts_with_a_dash_comes_after_a_double_dash() {
+        let why = || crate::error::StepFailure::from("no");
+        let text = snap(
+            ErrorKind::TargetsFailed {
+                phase: TargetsPhase::Act,
+                failed: vec![("-x".into(), why()), ("b c".into(), why())],
+                total: 3,
+                retry: None,
+            },
+            RequestCtx::default(),
+        );
+        assert!(text.contains("-- -x 'b c'"), "{text}");
     }
 
     /// Several targets, two failed while acting: each reason on its own line under the

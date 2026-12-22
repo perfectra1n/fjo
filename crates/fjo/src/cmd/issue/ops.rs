@@ -145,7 +145,7 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
 }
 
 /// What an issue's editor buffer is: its title, then its body.
-const TITLED: Holds = Holds::TitleAndBody { title: Some("--title") };
+const TITLED: Holds = Holds::TitleAndBody;
 
 /// Send `draft` with the rest of its request, looked up already.
 async fn file_issue(

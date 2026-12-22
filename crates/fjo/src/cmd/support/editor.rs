@@ -86,6 +86,13 @@ pub fn split_editor_text(text: &str) -> TitleBody {
     }
 }
 
+/// The name of a wiki page, on the first line of an editor's buffer, and the page: everything after
+/// that line, byte for byte, since it is a file in git.
+pub fn split_page(buffer: &str) -> (&str, &str) {
+    let (first, page) = buffer.split_once('\n').unwrap_or((buffer, ""));
+    (first.trim_start_matches('\u{feff}').trim(), page)
+}
+
 /// The template an editor session starts from.
 pub fn editor_seed(title: &str, body: &str) -> String {
     format!("{title}\n\n{body}")
@@ -146,7 +153,7 @@ impl BodyOpts {
     /// Only `--editor` can produce a title, and it always may: that is the documented contract of
     /// the flag, and it is why this returns a pair rather than just a body.
     pub fn resolve(&self, rt: &Runtime, template: &str) -> Result<TitleBody> {
-        let holds = Holds::TitleAndBody { title: Some("--title") };
+        let holds = Holds::TitleAndBody;
         Ok(match self.text(rt, template, Ext::Markdown, holds)? {
             Some(Text::Given(body)) => TitleBody { title: None, body: Some(body) },
             Some(Text::Edited(text)) => split_editor_text(&text),

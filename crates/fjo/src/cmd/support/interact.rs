@@ -748,9 +748,10 @@ impl Interact {
 pub enum Holds {
     /// A body, whole: what `--body-file` reads.
     Body,
-    /// A title on the first line, then a body. The title is given again with this flag, or as an
-    /// operand where it is one (`wiki create TITLE`).
-    TitleAndBody { title: Option<&'static str> },
+    /// A title on the first line, for `--title`, then a body.
+    TitleAndBody,
+    /// The name of a wiki page on the first line, an operand, then the page as it is.
+    NameAndPage,
 }
 
 /// Text from an editor that has not gone out yet.
@@ -778,16 +779,16 @@ pub fn rescue(result: Result<()>) -> Result<()> {
     if let Err(e) = &result
         && !forgejo_core::dry_run::withheld(e)
         && let Some(written) = written
-        && let Some(flags) = written.save()
+        && let Some(how) = written.save()
     {
         super::warn(&match super::arrival(e) {
             None => format!(
                 "what you wrote in the editor was not sent, and is saved; run the command again \
-                 with `{flags}` in place of -e"
+                 with {how}"
             ),
             Some(arrival) => format!(
-                "what you wrote in the editor {arrival}. It is saved, and `{flags}` in place of \
-                 -e sends it"
+                "what you wrote in the editor {arrival}. It is saved: run the command again with \
+                 {how}"
             ),
         });
     }
@@ -795,23 +796,35 @@ pub fn rescue(result: Result<()>) -> Result<()> {
 }
 
 impl Written {
-    /// Save it in a new private file, and answer the flags that send it. `None` when it cannot
-    /// be saved, which is not to replace the command's own error.
+    /// Save it in a new private file, and say what sends it. `None` when it cannot be saved, which
+    /// is not to replace the command's own error.
     fn save(self) -> Option<String> {
         use forgejo_core::dry_run::shell_word;
-        let (title, body) = match self.holds {
-            Holds::Body => (None, self.text),
-            Holds::TitleAndBody { title: flag } => {
+        use forgejo_core::error::render::flag_and_value;
+        let (mut flags, mut end) = (String::new(), String::new());
+        let body = match self.holds {
+            Holds::Body => self.text,
+            Holds::TitleAndBody => {
                 let split = super::split_editor_text(&self.text);
-                let title = split.title.map(|t| match flag {
-                    Some(flag) => format!("{flag} {} ", shell_word(&t)),
-                    None => format!("{} ", shell_word(&t)),
-                });
-                (title, split.body.unwrap_or_default())
+                if let Some(title) = split.title {
+                    flags = format!("{} ", flag_and_value("--title", &title));
+                }
+                split.body.unwrap_or_default()
+            }
+            Holds::NameAndPage => {
+                let (name, page) = super::editor::split_page(&self.text);
+                let word = shell_word(name);
+                match name.starts_with('-') {
+                    // An operand, which has to come after every flag of the command.
+                    true => end = format!(" and `-- {word}` at its end"),
+                    false if name.is_empty() => {}
+                    false => flags = format!("{word} "),
+                }
+                page.to_owned()
             }
         };
-        let path = save_body(&body, self.ext)?;
-        Some(format!("{}--body-file {}", title.unwrap_or_default(), shell_word(&path)))
+        let path = shell_word(&save_body(&body, self.ext)?);
+        Some(format!("`{flags}--body-file {path}` in place of -e{end}"))
     }
 }
 

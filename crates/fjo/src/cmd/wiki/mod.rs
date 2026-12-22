@@ -398,7 +398,7 @@ async fn create(
     // silently delete a heading.
     let (title, content) = match (&args.title, args.body.editor) {
         (None, true) => {
-            let holds = support::interact::Holds::TitleAndBody { title: None };
+            let holds = support::interact::Holds::NameAndPage;
             let buffer = support::Interact::of(rt).edit("", support::Ext::Page, holds)?;
             split_title(&buffer)?
         }
@@ -598,11 +598,9 @@ fn wire_name(title: &str) -> String {
     title.trim().replace(' ', "-")
 }
 
-/// The title and the page of an editor buffer whose first line is the title. Everything after that
-/// line is the page, byte for byte: it is a file in git.
+/// The title and the page of an editor buffer ([`support::editor::split_page`]).
 fn split_title(buffer: &str) -> Result<(String, String)> {
-    let (first, page) = buffer.split_once('\n').unwrap_or((buffer, ""));
-    let title = first.trim_start_matches('\u{feff}').trim();
+    let (title, page) = support::editor::split_page(buffer);
     if title.is_empty() {
         return Err(support::usage(
             "the editor buffer's first line is the page title, and it was empty; nothing was sent",
