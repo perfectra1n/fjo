@@ -733,16 +733,8 @@ async fn delete(cx: &mut Cx, a: &DeleteArgs) -> Result<()> {
             match delete_tag(cx, tag).await {
                 Err(e) if withheld(&e) => "",
                 Err(e) => {
-                    // One of several ends in a line that has no room for a command, and its
-                    // release is one of those deleted.
+                    // Its release is one of those deleted, whatever the error says of the tag.
                     if several {
-                        let by_hand = steps::delete_by_api(cx.repo()?, "tags", tag);
-                        support::warn(&match by_hand {
-                            Some(c) => {
-                                format!("the git tag {tag} is still there; `{c}` deletes it")
-                            }
-                            None => format!("the git tag {tag} is still there"),
-                        });
                         cx.emit.one_text(&release, |_| {
                             format!("Deleted release {tag}, but not its git tag\n")
                         })?;

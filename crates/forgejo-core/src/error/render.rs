@@ -2972,11 +2972,21 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             } else {
                 "fix what each failure names, then run"
             };
+            // One that is partly done has what is left of it to run instead.
+            let whole: Vec<&str> = failed
+                .iter()
+                .filter(|(_, why)| why.finish.is_empty())
+                .map(|(target, _)| target.as_str())
+                .collect();
             let names = || {
                 let quoted: Vec<String> =
-                    failed.iter().map(|(target, _)| crate::dry_run::shell_word(target)).collect();
-                let dashed = failed.iter().any(|(target, _)| target.starts_with('-'));
+                    whole.iter().map(|target| crate::dry_run::shell_word(target)).collect();
+                let dashed = whole.iter().any(|target| target.starts_with('-'));
                 format!("{}{}", if dashed { "-- " } else { "" }, quoted.join(" "))
+            };
+            let finish = |a: Advice| {
+                let left = failed.iter().flat_map(|(_, why)| &why.finish).enumerate();
+                left.fold(a, |a, (i, cmd)| a.todo(Line::step(i + 1, reaching_carried(ctx, cmd))))
             };
             match (phase, retry) {
                 (TargetsPhase::Check, Some(cmd)) => a
@@ -2995,11 +3005,20 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 (TargetsPhase::Act, Some(cmd)) => a
                     .todo(Line::text(format!("{fix}:")))
                     .todo(Line::step(1, reaching(ctx, cmd))),
-                (TargetsPhase::Act, None) => a
-                    .todo(Line::text(format!(
-                        "{fix} the command again naming only these targets:"
-                    )))
-                    .todo(Line::text("  ").and_literal(names())),
+                (TargetsPhase::Act, None) if whole.is_empty() => {
+                    finish(a.todo(Line::text(format!("{fix}:"))))
+                }
+                (TargetsPhase::Act, None) => {
+                    let a = a
+                        .todo(Line::text(format!(
+                            "{fix} the command again naming only these targets:"
+                        )))
+                        .todo(Line::text("  ").and_literal(names()));
+                    if whole.len() == failed.len() {
+                        return a;
+                    }
+                    finish(a.todo(Line::text("the rest was done in part. Finish it with:")))
+                }
             }
         }
 
@@ -5132,6 +5151,38 @@ mod tests {
                 },
                 RequestCtx { instance: Some("git.example.org".into()), ..RequestCtx::default() }
             )
+        );
+    }
+
+    /// Bug this prevents: a target that is partly done named for the command again, which would
+    /// fail on what it has already done (a release that is deleted, its tag not).
+    #[test]
+    fn a_target_partly_done_is_finished_rather_than_run_again() {
+        let partly = |tag: &str| {
+            let retry = Command::new("api -X DELETE").operand(&format!("repos/o/r/tags/{tag}"));
+            let failed = vec![(format!("delete the tag {tag}"), "HTTP 403".into())];
+            let what = format!("release {tag} was deleted");
+            let retry = vec![retry.into()];
+            let e = Error::new(ErrorKind::PartlyDone { what, done: vec![], failed, retry });
+            (tag.to_owned(), crate::error::StepFailure::from(&e))
+        };
+        let whole = |tag: &str| (tag.to_owned(), "HTTP 409".into());
+        let said = |failed| {
+            let phase = TargetsPhase::Act;
+            let kind = ErrorKind::TargetsFailed { phase, failed, total: 4, retry: None };
+            let text = render(&Error::new(kind), Color::Never);
+            text.split_once("what to do:\n").expect("advice").1.to_owned()
+        };
+        assert_eq!(
+            said(vec![partly("v1"), partly("v2")]),
+            "  the other targets are done. Fix what each failure names, then run:\n  \
+             1. fjo api -X DELETE repos/o/r/tags/v1\n  2. fjo api -X DELETE repos/o/r/tags/v2"
+        );
+        assert_eq!(
+            said(vec![partly("v1"), whole("v3")]),
+            "  the other targets are done. Fix what each failure names, then run the command\n  \
+             again naming only these targets:\n    v3\n  the rest was done in part. Finish it with:\n  \
+             1. fjo api -X DELETE repos/o/r/tags/v1"
         );
     }
 

@@ -87,6 +87,12 @@ fn a_tag_left_behind_beside_another_release_is_said() {
     let ErrorKind::TargetsFailed { failed, total: 2, .. } = e.kind() else { panic!("{e:?}") };
     assert_eq!(failed.len(), 1, "{failed:?}");
     assert!(failed[0].1.reason.contains("delete the git tag v1"), "{failed:?}");
+    // What is left of it, not `release delete v1`, which is gone.
+    use forgejo_core::error::render;
+    let said = render::render(&e, render::Color::Never);
+    let (_, advice) = said.split_once("what to do:").expect("advice");
+    assert_eq!(advice.matches("1. fjo api -X DELETE repos/o/r/tags/v1").count(), 1, "{advice}");
+    assert!(!advice.contains("naming only these targets"), "{advice}");
     assert_eq!(
         printed,
         "Deleted release v1, but not its git tag\nDeleted release v2 and its git tag\n"
