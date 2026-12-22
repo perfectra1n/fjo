@@ -15,6 +15,7 @@ pub mod hosts;
 mod instance;
 pub mod secrets;
 pub mod settings;
+pub mod signed;
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -32,6 +33,8 @@ pub use settings::{
     EnvVarName, HeaderKey, HeaderSpec, HeaderValueSpec, Headers, Insecure, InstanceKey,
     InstanceSettings, PemPath, SshHost,
 };
+
+pub use signed::{SignerKey, StoredSigner};
 
 /// The preferences file, relative to the config directory.
 pub const CONFIG_FILE: &str = "config.toml";

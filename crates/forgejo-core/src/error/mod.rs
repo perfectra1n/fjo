@@ -250,6 +250,8 @@ impl std::error::Error for Error {
             | TokenRejected { .. }
             | InsufficientScope { .. }
             | TwoFactorRequired { .. }
+            | SignatureNotAccepted { .. }
+            | SshSigning { .. }
             | KeyringUnavailable { .. }
             | CredFilePermissions { .. }
             | Warning { .. }
@@ -490,6 +492,55 @@ pub enum CredentialKind {
     Pat,
     /// An OAuth2 access token. A JWT, and expires within the hour.
     Oauth2,
+    /// No token at all: each API request is signed with an SSH key.
+    SshSignature,
+}
+
+/// Why a request could not be signed with an SSH key: a local problem, found before or while
+/// signing, each with its own way out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SignFailure {
+    /// `$SSH_AUTH_SOCK` is unset, or nothing answers on it.
+    AgentUnavailable,
+    /// ssh-agent signing needs a Unix socket, which this platform has not.
+    AgentUnsupported,
+    /// The agent answered, but not with what was asked.
+    AgentRefused,
+    /// The agent took the request and gave no answer in time: a key added with `ssh-add -c`
+    /// whose confirmation nobody gave, or an agent that is wedged.
+    AgentNoAnswer,
+    /// The agent signed an RSA key with SHA-1 (`ssh-rsa`) rather than `rsa-sha2-512`: an
+    /// OpenSSH older than 7.2, or an agent that ignores the flag asking for SHA-512.
+    AgentNoRsaSha512,
+    /// The agent holds no usable key, or not the one named.
+    KeyNotInAgent,
+    /// The agent holds several usable keys and none was named; their fingerprints.
+    AgentKeyAmbiguous(Vec<String>),
+    /// The key file is encrypted and nobody can be asked for its passphrase.
+    EncryptedKeyNoPrompt,
+    /// A key type Forgejo does not verify (ECDSA, DSA, a security key); its name.
+    UnsupportedKeyType(String),
+    /// An RSA key file: fjo signs RSA only through ssh-agent.
+    RsaFile,
+    /// The key file cannot be read or parsed, or its passphrase is wrong; why.
+    Unreadable(String),
+}
+
+/// What a login authenticates with: a token, or an SSH key that signs its requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Proof {
+    Token,
+    SshKey,
+}
+
+impl Proof {
+    /// The credential, named in a sentence.
+    pub const fn noun(self) -> &'static str {
+        match self {
+            Self::Token => "token",
+            Self::SshKey => "SSH key",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -605,9 +656,10 @@ pub enum WarningFix {
     ReplaceAlias { file: String },
     /// An imported alias was refused: correct `name` in `file`, then import it again.
     CorrectAlias { name: String, file: String },
-    /// `fjo auth login --login asked` was given a token that authenticates as someone else:
-    /// a token filed under `asked` is one `asked` created, logged in with on `host`.
-    LogInAs { asked: String, host: String },
+    /// `fjo auth login --login asked` was given a credential (`with`) that authenticates as
+    /// someone else: a login filed under `asked` is by a token `asked` created, or a key on
+    /// `asked`'s account, logged in with on `host`.
+    LogInAs { asked: String, host: String, with: Proof },
     /// Environment variables fjo reads that only the shell that set them can clear.
     Unset(Vec<String>),
     /// The environment variable `var` holds a value fjo does not read: set it to one of
@@ -1046,6 +1098,19 @@ pub enum ErrorKind {
     },
     TwoFactorRequired {
         host: String,
+    },
+    /// A request signed with the login's SSH key was answered as nobody's: Forgejo did not take
+    /// the signature, which it says in no other way.
+    SignatureNotAccepted {
+        host: String,
+        login: Option<String>,
+    },
+    /// A request could not be signed with the login's SSH key (`key` is its path, its
+    /// fingerprint or `ssh-agent`), so it was not sent.
+    SshSigning {
+        host: String,
+        key: String,
+        failure: SignFailure,
     },
     KeyringUnavailable {
         cause: KeyringCause,
@@ -1599,6 +1664,8 @@ impl ErrorKind {
             | TokenRejected { .. }
             | InsufficientScope { .. }
             | TwoFactorRequired { .. }
+            | SignatureNotAccepted { .. }
+            | SshSigning { .. }
             | NoHostConfigured
             | UnknownHost { .. }
             | OauthNotSupported { .. }
@@ -1779,6 +1846,8 @@ impl ErrorKind {
             | TokenRejected { .. }
             | InsufficientScope { .. }
             | TwoFactorRequired { .. }
+            | SignatureNotAccepted { .. }
+            | SshSigning { .. }
             | NoHostConfigured
             | UnknownHost { .. }
             | JobTokenElsewhere { .. }

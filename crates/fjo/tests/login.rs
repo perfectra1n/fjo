@@ -356,3 +356,154 @@ fn a_login_without_certificate_checks_does_not_store_that() {
         .stderr(contains("fjo config set ca_file /path/to/ca.pem --host"));
     assert!(!hosts_toml(dir.path()).contains("insecure"));
 }
+
+// -------------------------------------------------------------------------------- SSH signatures
+
+/// The SSH fixtures forgejo-core's tests use: keys made with `ssh-keygen` that protect nothing.
+fn ssh_fixture(name: &str) -> String {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../forgejo-core/tests/fixtures/ssh");
+    dir.canonicalize().unwrap().join(name).to_str().unwrap().to_owned()
+}
+
+/// Bug this prevents: a login's signature sent to another instance: one on the same address under
+/// another path (by its own command, by a redirect, or by a URL given to it), or to the
+/// instance's web routes. A signature is good for a few seconds to anyone who has it.
+#[test]
+fn a_signature_goes_to_its_own_instance_alone() {
+    let server = Server::start(|asked| match asked.path.as_str() {
+        "/one/api/v1/away" => Answer::to("/two/api/v1/user"),
+        "/one/api/v1/web" => Answer::to("/one/attachments/1"),
+        _ => Answer::user("me"),
+    });
+    let dir = tmp();
+    let (one, two) = (format!("{}/one", server.base), format!("{}/two", server.base));
+    let fjo = |args: &[&str]| {
+        let out = cmd(dir.path()).args(args).write_stdin("tok\n").output().unwrap();
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.status.success(), "fjo {args:?}: {said}");
+        (server.take(), said)
+    };
+
+    let key = ssh_fixture("ed25519");
+    let (asked, said) = fjo(&["auth", "login", "--host", &one, "--ssh-key", &key]);
+    assert!(asked.iter().all(|a| a.header("signature").is_some()), "{asked:?}");
+    assert!(asked.iter().all(|a| a.header("authorization").is_none()), "{asked:?}");
+    assert!(said.contains("Signing with SHA256:"), "{said}");
+    fjo(&["auth", "login", "--host", &two, "--with-token"]);
+    let saved = hosts_toml(dir.path());
+    assert!(saved.contains(&key) && !saved.contains("PRIVATE KEY"), "{saved}");
+
+    let (asked, said) = fjo(&["api", "user", "--host", &one, "--debug"]);
+    let signature = asked[0].header("signature").expect("a later command signs").to_owned();
+    let raw = signature.split_once(",signature=\"").expect("a signature").1.trim_end_matches('"');
+    assert!(!said.contains(raw), "--debug printed the signature: {said}");
+    let (asked, _) = fjo(&["api", "user", "--host", &two]);
+    assert_eq!(asked[0].header("signature"), None);
+    assert_eq!(asked[0].header("authorization"), Some("token tok"));
+    for path in ["away", "web"] {
+        let (asked, _) = fjo(&["api", path, "--host", &one]);
+        assert_eq!(asked.len(), 2, "{path}: {asked:?}");
+        assert!(asked[0].header("signature").is_some(), "{path}");
+        assert_eq!(asked[1].header("signature"), None, "{path}: {asked:?}");
+        assert_eq!(asked[1].header("authorization"), None, "{path}: {asked:?}");
+    }
+
+    // A write that is only shown is not signed, and what is shown says nothing of a signature.
+    let (asked, said) = fjo(&["api", "-X", "DELETE", "repos/o/r", "--host", &one, "--dry-run"]);
+    assert!(asked.iter().all(|a| a.method == "GET"), "{asked:?}");
+    assert!(!said.to_ascii_lowercase().contains("signature"), "{said}");
+}
+
+/// Bug this prevents: a login saved for a key Forgejo does not know. It answers a signature it
+/// does not accept as if there were none, so only the 401 says so.
+#[test]
+fn a_signature_that_is_not_accepted_saves_nothing() {
+    let refusing =
+        Server::start(|_| Answer(401, Vec::new(), r#"{"message":"token is required"}"#.into()));
+    let dir = tmp();
+    cmd(dir.path())
+        .args(["auth", "login", "--host", &refusing.base, "--ssh-key", &ssh_fixture("ed25519")])
+        .assert()
+        .code(4)
+        .stderr(contains("did not accept the signature of your SSH key"))
+        .stderr(contains(format!("{}/user/settings/keys", refusing.base)))
+        // The API takes no token for adding a key.
+        .stderr(contains("user key add").not());
+    assert!(!dir.path().join("hosts.toml").exists());
+}
+
+/// Bug this prevents: a request sent, or a login saved, with a key that cannot sign.
+#[test]
+fn a_key_that_cannot_sign_is_refused_before_anything_is_sent() {
+    let server = Server::of("me");
+    let dir = tmp();
+    let refused = |args: &[&str], code: i32, says: &str| {
+        cmd(dir.path())
+            .args(["auth", "login", "--host", &server.base])
+            .args(args)
+            .assert()
+            .code(code)
+            .stderr(contains(says));
+        assert!(server.take().is_empty(), "{args:?}");
+        assert!(!dir.path().join("hosts.toml").exists(), "{args:?}");
+    };
+    refused(&["--ssh-agent-key"], 4, "ssh-agent");
+    refused(&["--ssh-key", "/nonexistent/id"], 4, "/nonexistent/id");
+    let locked = ssh_fixture("encrypted_ed25519");
+    refused(&["--ssh-key", &locked], 4, "--ssh-agent-key");
+    refused(&["--ssh-agent-key", "id_rsa"], 2, "SHA256:");
+    refused(&["--ssh-key", &locked, "--with-token"], 2, "cannot be used with");
+}
+
+/// Bug this prevents: something that is not a token handed out as one to git, a script or a
+/// git configuration; and a listing answered as nobody, with less in it and exit 0, because the
+/// key had gone.
+#[test]
+fn a_signing_login_has_no_token_to_hand_out() {
+    let server = Server::of("me");
+    let dir = tmp();
+    let key = dir.path().join("id");
+    std::fs::copy(ssh_fixture("ed25519"), &key).unwrap();
+    // Relative to the shell's directory, and saved so that another directory finds it.
+    cmd(dir.path())
+        .args(["auth", "login", "--host", &server.base, "--ssh-key", "id"])
+        .assert()
+        .success();
+
+    cmd(dir.path())
+        .args(["auth", "token"])
+        .assert()
+        .code(2)
+        .stdout("")
+        .stderr(contains("no token to print").and(contains("--with-token")));
+    let host = server.base.trim_start_matches("http://");
+    cmd(dir.path())
+        .args(["auth", "git-credential", "get"])
+        .write_stdin(format!("protocol=http\nhost={host}\n\n"))
+        .assert()
+        .success()
+        .stdout("")
+        .stderr(contains("fjo config set git_protocol ssh"));
+    cmd(dir.path())
+        .args(["auth", "setup-git"])
+        .assert()
+        .code(2)
+        .stderr(contains("fjo config set git_protocol ssh"));
+    assert!(!dir.path().join(".gitconfig").exists());
+
+    let status = cmd(dir.path()).args(["auth", "status", "--json", "login,ssh_key"]).output();
+    let status = String::from_utf8(status.unwrap().stdout).unwrap();
+    assert!(status.contains("SHA256:") && status.contains("/id)"), "{status}");
+    cmd(dir.path()).args(["auth", "status"]).assert().success().stdout(contains("Token").not());
+
+    std::fs::remove_file(&key).unwrap();
+    server.take();
+    cmd(dir.path()).args(["api", "user"]).assert().code(4).stderr(contains("SSH key"));
+    cmd(dir.path()).args(["auth", "status"]).assert().code(4);
+    assert!(server.take().is_empty(), "nothing goes out as nobody's");
+    cmd(dir.path()).args(["config", "list"]).assert().success();
+}

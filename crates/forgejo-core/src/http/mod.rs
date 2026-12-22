@@ -31,6 +31,7 @@ pub mod multipart;
 pub mod paginate;
 pub mod redact;
 pub mod retry;
+pub mod sign;
 pub mod transport;
 
 use std::borrow::Cow;
@@ -717,7 +718,15 @@ impl Client {
     /// Send a request whose URL is on the web root, correcting the path reported on failure
     /// ([`on_web`]).
     async fn web_send(&self, req: &Request, url: &url::Url) -> Result<Response> {
-        self.send(req, Some(url.as_str())).await.map_err(|e| on_web(req, e))
+        self.send(req, Some(url.as_str())).await.map_err(|e| {
+            let e = on_web(req, e);
+            // Asked anonymously, which is what a private repository's attachment is refused for.
+            let refused = matches!(e.ctx.status, Some(401 | 403 | 404));
+            if refused && self.inner.creds.auth.is_signed() {
+                return e.with_hint(UNSIGNED_WEB);
+            }
+            e
+        })
     }
 
     /// The same instance, same transport, same retry policy — with no credential.
@@ -1051,6 +1060,14 @@ impl Client {
             }
         };
 
+        // A caller's own `Authorization` is what authenticates the request, as for a token.
+        let signer = match &self.inner.creds.auth {
+            Auth::Signed(signer) if !headers.contains_key(http::header::AUTHORIZATION) => {
+                Some(Arc::clone(signer))
+            }
+            _ => None,
+        };
+
         Ok(HttpRequest {
             method: req.method.clone(),
             url,
@@ -1058,6 +1075,7 @@ impl Client {
             body,
             timeout: req.timeout,
             instance: Some(self.inner.root.clone()),
+            signer,
         })
     }
 
@@ -1110,6 +1128,7 @@ impl Client {
             credential_kind: match self.inner.creds.auth {
                 Auth::Token(_) => Some(CredentialKind::Pat),
                 Auth::Bearer(_) => Some(CredentialKind::Oauth2),
+                Auth::Signed(_) => Some(CredentialKind::SshSignature),
                 // Basic auth and no-credential are neither, and saying "personal access token"
                 // about them would put a wrong remedy in a 401.
                 Auth::None | Auth::Basic { .. } => None,
@@ -1149,7 +1168,7 @@ impl Client {
             host: self.inner.host.clone(),
             method: req.method.to_string(),
             path: req.path.clone(),
-            had_token: self.inner.creds.auth.has_credential(),
+            presented: self.inner.creds.auth.presented(),
             login: self.inner.login.clone(),
             // Filled immediately below from the operation identity the request carries.
             needed_scope: Vec::new(),
@@ -1388,6 +1407,11 @@ impl ClientBuilder {
         })
     }
 }
+
+/// Why a request on the web root failed, when the login signs its requests.
+const UNSIGNED_WEB: &str = "this login signs its requests with an SSH key, which Forgejo accepts \
+    on its API alone: this address was asked for without a login. If it is private, log in with a \
+    token.";
 
 /// `e`, an error about `req`, a request on the web root, reported as one: its path the web path
 /// and its route [`Route::Web`](crate::error::Route::Web).
@@ -1923,6 +1947,132 @@ mod tests {
             .unwrap();
         c.value(Request::get("/user")).await.unwrap();
         assert_eq!(t.call_count(), 2);
+    }
+
+    // ------------------------------------------------------------------------- signed requests
+
+    /// A signer that counts what it signs, as an ssh-agent asking for each signature would.
+    #[derive(Default)]
+    struct Counting(std::sync::atomic::AtomicUsize);
+
+    impl Counting {
+        fn signed(&self) -> usize {
+            self.0.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl sign::SshSigner for Counting {
+        fn key_id(&self) -> &sign::KeyId {
+            static ID: std::sync::OnceLock<sign::KeyId> = std::sync::OnceLock::new();
+            ID.get_or_init(|| sign::KeyId::parse("SHA256:counting").unwrap())
+        }
+        fn sign(&self, _: &[u8]) -> Result<Vec<u8>> {
+            let n = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(format!("signature {n}").into_bytes())
+        }
+    }
+
+    /// A server answering one connection with each of `statuses` in turn, and the `Signature`
+    /// header each request came with.
+    fn answering(
+        statuses: &'static [u16],
+    ) -> (String, std::thread::JoinHandle<Vec<Option<String>>>) {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let served = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            for status in statuses {
+                let (mut stream, _) = listener.accept().unwrap();
+                let head: Vec<String> = BufReader::new(stream.try_clone().unwrap())
+                    .lines()
+                    .map(|l| l.unwrap())
+                    .take_while(|l| !l.is_empty())
+                    .collect();
+                seen.push(
+                    head.iter().find_map(|l| l.strip_prefix("signature: ").map(str::to_owned)),
+                );
+                let body = r#"{"login":"x"}"#;
+                write!(
+                    stream,
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+            seen
+        });
+        (url, served)
+    }
+
+    fn quick() -> RetryPolicy {
+        RetryPolicy { base: Duration::ZERO, jitter: 0.0, ..RetryPolicy::default() }
+    }
+
+    /// Bug this prevents: a retry re-sending the first attempt's signature, which has expired by
+    /// the time a real backoff ends.
+    #[tokio::test]
+    async fn each_attempt_is_signed_anew() {
+        let (url, served) = answering(&[503, 200]);
+        let signer = Arc::new(Counting::default());
+        let c = Client::builder(&url, Auth::Signed(signer.clone())).retry(quick()).build().unwrap();
+        c.value(Request::get("/user")).await.unwrap();
+        let seen = served.join().unwrap();
+        assert!(seen[0].is_some() && seen[1].is_some() && seen[0] != seen[1], "{seen:?}");
+        assert_eq!(signer.signed(), 2);
+    }
+
+    /// Bug this prevents: a signature Forgejo ignored reported as a rejected token, with advice
+    /// to make a new one; and one sent along with the `Authorization` a caller gave, which is
+    /// who the request is then from.
+    #[tokio::test]
+    async fn a_401_to_a_signed_request_is_about_the_signature() {
+        let (url, served) = answering(&[401, 200]);
+        let c = Client::builder(&url, Auth::Signed(Arc::new(Counting::default())))
+            .login("me")
+            .retry(quick())
+            .build()
+            .unwrap();
+        let e = c.value(Request::get("/user")).await.unwrap_err();
+        let ErrorKind::SignatureNotAccepted { login, .. } = e.kind() else { panic!("{e:?}") };
+        assert_eq!(login.as_deref(), Some("me"));
+        assert_eq!(e.exit_code(), 4);
+
+        c.value(Request::get("/user").header("Authorization", "token other")).await.unwrap();
+        assert_eq!(served.join().unwrap()[1], None, "signed over the caller's credential");
+    }
+
+    /// Bug this prevents: a signature (a credential for its few seconds) in `--debug` output or a
+    /// dry-run report, and a dry run asking ssh-agent to sign a write that is never sent.
+    #[tokio::test]
+    async fn a_dry_run_signs_nothing_it_withholds() {
+        let signer = Arc::new(Counting::default());
+        let log = crate::dry_run::DryRunLog::new();
+        let auth = Auth::Signed(signer.clone());
+        assert_eq!(format!("{auth:?}"), "Signed(SHA256:counting)");
+        let c = Client::builder("http://127.0.0.1:9", auth).dry_run(log.clone()).build().unwrap();
+        let e = c.empty(Request::new(Method::DELETE, "/repos/o/r")).await.unwrap_err();
+        assert!(crate::dry_run::withheld(&e), "{e:?}");
+        assert_eq!(signer.signed(), 0);
+        let report = format!("{:?}", log.entries()).to_ascii_lowercase();
+        assert!(!report.contains("signature"), "{report}");
+    }
+
+    /// Bug this prevents: "not found" for a private release's attachment, which a signing login
+    /// can only ask for as nobody.
+    #[tokio::test]
+    async fn a_web_address_refused_to_a_signing_login_says_it_was_anonymous() {
+        for auth in [Auth::Signed(Arc::new(Counting::default())), Auth::token("t")] {
+            let signs = auth.is_signed();
+            let (url, served) = answering(&[404]);
+            let c = Client::builder(&url, auth).retry(quick()).build().unwrap();
+            let Err(e) = c.web_bytes(&format!("{url}/attachments/1")).await else {
+                panic!("a 404")
+            };
+            assert_eq!(served.join().unwrap(), [None]);
+            assert_eq!(e.ctx.hint.iter().any(|h| h.contains("without a login")), signs, "{e:?}");
+        }
     }
 
     /// Bug this prevents: `DELETE` carried out, its answer lost, sent again and answered 404, and

@@ -5,14 +5,15 @@
 //! in `.git/config`, in `git remote -v` output, and in every screenshot of the repository.
 
 #[cfg(not(test))]
-use std::process::Command;
+use std::process::Command as Process;
 
 use clap::Args as ClapArgs;
 use forgejo_core::config::{HostEntry, HostPart, Hosts};
 use forgejo_core::dry_run::{Withheld, WithheldCommand, shell_word};
 use forgejo_core::error::Result;
+use forgejo_core::error::render::Command;
 
-use super::common::Setup;
+use super::common::{self, Setup};
 use crate::cmd::support;
 use crate::cmd::support::Emit;
 use crate::global::GlobalOpts;
@@ -38,6 +39,15 @@ pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
         .hosts
         .get(&key)
         .ok_or_else(|| support::usage(format!("{key} is not a configured host")))?;
+
+    if active_login_signs(entry) {
+        return Err(support::usage(format!(
+            "the active login on {key} signs API requests with an SSH key, which git over HTTPS \
+             cannot use: use SSH remotes (`{}`), or {}",
+            Command::new("config set git_protocol ssh").with_host(key.as_str()),
+            common::token_instead(&key)
+        )));
+    }
 
     let helper = helper_command()?;
     let section = format!("credential.{}.helper", entry.url.trim_end_matches('/'));
@@ -99,6 +109,18 @@ pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
     out.line(&format!("Helper: {helper}"))
 }
 
+/// Whether the login the helper answers with, `entry`'s active one or else its only one, signs its
+/// requests, so that there is no token for git. By the advisory `kind`: nothing is read from the
+/// keyring, and the helper itself decides by the credential.
+fn active_login_signs(entry: &HostEntry) -> bool {
+    let active = entry.active_login.as_deref().and_then(|user| entry.login(user));
+    let answering = match (active, entry.logins.as_slice()) {
+        (Some(login), _) | (None, [login]) => Some(login),
+        (None, _) => None,
+    };
+    answering.is_some_and(|l| l.kind.as_deref() == Some(common::SIGNED_KIND))
+}
+
 /// The instances git has to send a repository's path about when it uses `entry`.
 ///
 /// A subpath install shares its authority with anything else behind the same proxy, and git only
@@ -144,7 +166,7 @@ fn helper_for(exe: &str) -> String {
 /// `docs/porcelain-conventions.md` reserves to `forgejo_core::context`.
 #[cfg(not(test))]
 fn run_git(args: &[String]) -> Result<()> {
-    let out = Command::new("git").args(args).output().map_err(|e| {
+    let out = Process::new("git").args(args).output().map_err(|e| {
         support::usage(format!("could not run git ({e}); it has to be installed for this to work"))
     })?;
     if !out.status.success() {

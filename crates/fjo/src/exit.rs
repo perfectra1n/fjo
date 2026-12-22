@@ -453,7 +453,7 @@ fn notes(color: render::Color) {
 
 #[cfg(test)]
 mod tests {
-    use forgejo_core::error::usage;
+    use forgejo_core::error::{Proof, usage};
     use forgejo_core::http::InsecureSource;
 
     use super::*;
@@ -501,7 +501,7 @@ mod tests {
             ErrorKind::TlsVerificationDisabled { source: InsecureSource::Flag },
             crate::cmd::alias::already_set("co", "aliases.toml"),
             crate::cmd::alias::refused("my co", &refused, "aliases.toml"),
-            crate::cmd::auth::login::login_ignored("alice", "bob", &host),
+            crate::cmd::auth::login::login_ignored("alice", "bob", &host, Proof::Token),
             crate::cmd::auth::logout::token_still_exported(vec!["FJO_TOKEN".into()]),
             crate::cmd::config::unknown_keys(std::path::Path::new("/h/config.toml"), &["x".into()]),
         ];
@@ -539,8 +539,8 @@ mod tests {
              correct my co, then pipe the aliases to fjo alias import -\n"
         );
         assert_eq!(
-            text(crate::cmd::auth::login::login_ignored("alice", "bob", &host)),
-            "warning: --login alice was ignored: this token belongs to bob, and a token is \
+            text(crate::cmd::auth::login::login_ignored("alice", "bob", &host, Proof::Token)),
+            "warning: --login alice was ignored: this token belongs to bob, and a login is \
              always filed under the account it actually authenticates as\n\nwhat to do:\n  \
              to save a token as alice, log in with one alice created:\n  \
              fjo auth login --host git.example.org\n"

@@ -215,6 +215,8 @@ fjo config set client_cert ~/me.pem --host git.internal
 fjo config set headers 'CF-Access-Client-Secret: $CF_SECRET' --host git.example.org
 ```
 
+Instead of a token, a login can sign every API request with an SSH key that is on your account: `fjo auth login --host git.example.org --ssh-key ~/.ssh/id_ed25519`, or `--ssh-agent-key` to have ssh-agent sign (RSA keys too). Git over HTTPS, the package registries and private release attachments still need a token.
+
 `fjo auth setup-git` registers a Git credential helper so Git can use your saved token. The helper ignores Git's credential-removal requests, so a rejected push does not remove your `fjo` login.
 
 ## Forgejo features

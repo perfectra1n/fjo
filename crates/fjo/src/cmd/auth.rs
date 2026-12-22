@@ -25,6 +25,7 @@ mod git_credential;
 pub(crate) mod login;
 pub(crate) mod logout;
 mod setup_git;
+mod ssh_login;
 pub(crate) mod status;
 mod switch;
 mod token;
@@ -61,6 +62,9 @@ Scopes are fixed when a token is created; create a new token to change them.
 
 `fjo auth status` never prints tokens. Use `fjo auth token` to retrieve one.
 
+--ssh-key and --ssh-agent-key sign each request with an SSH key that is on your
+account, and send no token.
+
 --web logs in through the browser instead. OAuth sessions renew themselves and
 lapse after about 30 days; scopes do not apply to them, because Forgejo does not
 enforce scopes on an OAuth token. For CI, prefer a token, which does not expire.
@@ -75,7 +79,7 @@ enforce scopes on an OAuth token. For CI, prefer a token, which does not expire.
 #[derive(Debug, Subcommand)]
 pub enum Cmd {
     /// Store a token for a Forgejo instance
-    Login(login::Args),
+    Login(Box<login::Args>),
     /// Remove a stored credential
     Logout(logout::Args),
     /// Who you are on each host, and whether the token still works

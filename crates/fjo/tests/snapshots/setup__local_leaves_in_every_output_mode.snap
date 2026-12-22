@@ -52,6 +52,7 @@ token_source
 authenticated
 scopes
 credential_kind
+ssh_key
 expires_at
 web_session
 is_admin

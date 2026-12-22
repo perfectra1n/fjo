@@ -364,6 +364,7 @@ impl WebClient {
             body: out,
             timeout: None,
             instance: Some(self.root()?),
+            signer: None,
         };
         let resp = self.transport.execute(req).await?;
         let status = resp.status;

@@ -60,7 +60,8 @@ fn run_with(
     if args.operation != "get" {
         return Ok(());
     }
-    let Some((login, token)) = lookup(globals, &request) else { return Ok(()) };
+    let Some((login, credential)) = lookup(globals, &request) else { return Ok(()) };
+    let Some(secret) = credential.secret() else { return Ok(()) };
 
     // Echoing protocol and host back is not required, but it lets git check that the helper
     // answered the question it was asked rather than a cached different one.
@@ -71,7 +72,7 @@ fn run_with(
         writeln!(out, "host={h}")?;
     }
     writeln!(out, "username={login}")?;
-    writeln!(out, "password={}", token.expose())?;
+    writeln!(out, "password={secret}")?;
     out.flush()?;
     Ok(())
 }
@@ -212,6 +213,11 @@ fn lookup(globals: &GlobalOpts, request: &Request) -> Option<(String, common::Cr
         .unwrap_or_else(|| "fjo".to_owned());
     let from_env = token.is_from_env();
     let credential = common::Credential::new(token);
+    if let common::Credential::Signed(_) = credential {
+        // git goes on to its next helper, or asks; this says why it has to.
+        crate::cmd::support::warn(&signed_line(&key));
+        return None;
+    }
 
     // Renew before answering, if it is an OAuth session that is about to lapse. A failure is a
     // one-line warning on stderr, not an error (see above): the old access token may still have
@@ -269,6 +275,17 @@ fn lookup(globals: &GlobalOpts, request: &Request) -> Option<(String, common::Cr
     // exception and saves itself, because a rotated refresh token that is not recorded is a
     // session that cannot be renewed again.
     Some((login, credential))
+}
+
+/// Why the helper has no answer for a login on `host` that signs its requests: git over HTTPS
+/// takes a token or a password and nothing else.
+fn signed_line(host: &HostKey) -> String {
+    format!(
+        "warning: the login on {host} signs API requests with an SSH key, which git over HTTPS \
+         cannot use: use SSH remotes (`{}`), or {}",
+        Command::new("config set git_protocol ssh").with_host(host.as_str()),
+        common::token_instead(host)
+    )
 }
 
 /// Said when the helper's OAuth refresh fails on the instance's certificate.

@@ -28,11 +28,12 @@
 //!   echoed into the URL; any other query parameter is kept byte for byte, since a signed
 //!   download URL is signed over them. Nor do the instance's CA and client certificate: such a
 //!   hop, and any after it, goes over a connection of its own.
+//!   A signature ([`super::sign`]) is made for each request to the instance and for no other.
 //! - **A body** never leaves the instance ([`ErrorKind::RedirectedBodyRefused`]).
 
 use std::fmt;
 use std::pin::Pin;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -44,6 +45,7 @@ use super::auth::SUDO_QUERY;
 use super::connection::Connection;
 use super::instance::{InstanceRoot, is_upgrade, origin_of};
 use super::multipart::{self, Part, Progress};
+use super::sign::{self, SshSigner};
 use super::{Source, encode, redact};
 use crate::config::hosts;
 use crate::error::{
@@ -89,6 +91,11 @@ pub struct HttpRequest {
     /// The instance the headers are for. A redirect that leaves it is followed without them and
     /// never with the body. `None` means the whole origin of `url`.
     pub instance: Option<InstanceRoot>,
+    /// Signs the request for the API of `instance`: see [`super::sign`]. The signature is made
+    /// here, for what is really sent, and is in no [`HttpRequest`]: a write a dry run withholds is
+    /// never signed, a retry and each redirect on the instance are signed afresh, and a request
+    /// that left the instance is not signed at all.
+    pub signer: Option<Arc<dyn SshSigner>>,
 }
 
 impl fmt::Debug for HttpRequest {
@@ -375,7 +382,11 @@ impl ReqwestTransport {
         };
         let host = host_of(&req.url);
         let scheme = scheme_of(&req.url);
-        let mut rb = client.request(req.method.clone(), &req.url).headers(req.headers);
+        let headers = match &req.signer {
+            Some(signer) if !left => sign::signed_headers(signer, &req).await?,
+            _ => req.headers,
+        };
+        let mut rb = client.request(req.method.clone(), &req.url).headers(headers);
         if let Some(t) = req.timeout {
             rb = rb.timeout(t);
         }
@@ -508,7 +519,7 @@ fn next_hop(
     }
 
     let on = req.instance.clone().unwrap_or_else(|| InstanceRoot::of_origin(&current));
-    let (headers, instance, leaves) = match on.follow(&next) {
+    let (headers, instance, signer, leaves) = match on.follow(&next) {
         Some(on) => {
             let mut headers = req.headers.clone();
             if as_get {
@@ -516,7 +527,7 @@ fn next_hop(
                     headers.remove(name);
                 }
             }
-            (headers, on, false)
+            (headers, on, req.signer.clone(), false)
         }
         None if !matches!(body, OutBody::Empty) => {
             return Err(Error::new(ErrorKind::RedirectedBodyRefused {
@@ -527,7 +538,7 @@ fn next_hop(
         // Once out, nothing comes back, even if the chain returns.
         None => {
             next = without_echoed_sudo(next, &current);
-            (portable(&req.headers), InstanceRoot::of_origin(&next), true)
+            (portable(&req.headers), InstanceRoot::of_origin(&next), None, true)
         }
     };
     let req = HttpRequest {
@@ -537,6 +548,7 @@ fn next_hop(
         body,
         timeout: req.timeout,
         instance: Some(instance),
+        signer,
     };
     Ok(Some(Hop { req, leaves }))
 }
@@ -1509,6 +1521,7 @@ mod tests {
             body,
             timeout: None,
             instance: None,
+            signer: None,
         }
     }
 
@@ -1652,6 +1665,85 @@ mod tests {
         }
     }
 
+    /// The request of a login that signs, to the API of the instance at `base`.
+    fn signing(method: Method, port: u16, base: &str, body: OutBody) -> HttpRequest {
+        let mut req = credentialed(method, port, body);
+        req.headers.remove("authorization");
+        req.url = format!("http://127.0.0.1:{port}{base}/api/v1/start?page=2");
+        req.signer = Some(Arc::new(sign::tests::test_signer()));
+        req
+    }
+
+    /// Bug this prevents: a signature sent on to wherever a redirect leads. It is good for
+    /// anything its line names for a few seconds, so it goes to the instance's API and nowhere
+    /// else: not another host, not another application or instance on the same address, not the
+    /// instance's web routes (which do not read one).
+    #[tokio::test]
+    async fn a_signature_goes_to_its_own_instance_alone() {
+        for (location, kept) in [
+            ("/forgejo/api/v1/next?a=b", true),
+            ("/forgejo/attachments/next", false),
+            ("/forgejo2/api/v1/next", false),
+            ("/api/v1/next", false),
+            ("http://localhost:{port}/forgejo/api/v1/next", false),
+        ] {
+            let (port, seen) = recording_server(302, location);
+            let req = signing(Method::GET, port, "/forgejo", OutBody::Empty);
+            let (resp, seen) = send_in("/forgejo", req, port, &seen).await;
+
+            assert_eq!(resp.expect("followed").status, 200, "{location}");
+            assert_eq!(seen.len(), 2, "{location}");
+            sign::tests::verify("get /api/v1/start?page=2", |n| seen[0].header(n));
+            if kept {
+                sign::tests::verify("get /api/v1/next?a=b", |n| seen[1].header(n));
+            } else {
+                assert_eq!(seen[1].header("signature"), None, "{location}");
+                assert_eq!(seen[1].header("digest"), None, "{location}");
+            }
+        }
+    }
+
+    /// Bug this prevents: a redirect repeated with the signature (and digest) of the request
+    /// before it, which names another method, path and body.
+    #[tokio::test]
+    async fn a_redirected_write_is_signed_for_what_is_sent() {
+        let json = || OutBody::Bytes {
+            mime: "application/json".to_owned(),
+            data: Bytes::from_static(b"{}"),
+        };
+        for (status, line, digested) in
+            [(303, "get /api/v1/next", false), (307, "post /api/v1/next", true)]
+        {
+            let (port, seen) = recording_server(status, "/api/v1/next");
+            let req = signing(Method::POST, port, "", json());
+            let (resp, seen) = send_in("", req, port, &seen).await;
+
+            assert_eq!(resp.expect("followed").status, 200, "{status}");
+            assert!(seen[0].header("digest").is_some_and(|d| d.starts_with("SHA-512=")));
+            sign::tests::verify("post /api/v1/start?page=2", |n| seen[0].header(n));
+            assert_eq!(seen[1].header("digest").is_some(), digested, "{status}");
+            sign::tests::verify(line, |n| seen[1].header(n));
+        }
+    }
+
+    /// Bug this prevents: `Sudo` or a one-time code added to a signed request without the
+    /// signature covering it, and a file name with a space signed as it is written in the URL,
+    /// not as Forgejo routes it.
+    #[tokio::test]
+    async fn a_signature_covers_who_the_request_acts_as_and_the_decoded_path() {
+        let (port, seen) = recording_server(302, "/unused");
+        let mut req = signing(Method::GET, port, "", OutBody::Empty);
+        req.url = format!("http://127.0.0.1:{port}/api/v1/repos/o/r/contents/a%20b%2Fc?ref=x%20y");
+        let (resp, seen) = send_in("", req, port, &seen).await;
+
+        assert_eq!(resp.expect("answered").status, 200);
+        let value = seen[0].header("signature").expect("signed");
+        assert!(value.contains("host sudo x-forgejo-otp\""), "{value}");
+        sign::tests::verify("get /api/v1/repos/o/r/contents/a b/c?ref=x%20y", |n| {
+            seen[0].header(n)
+        });
+    }
+
     /// Bug this prevents: a write answered with a redirect to another host repeating its body
     /// there. The headers stayed behind, but the body is the request — `secret set` sends the
     /// secret's value in it. A redirect that would carry a body off the instance is refused.
@@ -1683,6 +1775,7 @@ mod tests {
             body: OutBody::Empty,
             timeout: None,
             instance: None,
+            signer: None,
         }
     }
 
@@ -1749,6 +1842,7 @@ mod tests {
             },
             timeout: None,
             instance: None,
+            signer: None,
         };
         let d = format!("{req:?}");
         assert!(!d.contains("s3cret"), "{d}");

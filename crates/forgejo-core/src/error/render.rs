@@ -28,9 +28,9 @@ use anstyle::{AnsiColor, Style};
 use super::read_back::{ReadBack, read_back};
 use super::{
     AgitRemedy, Attempt, CallbackFailure, CredentialKind, Error, ErrorKind, FailedCheck, FailedRun,
-    FetchFailure, FieldError, KeyringCause, Phase, RedirectRefusal, RemoteCandidate, RequestCtx,
-    Resource, StepFailure, TargetsPhase, TlsProblem, TokenSource, UpgradeProblem, WarningFix,
-    WebAnswer,
+    FetchFailure, FieldError, KeyringCause, Phase, Proof, RedirectRefusal, RemoteCandidate,
+    RequestCtx, Resource, SignFailure, StepFailure, TargetsPhase, TlsProblem, TokenSource,
+    UpgradeProblem, WarningFix, WebAnswer,
 };
 use crate::config::{HostFlag, InstanceKey};
 use crate::context::git::RedirectsOff;
@@ -547,6 +547,34 @@ pub fn headline(kind: &ErrorKind) -> String {
         TokenRejected { host, .. } => format!("{host} refused your token (HTTP 401)"),
         InsufficientScope { .. } => "token is missing a required scope (HTTP 403)".to_owned(),
         TwoFactorRequired { host } => format!("{host} requires a two-factor code"),
+        SignatureNotAccepted { host, .. } => {
+            format!("{host} did not accept the signature of your SSH key (HTTP 401)")
+        }
+        SshSigning { failure, .. } => match failure {
+            SignFailure::AgentUnavailable => {
+                "ssh-agent is not running or cannot be reached".to_owned()
+            }
+            SignFailure::AgentUnsupported => {
+                "ssh-agent signing is not available on this system".to_owned()
+            }
+            SignFailure::AgentRefused => "ssh-agent did not sign the request".to_owned(),
+            SignFailure::AgentNoAnswer => "ssh-agent did not answer in time".to_owned(),
+            SignFailure::AgentNoRsaSha512 => {
+                "ssh-agent signed with SHA-1, which Forgejo does not accept".to_owned()
+            }
+            SignFailure::KeyNotInAgent => "ssh-agent does not hold that key".to_owned(),
+            SignFailure::AgentKeyAmbiguous(_) => {
+                "ssh-agent holds several keys; name one".to_owned()
+            }
+            SignFailure::EncryptedKeyNoPrompt => {
+                "the SSH key is encrypted and no passphrase can be asked for".to_owned()
+            }
+            SignFailure::UnsupportedKeyType(t) => {
+                format!("Forgejo cannot verify the signatures of an SSH key of type {t}")
+            }
+            SignFailure::RsaFile => "an RSA key signs requests only through ssh-agent".to_owned(),
+            SignFailure::Unreadable(_) => "the SSH key cannot be used".to_owned(),
+        },
         KeyringUnavailable { .. } => "OS keyring is unavailable".to_owned(),
         CredFilePermissions { .. } => "your credentials file can be read by other users".to_owned(),
         Warning { problem, .. } => problem.clone(),
@@ -835,6 +863,7 @@ fn credential_relevant(kind: &ErrorKind) -> bool {
             | InsufficientScope { .. }
             | NotAuthenticated { .. }
             | TwoFactorRequired { .. }
+            | SignatureNotAccepted { .. }
             | Forbidden { .. }
             | RepoNotFound { .. }
             | OauthStateMismatch { .. }
@@ -2161,6 +2190,78 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 "Forgejo scopes use read:<area> and write:<area>.",
             )),
 
+        SignatureNotAccepted { host, login } => a
+            .fact("host", host)
+            .fact("login", login.as_deref().unwrap_or_default())
+            .todo(Line::text(
+                "the key is not on an account there, this machine's clock is more than a few \
+                 seconds off, or a proxy in front of the server changes the Host header or the path.",
+            ))
+            .todo(
+                Line::text("1. check that the public key is listed at ")
+                    .and_url(format!("{}/user/settings/keys", web_base(ctx, Some(host))))
+                    .hang(3),
+            )
+            .todo(
+                Line::step(2, sign_in(ctx, host).flag("--with-token"))
+                    .and_text("  (use a token instead)"),
+            ),
+
+        SshSigning { host, key, failure } => {
+            let a = a.fact("host", host).fact("key", key);
+            let key_login = |key: &str| sign_in(ctx, host).flag_value("--ssh-agent-key", key);
+            let file_login = || sign_in(ctx, host).flag("--ssh-key ~/.ssh/id_ed25519");
+            let add = format!("ssh-add {}", crate::dry_run::shell_word(key));
+            match failure {
+                SignFailure::AgentUnavailable => a
+                    .todo(Line::text("start ssh-agent and add the key, then retry:"))
+                    .todo(Line::step(1, "eval \"$(ssh-agent)\""))
+                    .todo(Line::step(2, "ssh-add")),
+                SignFailure::AgentUnsupported => a
+                    .todo(Line::text("sign with an ed25519 key file instead:"))
+                    .todo(Line::step(1, file_login())),
+                SignFailure::AgentRefused => a
+                    .todo(Line::text("check that the agent is unlocked and still holds the key:"))
+                    .todo(Line::step(1, "ssh-add -l")),
+                SignFailure::AgentNoAnswer => a
+                    .todo(Line::text(
+                        "a key added with ssh-add -c waits for you to confirm each signature; \
+                         confirm it when asked, or check the agent answers at all:",
+                    ))
+                    .todo(Line::step(1, "ssh-add -l")),
+                SignFailure::AgentNoRsaSha512 => a
+                    .todo(Line::text(
+                        "the agent cannot sign RSA with SHA-512; upgrade it (OpenSSH 7.2 or later), or use an ed25519 key:",
+                    ))
+                    .todo(Line::step(1, file_login())),
+                SignFailure::KeyNotInAgent => a
+                    .todo(Line::text("add the key to the agent, or log in with one it holds:"))
+                    .todo(Line::step(1, "ssh-add -l").and_text("  (the keys it holds)"))
+                    .todo(Line::step(2, "ssh-add FILE")),
+                SignFailure::AgentKeyAmbiguous(ids) => {
+                    let mut a = a;
+                    for (i, id) in ids.iter().enumerate() {
+                        a = if i == 0 { a.fact("agent keys", id) } else { a.cont(id.clone()) };
+                    }
+                    let first = ids.first().map_or("SHA256:", String::as_str);
+                    a.todo(Line::text("name the key to sign with, for example:"))
+                        .todo(Line::step(1, key_login(first)))
+                }
+                SignFailure::EncryptedKeyNoPrompt | SignFailure::RsaFile => a
+                    .todo(Line::text("let ssh-agent hold the key, and sign through it:"))
+                    .todo(Line::step(1, add))
+                    .todo(Line::step(2, sign_in(ctx, host).flag("--ssh-agent-key"))),
+                SignFailure::UnsupportedKeyType(_) => a.todo(Line::text(
+                    "Forgejo verifies only ed25519 and RSA signatures; log in with an ed25519 key, \
+                     or with an RSA key through ssh-agent.",
+                )),
+                SignFailure::Unreadable(reason) => a
+                    .fact("reason", reason)
+                    .todo(Line::text("check the file, or log in again with another key:"))
+                    .todo(Line::step(1, file_login())),
+            }
+        }
+
         TwoFactorRequired { host } => a
             .fact("host", host)
             .todo(Line::text(
@@ -2262,12 +2363,19 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                     .and_cmd(command_with("alias import", &[file], None, None).to_string())
             })
         }
-        Warning { fix: WarningFix::LogInAs { asked, host }, .. } => a
-            .todo(Line::text(format!("to save a token as {asked}, log in with one {asked} created:")))
-            .todo(
-                Line::text("")
-                    .and_cmd(command("auth login", Some(host), None)),
-            ),
+        Warning { fix: WarningFix::LogInAs { asked, host, with }, .. } => {
+            let login = Command::new("auth login").with_host(host);
+            match with {
+                Proof::Token => a
+                    .todo(Line::text(format!(
+                        "to save a token as {asked}, log in with one {asked} created:"
+                    )))
+                    .todo(Line::text("").and_cmd(login)),
+                Proof::SshKey => a
+                    .todo(Line::text(format!("to log in as {asked}, sign with a key on {asked}'s account:")))
+                    .todo(Line::text("").and_cmd(login.flag("--ssh-key FILE"))),
+            }
+        }
         Warning { fix: WarningFix::Unset(vars), .. } => a.todo(
             Line::text("only the shell that set it can clear it: ")
                 .and_cmd(format!("unset {}", vars.join(" "))),
@@ -2496,7 +2604,23 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(Line::text("   branch, tag, or user names")),
 
         // A 404 really is ambiguous. Naming one cause would send most people down the wrong path.
-        RepoNotFound { slug, host, login, server_message, .. } => a
+        RepoNotFound { slug, host, login, server_message, .. } => {
+            let private = if ctx.credential_kind == Some(CredentialKind::SshSignature) {
+                // Forgejo answers a signature it does not accept as if there were none.
+                [
+                    Line::text("2. for a private repository, check account access, and that your SSH key").hang(3),
+                    Line::text("   is still accepted: ").and_cmd("fjo auth status"),
+                ]
+                .to_vec()
+            } else {
+                [
+                    Line::text("2. for a private repository, check account access and read:repository.").hang(3),
+                    Line::text("   if the scope is missing, create a new token at"),
+                    Line::text("   ").and_url(settings_hint(ctx)),
+                ]
+                .to_vec()
+            };
+            let a = a
             .fact("repository", slug)
             .fact("host", host)
             .fact("logged in as", login.clone().unwrap_or_else(|| "(not logged in)".to_owned()))
@@ -2508,12 +2632,13 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 Line::text("1. check the owner and repository name; the repository may have been")
                     .hang(3),
             )
-            .todo(Line::text("   renamed, transferred, or deleted"))
-            .todo(Line::text("2. for a private repository, check account access and read:repository.").hang(3))
-            .todo(Line::text("   if the scope is missing, create a new token at"))
-            .todo(Line::text("   ").and_url(settings_hint(ctx)))
-            .todo(Line::text("3. check the configured server: ").and_cmd("fjo auth status").hang(3))
-            .todo(Line::text("check repository access: ").and_cmd(here(ctx, Some(host), &format!("api repos/{slug}"), None))),
+            .todo(Line::text("   renamed, transferred, or deleted"));
+            private
+                .into_iter()
+                .fold(a, Advice::todo)
+                .todo(Line::text("3. check the configured server: ").and_cmd("fjo auth status").hang(3))
+                .todo(Line::text("check repository access: ").and_cmd(here(ctx, Some(host), &format!("api repos/{slug}"), None)))
+        }
 
         // The collection case: the path ended on `…/pulls`, with no identifier after it. See
         // `headline` above — and note that neither remedy below is the other's with a word
@@ -3596,6 +3721,8 @@ mod tests {
             OauthEntropyUnavailable { .. } => "OauthEntropyUnavailable",
             InsufficientScope { .. } => "InsufficientScope",
             TwoFactorRequired { .. } => "TwoFactorRequired",
+            SignatureNotAccepted { .. } => "SignatureNotAccepted",
+            SshSigning { .. } => "SshSigning",
             KeyringUnavailable { .. } => "KeyringUnavailable",
             CredFilePermissions { .. } => "CredFilePermissions",
             Warning { .. } => "Warning",
@@ -3915,6 +4042,17 @@ mod tests {
                 settings_url: "https://git.example.org/user/settings/applications".into(),
             },
             TwoFactorRequired { host: "git.example.org".into() },
+            SignatureNotAccepted { host: "git.example.org".into(), login: Some("perf3ct".into()) },
+            SshSigning {
+                host: "git.example.org".into(),
+                key: "/home/me/.ssh/id_rsa".into(),
+                failure: SignFailure::RsaFile,
+            },
+            SshSigning {
+                host: "git.example.org".into(),
+                key: "SHA256:abc".into(),
+                failure: SignFailure::AgentNoAnswer,
+            },
             KeyringUnavailable { cause: KeyringCause::NoBackend },
             KeyringUnavailable { cause: KeyringCause::Timeout },
             CredFilePermissions {
@@ -4297,7 +4435,7 @@ mod tests {
             },
             ReplaceAlias { file: "my aliases.toml".into() },
             CorrectAlias { name: "co".into(), file: "-".into() },
-            LogInAs { asked: "alice".into(), host: "git.example.org".into() },
+            LogInAs { asked: "alice".into(), host: "git.example.org".into(), with: Proof::Token },
             Unset(vec!["FJO_TOKEN".into(), "FORGEJO_TOKEN".into()]),
             SetOneOf {
                 var: "FJO_CREDENTIAL_STORE".into(),
@@ -4654,7 +4792,11 @@ mod tests {
             "  correct co, then pipe the aliases to fjo alias import -",
         );
         ends(
-            WarningFix::LogInAs { asked: "alice".into(), host: "git.example.org".into() },
+            WarningFix::LogInAs {
+                asked: "alice".into(),
+                host: "git.example.org".into(),
+                with: Proof::Token,
+            },
             "  to save a token as alice, log in with one alice created:\n  \
              fjo auth login --host git.example.org",
         );
@@ -4663,9 +4805,19 @@ mod tests {
             WarningFix::LogInAs {
                 asked: "alice".into(),
                 host: "git.example.org/my forgejo".into(),
+                with: Proof::Token,
             },
             "  to save a token as alice, log in with one alice created:\n  \
              fjo auth login --host 'git.example.org/my forgejo'",
+        );
+        ends(
+            WarningFix::LogInAs {
+                asked: "alice".into(),
+                host: "git.example.org".into(),
+                with: Proof::SshKey,
+            },
+            "  to log in as alice, sign with a key on alice's account:\n  \
+             fjo auth login --host git.example.org --ssh-key FILE",
         );
         ends(
             WarningFix::Unset(vec!["FJO_TOKEN".into(), "FORGEJO_TOKEN".into()]),
@@ -5514,6 +5666,7 @@ mod tests {
             ),
             (git, "fjo auth setup-git"),
             (ErrorKind::TwoFactorRequired { host: host() }, "fjo auth login"),
+            (ErrorKind::SignatureNotAccepted { host: host(), login: None }, "fjo auth login"),
             (ErrorKind::RateLimited { host: host(), retry_after: None }, "sleep 60"),
             (ErrorKind::Archived { slug: "o/r".into(), host: host() }, "1. unarchive it at"),
         ] {
@@ -5523,6 +5676,52 @@ mod tests {
             assert!(retry.contains("1. fjo api -X DELETE"), "{out}");
             assert!(!out.contains("again") && !remedy.contains("run Git directly"), "{out}");
         }
+    }
+
+    /// Bug this prevents: a signing login told to make a token, or to give one a scope, or a
+    /// remedy that does not paste.
+    #[test]
+    fn a_signing_login_is_told_about_its_key() {
+        let host = || "git.example.org".to_owned();
+        let failures = [
+            SignFailure::AgentUnavailable,
+            SignFailure::AgentUnsupported,
+            SignFailure::AgentRefused,
+            SignFailure::AgentNoAnswer,
+            SignFailure::AgentNoRsaSha512,
+            SignFailure::KeyNotInAgent,
+            SignFailure::AgentKeyAmbiguous(vec!["SHA256:first".into(), "SHA256:second".into()]),
+            SignFailure::EncryptedKeyNoPrompt,
+            SignFailure::UnsupportedKeyType("ecdsa-sha2-nistp256".into()),
+            SignFailure::RsaFile,
+            SignFailure::Unreadable("the passphrase is wrong".into()),
+        ];
+        let mut kinds: Vec<ErrorKind> = failures
+            .into_iter()
+            .map(|failure| ErrorKind::SshSigning {
+                host: host(),
+                key: "/home/me/my keys/id".into(),
+                failure,
+            })
+            .collect();
+        kinds.push(ErrorKind::SignatureNotAccepted { host: host(), login: Some("me".into()) });
+        kinds.push(ErrorKind::RepoNotFound {
+            slug: "o/r".into(),
+            host: host(),
+            login: Some("me".into()),
+            server_message: None,
+            probed: true,
+        });
+        let ctx = || RequestCtx {
+            credential_kind: Some(CredentialKind::SshSignature),
+            web_root: Some("https://git.example.org".into()),
+            ..RequestCtx::default()
+        };
+        let out: Vec<String> = kinds
+            .into_iter()
+            .map(|k| render(&Error { kind: Box::new(k), ctx: Box::new(ctx()) }, Color::Never))
+            .collect();
+        insta::assert_snapshot!(out.join("\n"));
     }
 
     /// The refusal nothing on the client side can fix, which is exactly why exit 2 was wrong:

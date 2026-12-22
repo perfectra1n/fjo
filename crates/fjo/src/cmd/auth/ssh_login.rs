@@ -1,0 +1,147 @@
+//! `fjo auth login --ssh-key FILE | --ssh-agent-key [FINGERPRINT]`: a login that signs its API
+//! requests with an SSH key instead of sending a token. See [`forgejo_core::http::sign`].
+//!
+//! The signer is made first, so an unreadable key, one of a type Forgejo does not verify, or no
+//! agent is reported before any request. Then a signed `GET /user` says whose the key is: Forgejo
+//! goes on as nobody when it does not accept a signature, so nothing less proves anything. Only
+//! then is the login stored: where the key is and its fingerprint, in the slot a token would have.
+
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::sync::Arc;
+
+use forgejo_core::config::{EnvSecrets, Grant, HostEntry, SignerKey, StoredSigner};
+use forgejo_core::error::{Error, ErrorKind, Proof, Result, SignFailure};
+use forgejo_core::http::sign::key::LoadError;
+use forgejo_core::http::sign::{AgentSigner, FileSigner, KeyId, SshSigner};
+use forgejo_core::http::{Auth, Credentials as HttpCredentials};
+
+use super::common::{self, Setup};
+use super::login::{Args, Target, say_whose};
+use crate::args::Refusal;
+use crate::cmd::support::Emit;
+use crate::global::GlobalOpts;
+
+/// `--ssh-agent-key`'s value: none (the agent's only usable key), or a fingerprint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentChoice {
+    Only,
+    Fingerprint(KeyId),
+}
+
+impl FromStr for AgentChoice {
+    type Err = Refusal;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Refusal> {
+        if s.is_empty() {
+            return Ok(Self::Only);
+        }
+        KeyId::parse(s).map(Self::Fingerprint).map_err(|e| Refusal::new(e.to_string()))
+    }
+}
+
+/// The key the login signs with.
+pub(super) enum KeyChoice {
+    File(PathBuf),
+    Agent(AgentChoice),
+}
+
+impl KeyChoice {
+    pub(super) fn from_args(args: &Args) -> Option<Self> {
+        match (&args.ssh_key, &args.ssh_agent_key) {
+            (Some(path), _) => Some(Self::File(path.clone())),
+            (None, Some(choice)) => Some(Self::Agent(choice.clone())),
+            (None, None) => None,
+        }
+    }
+
+    /// The signer for `target`'s instance, and where its key is, for later runs.
+    fn signer(self, target: &Target) -> Result<(Arc<dyn SshSigner>, SignerKey)> {
+        let fail = |key: String, failure: SignFailure| {
+            Error::new(ErrorKind::SshSigning { host: target.key.to_string(), key, failure })
+        };
+        match self {
+            Self::File(path) => {
+                let path = absolute(&path)?;
+                let signer = FileSigner::load(&path, || common::key_passphrase(target.interactive))
+                    .map_err(|e| match e {
+                        LoadError::Key(f) => fail(path.display().to_string(), f),
+                        LoadError::Other(e) => e,
+                    })?;
+                Ok((Arc::new(signer), SignerKey::File { path }))
+            }
+            Self::Agent(choice) => {
+                let want = match &choice {
+                    AgentChoice::Only => None,
+                    AgentChoice::Fingerprint(id) => Some(id),
+                };
+                let signer = AgentSigner::connect(common::env(), want, target.key.as_str())
+                    .map_err(|f| {
+                        fail(want.map_or_else(|| "ssh-agent".to_owned(), ToString::to_string), f)
+                    })?;
+                Ok((Arc::new(signer), SignerKey::Agent))
+            }
+        }
+    }
+}
+
+pub(super) fn run(
+    globals: &GlobalOpts,
+    args: &Args,
+    mut setup: Setup,
+    target: &Target,
+    choice: KeyChoice,
+) -> Result<()> {
+    let key = &target.key;
+    let (signer, at) = choice.signer(target)?;
+    let stored = StoredSigner { key: at, key_id: signer.key_id().clone() };
+
+    crate::runtime::block_on(async move {
+        let entry = HostEntry::from_input(&target.url)?;
+        let client = crate::runtime::client_builder(
+            &setup.hosts,
+            &entry.url,
+            HttpCredentials::new(Auth::Signed(signer)),
+            &target.connection,
+        )
+        .build()?;
+        let me = common::whoami(&client).await?;
+        say_whose(globals.login.as_deref(), &me.login, key, Proof::SshKey);
+
+        let mut creds =
+            setup.credentials(key, EnvSecrets::default()).insecure_storage(args.insecure_storage);
+        let grant = Grant { scopes: Vec::new(), kind: Some(common::SIGNED_KIND) };
+        let doc = stored.to_json()?;
+        let source = creds.store(&mut setup.hosts, key, &me.login, &doc.into(), grant)?;
+        setup.hosts.set_active(key)?;
+        setup.hosts.select_login(key, &me.login)?;
+        setup.hosts.save_if_dirty()?;
+        for kind in creds.take_warnings() {
+            common::warn(&Error::new(kind));
+        }
+
+        let mut out = Emit::plain(globals);
+        out.line(&format!("Logged in to {key} as {}", me.login))?;
+        out.line(&format!("Signing with {} ({})", stored.key_id, stored.describe()))?;
+        out.line(&format!("Login recorded in {}", common::stored_in(&source)))
+    })
+}
+
+/// A path as typed, against the shell's directory (not `--cwd`), absolute for later runs.
+fn absolute(path: &Path) -> Result<PathBuf> {
+    Ok(std::env::current_dir()?.join(path))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_empty_agent_choice_is_the_only_key_and_a_value_must_be_a_fingerprint() {
+        assert_eq!("".parse::<AgentChoice>().unwrap(), AgentChoice::Only);
+        let Ok(AgentChoice::Fingerprint(id)) = "SHA256:abc".parse() else { panic!("one key") };
+        assert_eq!(id.as_str(), "SHA256:abc");
+        let e = "id_rsa".parse::<AgentChoice>().unwrap_err().to_string();
+        assert!(e.contains("ssh-add -l"), "{e}");
+    }
+}

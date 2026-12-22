@@ -32,6 +32,7 @@ use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
+use crate::config::StoredSigner;
 use crate::error::{CredentialKind, Result, local_failure};
 use crate::oauth::TokenResponse;
 
@@ -169,6 +170,7 @@ impl std::fmt::Debug for StoredOauth {
 pub fn kind_of(raw: &str) -> CredentialKind {
     match StoredOauth::parse(raw) {
         Some(_) => CredentialKind::Oauth2,
+        None if StoredSigner::parse(raw).is_some() => CredentialKind::SshSignature,
         None => CredentialKind::Pat,
     }
 }

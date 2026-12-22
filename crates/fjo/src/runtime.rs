@@ -41,6 +41,7 @@ use std::time::Duration;
 use forgejo_core::config::secrets::{Grant, Slot, Token, env_holds_token, env_holds_web_session};
 use forgejo_core::config::{
     ColorPref, Config, Env, EnvSecrets, HostEntry, HostKey, Hosts, Instance, NamedHost,
+    StoredSigner,
 };
 use forgejo_core::context::git::TrustedRoots;
 use forgejo_core::context::{
@@ -194,7 +195,17 @@ impl Runtime {
                         let session = fresh.unwrap_or(stored);
                         (Auth::Bearer(session.access_token.clone()), source)
                     }
-                    None => (Auth::token(t.expose()), source),
+                    None => match StoredSigner::parse(t.expose()) {
+                        Some(stored) => {
+                            let may_prompt =
+                                support::interact::may_prompt_for(&config, Some(host.as_str()));
+                            let signer = stored.signer_for_requests(host.as_str(), env, || {
+                                crate::cmd::auth::common::key_passphrase(may_prompt)
+                            })?;
+                            (Auth::Signed(signer), source)
+                        }
+                        None => (Auth::token(t.expose()), source),
+                    },
                 }
             }
             None => (Auth::None, None),

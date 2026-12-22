@@ -261,6 +261,8 @@ fn transport_retryable(kind: &ErrorKind) -> bool {
         | TokenRejected { .. }
         | InsufficientScope { .. }
         | TwoFactorRequired { .. }
+        | SignatureNotAccepted { .. }
+        | SshSigning { .. }
         | KeyringUnavailable { .. }
         | CredFilePermissions { .. }
         | Warning { .. }

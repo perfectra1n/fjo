@@ -104,6 +104,19 @@ pub enum RepoProbe {
     Missing,
 }
 
+/// What a request presented to say who it is from, as a `401` to it is read.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Presented {
+    /// Nothing: a `401` asks to log in.
+    #[default]
+    Nothing,
+    /// A token, or an OAuth session: a `401` rejects it.
+    Token,
+    /// The signature of an SSH key. Forgejo treats one it does not accept as nothing, so a `401`
+    /// is all that says so.
+    Signature,
+}
+
 /// Everything classification needs that is not in the response itself.
 #[derive(Debug, Clone, Default)]
 pub struct ClassifyCtx {
@@ -113,9 +126,9 @@ pub struct ClassifyCtx {
     /// path an instance may be served under, which only the client can tell from the rest. A
     /// repository or a file may be called `api/v1` too.
     pub path: String,
-    /// Whether we actually presented a credential. Decides `401` → `TokenRejected` versus
-    /// `NotAuthenticated`, which have completely different remedies.
-    pub had_token: bool,
+    /// What the request presented. Decides what a `401` is: `NotAuthenticated`, `TokenRejected`
+    /// or `SignatureNotAccepted`, which have completely different remedies.
+    pub presented: Presented,
     pub login: Option<String>,
     /// The scope the operation is documented to need — `OpMeta::scope` from the generated
     /// client, which codegen derives from the spec's `tags[0]` plus the HTTP method. Set it with
@@ -383,14 +396,17 @@ pub fn classify(status: u16, headers: &HeaderMap, body: &[u8], ctx: &ClassifyCtx
             if mentions_two_factor(&msg) {
                 return ErrorKind::TwoFactorRequired { host: ctx.host.clone() };
             }
-            if ctx.had_token {
-                ErrorKind::TokenRejected {
-                    host: ctx.host.clone(),
+            let host = ctx.host.clone();
+            match ctx.presented {
+                Presented::Nothing => ErrorKind::NotAuthenticated { host },
+                Presented::Token => ErrorKind::TokenRejected {
+                    host,
                     login: ctx.login.clone(),
                     settings_url: ctx.settings_url.clone(),
+                },
+                Presented::Signature => {
+                    ErrorKind::SignatureNotAccepted { host, login: ctx.login.clone() }
                 }
-            } else {
-                ErrorKind::NotAuthenticated { host: ctx.host.clone() }
             }
         }
 
@@ -1001,7 +1017,7 @@ mod tests {
             host: "git.example.org".into(),
             method: "GET".into(),
             path: "/repos/perf3ct/fjo/pulls/4212".into(),
-            had_token: true,
+            presented: Presented::Token,
             settings_url: "https://git.example.org/user/settings/applications".into(),
             ..ClassifyCtx::default()
         }
@@ -1146,15 +1162,21 @@ mod tests {
     #[test]
     fn a_401_distinguishes_no_credential_from_a_rejected_one() {
         let mut c = ctx();
-        c.had_token = true;
+        c.presented = Presented::Token;
         assert!(matches!(
             classify(401, &json(), br#"{"message":"unauthorized"}"#, &c),
             ErrorKind::TokenRejected { .. }
         ));
-        c.had_token = false;
+        c.presented = Presented::Nothing;
         assert!(matches!(
             classify(401, &json(), br#"{"message":"unauthorized"}"#, &c),
             ErrorKind::NotAuthenticated { .. }
+        ));
+        // There is no token to make anew.
+        c.presented = Presented::Signature;
+        assert!(matches!(
+            classify(401, &json(), br#"{"message":"unauthorized"}"#, &c),
+            ErrorKind::SignatureNotAccepted { .. }
         ));
     }
 

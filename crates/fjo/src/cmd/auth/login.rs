@@ -6,11 +6,12 @@ use std::path::{Path, PathBuf};
 use clap::Args as ClapArgs;
 use forgejo_core::config::{EnvSecrets, Grant, HeaderSpec, HostEntry, HostKey, InstanceKey};
 use forgejo_core::error::render::Command;
-use forgejo_core::error::{ErrorKind, Result, TokenSource, WarningFix};
+use forgejo_core::error::{ErrorKind, Proof, Result, TokenSource, WarningFix};
 use forgejo_core::http::Connection;
 use forgejo_core::types::Scope;
 
 use super::common::{self, Setup};
+use super::ssh_login::{self, AgentChoice};
 use super::{web_login, web_password};
 use crate::args::Refusal;
 use crate::cmd::config::{say_ca_file_for_git, say_cleared, say_stored_header};
@@ -62,6 +63,25 @@ pub struct Args {
     /// this is the only way to reach the features it never gave an API.
     #[arg(long, conflicts_with_all = ["with_token", "token", "web"])]
     pub with_password: bool,
+
+    /// Sign API requests with this ed25519 private key instead of sending a token
+    #[arg(
+        long,
+        value_name = "FILE",
+        conflicts_with_all = ["with_token", "token", "web", "with_password", "ssh_agent_key"]
+    )]
+    pub ssh_key: Option<PathBuf>,
+
+    /// Sign API requests with an ed25519 or RSA key held by ssh-agent. FINGERPRINT (SHA256:…,
+    /// as `ssh-add -l` prints it) picks one when the agent holds several
+    #[arg(
+        long,
+        value_name = "FINGERPRINT",
+        num_args = 0..=1,
+        default_missing_value = "",
+        conflicts_with_all = ["with_token", "token", "web", "with_password"]
+    )]
+    pub ssh_agent_key: Option<AgentChoice>,
 
     /// Print the authorization URL instead of opening a browser, and paste the reply back
     #[arg(long, requires = "web")]
@@ -116,6 +136,14 @@ not expire, which is what CI should use.
   fjo auth login --host git.example.org --web --no-browser
   fjo auth login --host git.example.org --with-token < token.txt
   echo $TOKEN | fjo auth login --host git.example.org --with-token
+
+With --ssh-key or --ssh-agent-key there is no token: fjo signs every API request
+with an SSH key that is on your account (ed25519; RSA through ssh-agent only).
+Such a login has the account's full rights. It works on the API alone: git over
+HTTPS, the package registries and private release attachments need a token.
+
+  fjo auth login --host git.example.org --ssh-key ~/.ssh/id_ed25519
+  fjo auth login --host git.example.org --ssh-agent-key
 
 An instance behind a private CA, one that asks for a client certificate, or one
 behind an access proxy that wants headers: the settings are kept for the host
@@ -179,13 +207,13 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 }
 
 /// The host a login is for, as [`run`] settled it.
-struct Target {
-    key: HostKey,
-    url: String,
+pub(super) struct Target {
+    pub(super) key: HostKey,
+    pub(super) url: String,
     /// Where a token is created, for the paste prompt's hint.
     settings_url: String,
-    interactive: bool,
-    connection: Connection,
+    pub(super) interactive: bool,
+    pub(super) connection: Connection,
 }
 
 /// The login proper, by method, once the host and its connection are settled.
@@ -244,6 +272,17 @@ fn login_with(
                 connection,
             },
         );
+    }
+
+    if let Some(key) = ssh_login::KeyChoice::from_args(args) {
+        if !args.scopes.is_empty() {
+            support::note(
+                &term,
+                "note: --scopes is ignored for an SSH key; what it signs has the account's full \
+                 rights",
+            );
+        }
+        return ssh_login::run(globals, args, setup, &target, key);
     }
 
     let token = read_token(args, &target.settings_url, target.interactive, &term)?;
@@ -319,13 +358,7 @@ fn store_token(
         // The one call that makes this command trustworthy.
         let me = common::whoami(&client).await?;
 
-        if let Some(asked) = globals.login.as_deref()
-            && asked != me.login
-        {
-            // Not fatal: the token is valid and we know whose it is. Silence would be worse —
-            // the user would later wonder why `--login` names an account that is not there.
-            common::warn(&forgejo_core::Error::new(login_ignored(asked, &me.login, key)));
-        }
+        say_whose(globals.login.as_deref(), &me.login, key, Proof::Token);
 
         let mut creds =
             setup.credentials(key, EnvSecrets::default()).insecure_storage(args.insecure_storage);
@@ -424,15 +457,28 @@ fn read_stdin_token() -> Result<String> {
     }
 }
 
-/// The warning for `--login asked` given a token that authenticates as `actual`: the token is
-/// filed under `actual`, and one filed under `asked` is a token `asked` created.
-pub(crate) fn login_ignored(asked: &str, actual: &str, host: &HostKey) -> ErrorKind {
+/// Say it when a verified credential is not for the account `--login` named, or is saved under
+/// another spelling of it. Not fatal: the credential is good and we know whose it is. Silence
+/// would be worse: the user would later wonder why `--login` names an account that is not there.
+pub(super) fn say_whose(asked: Option<&str>, actual: &str, host: &HostKey, with: Proof) {
+    let Some(asked) = asked.filter(|asked| *asked != actual) else { return };
+    if forgejo_core::types::same_name_ci(asked, actual) {
+        support::warn(&format!("note: this login is saved as {actual}, as the server spells it"));
+    } else {
+        common::warn(&forgejo_core::Error::new(login_ignored(asked, actual, host, with)));
+    }
+}
+
+/// The warning for `--login asked` given a credential that authenticates as `actual`: it is filed
+/// under `actual`, and a login filed under `asked` needs a credential of `asked`'s.
+pub(crate) fn login_ignored(asked: &str, actual: &str, host: &HostKey, with: Proof) -> ErrorKind {
+    let what = with.noun();
     ErrorKind::Warning {
         problem: format!(
-            "--login {asked} was ignored: this token belongs to {actual}, and a token is always \
+            "--login {asked} was ignored: this {what} belongs to {actual}, and a login is always \
              filed under the account it actually authenticates as"
         ),
-        fix: WarningFix::LogInAs { asked: asked.to_owned(), host: host.to_string() },
+        fix: WarningFix::LogInAs { asked: asked.to_owned(), host: host.to_string(), with },
     }
 }
 
@@ -465,6 +511,8 @@ mod tests {
             scopes: Vec::new(),
             web: false,
             with_password: false,
+            ssh_key: None,
+            ssh_agent_key: None,
             no_browser: false,
             client_id: None,
             timeout: 120,

@@ -202,6 +202,7 @@ impl Source<'_> {
             body: OutBody::Empty,
             timeout: Some(timeout),
             instance: None,
+            signer: None,
         };
         // The one header beyond the transport's `User-Agent`. No `Authorization`, ever.
         if let Ok(accept) =

@@ -913,6 +913,7 @@ mod tests {
             body,
             timeout: None,
             instance: None,
+            signer: None,
         }
     }
 

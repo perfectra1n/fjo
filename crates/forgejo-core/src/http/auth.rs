@@ -20,8 +20,12 @@ use http::HeaderMap;
 use http::header::{HeaderName, HeaderValue};
 use secrecy::{ExposeSecret, SecretString};
 
+use std::sync::Arc;
+
+use crate::error::classify::Presented;
 use crate::error::{Result, usage};
 use crate::http::base64;
+use crate::http::sign::SshSigner;
 
 /// The `Authorization` scheme prefix Forgejo requires for API tokens.
 ///
@@ -76,6 +80,10 @@ pub enum Auth {
     /// HTTP Basic. Forgejo accepts it, and it is the only way to use a password + TOTP to
     /// *create* a token in the first place, which `fjo auth login` needs.
     Basic { user: String, pass: SecretString },
+    /// Each API request is signed with an SSH key (an HTTP signature), which Forgejo checks
+    /// against the account's SSH keys. Nothing secret is sent: the signature covers one request
+    /// and expires in seconds. The transport makes it; see [`crate::http::sign`].
+    Signed(Arc<dyn SshSigner>),
 }
 
 impl Auth {
@@ -95,6 +103,13 @@ impl Auth {
         matches!(self, Auth::None)
     }
 
+    /// Whether API requests are signed rather than carrying a credential. What takes a token
+    /// and no signature (Forgejo's web routes, its package registries, git over HTTPS) is asked
+    /// anonymously under one.
+    pub fn is_signed(&self) -> bool {
+        matches!(self, Auth::Signed(_))
+    }
+
     /// Whether a credential was actually presented. A `401` means "your token was rejected"
     /// when this is true and "you are not logged in" when it is false — two different errors
     /// with two different remedies.
@@ -102,11 +117,20 @@ impl Auth {
         !self.is_none()
     }
 
+    /// What a `401` to a request with this credential is about.
+    pub(crate) fn presented(&self) -> Presented {
+        match self {
+            Auth::None => Presented::Nothing,
+            Auth::Token(_) | Auth::Bearer(_) | Auth::Basic { .. } => Presented::Token,
+            Auth::Signed(_) => Presented::Signature,
+        }
+    }
+
     /// The secret material, for the token-leak test and for [`super::redact::text`]. Callers
     /// outside those two uses should not need this.
     pub fn secret(&self) -> Option<&str> {
         match self {
-            Auth::None => None,
+            Auth::None | Auth::Signed(_) => None,
             Auth::Token(t) | Auth::Bearer(t) => Some(t.expose_secret()),
             Auth::Basic { pass, .. } => Some(pass.expose_secret()),
         }
@@ -126,6 +150,7 @@ impl fmt::Debug for Auth {
             Auth::Basic { user, .. } => {
                 f.debug_struct("Basic").field("user", user).field("pass", &"<redacted>").finish()
             }
+            Auth::Signed(signer) => write!(f, "Signed({})", signer.key_id()),
         }
     }
 }
@@ -203,7 +228,7 @@ impl Credentials {
     /// Called exactly once per attempt, from the client's send path.
     pub fn apply(&self, headers: &mut HeaderMap) -> Result<Vec<(&'static str, String)>> {
         match &self.auth {
-            Auth::None => {}
+            Auth::None | Auth::Signed(_) => {}
             Auth::Token(t) => {
                 // See TOKEN_PREFIX: the `token ` prefix is not optional.
                 let v = format!("{TOKEN_PREFIX}{}", t.expose_secret());

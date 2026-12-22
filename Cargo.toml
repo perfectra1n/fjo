@@ -85,6 +85,14 @@ etcetera = "0.11"
 # binary through keyring -> secret-service, so the cost there is zero. xtask uses sha2 too, for
 # the spec lockfile digests.
 sha2 = "0.11"
+# Signed API requests (`auth login --ssh-key`): OpenSSH ed25519 keys, encrypted or not. No `rsa`
+# feature: an RSA key signs through ssh-agent, and the `rsa` crate carries an unfixed advisory
+# (RUSTSEC-2023-0071) that `mise run deny` refuses.
+ssh-key = { version = "0.7", default-features = false, features = [
+    "std", "sha2", "ed25519", "encryption",
+] }
+# The `Signer` trait ssh-key's keys implement; already in the tree through it.
+signature = { version = "3", default-features = false }
 # `fill` is the whole of the API we use. `rand` would add rand_core, rand_chacha, ppv-lite86 and
 # zerocopy for a distribution layer we do not want.
 getrandom = "0.4"
