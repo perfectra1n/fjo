@@ -1449,6 +1449,45 @@ mod tests {
         }
     }
 
+    /// Bug this prevents: an issue or a pull request made with one of two labels that exclude each
+    /// other, by a command that looks its labels up without comparing them.
+    #[test]
+    fn labels_that_exclude_each_other_are_refused_before_anything_is_written() {
+        for argv in [
+            &["issue", "create", "--title", "T", "-b", "x", "-l", "prio/low", "-l", "prio/high"][..],
+            &["issue", "edit", "5", "--add-label", "prio/low", "--add-label", "prio/high"],
+            &[
+                "pr",
+                "create",
+                "-B",
+                "main",
+                "-H",
+                "x",
+                "--title",
+                "T",
+                "-b",
+                "",
+                "-l",
+                "prio/low",
+                "-l",
+                "prio/high",
+            ],
+            &["pr", "edit", "6", "--add-label", "prio/low", "--add-label", "prio/high"],
+        ] {
+            let fake = t::on_fn(t::transport(), "GET", LABELS, |c| {
+                t::paged(
+                    c,
+                    r#"[{"id":3,"name":"prio/low","exclusive":true},{"id":4,"name":"prio/high","exclusive":true}]"#,
+                )
+            });
+            let fake = Arc::new(with(fake, true));
+            let argv: Vec<&str> = argv.iter().copied().chain(["-R", "o/r"]).collect();
+            let e = t::run_said(&argv, fake.clone(), t::checkout).0.expect_err("refused");
+            assert!(e.to_string().contains("exclude each other"), "{argv:?}: {e}");
+            assert_eq!((e.exit_code(), writes(&fake).len()), (2, 0), "{argv:?}");
+        }
+    }
+
     /// Bug this prevents: "Updated" for a label that Forgejo left out of the ones it answers.
     #[test]
     fn a_label_that_forgejo_leaves_out_is_said() {
