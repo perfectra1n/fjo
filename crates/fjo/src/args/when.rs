@@ -187,6 +187,26 @@ impl FromStr for TimeBound {
     }
 }
 
+/// Refuse a `--since` later than `--until` before any request: nothing could match, and an
+/// empty answer would read as "nothing happened" rather than "the window is backwards".
+///
+/// Forgejo compares both ends inclusively and in whole seconds (`updated_unix >= since` and
+/// `<= before`, for issues and notifications alike), so equal bounds, or bounds within the same
+/// second, still match what was updated in that second and are not refused.
+pub fn check_window(
+    since: Option<&TimeBound>,
+    until: Option<&EndBound>,
+) -> forgejo_core::Result<()> {
+    if let (Some(TimeBound(since)), Some(EndBound(until))) = (since, until)
+        && since.as_jiff().as_second() > until.as_jiff().as_second()
+    {
+        return Err(forgejo_core::error::usage(format!(
+            "--since {since} is after --until {until}, so nothing could match; swap them"
+        )));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -285,5 +305,27 @@ mod tests {
         let e = forgejo_core::Error::from(bound("7").unwrap_err());
         assert_eq!(e.exit_code(), 2);
         assert!(e.to_string().contains("RFC 3339"), "{e}");
+    }
+
+    #[test]
+    fn a_backwards_window_is_refused() {
+        let ts = |s: &str| Timestamp::from_jiff(s.parse().expect("an instant"));
+        let (early, late) = (ts("2026-01-01T00:00:00Z"), ts("2026-02-01T00:00:00Z"));
+        assert!(check_window(Some(&TimeBound(early)), Some(&EndBound(late))).is_ok());
+        assert!(check_window(Some(&TimeBound(early)), None).is_ok());
+        // Inclusive, in whole seconds: an instant window, or one inside a second, can match.
+        assert!(check_window(Some(&TimeBound(early)), Some(&EndBound(early))).is_ok());
+        let later_in_the_second = TimeBound(ts("2026-01-01T00:00:00.5Z"));
+        assert!(check_window(Some(&later_in_the_second), Some(&EndBound(early))).is_ok());
+        let e = check_window(Some(&TimeBound(late)), Some(&EndBound(early))).unwrap_err();
+        assert_eq!(e.exit_code(), 2);
+        assert!(e.to_string().contains("--since"), "{e}");
+        // A one-day window (the same bare date at both ends) passes and spans the whole day.
+        let now: jiff::Timestamp = "2026-09-10T12:00:00Z".parse().expect("an instant");
+        let tz = TimeZone::fixed(jiff::tz::offset(13));
+        let since = TimeBound::parse_at("2026-09-01", now, &tz).unwrap();
+        let until = EndBound::parse_at("2026-09-01", now, &tz).unwrap();
+        assert!(check_window(Some(&since), Some(&until)).is_ok());
+        assert_eq!(until.0.as_jiff().as_second() - since.0.as_jiff().as_second(), 86_399);
     }
 }

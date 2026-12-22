@@ -189,3 +189,9 @@ And several groups have no GitHub counterpart to copy from, so their shape is `f
 In `gh`, `--paginate` belongs to `gh api`, and a list is read in full by giving `-L` a number large enough. In `fjo` it is a global flag: `fjo issue list --paginate` reads to the last page, as `fjo api --paginate` does.
 
 `--web` opens a browser when stdout is a terminal. When it is not, there is nobody to look at one, so `fjo pr view 42 --web | cat` prints the address instead, and `--output FILE` writes it to the file. `gh` opens the browser either way.
+
+## 12. Lists of issues and pull requests
+
+- **`--kind issues|pulls|all`** on `fjo issue list`. Forgejo's issue route holds pull requests too; `fjo issue list` leaves them out unless asked. With `all`, a `KIND` column tells them apart. `gh` has `is:pr` in its search syntax, which Forgejo's does not know.
+- **`--no-assignee`** has no filter on the server, so `fjo` applies it while it reads: `-L 5 --no-assignee` is five unassigned issues.
+- **`--since` and `--until`** compare the time an issue was last updated, the only time Forgejo filters by. A bare date given to `--until` includes that day.

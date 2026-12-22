@@ -3,11 +3,8 @@
 //! Split from the argument definitions so that the clap surface can be read in one screen and
 //! reviewed against `docs/porcelain-conventions.md` without scrolling past request assembly.
 //!
-//! Two behaviours here are load-bearing and easy to regress:
+//! One behaviour here is load-bearing and easy to regress:
 //!
-//! * **`list` sends `type=issues`.** `GET /repos/{o}/{r}/issues` returns pull requests as well
-//!   as issues, so without it `fjo issue list` shows pull requests — and then
-//!   `fjo issue close` on one of them mangles a pull request.
 //! * **`edit` adds and removes labels through the label endpoints, never through the issue
 //!   body.** `PUT /issues/{i}/labels` replaces the whole set, so an edit that used it would
 //!   silently discard a label somebody else added between the read and the write.
@@ -15,7 +12,6 @@
 use forgejo_client::fields;
 use forgejo_client::query::{
     IssueGetCommentsQuery, IssueListBlocksQuery, IssueListIssueDependenciesQuery,
-    IssueListIssuesQuery,
 };
 use forgejo_core::error::render::Command;
 use forgejo_core::error::{Error, Result};
@@ -28,10 +24,11 @@ use crate::cmd::support::render::Blank;
 use crate::global::GlobalOpts;
 use crate::output::escape;
 
+use super::list::list;
 use super::shared::{self, Cx, IssuePatch};
 use super::{
-    Args, Cmd, CommentArgs, CreateArgs, DeleteArgs, DependsArgs, DependsCmd, EditArgs, ListArgs,
-    PinArgs, TargetArgs, ViewArgs,
+    Args, Cmd, CommentArgs, CreateArgs, DeleteArgs, DependsArgs, DependsCmd, EditArgs, PinArgs,
+    TargetArgs, ViewArgs,
 };
 use crate::cmd::support::editor::BodySource;
 use crate::cmd::support::emit::{Emit, FieldTable, Prepared};
@@ -372,96 +369,6 @@ async fn pick_template(cx: &Cx, name: &str) -> Result<forgejo_model::IssueTempla
             hits.iter().map(|t| t.file_name.as_str()).collect::<Vec<_>>().join(", ")
         ))),
     }
-}
-
-// ---------------------------------------------------------------------------------- list
-
-async fn list(cx: &mut Cx, globals: &GlobalOpts, a: &ListArgs) -> Result<()> {
-    if a.web {
-        let filters = support::ListPage {
-            state: a.state.as_query(),
-            search: a.search.as_deref(),
-            labels: &a.label,
-            milestone: a.milestone.as_deref(),
-            author: a.author.as_ref(),
-            assignee: a.assignee.as_ref(),
-        };
-        let url = cx
-            .web
-            .clone()
-            .repo(cx.repo()?)?
-            .segment("issues")?
-            .query(&filters.query(&cx.api, cx.repo()?).await?);
-        return cx.interact.open(&url);
-    }
-
-    // `type=issues`: this endpoint answers with pull requests too, and a pull request that
-    // arrives in `fjo issue list` is one `fjo issue close` away from real damage.
-    let mut query =
-        IssueListIssuesQuery::default().with_state(a.state.as_query()).with_type("issues");
-    if !a.label.is_empty() {
-        query = query.with_labels(&a.label.join(","));
-    }
-    if let Some(m) = &a.milestone {
-        // The API takes names and falls back to ids, so a title goes straight through — and
-        // unlike `create`, a missing milestone here means "no matches", not an error.
-        query = query.with_milestones(m);
-    }
-    if let Some(user) = &a.assignee {
-        query = query.with_assigned_by(&user.resolve(&cx.api).await?);
-    }
-    if let Some(user) = &a.author {
-        query = query.with_created_by(&user.resolve(&cx.api).await?);
-    }
-    if let Some(q) = &a.search {
-        query = query.with_q(q);
-    }
-
-    let support::Fetched { items: issues, total, window } = {
-        let (owner, name, ops) = (cx.owner()?, cx.name()?, cx.api.issue());
-        support::fetch(
-            globals,
-            support::Window::new(globals),
-            ops.list_issues(owner, name, &query),
-            |p| ops.list_issues_page(owner, name, &query, p),
-        )
-        .await?
-    };
-    cx.trace(&format!("{} issue(s) after a cap of {}", issues.len(), window.cap()));
-
-    if cx.emit.machine() {
-        return cx.emit.json(&issues);
-    }
-    let repo = cx.repo()?.clone();
-    if issues.is_empty() {
-        let otherwise = format!("no {} issues in {repo}", a.state.as_query());
-        support::note(&cx.term, &window.empty_note(total, otherwise));
-    }
-    let n = total.unwrap_or(issues.len() as u64);
-    let noun = format!("{} issue{} in {repo}", a.state.as_query(), support::plural_s(n));
-    let term = *cx.emit.term();
-    // Still exit 0, with an empty table: emptiness is not an error.
-    cx.emit.one(&issues, |table| {
-        if issues.is_empty() {
-            return;
-        }
-        table.headers(["NUMBER", "STATE", "TITLE", "LABELS", "UPDATED"]);
-        for issue in &issues {
-            table.row([
-                format!("#{}", issue.number),
-                issue.state.to_string(),
-                issue.title.clone(),
-                issue
-                    .labels
-                    .iter()
-                    .map(|l| support::render::label_chip(&term, l))
-                    .collect::<Vec<_>>()
-                    .join(", "),
-                support::render::ago(issue.updated_at.as_ref(), Blank::EmDash),
-            ]);
-        }
-        table.banner(support::banner(issues.len(), total, &noun));
-    })
 }
 
 // ---------------------------------------------------------------------------------- view
@@ -1240,7 +1147,7 @@ fn emit_issue(cx: &mut Cx, issue: &Issue, verb: &str) -> Result<()> {
 mod tests {
     use super::*;
     use crate::args::StateFilter;
-    use crate::cmd::issue::TargetArgs;
+    use crate::cmd::issue::{ListArgs, TargetArgs};
     use crate::cmd::support::testing;
     use crate::output::Term;
     use crate::output::capture::Buffer;
@@ -1295,6 +1202,16 @@ mod tests {
 
     fn text(buf: &Buffer) -> String {
         buf.text()
+    }
+
+    /// The flags of a bare `issue list`.
+    fn list_args() -> ListArgs {
+        #[derive(clap::Parser)]
+        struct Harness {
+            #[command(flatten)]
+            args: ListArgs,
+        }
+        <Harness as clap::Parser>::try_parse_from(["list"]).expect("no flag is required").args
     }
 
     /// Issue #42, with its timestamps a fixed distance *behind now* rather than at a fixed
@@ -1680,7 +1597,13 @@ mod tests {
                         Canned::json(200, format!("[{}]", issue_42())),
                         Canned::json(200, "[]".to_owned()),
                     ]),
-                ),
+                )
+                .on_fn(method!("GET"), "/api/v1/repos/perf3ct/fjo/labels", |c| {
+                    testing::paged(c, r#"[{"id":4,"name":"bug"}]"#)
+                })
+                .on_fn(method!("GET"), "/api/v1/repos/perf3ct/fjo/milestones", |c| {
+                    testing::paged(c, r#"[{"id":7,"title":"1.0"}]"#)
+                }),
         );
         let buf = Buffer::default();
         let globals = GlobalOpts::default();
@@ -1690,9 +1613,10 @@ mod tests {
             assignee: None,
             author: None,
             label: Vec::from(["bug".to_owned()]),
-            milestone: Some("1.0".to_owned()),
+            milestone: Vec::from(["1.0".to_owned()]),
             search: None,
             web: false,
+            ..list_args()
         };
         list(&mut cx, &globals, &args).await.unwrap();
 
@@ -1746,9 +1670,10 @@ mod tests {
             assignee: None,
             author: None,
             label: Vec::new(),
-            milestone: None,
+            milestone: Vec::new(),
             search: None,
             web: false,
+            ..list_args()
         };
         list(&mut cx, &globals, &args).await.unwrap();
 
@@ -1804,9 +1729,10 @@ mod tests {
             assignee: None,
             author: None,
             label: Vec::new(),
-            milestone: None,
+            milestone: Vec::new(),
             search: None,
             web: false,
+            ..list_args()
         };
         list(&mut cx, &globals, &args).await.unwrap();
 
@@ -2111,9 +2037,10 @@ mod tests {
             assignee: None,
             author: None,
             label: Vec::new(),
-            milestone: None,
+            milestone: Vec::new(),
             search: None,
             web: false,
+            ..list_args()
         };
         list(&mut cx, &globals, &args).await.unwrap();
         assert_eq!(text(&buf), "", "an empty table, not a message, on stdout");

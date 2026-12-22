@@ -27,6 +27,7 @@
 //! `/issues/42/dependencies` is *what blocks 42*, `/issues/42/blocks` is *what 42 blocks*.
 //! `--blocked-by` and `--blocks` name the direction the way a human says it out loud.
 
+pub mod list;
 pub mod ops;
 pub mod shared;
 
@@ -36,7 +37,7 @@ use forgejo_core::types::ids::{CommentId, IssueIndex};
 
 use crate::global::GlobalOpts;
 
-use crate::args::{StateFilter, UserArg, YesArg};
+use crate::args::{EndBound, IssueKind, StateFilter, TimeBound, UserArg, YesArg};
 
 #[derive(Debug, ClapArgs)]
 #[command(long_about = LONG_ABOUT)]
@@ -52,6 +53,7 @@ The API does not support locking issues, moving them between repositories, or
 creating branches from issues.
 
   fjo issue list -s all -l bug
+  fjo issue list --no-assignee --since 7d
   fjo issue create --title 'It broke' -b 'here is how' -a @me -m 1.0
   fjo issue view 42 --comments
   fjo issue edit 42 --add-label bug --remove-assignee @me
@@ -141,21 +143,41 @@ pub struct ListArgs {
     #[arg(short = 's', long, value_enum, default_value_t = StateFilter::Open)]
     pub state: StateFilter,
 
+    /// Issues, pull requests, or both
+    #[arg(long, value_enum, default_value_t = IssueKind::Issues)]
+    pub kind: IssueKind,
+
     /// Only issues assigned to this user; '@me' is you
     #[arg(short = 'a', long, value_name = "USER")]
     pub assignee: Option<UserArg>,
+
+    /// Only issues nobody is assigned to
+    #[arg(long, conflicts_with = "assignee")]
+    pub no_assignee: bool,
 
     /// Only issues opened by this user; '@me' is you
     #[arg(short = 'A', long, value_name = "USER")]
     pub author: Option<UserArg>,
 
-    /// Only issues with this label. Repeatable
+    /// Only issues that mention this user; '@me' is you
+    #[arg(long, value_name = "USER")]
+    pub mention: Option<UserArg>,
+
+    /// Only issues with this label, upper and lower case as it is written. Repeatable
     #[arg(short = 'l', long, value_name = "NAME")]
     pub label: Vec<String>,
 
-    /// Only issues in this milestone, by title
+    /// Only issues in this milestone, by title. Repeatable: in any of them
     #[arg(short = 'm', long, value_name = "TITLE")]
-    pub milestone: Option<String>,
+    pub milestone: Vec<String>,
+
+    /// Only issues updated since: a date, an RFC 3339 instant, or a duration ago (7d)
+    #[arg(long, value_name = "WHEN")]
+    pub since: Option<TimeBound>,
+
+    /// Only issues last updated up to this point, as --since takes; a date includes that day
+    #[arg(long, value_name = "WHEN")]
+    pub until: Option<EndBound>,
 
     /// Search issue titles and bodies
     #[arg(short = 'S', long, value_name = "QUERY")]
