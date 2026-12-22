@@ -604,21 +604,33 @@ async fn delete(cx: &mut Cx, a: &DeleteArgs) -> Result<()> {
             release.assets.len()
         )
     })?;
-    let tag = if a.cleanup_tag { " and its git tag" } else { "" };
     plan.run(async |release| {
         cx.api.repo().delete_release(cx.owner()?, cx.name()?, release.id.get()).await?;
+        let mut tag = "";
         if a.cleanup_tag {
-            let tag = &release.tag_name;
-            cx.api.repo().delete_tag(cx.owner()?, cx.name()?, tag).await.map_err(|e| {
-                let mut steps = Steps::default();
-                steps.done(format!("release {tag} was deleted"));
-                let retry = cx.repo().ok().and_then(|r| steps::delete_by_api(r, "tags", tag));
-                steps.failed(format!("delete the git tag {tag}"), e, retry)
-            })?;
+            tag = delete_tag(cx, &release.tag_name).await?;
         }
         cx.emit.one_text(&release, |_| format!("Deleted release {}{tag}\n", release.tag_name))
     })
     .await
+}
+
+/// Delete the git tag `tag`, whose release was just deleted, and answer how that ends the
+/// sentence about the release. A draft may never have had one.
+async fn delete_tag(cx: &Cx, tag: &str) -> Result<&'static str> {
+    match cx.api.repo().delete_tag(cx.owner()?, cx.name()?, tag).await {
+        Ok(()) => Ok(" and its git tag"),
+        Err(e) if e.answered_not_found() => {
+            support::note(&cx.term, &format!("there is no git tag {tag} to delete"));
+            Ok("")
+        }
+        Err(e) => {
+            let mut steps = Steps::default();
+            steps.done(format!("release {tag} was deleted"));
+            let retry = steps::delete_by_api(cx.repo()?, "tags", tag);
+            Err(steps.failed(format!("delete the git tag {tag}"), e, retry))
+        }
+    }
 }
 
 async fn delete_asset(cx: &mut Cx, a: &DeleteAssetArgs) -> Result<()> {

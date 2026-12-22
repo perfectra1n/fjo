@@ -164,7 +164,8 @@ impl std::fmt::Display for Named<'_> {
 /// Delete the head branch on the server after closing, which `steps` says was done.
 ///
 /// An AGit pull request has no branch, and a fork's branch is not ours to delete — so both are
-/// skipped with a note rather than producing a 403 that looks like a failure of the close.
+/// skipped with a note rather than producing a 403 that looks like a failure of the close. A
+/// branch that is already gone is a note too.
 async fn delete_head_branch(
     rt: &Runtime,
     api: &Api,
@@ -182,11 +183,16 @@ async fn delete_head_branch(
         return Ok(());
     }
     let branch = &head.r#ref;
-    api.repo().delete_branch(&slug.owner, &slug.name, branch).await.map_err(|e| {
-        let retry = steps::delete_by_api(slug, "branches", branch);
-        steps.failed(format!("delete branch {branch}"), e, retry)
-    })?;
-    support::note(rt.term(), &format!("deleted branch {branch}"));
+    let said = match api.repo().delete_branch(&slug.owner, &slug.name, branch).await {
+        Ok(()) => format!("deleted branch {branch}"),
+        // Deleted before, by whoever owns it or with an earlier close: as asked.
+        Err(e) if e.answered_not_found() => format!("branch {branch} was already gone"),
+        Err(e) => {
+            let retry = steps::delete_by_api(slug, "branches", branch);
+            return Err(steps.failed(format!("delete branch {branch}"), e, retry));
+        }
+    };
+    support::note(rt.term(), &said);
     Ok(())
 }
 

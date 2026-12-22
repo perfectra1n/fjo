@@ -592,6 +592,36 @@ mod tests {
         }
     }
 
+    /// Bug this prevents: `pr close -d` failing because the branch was deleted before it, by the
+    /// person who pushed it or by an earlier close. What was asked for is so. The same for the
+    /// tag of a release, which a draft may never have had.
+    #[test]
+    fn a_branch_or_a_tag_that_is_already_gone_is_not_a_failure() {
+        let cases: &[(&[&str], Routes)] = &[
+            (
+                &["pr", "close", "5", "-d", "-R", "o/r"],
+                &[
+                    ("GET repos/o/r/pulls/5", 200, PR),
+                    ("PATCH repos/o/r/pulls/5", 201, PR),
+                    ("DELETE repos/o/r/branches/fix%2Fa", 404, NO),
+                ],
+            ),
+            (
+                &["release", "delete", "v1", "--cleanup-tag", "--yes", "-R", "o/r"],
+                &[
+                    ("GET repos/o/r/releases/tags/v1", 200, RELEASE),
+                    ("DELETE repos/o/r/releases/7", 204, ""),
+                    ("DELETE repos/o/r/tags/v1", 404, NO),
+                ],
+            ),
+        ];
+        for (argv, routes) in cases {
+            let (result, said) = testing::run_captured(argv, serving(routes), testing::checkout);
+            result.unwrap_or_else(|e| panic!("{argv:?}: {e:?}"));
+            assert!(!said.contains("git tag"), "{argv:?}: {said}");
+        }
+    }
+
     /// `label clone --overwrite` run again after it stopped: a label it has already copied is
     /// the same as its source by then, and gets no request.
     #[test]
