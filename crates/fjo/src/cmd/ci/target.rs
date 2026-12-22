@@ -240,26 +240,23 @@ async fn resolve_branch(
     local: Option<&CommitSha>,
 ) -> Result<Found> {
     let how = PrForBranch { states: StateFilter::Open, scan: OPEN_PR_SCAN };
-    let mut open = support::resolve::prs_for_branch(api, slug, branch, how).await?.prs;
+    let open = support::resolve::prs_for_branch(api, slug, branch, how).await?.prs;
+    // CI answers for a commit, so pull requests at one commit are one answer.
+    let sha = |pr: &PullRequest| pr.head.as_ref().map(|h| h.sha.clone());
+    let same = |a: &PullRequest, b: &PullRequest| sha(a) == sha(b);
+    let choose = || support::resolve::the_one_meant(slug, branch, &open, || local.cloned(), same);
     // A fork's pull request is never the pull request of a branch that is here: a fork opening
     // one from its own `main` has a head labelled `main` too, and matching on the name alone made
     // `fjo ci main` report the fork's commit as the base repository's `main`.
-    if let Some(pr) = open.iter().find(|pr| support::resolve::head_is_base_repo(pr, slug)) {
+    if open.iter().any(|pr| support::resolve::head_is_base_repo(pr, slug))
+        && let Some(pr) = choose()?
+    {
         return from_pr(slug.clone(), pr, selector);
     }
     let found = match api.repo().get_branch(&slug.owner, &slug.name, branch).await {
         Ok(b) => b,
         Err(e) if e.answered_not_found() => {
-            let head = |pr: &PullRequest| pr.head.as_ref().map(|h| h.sha.clone());
-            if let Some(local) = local
-                && let Some(at) =
-                    open.iter().position(|pr| head(pr).is_some_and(|sha| sha == local.as_str()))
-            {
-                open.swap(0, at);
-            } else if open.iter().any(|pr| head(pr) != head(&open[0])) {
-                return Err(several_forks(slug, branch, &open));
-            }
-            return match open.first() {
+            return match choose()? {
                 Some(pr) => from_pr(slug.clone(), pr, selector),
                 None => {
                     Err(support::not_found(forgejo_core::error::Resource::Branch, branch, slug))
@@ -272,24 +269,6 @@ async fn resolve_branch(
         return Err(support::not_found(forgejo_core::error::Resource::Branch, branch, slug));
     };
     Ok(Found { slug: slug.clone(), label: format!("branch {branch}"), sha, selector })
-}
-
-/// The refusal of a branch name that is the head of several forks' pull requests, at different
-/// commits: which one is meant takes its number.
-fn several_forks(slug: &RepoSlug, branch: &str, open: &[PullRequest]) -> forgejo_core::Error {
-    let whose = |pr: &PullRequest| {
-        let owner = pr.head.as_ref().and_then(|h| h.repo.as_ref()).and_then(|r| r.owner.as_ref());
-        match owner.or(pr.user.as_ref()) {
-            Some(user) => format!("#{} ({})", pr.number, user.login),
-            None => format!("#{}", pr.number),
-        }
-    };
-    support::usage(format!(
-        "{slug} has no branch {branch}, and {} open pull requests come from a fork's branch of that \
-         name: {}; pass the number of the one you mean",
-        open.len(),
-        open.iter().rev().map(whose).collect::<Vec<_>>().join(", ")
-    ))
 }
 
 /// A commit, expanded to its full SHA.
@@ -390,7 +369,7 @@ fn locate_here(git: &dyn GitCtx) -> Result<Here> {
     if let Some(branch) = git.current_branch()? {
         return Ok(Here::Branch(branch));
     }
-    let head = local_head(git).ok_or_else(|| {
+    let head = support::resolve::local_head(git).ok_or_else(|| {
         support::usage(
             "HEAD is detached and does not resolve to a commit; pass a [TARGET]: a pull request \
              (42), a branch, or a commit SHA",
@@ -399,19 +378,10 @@ fn locate_here(git: &dyn GitCtx) -> Result<Here> {
     Ok(Here::Detached(head))
 }
 
-/// `git rev-parse HEAD`, when it names a commit — `None` in a repository with no commits yet.
-fn local_head(git: &dyn GitCtx) -> Option<CommitSha> {
-    let out = git.try_run(&["rev-parse", "HEAD"]).ok()?;
-    if !out.ok {
-        return None;
-    }
-    out.stdout.parse().ok()
-}
-
 async fn resolve_here(git: &dyn GitCtx, api: &Api, slug: &RepoSlug, here: Here) -> Result<Found> {
     match here {
         Here::Branch(branch) => {
-            let head = local_head(git);
+            let head = support::resolve::local_head(git);
             let resolved = resolve_branch(api, slug, &branch, None, head.as_ref()).await?;
             if let Some(local) = head.filter(|l| *l != resolved.sha) {
                 support::warn(&format!(

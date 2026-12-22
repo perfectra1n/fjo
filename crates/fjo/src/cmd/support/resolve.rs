@@ -15,13 +15,13 @@ use forgejo_core::context::{GitCtx, RepoContext};
 use forgejo_core::dry_run::shell_word;
 use forgejo_core::error::{Error, ErrorKind, Resource, Result};
 use forgejo_core::http::redact;
-use forgejo_core::types::RepoSlug;
 use forgejo_core::types::ids::{LabelId, MilestoneId};
 /// Whether two names are one name, ignoring case: the one case rule every name comparison in
 /// `fjo` uses, [`pick`]'s [`Matching::IgnoreCase`] and `SetEdit`'s
 /// [`Compare::IgnoreCase`](super::set_edit::Compare::IgnoreCase) included. Unicode aware, so
 /// `Ärger` is `ärger`.
 pub use forgejo_core::types::same_name_ci;
+use forgejo_core::types::{CommitSha, RepoSlug};
 use forgejo_model::{Label, Milestone, PullRequest, StateType, Team};
 use futures::{StreamExt, TryStreamExt};
 
@@ -698,6 +698,89 @@ pub async fn prs_for_branch(
 fn newest_open_first(mut prs: Vec<PullRequest>) -> Vec<PullRequest> {
     prs.sort_by_key(|pr| (pr.state != StateType::Open, std::cmp::Reverse(pr.number.get())));
     prs
+}
+
+/// Which of `prs`, the pull requests of `branch` as [`prs_for_branch`] lists them, is meant.
+///
+/// Only the open ones count while there are any. `local` is asked for the checkout's `HEAD`, and is
+/// `None` when the branch was named rather than being the one checked out: a branch typed says
+/// nothing about this checkout. The one at the local `HEAD` is meant, else the repository's own.
+/// Several forks may have a branch of one name (`patch-1` is what the web editor calls each), and
+/// then the name does not say which: refused, naming them, unless `same` finds them all to be one
+/// answer to the question asked.
+pub fn the_one_meant<'a>(
+    slug: &RepoSlug,
+    branch: &str,
+    prs: &'a [PullRequest],
+    local: impl FnOnce() -> Option<CommitSha>,
+    same: impl Fn(&PullRequest, &PullRequest) -> bool,
+) -> Result<Option<&'a PullRequest>> {
+    let Some(newest) = prs.first() else { return Ok(None) };
+    let mut left: Vec<&PullRequest> = prs.iter().filter(|pr| pr.state == newest.state).collect();
+    let settled = |left: &[&PullRequest]| left.iter().all(|pr| same(pr, left[0]));
+    if settled(&left) {
+        let own = left.iter().find(|pr| head_is_base_repo(pr, slug));
+        return Ok(Some(own.copied().unwrap_or(newest)));
+    }
+    if let Some(local) = local() {
+        let is_here = |pr: &&PullRequest| {
+            pr.head.as_ref().is_some_and(|h| h.sha.eq_ignore_ascii_case(local.as_str()))
+        };
+        if left.iter().any(is_here) {
+            left.retain(is_here);
+        }
+    }
+    if left.iter().any(|pr| head_is_base_repo(pr, slug)) {
+        left.retain(|pr| head_is_base_repo(pr, slug));
+    }
+    if settled(&left) { Ok(Some(left[0])) } else { Err(several_forks(slug, branch, &left)) }
+}
+
+/// How many pull requests [`several_forks`] names.
+const NAMED_FORKS: usize = 10;
+
+fn several_forks(slug: &RepoSlug, branch: &str, prs: &[&PullRequest]) -> Error {
+    let whose = |pr: &&PullRequest| {
+        let owner = pr.head.as_ref().and_then(|h| h.repo.as_ref()).and_then(|r| r.owner.as_ref());
+        match owner.or(pr.user.as_ref()) {
+            Some(user) => format!("#{} ({})", pr.number, user.login),
+            None => format!("#{}", pr.number),
+        }
+    };
+    let named: Vec<String> = prs.iter().take(NAMED_FORKS).rev().map(whose).collect();
+    let more = match prs.len().saturating_sub(NAMED_FORKS) {
+        0 => String::new(),
+        n => format!(" and {n} older"),
+    };
+    usage(format!(
+        "several forks of {slug} have a pull request from a branch called {branch}: {}{more}; pass \
+         the number of the one you mean",
+        named.join(", ")
+    ))
+}
+
+/// Whether two pull requests come from one repository's branch: by the repository's id, which a
+/// deleted fork may no longer have, and then by who opened them.
+pub fn from_one_repo(a: &PullRequest, b: &PullRequest) -> bool {
+    let id = |pr: &PullRequest| {
+        let head = pr.head.as_ref()?;
+        Some(head.repo.as_ref().map_or(head.repo_id, |r| r.id.get())).filter(|id| *id > 0)
+    };
+    let user = |pr: &PullRequest| pr.user.as_ref().map(|u| u.login.clone());
+    match (id(a), id(b)) {
+        (Some(a), Some(b)) => a == b,
+        (None, None) => user(a) == user(b),
+        _ => false,
+    }
+}
+
+/// `git rev-parse HEAD`, when it names a commit — `None` in a repository with no commits yet.
+pub fn local_head(git: &dyn GitCtx) -> Option<CommitSha> {
+    let out = git.try_run(&["rev-parse", "HEAD"]).ok()?;
+    if !out.ok {
+        return None;
+    }
+    out.stdout.parse().ok()
 }
 
 /// Whether a pull request's head is `branch`, in either of the two forms Forgejo reports.

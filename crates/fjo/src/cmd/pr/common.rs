@@ -12,6 +12,9 @@
 //! | `my-branch` | the pull request whose head is that branch |
 //! | *nothing* | the pull request for the branch you are on |
 //!
+//! When several forks have a branch of that name, typing it does not say which pull request is
+//! meant, and it is refused naming them; with nothing typed, the one at the local `HEAD` is.
+//!
 //! The last one is the whole reason this group exists. `fjo pr merge` in a checkout, with no
 //! argument, is the single most common thing anybody will type at this tool.
 //!
@@ -25,6 +28,7 @@
 //! places.
 
 use forgejo_client::Api;
+use forgejo_core::context::GitCtx;
 use forgejo_core::error::Resource;
 use forgejo_core::types::RepoSlug;
 use forgejo_core::{Error, ErrorKind, Result};
@@ -100,7 +104,7 @@ async fn locate(
             "a pull request's number, URL or branch name",
         )?;
         let slug = repo.slug.clone();
-        let pr = by_branch(api, &slug, &branch).await?;
+        let pr = by_branch(api, &slug, &branch, Some(rt.git())).await?;
         return Ok(Found { slug, pr });
     };
     let (slug, index) = match selector.named() {
@@ -111,7 +115,7 @@ async fn locate(
         PrRef::Number(index) => (rt.repo(globals)?.slug.clone(), *index),
         PrRef::Branch(branch) => {
             let slug = rt.repo(globals)?.slug.clone();
-            let pr = by_branch(api, &slug, branch).await?;
+            let pr = by_branch(api, &slug, branch, None).await?;
             return Ok(Found { slug, pr });
         }
     };
@@ -120,12 +124,19 @@ async fn locate(
 }
 
 /// The pull request whose head branch is `branch`, open or closed, from this repository or a
-/// fork: see [`resolve::prs_for_branch`].
-async fn by_branch(api: &Api, slug: &RepoSlug, branch: &str) -> Result<PullRequest> {
+/// fork: see [`resolve::prs_for_branch`]. `here` is the checkout whose branch it is, when none was
+/// named: see [`resolve::the_one_meant`].
+async fn by_branch(
+    api: &Api,
+    slug: &RepoSlug,
+    branch: &str,
+    here: Option<&dyn GitCtx>,
+) -> Result<PullRequest> {
     let how = PrForBranch { states: StateFilter::All, scan: BRANCH_SCAN };
     let scan = resolve::prs_for_branch(api, slug, branch, how).await?;
-    let newest = scan.prs.into_iter().next();
-    newest.ok_or_else(|| no_pull_request_for(slug, branch, scan.capped))
+    let local = || here.and_then(resolve::local_head);
+    let meant = resolve::the_one_meant(slug, branch, &scan.prs, local, resolve::from_one_repo)?;
+    meant.cloned().ok_or_else(|| no_pull_request_for(slug, branch, scan.capped))
 }
 
 /// The id is the branch alone, a name the headline can show as one; what it is the head of is
@@ -488,5 +499,78 @@ mod tests {
         assert_eq!(add_wip("add the thing"), "WIP: add the thing");
         // Idempotent: marking a draft twice must not produce `WIP: WIP: …`.
         assert_eq!(add_wip("WIP: add the thing"), "WIP: add the thing");
+    }
+
+    /// Bug this prevents: `pr merge patch-1` merging whichever fork's pull request was opened
+    /// last, when several forks have a branch of that name. Typing the name says nothing about the
+    /// checkout, so its `HEAD` picks one only when nothing was typed.
+    #[test]
+    fn a_branch_several_forks_have_is_refused_unless_it_is_the_one_checked_out() {
+        use std::sync::Arc;
+
+        use crate::cmd::support::testing;
+        use forgejo_core::context::git::{FakeGit, GitOutput};
+        use forgejo_core::http::Method;
+
+        const ALICE: &str = "0123456789abcdef0123456789abcdef01234567";
+        const BOB: &str = "89abcdef0123456789abcdef0123456789abcdef";
+        const ELSEWHERE: &str = "abcdef0123456789abcdef0123456789abcdef01";
+        fn at(head: &str) -> FakeGit {
+            let head = GitOutput::success().with_stdout(head);
+            testing::checkout().with_branch("patch-1").with_response(head)
+        }
+        let alice: fn() -> FakeGit = || at(ALICE);
+        let bob: fn() -> FakeGit = || at(BOB);
+        let elsewhere: fn() -> FakeGit = || at(ELSEWHERE);
+        let from = |number: i64, owner: &str, repo_id: i64, sha: &str| {
+            format!(
+                r#"{{"number":{number},"state":"open","base":{{"ref":"main","repo_id":1}},"head":{{"ref":"patch-1","label":"patch-1","sha":"{sha}","repo_id":{repo_id},"repo":{{"id":{repo_id},"full_name":"{owner}/r","owner":{{"login":"{owner}"}}}}}}}}"#
+            )
+        };
+        // The pull request each command went on to act on, or the refusal.
+        let act = |argv: &[&str], prs: &[String], git: fn() -> FakeGit| {
+            let list = format!("[{}]", prs.join(","));
+            let fake = Arc::new(testing::on_fn(
+                testing::transport(),
+                "GET",
+                "/api/v1/repos/o/r/pulls",
+                move |call| testing::paged(call, &list),
+            ));
+            let done = testing::run_argv(argv, fake.clone(), git);
+            let calls = fake.calls();
+            let on = |n: i64| {
+                calls.iter().any(|c| {
+                    let path = c.path.as_str();
+                    ["pulls", "issues"].iter().any(|kind| {
+                        let one = format!("/api/v1/repos/o/r/{kind}/{n}");
+                        path == one || path.starts_with(&format!("{one}/"))
+                    })
+                })
+            };
+            let wrote = calls.iter().any(|c| c.method != Method::GET);
+            ([7, 8, 9].into_iter().filter(|n| on(*n)).collect::<Vec<_>>(), wrote, done)
+        };
+
+        let forks = [from(9, "bob", 9, BOB), from(8, "alice", 8, ALICE)];
+        let merge: &[&str] = &["pr", "merge", "--merge"];
+        let comment: &[&str] = &["pr", "comment", "-b", "hi"];
+        for command in [merge, comment, &["pr", "view", "--comments"]] {
+            let named = [command, &["patch-1"]].concat();
+            for (argv, git) in [(&named[..], alice), (&named, elsewhere), (command, elsewhere)] {
+                let (acted, wrote, done) = act(argv, &forks, git);
+                let e = done.expect_err("which one is not said");
+                assert_eq!(e.exit_code(), 2, "{argv:?}: {e}");
+                assert!(e.to_string().contains("#8 (alice), #9 (bob)"), "{argv:?}: {e}");
+                assert!(acted.is_empty() && !wrote, "{argv:?}: {acted:?}");
+            }
+            for (git, number) in [(alice, 8), (bob, 9)] {
+                assert_eq!(act(command, &forks, git).0, [number], "{command:?}");
+            }
+            // One fork's branch, or one of this repository itself, is said by its name.
+            let one = [from(9, "bob", 9, BOB), from(8, "bob", 9, ALICE)];
+            assert_eq!(act(&named, &one, elsewhere).0, [9], "{command:?}");
+            let own = [&forks[..], &[from(7, "o", 1, ELSEWHERE)]].concat();
+            assert_eq!(act(&named, &own, alice).0, [7], "{command:?}");
+        }
     }
 }
