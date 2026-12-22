@@ -30,9 +30,7 @@ pub enum Target<'a> {
 /// Write `contents` to a file only its owner can read, returning the path written.
 pub fn write_private(target: Target<'_>, contents: &[u8]) -> std::io::Result<PathBuf> {
     match target {
-        Target::Fresh { prefix, ext } => {
-            create_unique(&std::env::temp_dir(), prefix, ext, contents)
-        }
+        Target::Fresh { prefix, ext } => create_unique(&fresh_dir(), prefix, ext, contents),
         Target::Replace(path) => {
             let dir = match path.parent() {
                 Some(dir) if !dir.as_os_str().is_empty() => dir,
@@ -46,6 +44,22 @@ pub fn write_private(target: Target<'_>, contents: &[u8]) -> std::io::Result<Pat
             Ok(path.to_path_buf())
         }
     }
+}
+
+/// Where [`Target::Fresh`] files go.
+#[cfg(not(test))]
+fn fresh_dir() -> PathBuf {
+    std::env::temp_dir()
+}
+
+/// Where [`Target::Fresh`] files go in a unit test: a directory of the test's own thread, gone
+/// with it, so a draft no test cares about is not left behind.
+#[cfg(test)]
+fn fresh_dir() -> PathBuf {
+    thread_local! {
+        static DIR: tempfile::TempDir = tempfile::tempdir().unwrap();
+    }
+    DIR.with(|dir| dir.path().to_owned())
 }
 
 /// A file in `dir` that did not exist before this call, holding `contents`.
@@ -90,6 +104,21 @@ mod tests {
     fn mode(path: &Path) -> u32 {
         use std::os::unix::fs::PermissionsExt;
         std::fs::symlink_metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    /// Bug this prevents: every run of the unit tests leaving drafts in the shared temporary
+    /// directory.
+    #[test]
+    fn a_unit_test_leaves_nothing_in_the_temporary_directory() {
+        let path = std::thread::spawn(|| {
+            let target = Target::Fresh { prefix: "fjo-issue-draft", ext: "json" };
+            let path = write_private(target, b"{}").unwrap();
+            assert!(path.exists());
+            path
+        });
+        let path = path.join().unwrap();
+        assert_ne!(path.parent().unwrap(), std::env::temp_dir());
+        assert!(!path.exists() && !path.parent().unwrap().exists(), "{}", path.display());
     }
 
     #[test]

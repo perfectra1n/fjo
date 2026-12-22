@@ -16,7 +16,9 @@ use super::usage;
 
 #[derive(Serialize, Deserialize)]
 struct Saved<D> {
-    /// `host/owner/name`. A draft written before this was recorded has none, and is taken as is.
+    /// `host/owner/name`. A draft written before this was recorded has none, and is taken as is:
+    /// `issue create --recover` names the file, so whoever runs it chose that one. `pr create
+    /// --recover` finds its own, and never reads one that old.
     #[serde(default)]
     repository: Option<String>,
     #[serde(flatten)]
