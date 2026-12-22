@@ -40,7 +40,7 @@ use forgejo_core::context::RepoSource;
 use forgejo_core::context::git::GitCtx;
 use forgejo_core::error::Result;
 use forgejo_core::http::redact;
-use forgejo_core::types::{AbbrevSha, CommitSha, RepoSlug, written_as_url};
+use forgejo_core::types::{AbbrevSha, CommitSha, RepoSlug, written_as_ssh_remote, written_as_url};
 use forgejo_model::{ActionRun, PullRequest};
 
 use crate::args::{ActionsOutcome, PrRef, PrSelector, Refusal, StateFilter};
@@ -99,20 +99,19 @@ impl FromStr for Target {
         }
         let number = s.strip_prefix('#').unwrap_or(s);
         if (!number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
+            || written_as_url(s)
+            || written_as_ssh_remote(s)
             || PrSelector::parse_url(s).is_some()
         {
-            let Ok(selector) = s.parse::<PrSelector>();
-            return Ok(Target::Pr(selector));
+            // A URL that names no pull request is refused here, naming the shape it needs.
+            return s.parse::<PrSelector>().map(Target::Pr);
         }
         if AbbrevSha::looks_like(s)
             && let Ok(sha) = s.parse::<AbbrevSha>()
         {
             return Ok(Target::Commit(sha));
         }
-        // What is left is a branch name, unless it is written as a URL that names no pull
-        // request: that is kept, and later quoted, with its credentials masked.
-        let branch = if written_as_url(s) { redact::typed(s) } else { s.to_owned() };
-        Ok(Target::Branch(branch))
+        Ok(Target::Branch(s.to_owned()))
     }
 }
 
@@ -533,10 +532,7 @@ mod tests {
 
     #[test]
     fn every_target_form_is_classified() {
-        let pr = |s: &str| {
-            let Ok(sel) = s.parse::<PrSelector>();
-            Target::Pr(sel)
-        };
+        let pr = |s: &str| Target::Pr(s.parse::<PrSelector>().expect(s));
         let cases: &[(&str, Target)] = &[
             ("42", pr("42")),
             ("#42", pr("#42")),
@@ -573,16 +569,18 @@ mod tests {
         assert_eq!(pr_page("https://u:p@h/", &slug, 7), "https://h/o/r/pulls/7");
     }
 
-    /// Bug this prevents: a URL that names no pull request kept, credentials and all, as the
-    /// branch it falls back to, and then quoted in the "no such branch" refusal and the label.
+    /// Bug this prevents: a URL that names no pull request looked up as a branch of that name,
+    /// or quoted with its credentials in the refusal.
     #[test]
-    fn a_url_kept_as_a_branch_is_kept_masked() {
-        for (raw, kept) in [
+    fn a_url_of_no_pull_request_is_refused_masked() {
+        for (raw, shown) in [
             ("https://user:pass@h/o/r", "https://<redacted>@h/o/r"),
             ("//user:pass@h/o/r", "//<redacted>@h/o/r"),
             (" //user:pass@h/o/r/tree/main", "//<redacted>@h/o/r/tree/main"),
+            ("git@h:o/r.git", "git@h:o/r.git"),
         ] {
-            assert_eq!(raw.parse::<Target>().ok(), Some(Target::Branch(kept.into())), "{raw}");
+            let e = raw.parse::<Target>().expect_err(raw).to_string();
+            assert!(e.contains(shown) && e.contains("not a pull request's URL"), "{e}");
         }
     }
 

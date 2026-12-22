@@ -25,6 +25,21 @@ pub fn written_as_url(raw: &str) -> bool {
     raw.contains("://") || raw.starts_with("//")
 }
 
+/// Whether `raw` is written as an SSH remote is without a scheme: `git@host:owner/name.git`. No
+/// branch, name or id is (git refuses `:` in a ref name), and `fjo` reads one only where it reads
+/// a git remote. A `:` before the `@` is a password's, not a remote's.
+pub fn written_as_ssh_remote(raw: &str) -> bool {
+    let raw = raw.trim();
+    !written_as_url(raw)
+        && raw.split_once('@').is_some_and(|(user, rest)| {
+            !user.is_empty()
+                && !user.contains([':', '/'])
+                && rest.split_once(':').is_some_and(|(host, path)| {
+                    !host.is_empty() && !host.contains(['/', '@']) && path.contains('/')
+                })
+        })
+}
+
 /// A page on some Forgejo instance: `https://host[/subpath]/owner/name/<marker>/<rest>`.
 ///
 /// Parsed by [`InstanceUrl::parse`]. The repository and the page are reachable only through

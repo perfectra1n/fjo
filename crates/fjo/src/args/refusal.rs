@@ -16,7 +16,7 @@ use clap::error::{ContextKind, ContextValue, ErrorKind as ClapKind};
 
 use forgejo_core::error::usage;
 use forgejo_core::http::redact;
-use forgejo_core::types::written_as_url;
+use forgejo_core::types::{written_as_ssh_remote, written_as_url};
 use forgejo_core::{Error, ErrorKind};
 
 /// Why a value parser refused a value: a usage error's message, naming what to write instead.
@@ -87,7 +87,7 @@ pub fn masked(mut e: clap::Error) -> clap::Error {
 /// The value parser for a branch, a tag, or any other name git gives a commit. No such name can
 /// hold a `:` with `//` after it, so a URL is refused before it is sent as one, password and all.
 pub fn ref_name(s: &str) -> Result<String, Refusal> {
-    if written_as_url(s) {
+    if written_as_url(s) || written_as_ssh_remote(s) {
         return Err(Refusal::new(format!(
             "{:?} is a URL, not the name of a branch, a tag or a commit",
             redact::typed(s)

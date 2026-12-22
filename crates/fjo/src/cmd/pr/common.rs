@@ -446,7 +446,7 @@ mod tests {
         }
 
         let url = "https://user:pass@forge.test/o/r/pulls/1";
-        let selector: PrSelector = url.parse().expect("infallible");
+        let selector: PrSelector = url.parse().expect("a pull request");
         quiet(&selector.to_string(), url);
         quiet(&format!("{selector:?}"), url);
         let repo: RepoArg = "https://user:pass@h/o/r".parse().expect("a repository");

@@ -6,7 +6,7 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 
 use crate::config::NamedHost;
-use crate::types::{TypedUrl, written_as_url};
+use crate::types::{TypedUrl, written_as_ssh_remote, written_as_url};
 
 /// A repository reference: `owner/name`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -106,6 +106,10 @@ pub const CREDENTIALS_NEED_A_URL: &str = "an `@` is in no owner, name or host; o
      with a scheme carries credentials, with a `/`, `?`, `#` or `@` in a password written as \
      %2F, %3F, %23 or %40";
 
+/// Why an SSH remote is refused as a repository.
+const SSH_REMOTE: &str = "it is an SSH remote; write owner/name, or host/owner/name to name the \
+     instance";
+
 /// What `-R/--repo` accepts: `owner/name`, `host/owner/name`, or a full URL.
 ///
 /// Keeping the host optional here — rather than demanding it — is what lets `-R` work both
@@ -141,6 +145,9 @@ impl FromStr for RepoRef {
         let t = s.trim();
         let err = |reason| ParseSlugError { input: crate::http::redact::typed(s), reason };
 
+        if written_as_ssh_remote(t) {
+            return Err(err(SSH_REMOTE));
+        }
         if !written_as_url(t) {
             // No name, owner or host has an `@` in it; a value written without a scheme that does
             // is credentials in front of `owner/name` or `host/…`, which only a URL can carry. Refused
@@ -150,6 +157,10 @@ impl FromStr for RepoRef {
             }
             let parts: Vec<&str> = t.trim_end_matches('/').split('/').collect();
             if let [owner, name] = parts.as_slice() {
+                // No owner has a `:` in it: this is `host:owner/name`.
+                if owner.contains(':') {
+                    return Err(err(SSH_REMOTE));
+                }
                 return Ok(Self {
                     host: None,
                     slug: RepoSlug::from_parts(owner, name).map_err(err)?,
@@ -271,6 +282,17 @@ mod tests {
         }
         // `.git` alone as an owner is a name like any other.
         assert_eq!(".git/r".parse::<RepoRef>().map(|r| r.slug.owner).ok().as_deref(), Some(".git"));
+    }
+
+    /// Bug this prevents: `-R git@host:o/r.git`, which `git clone` takes, read as the repository
+    /// `r` of an owner `host:o`, or refused as if it carried a password.
+    #[test]
+    fn an_ssh_remote_is_refused_as_one() {
+        for typed in ["git@git.example.org:o/r.git", "git.example.org:o/r", "me@h:sub/o/r"] {
+            let e = typed.parse::<RepoRef>().expect_err(typed).to_string();
+            assert!(e.contains("SSH remote") && e.contains("owner/name"), "{typed}: {e}");
+        }
+        assert!("git.example.org:3000/o/r".parse::<RepoRef>().is_ok());
     }
 
     #[test]

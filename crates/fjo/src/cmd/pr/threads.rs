@@ -454,15 +454,17 @@ pub(crate) struct CommentRef {
 }
 
 impl CommentRef {
-    /// `123`, `#123`, or `https://host/o/r/pulls/42#issuecomment-123` (or scheme-relative,
+    /// `123`, or `https://host/o/r/pulls/42#issuecomment-123` (or scheme-relative,
     /// `//host/…`).
     pub fn parse(raw: &str) -> Result<Self> {
         if written_as_url(raw) {
             let (pr_url, fragment) = raw.split_once('#').unwrap_or((raw, ""));
             let id = fragment.strip_prefix("issuecomment-").and_then(|n| n.parse().ok());
-            let Ok(pr) = pr_url.parse::<PrSelector>();
-            return match (id, pr.named()) {
-                (Some(id), PrRef::Url { .. }) => Ok(Self { id, pr_url: Some(pr) }),
+            let pr = pr_url.parse::<PrSelector>().ok();
+            return match (id, pr) {
+                (Some(id), Some(pr)) if matches!(pr.named(), PrRef::Url(_)) => {
+                    Ok(Self { id, pr_url: Some(pr) })
+                }
                 _ => Err(support::usage(format!(
                     "{:?} is not a review comment URL; expected one ending in \
                      /pulls/<n>#issuecomment-<id>",
@@ -503,10 +505,7 @@ pub(crate) struct Named {
 /// configuration.
 pub(crate) fn targets(positional: Option<&str>, flagged: &[String], flag: &str) -> Result<Named> {
     let mut refs = flagged.iter().map(|c| CommentRef::parse(c)).collect::<Result<Vec<_>>>()?;
-    let mut selector = positional.map(|raw| {
-        let Ok(selector) = raw.parse::<PrSelector>();
-        selector
-    });
+    let mut selector = positional.map(str::parse::<PrSelector>).transpose()?;
     if let Some(raw) = positional.filter(|p| written_as_url(p) && p.contains("#issuecomment-")) {
         let named = CommentRef::parse(raw)?;
         selector.clone_from(&named.pr_url);
@@ -742,7 +741,7 @@ mod tests {
     #[test]
     fn a_comment_is_named_by_id_or_by_the_url_the_web_ui_gives_it() {
         assert_eq!(
-            CommentRef::parse("#123").unwrap(),
+            CommentRef::parse("123").unwrap(),
             CommentRef { id: CommentId::new(123), pr_url: None }
         );
         let url = CommentRef::parse("https://git.example.org/o/r/pulls/42#issuecomment-7").unwrap();
@@ -751,7 +750,9 @@ mod tests {
             url.pr_url.as_ref().map(PrSelector::as_str),
             Some("https://git.example.org/o/r/pulls/42")
         );
-        for bad in ["abc", "https://git.example.org/o/r/pulls/42", "https://x/o/r#issuecomment-1"] {
+        for bad in
+            ["abc", "#123", "https://git.example.org/o/r/pulls/42", "https://x/o/r#issuecomment-1"]
+        {
             assert_eq!(CommentRef::parse(bad).unwrap_err().exit_code(), 2, "{bad}");
         }
     }

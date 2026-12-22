@@ -1,18 +1,20 @@
 //! How a pull request is named on the command line.
 
-use std::convert::Infallible;
 use std::fmt;
 use std::str::FromStr;
 
 use forgejo_core::http::redact;
 use forgejo_core::types::ids::IssueIndex;
-use forgejo_core::types::{InstanceUrl, written_as_url};
+use forgejo_core::types::{InstanceUrl, written_as_ssh_remote, written_as_url};
+
+use super::Refusal;
 
 /// A pull request as the user named it: a number, a URL, or a branch.
 ///
-/// Every `fjo pr` positional takes one, and `fjo ci` takes one inside its own target. Parsing
-/// never fails: a value that is neither a number nor a pull request URL is a branch name, and
-/// whether that branch has a pull request is the server's question. The text is kept as typed,
+/// Every `fjo pr` positional takes one, and `fjo ci` takes one inside its own target. A
+/// value that is neither a number nor a URL is a branch name, and whether that branch has a pull
+/// request is the server's question; a URL that names no pull request is refused, since no branch
+/// is called one. The text is kept as typed,
 /// because the commands that echo a selector back (a hint, a "these disagree" refusal) must echo
 /// what the user wrote, except for a URL's credentials, which are masked before it is kept.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,7 +55,7 @@ impl PrSelector {
 }
 
 impl FromStr for PrSelector {
-    type Err = Infallible;
+    type Err = Refusal;
 
     /// A URL first, then a number (`#` allowed), and anything else is a branch.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
@@ -64,6 +66,11 @@ impl FromStr for PrSelector {
             PrRef::Url(url)
         } else if let Ok(index) = s.parse::<IssueIndex>() {
             PrRef::Number(index)
+        } else if written_as_url(s) || written_as_ssh_remote(s) {
+            return Err(Refusal::new(format!(
+                "{typed:?} is not a pull request's URL, which reads \
+                 https://host/owner/name/pulls/42; pass that, a number, or a branch"
+            )));
         } else {
             PrRef::Branch(typed.clone())
         };
@@ -84,7 +91,7 @@ mod tests {
     use forgejo_core::types::RepoSlug;
 
     fn named(s: &str) -> PrRef {
-        let Ok(sel) = s.parse::<PrSelector>();
+        let sel = s.parse::<PrSelector>().expect(s);
         assert_eq!(sel.as_str(), s, "the selector keeps its text as typed");
         sel.named
     }
@@ -103,8 +110,23 @@ mod tests {
         assert_eq!(url("https://h:3000/sub/o/r/pulls/12", "h:3000/sub"), want);
         assert_eq!(url("/o/r/pull/12", "h"), want);
         assert_eq!(named("feature/x"), PrRef::Branch("feature/x".to_owned()));
-        // A URL that names no pull request is somebody's branch name, not an error.
-        assert_eq!(named("https://h/o/r"), PrRef::Branch("https://h/o/r".to_owned()));
+    }
+
+    /// Bug this prevents: the URL of a repository or an issue, or an SSH remote, looked up as a
+    /// branch of that name and reported as a branch with no pull request.
+    #[test]
+    fn a_url_of_no_pull_request_is_refused_as_one() {
+        for typed in [
+            "https://me:s3cret@h/o/r",
+            "https://h/o/r/issues/3",
+            "//h/o/r/tree/main",
+            "git@h:o/r.git",
+        ] {
+            let e = forgejo_core::Error::from(typed.parse::<PrSelector>().expect_err(typed));
+            assert_eq!(e.exit_code(), 2, "{typed}");
+            let e = e.to_string();
+            assert!(e.contains("not a pull request's URL") && !e.contains("s3cret"), "{e}");
+        }
     }
 
     #[test]

@@ -10,7 +10,7 @@ pub mod timestamp;
 pub mod typed_url;
 
 pub use color::{HexColor, ParseColorError};
-pub use instance_url::{InstanceUrl, OnInstance, written_as_url};
+pub use instance_url::{InstanceUrl, OnInstance, written_as_ssh_remote, written_as_url};
 pub use scope::{Access, Scope};
 pub use sha::{AbbrevSha, CommitSha, ParseShaError};
 pub use slug::{RepoRef, RepoSlug, same_name_ci};

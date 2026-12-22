@@ -22,12 +22,19 @@ use std::str::FromStr;
 /// Failed to parse an identifier from a string.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParseIdError {
+    /// What was given, with any credentials masked.
     pub input: String,
+    /// `#42`, where a database id is wanted: a number in a repository, which this is not.
+    pub hashed: bool,
 }
 
 impl fmt::Display for ParseIdError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{:?} is not a number", self.input)
+        write!(f, "{:?} is not {}", self.input, if self.hashed { "an id" } else { "a number" })?;
+        if self.hashed {
+            f.write_str("; an id has no `#`, which marks an issue, pull request or run number")?;
+        }
+        Ok(())
     }
 }
 
@@ -35,6 +42,14 @@ impl std::error::Error for ParseIdError {}
 
 macro_rules! int_id {
     ($(#[$m:meta])* $name:ident) => {
+        int_id!(@ $(#[$m])* $name, "Digits alone: `#` marks a number in a repository, not this.",
+            |t: &str| t.parse().ok());
+    };
+    ($(#[$m:meta])* #$name:ident) => {
+        int_id!(@ $(#[$m])* $name, "Accepts one leading `#`, so `fjo issue view '#42'` works.",
+            |t: &str| t.strip_prefix('#').unwrap_or(t).parse().ok());
+    };
+    (@ $(#[$m:meta])* $name:ident, $doc:literal, $read:expr) => {
         $(#[$m])*
         #[derive(
             Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default,
@@ -68,12 +83,14 @@ macro_rules! int_id {
         impl FromStr for $name {
             type Err = ParseIdError;
 
-            /// Accepts a leading `#`, so `fjo issue view '#42'` works as users expect.
+            #[doc = $doc]
             fn from_str(s: &str) -> Result<Self, Self::Err> {
-                let t = s.trim().trim_start_matches('#');
-                t.parse::<i64>()
-                    .map(Self)
-                    .map_err(|_| ParseIdError { input: crate::http::redact::typed(s) })
+                let read: fn(&str) -> Option<i64> = $read;
+                let t = s.trim();
+                read(t).map(Self).ok_or_else(|| ParseIdError {
+                    input: crate::http::redact::typed(s),
+                    hashed: t.strip_prefix('#').is_some_and(|n| n.parse::<i64>().is_ok()),
+                })
             }
         }
     };
@@ -86,7 +103,7 @@ int_id!(
 int_id!(
     /// Per-repository issue or pull-request number. This is what `#42` means, and what
     /// `/issues/{index}` and `/pulls/{index}` want.
-    IssueIndex
+    #IssueIndex
 );
 int_id!(
     /// Global database id of a pull request. Differs from the pull request's [`IssueIndex`].
@@ -133,7 +150,7 @@ int_id!(/// Global database id of a notification thread.
 int_id!(
     /// Per-repository Actions run number, the `#3623` the web UI shows. **Not** the id the
     /// run routes take; that is [`RunId`].
-    RunNumber
+    #RunNumber
 );
 
 #[cfg(test)]
@@ -160,6 +177,21 @@ mod tests {
     fn rejects_nonsense() {
         assert!("abc".parse::<IssueIndex>().is_err());
         assert!("".parse::<IssueIndex>().is_err());
+    }
+
+    /// Bug this prevents: `#3`, which names an issue, taken for the database id 3 of a
+    /// notification, a comment or a key, which is some other object; and `##3` taken for `#3`.
+    #[test]
+    fn only_a_number_in_a_repository_takes_a_hash_and_only_one() {
+        assert_eq!("3".parse::<NotificationId>().unwrap().get(), 3);
+        let e = "#3".parse::<NotificationId>().unwrap_err().to_string();
+        assert!(e.contains("\"#3\" is not an id") && e.contains("no `#`"), "{e}");
+        for s in ["#3", "##3"] {
+            assert!(s.parse::<CommentId>().is_err(), "{s}");
+            assert!(s.parse::<KeyId>().is_err(), "{s}");
+        }
+        assert!("##3".parse::<IssueIndex>().is_err());
+        assert!("##3".parse::<RunNumber>().is_err());
     }
 
     #[test]
