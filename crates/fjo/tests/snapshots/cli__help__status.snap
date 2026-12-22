@@ -104,7 +104,8 @@ failed run stays until it falls out of those 50. They are left out outside a rep
 A section that cannot be read (a token without its scope, say) does not hide the others: it is
 named on stderr, null under --json, and the command exits with that failure's code.
 
---limit applies separately to each section: 30 per section by default; --paginate lists all.
+--limit applies separately to each section: 30 per section by default; --paginate lists all. The
+heading of a section with more than that says so.
 No checkout is required.
 
   fjo status

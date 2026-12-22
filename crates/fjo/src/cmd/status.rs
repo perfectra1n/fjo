@@ -33,6 +33,7 @@
 use std::collections::BTreeSet;
 use std::io::Write;
 use std::ops::ControlFlow;
+use std::time::Duration;
 
 use clap::Args as ClapArgs;
 use forgejo_client::{Api, query};
@@ -91,6 +92,18 @@ pub(crate) const FIELDS: &[FieldSpec] = &[
     },
 ];
 
+/// What each section is called on stderr.
+const ASSIGNED_ISSUES: &str = "assigned issues";
+const ASSIGNED_PULLS: &str = "assigned pull requests";
+const REVIEW_REQUESTS: &str = "review requests";
+const MENTIONS: &str = "mentions";
+const NOTIFICATIONS: &str = "notifications";
+const FAILING_RUNS: &str = "failing runs";
+
+/// The most time each request is given, so that a section whose request is never answered fails
+/// alone rather than holding up the others.
+const REQUEST_TIME: Duration = Duration::from_secs(30);
+
 /// How many recent runs are read to find the failing ones.
 const RECENT_RUNS: i32 = 50;
 
@@ -122,7 +135,8 @@ failed run stays until it falls out of those 50. They are left out outside a rep
 A section that cannot be read (a token without its scope, say) does not hide the others: it is
 named on stderr, null under --json, and the command exits with that failure's code.
 
---limit applies separately to each section: 30 per section by default; --paginate lists all.
+--limit applies separately to each section: 30 per section by default; --paginate lists all. The
+heading of a section with more than that says so.
 No checkout is required.
 
   fjo status
@@ -150,17 +164,34 @@ struct Dashboard {
     /// from "not looked"; present with `readable: false` when the runs could not be read.
     #[serde(skip_serializing_if = "Option::is_none")]
     failing_runs: Option<FailingRuns>,
+    /// The sections, by name, that `--limit` cut.
+    #[serde(skip)]
+    cut: Vec<&'static str>,
 }
+
+/// The rows of a section, and whether `--limit` left any out.
+type Cut<T> = (T, bool);
 
 /// The sections that failed, by name, and why.
 #[derive(Debug, Default)]
 struct Failures(Vec<(&'static str, Error)>);
 
 impl Failures {
-    /// The section `answer` holds, or `None` with its failure kept.
-    fn or_note<T>(&mut self, name: &'static str, answer: Option<Result<T>>) -> Option<T> {
+    /// The section `answer` holds, naming it in `cut` when it was cut, or `None` with its failure
+    /// kept.
+    fn or_note<T>(
+        &mut self,
+        cut: &mut Vec<&'static str>,
+        name: &'static str,
+        answer: Option<Result<Cut<T>>>,
+    ) -> Option<T> {
         match answer? {
-            Ok(rows) => Some(rows),
+            Ok((rows, more)) => {
+                if more {
+                    cut.push(name);
+                }
+                Some(rows)
+            }
             Err(e) => {
                 self.0.push((name, e));
                 None
@@ -252,6 +283,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     };
     support::in_runtime(globals, emit, async |rt, emit| {
         let api = support::api(rt);
+        let _bounded = forgejo_core::http::bound_requests(REQUEST_TIME, None);
         let org = UserArg::resolve_opt(args.org.as_ref(), &api).await?;
         // A section the selected --json fields leave out is not asked for; the human view shows
         // every one.
@@ -279,6 +311,17 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             return failures.into_result();
         }
         failures.warn();
+        if !board.cut.is_empty() {
+            support::note(
+                rt.term(),
+                &format!(
+                    "showing the first {} of each of {}; raise --limit, or pass --paginate, to \
+                     see more",
+                    support::limit(globals),
+                    board.cut.join(", ")
+                ),
+            );
+        }
         let shown = show(emit, &board, failures.0.is_empty());
         // The section's failure before a filter's that tripped over its `null`.
         failures.into_result().and(shown)
@@ -396,7 +439,7 @@ async fn fetch(
         let kept = move |i: &Issue| {
             std::future::ready(!scope.excludes(i.repository.as_ref().map(|r| r.full_name.as_str())))
         };
-        Some(window.drain(api.issue().search_issues(&q).try_filter(kept)).await)
+        Some(window.drain_and_peek(api.issue().search_issues(&q).try_filter(kept)).await)
     };
     let assigned = || query::IssueSearchIssuesQuery { assigned: Some(true), ..Default::default() };
     let mentioned =
@@ -409,8 +452,9 @@ async fn fetch(
             search("mentions", "pulls", mentioned())
         );
         match halves {
-            (Some(Ok(issues)), Some(Ok(pulls))) => {
-                Some(Ok(merge_mentions(issues, pulls, window.cap())))
+            (Some(Ok((issues, more_issues))), Some(Ok((pulls, more_pulls)))) => {
+                let more = more_issues || more_pulls || issues.len() + pulls.len() > window.cap();
+                Some(Ok((merge_mentions(issues, pulls, window.cap()), more)))
             }
             // Half of the section would read as all of it.
             (Some(Err(e)), _) | (_, Some(Err(e))) => Some(Err(e)),
@@ -432,7 +476,7 @@ async fn fetch(
             let repo = t.repository.as_ref().map(|r| r.full_name.as_str());
             std::future::ready(scope.owns(repo) && !scope.excludes(repo))
         });
-        Some(window.drain(threads).await)
+        Some(window.drain_and_peek(threads).await)
     };
     let runs = async {
         match here {
@@ -449,17 +493,20 @@ async fn fetch(
         runs,
     );
     let mut failures = Failures::default();
-    let board = Dashboard {
-        assigned_issues: failures.or_note("assigned issues", issues),
-        assigned_pulls: failures.or_note("assigned pull requests", pulls),
-        review_requests: failures.or_note("review requests", requests),
-        mentions: failures.or_note("mentions", mentions),
-        unread: failures.or_note("notifications", unread),
-        failing_runs: failures.or_note("failing runs", runs).or_else(|| {
+    let mut cut = Vec::new();
+    let mut board = Dashboard {
+        assigned_issues: failures.or_note(&mut cut, ASSIGNED_ISSUES, issues),
+        assigned_pulls: failures.or_note(&mut cut, ASSIGNED_PULLS, pulls),
+        review_requests: failures.or_note(&mut cut, REVIEW_REQUESTS, requests),
+        mentions: failures.or_note(&mut cut, MENTIONS, mentions),
+        unread: failures.or_note(&mut cut, NOTIFICATIONS, unread),
+        failing_runs: failures.or_note(&mut cut, FAILING_RUNS, runs).or_else(|| {
             // Marked, not left out: absent says that no repository was looked at.
             here.map(FailingRuns::unreadable)
         }),
+        cut: Vec::new(),
     };
+    board.cut = cut;
     (board, failures)
 }
 
@@ -480,7 +527,12 @@ fn merge_mentions(issues: Vec<Issue>, pulls: Vec<Issue>, cap: usize) -> Vec<Issu
 ///
 /// Marked unreadable, with a note, when they are not there to read ([`unreadable`]); any other
 /// failure (a 500, a timeout) is the section's.
-async fn failing_runs(term: &Term, api: &Api, slug: &RepoSlug, cap: usize) -> Result<FailingRuns> {
+async fn failing_runs(
+    term: &Term,
+    api: &Api,
+    slug: &RepoSlug,
+    cap: usize,
+) -> Result<Cut<FailingRuns>> {
     let recent_runs = usize::try_from(RECENT_RUNS).unwrap_or_default();
     let mut recent: Vec<ActionRun> = Vec::new();
     // Walked page by page: an instance whose `max_response_items` is under 50 answers a page of
@@ -515,13 +567,14 @@ async fn failing_runs(term: &Term, api: &Api, slug: &RepoSlug, cap: usize) -> Re
                      cannot see them); pass --no-runs to skip them"
                 ),
             );
-            return Ok(FailingRuns::unreadable(slug));
+            return Ok((FailingRuns::unreadable(slug), false));
         }
         Err(e) => return Err(e),
     }
     let mut runs = failing(recent);
+    let more = runs.len() > cap;
     runs.truncate(cap);
-    Ok(FailingRuns { repository: slug.clone(), readable: true, runs })
+    Ok((FailingRuns { repository: slug.clone(), readable: true, runs }, more))
 }
 
 /// Whether the runs route answered "not for you": a 404 (Actions off, or a checkout of a
@@ -576,14 +629,20 @@ fn is_excluded(full_name: Option<&str>, excluded: &[RepoSlug]) -> bool {
 
 fn write_human(board: &Dashboard, term: &Term, out: &mut dyn Write) -> std::io::Result<()> {
     let mut first = true;
-    let mut section = |title: &str, rows: Option<Vec<Vec<String>>>| -> std::io::Result<()> {
+    let mut section = |title: &str, name: &str, rows: Option<Vec<Vec<String>>>| {
         // A section with nothing in it is still printed, with a dash. Omitting it would make the
         // layout jump around between runs, and "no review requests" is information.
         if !first {
             writeln!(out)?;
         }
         first = false;
-        writeln!(out, "{title}")?;
+        // In the heading, where a pipe carries it too.
+        match &rows {
+            Some(rows) if board.cut.contains(&name) => {
+                writeln!(out, "{title} (first {}; more with --limit)", rows.len())?;
+            }
+            _ => writeln!(out, "{title}")?,
+        }
         // Why is on stderr. A dash would say that nothing is waiting.
         let Some(rows) = rows else {
             writeln!(out, "  (could not be read)")?;
@@ -601,22 +660,22 @@ fn write_human(board: &Dashboard, term: &Term, out: &mut dyn Write) -> std::io::
         for line in table.render_to_string().lines() {
             writeln!(out, "  {line}")?;
         }
-        Ok(())
+        std::io::Result::Ok(())
     };
     let issues =
         |items: &Option<Vec<Issue>>| items.as_ref().map(|i| i.iter().map(issue_row).collect());
 
-    section("Assigned Issues", issues(&board.assigned_issues))?;
-    section("Assigned Pull Requests", issues(&board.assigned_pulls))?;
-    section("Review Requests", issues(&board.review_requests))?;
-    section("Mentions", issues(&board.mentions))?;
+    section("Assigned Issues", ASSIGNED_ISSUES, issues(&board.assigned_issues))?;
+    section("Assigned Pull Requests", ASSIGNED_PULLS, issues(&board.assigned_pulls))?;
+    section("Review Requests", REVIEW_REQUESTS, issues(&board.review_requests))?;
+    section("Mentions", MENTIONS, issues(&board.mentions))?;
     let threads = board.unread.as_ref().map(|t| t.iter().map(activity_row).collect());
-    section("Recent Activity", threads)?;
+    section("Recent Activity", NOTIFICATIONS, threads)?;
     if let Some(failing) = &board.failing_runs {
         // Not readable is not "none failing".
         let rows =
             failing.readable.then(|| failing.runs.iter().map(|r| run_row(r, term)).collect());
-        section(&format!("Failing runs in {}", failing.repository), rows)?;
+        section(&format!("Failing runs in {}", failing.repository), FAILING_RUNS, rows)?;
     }
     Ok(())
 }
@@ -1045,6 +1104,10 @@ mod tests {
         assert_eq!(board["assigned_issues"][0]["number"], 1, "{board}");
         assert_eq!(board["failing_runs"]["runs"][0]["id"], 12, "{board}");
 
+        let (_, _, said) = t::run_heard(&["status"], without_inbox(), t::checkout);
+        assert!(said.starts_with("could not read notifications: "), "{said}");
+        assert!(said.contains("required scope"), "{said}");
+
         let human = run(&["status"], 4);
         assert!(human.contains("Recent Activity\n  (could not be read)\n"), "{human}");
         assert!(human.contains("assigned issue"), "{human}");
@@ -1081,6 +1144,103 @@ mod tests {
         assert_eq!(lines.len(), 2, "{lines:?}");
         assert!(lines[0].starts_with("could not read assigned issues, mentions: "), "{lines:?}");
         assert_eq!(failures.into_result().unwrap_err().exit_code(), 7);
+    }
+
+    /// Mentions are read in two halves. Bug this prevents: one that failed leaving the other to
+    /// pass for all of them.
+    #[test]
+    fn half_of_the_mentions_is_not_the_mentions() {
+        for failing in ["issues", "pulls"] {
+            let settings = Canned::json(200, r#"{"max_response_items":50}"#);
+            let fake = t::on(t::transport(), "GET", "/api/v1/settings/api", settings);
+            let fake = t::on_fn(fake, "GET", "/api/v1/repos/issues/search", move |c| {
+                if c.query_param("mentioned") == Some("true")
+                    && c.query_param("type") == Some(failing)
+                {
+                    return Canned::json(500, r#"{"message":"boom"}"#);
+                }
+                t::one_page(&json!([issue_json("o/r", 1, "found", "")]).to_string())
+            });
+            let fake = Arc::new(t::on(fake, "GET", "/api/v1/notifications", t::one_page("[]")));
+            let argv = ["status", "--jq", "."];
+            let (result, out, said) = t::run_heard(&argv, Arc::clone(&fake), FakeGit::not_a_repo);
+            assert_eq!(result.expect_err(failing).exit_code(), 7);
+            let board: Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(board["mentions"], Value::Null, "{failing}: {board}");
+            assert_eq!(board["assigned_issues"][0]["number"], 1, "{failing}: {board}");
+            assert!(said.starts_with("could not read mentions: "), "{failing}: {said}");
+            let (_, human) = status(&["status"], &fake, FakeGit::not_a_repo);
+            assert!(human.contains("Mentions\n  (could not be read)\n"), "{failing}: {human}");
+        }
+    }
+
+    /// Bug this prevents: a section cut to `--limit` reading as all there is. Each says so in its
+    /// heading, and stderr names them; one that just fits does not.
+    #[test]
+    fn a_section_that_was_cut_says_so() {
+        for mentioned in [(1, 1), (2, 0), (0, 2)] {
+            cut_sections_say_so(mentioned);
+        }
+    }
+
+    fn cut_sections_say_so(mentioned: (i64, i64)) {
+        let settings = Canned::json(200, r#"{"max_response_items":50}"#);
+        let fake = t::on(t::transport(), "GET", "/api/v1/settings/api", settings);
+        // Two of everything; the mentions are two of one kind, or one of each.
+        let fake = t::on_fn(fake, "GET", "/api/v1/repos/issues/search", move |c| {
+            let count = match (c.query_param("mentioned"), c.query_param("type")) {
+                (Some("true"), Some("issues")) => mentioned.0,
+                (Some("true"), _) => mentioned.1,
+                _ => 2,
+            };
+            let rows: Vec<Value> = (1..=count).map(|n| issue_json("o/r", n, "t", "")).collect();
+            t::one_page(&Value::Array(rows).to_string())
+        });
+        let threads = t::one_page(&json!([{"id": 1}, {"id": 2}]).to_string());
+        let fake = t::on(fake, "GET", "/api/v1/notifications", threads);
+        let runs = json!({"total_count": 2, "workflow_runs": [
+            run_json(2, "a.yml", "main", "failure"), run_json(1, "b.yml", "main", "failure"),
+        ]});
+        let runs = Canned::json(200, runs.to_string());
+        let fake = Arc::new(t::on(fake, "GET", "/api/v1/repos/o/r/actions/runs", runs));
+        let run = |limit: &str| {
+            crate::runtime::testing::draw_for(Term::tty(100));
+            let argv = ["status", "--limit", limit];
+            let (result, out, said) = t::run_heard(&argv, Arc::clone(&fake), t::checkout);
+            result.unwrap();
+            (out, said)
+        };
+        let (out, said) = run("1");
+        for heading in [
+            "Assigned Issues",
+            "Assigned Pull Requests",
+            "Review Requests",
+            "Mentions",
+            "Recent Activity",
+            "Failing runs in o/r",
+        ] {
+            assert!(out.contains(&format!("{heading} (first 1; more with --limit)\n")), "{out}");
+        }
+        assert!(
+            said.contains(
+                "showing the first 1 of each of assigned issues, assigned pull requests, review \
+                 requests, mentions, notifications, failing runs; raise --limit"
+            ),
+            "{said}"
+        );
+        let (out, said) = run("2");
+        assert!(!out.contains("more with --limit"), "{out}");
+        assert_eq!(said, "");
+    }
+
+    /// Bug this prevents: one request that is never answered holding up every other section.
+    #[test]
+    fn every_request_has_a_time_limit() {
+        let fake = Arc::new(server(runs_answer()));
+        json_of(&["status", "--jq", "."], &fake, t::checkout);
+        for call in fake.calls() {
+            assert!(call.timeout.is_some(), "{}", call.path);
+        }
     }
 
     /// Each section `--json` leaves out costs no request.
@@ -1249,6 +1409,7 @@ mod tests {
             mentions: Some(vec![]),
             unread: Some(vec![]),
             failing_runs: None,
+            cut: Vec::new(),
         }
     }
 

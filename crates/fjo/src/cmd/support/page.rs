@@ -99,6 +99,19 @@ impl Window {
         self.take.unwrap_or(usize::MAX)
     }
 
+    /// `stream`'s items in this window, and whether there are more after them. It reads one item
+    /// further to know, and no further than that.
+    pub async fn drain_and_peek<T, S>(self, stream: S) -> Result<(Vec<T>, bool)>
+    where
+        S: futures::Stream<Item = Result<T>>,
+    {
+        let further = Self { take: self.take.map(|n| n.saturating_add(1)), ..self };
+        let mut items = further.drain(stream).await?;
+        let more = items.len() > self.cap();
+        items.truncate(self.cap());
+        Ok((items, more))
+    }
+
     /// Narrow a stream of results to the window.
     ///
     /// Only items count towards the skip. An error is passed through wherever it occurs —

@@ -827,6 +827,8 @@ pub struct RecordedCall {
     pub headers: Vec<(String, String)>,
     /// Present for buffered bodies; `None` for streamed ones, which the fake does not read.
     pub body: Option<Bytes>,
+    /// The time it was given, as [`HttpRequest::timeout`].
+    pub timeout: Option<Duration>,
 }
 
 impl RecordedCall {
@@ -974,6 +976,7 @@ impl Transport for FakeTransport {
                 OutBody::Bytes { data, .. } => Some(data.clone()),
                 _ => None,
             },
+            timeout: req.timeout,
         };
         self.calls.lock().expect("fake transport call log").push(call.clone());
 
