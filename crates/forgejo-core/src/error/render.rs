@@ -1107,12 +1107,15 @@ fn reaching_carried(ctx: &RequestCtx, cmd: &Carried) -> Step {
 }
 
 /// The `failed:` fact of [`ErrorKind::TargetsFailed`] and [`ErrorKind::PartlyDone`]: each target
-/// or step, `name: reason`, with the request and the hint of the error that stopped it beneath,
+/// or step, `name: reason`, with what the server said, the request and the hint of the error that stopped it beneath,
 /// as that error alone would have shown them.
 fn failures(mut a: Advice, failed: &[(String, StepFailure)]) -> Advice {
     for (i, (name, why)) in failed.iter().enumerate() {
         let line = format!("{name}: {}", why.reason);
         a = if i == 0 { a.fact("failed", line) } else { a.cont(line) };
+        if let Some(said) = &why.server_message {
+            a = a.cont(format!("  server says: {said}"));
+        }
         if let Some(request) = &why.request {
             a = a.cont(format!("  request: {request}"));
         }
@@ -4624,7 +4627,9 @@ mod tests {
                     (
                         "#7".into(),
                         crate::error::StepFailure {
-                            reason: "the server answered 422: issue is locked".into(),
+                            reason: "the server rejected the values in this request (HTTP 422)"
+                                .into(),
+                            server_message: Some("issue is locked".into()),
                             request: Some("DELETE /api/v1/repos/perf3ct/fjo/issues/7".into()),
                             hint: Some("unlock it with `fjo issue unlock 7`".into()),
                             exit: 1,
@@ -4701,7 +4706,8 @@ mod tests {
                     (
                         "give team devs access".into(),
                         crate::error::StepFailure {
-                            reason: "the server answered 403: forbidden".into(),
+                            reason: "permission denied (HTTP 403)".into(),
+                            server_message: Some("must be an owner".into()),
                             request: Some("PUT /api/v1/teams/7/repos/acme/x".into()),
                             hint: Some("the team needs an owner to grant it".into()),
                             exit: 4,

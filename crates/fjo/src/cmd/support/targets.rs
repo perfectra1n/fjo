@@ -226,7 +226,10 @@ pub(crate) fn say_stopped(
     at: &str,
 ) {
     for (before, why) in failed {
-        report(&format!("failed: {before}: {}", why.reason));
+        report(&match &why.server_message {
+            Some(said) => format!("failed: {before}: {}: {said}", why.reason),
+            None => format!("failed: {before}: {}", why.reason),
+        });
     }
     let mut untried: Vec<&str> = Vec::with_capacity(rest.len());
     for r in rest {
@@ -731,6 +734,7 @@ mod tests {
         assert_eq!(testing::requests(&fake).len(), 2, "{:?}", testing::requests(&fake));
         assert_eq!(lines.len(), 2, "{lines:?}");
         assert!(lines[0].starts_with("failed: 9: "), "{lines:?}");
+        assert!(lines[0].ends_with(": issue does not exist"), "what the server said: {lines:?}");
         assert_eq!(lines[1], "not tried: 2, which would fail the same way as 1");
     }
 

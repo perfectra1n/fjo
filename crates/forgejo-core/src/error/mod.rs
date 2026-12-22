@@ -272,8 +272,12 @@ pub enum TargetsPhase {
 /// report loses none of what the error alone would have said.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StepFailure {
-    /// One line: the error's message, the server's words included where it had them.
+    /// One line: the error's message, with the last thing git said for a git command and the
+    /// scopes a token is short of.
     pub reason: String,
+    /// The server's own words, on one line, where it sent any: for most refusals the only
+    /// place the cause is named.
+    pub server_message: Option<String>,
     /// `PUT /api/packages/…`, when the step was a request.
     pub request: Option<String>,
     /// The command's own explanation, as [`Error::with_hint`] attached it.
@@ -289,20 +293,36 @@ impl StepFailure {
             (Some(method), Some(path)) => Some(format!("{method} {path}")),
             (None, _) | (_, None) => None,
         };
-        Self { reason: reason.into(), request, hint: err.ctx.hint.clone(), exit: err.exit_code() }
+        Self {
+            reason: reason.into(),
+            server_message: err.kind.server_message(),
+            request,
+            hint: err.ctx.hint.clone(),
+            exit: err.exit_code(),
+        }
     }
 }
 
 impl From<&Error> for StepFailure {
     fn from(err: &Error) -> Self {
-        Self::new(err.to_string(), err)
+        // What the full message says in a line of its own, and a one-line report would lose.
+        let detail = match err.kind() {
+            ErrorKind::GitFailed { stderr, .. } => {
+                stderr.lines().map(str::trim).rfind(|l| !l.is_empty()).map(str::to_owned)
+            }
+            ErrorKind::InsufficientScope { needed, .. } if !needed.is_empty() => {
+                Some(format!("needs {}", needed.join(", ")))
+            }
+            _ => None,
+        };
+        Self::new(detail.map_or_else(|| err.to_string(), |d| format!("{err}: {d}")), err)
     }
 }
 
 impl From<&str> for StepFailure {
     /// A reason with no error behind it: exit 1, nothing more to show.
     fn from(reason: &str) -> Self {
-        Self { reason: reason.to_owned(), request: None, hint: None, exit: 1 }
+        Self { reason: reason.to_owned(), server_message: None, request: None, hint: None, exit: 1 }
     }
 }
 
@@ -1537,6 +1557,46 @@ impl ErrorKind {
         }
     }
 
+    /// What the server said, on one line: its message, each field complaint of a 422, or the
+    /// start of a body that was neither. `None` when it said nothing, or was not asked.
+    pub fn server_message(&self) -> Option<String> {
+        use ErrorKind::*;
+        let said = match self {
+            RepoNotFound { server_message, .. } | ResourceNotFound { server_message, .. } => {
+                server_message.clone()?
+            }
+            Conflict { server_message }
+            | QuotaExceeded { server_message, .. }
+            | StateConflict { server_message, .. }
+            | Forbidden { server_message }
+            | ServerError { server_message, .. } => server_message.clone(),
+            Validation { fields, server_message } => {
+                let mut parts: Vec<String> = fields
+                    .iter()
+                    .map(|f| match &f.field {
+                        Some(name) => format!("{name}: {}", f.message),
+                        None => f.message.clone(),
+                    })
+                    .collect();
+                // The server's sentence is often one of the complaints again.
+                if let Some(m) = server_message
+                    && !parts.iter().any(|p| p.contains(m.trim()))
+                {
+                    parts.push(m.clone());
+                }
+                parts.join("; ")
+            }
+            UnexpectedStatus { body_excerpt, .. } | Decode { body_excerpt, .. } => {
+                body_excerpt.clone()
+            }
+            // The server refused the push: its reply is in what git printed.
+            AgitRefused { stderr, .. } => stderr.clone(),
+            _ => return None,
+        };
+        let line = said.split_whitespace().collect::<Vec<_>>().join(" ");
+        (!line.is_empty()).then_some(line)
+    }
+
     /// Whether every later request of a batch would meet this error too, so a command acting on
     /// several things in turn stops here instead of sending the rest: the credential refused or
     /// short of a scope, a credential store or session that needs attention, the instance not
@@ -1944,8 +2004,6 @@ mod tests {
         );
     }
 
-    /// None of the new variants may be retried by the transport: they describe a settled
-    /// outcome, not a flaky one.
     /// A partial success keeps the exit class of what stopped it (a missing scope is still 4),
     /// except a usage refusal, which cannot describe a write that is half done: that is 1.
     #[test]
@@ -1956,7 +2014,13 @@ mod tests {
                 done: vec![],
                 failed: vec![(
                     "y".into(),
-                    StepFailure { reason: "z".into(), request: None, hint: None, exit },
+                    StepFailure {
+                        reason: "z".into(),
+                        server_message: None,
+                        request: None,
+                        hint: None,
+                        exit,
+                    },
                 )],
                 retry: vec![],
             })
@@ -1977,7 +2041,13 @@ mod tests {
             let failed = exits
                 .iter()
                 .map(|&exit| {
-                    let why = StepFailure { reason: "r".into(), request: None, hint: None, exit };
+                    let why = StepFailure {
+                        reason: "r".into(),
+                        server_message: None,
+                        request: None,
+                        hint: None,
+                        exit,
+                    };
                     ("t".to_owned(), why)
                 })
                 .collect();
@@ -1992,6 +2062,46 @@ mod tests {
         }
         assert_eq!(failed(TargetsPhase::Check, &[2, 2]), 2, "nothing changed: a usage refusal");
         assert_eq!(failed(TargetsPhase::Act, &[2, 2]), 1, "the rest are done: never usage");
+    }
+
+    /// Bug this prevents: one of several targets failing with only `the server rejected the
+    /// values (HTTP 422)`, when the server had said why and the same failure alone shows it.
+    #[test]
+    fn a_failed_step_keeps_what_the_server_said() {
+        let failed = |status: u16, body: &str| {
+            let ctx = classify::ClassifyCtx {
+                method: "POST".into(),
+                path: "/repos/o/r/actions/runs/7/jobs/1/rerun".into(),
+                ..classify::ClassifyCtx::default()
+            };
+            let headers = http::HeaderMap::new();
+            let kind = classify::classify(status, &headers, body.as_bytes(), &ctx);
+            StepFailure::from(&Error::new(kind))
+        };
+        for status in [400, 403, 404, 405, 409, 413, 418, 500, 503] {
+            let why = failed(status, r#"{"message":"the workflow\nis disabled"}"#);
+            let said = why.server_message.unwrap_or_default();
+            assert!(said.contains("the workflow"), "{status}: {said}");
+            assert!(!said.contains('\n'), "{status}: one line: {said}");
+        }
+        let why = failed(422, r#"{"message":"bad","color":"is not a colour"}"#);
+        assert_eq!(why.server_message.as_deref(), Some("color: is not a colour; bad"));
+        assert_eq!(failed(500, "").server_message, None);
+
+        let git = Error::new(ErrorKind::GitFailed {
+            command: "git branch -D x".into(),
+            stderr: "hint: x\nerror: branch 'x' is checked out\n\n".into(),
+            status: Some(1),
+            unverified: false,
+        });
+        assert!(StepFailure::from(&git).reason.ends_with(": error: branch 'x' is checked out"));
+        let scope = Error::new(ErrorKind::InsufficientScope {
+            host: "h".into(),
+            needed: vec!["write:issue".into()],
+            have: None,
+            settings_url: String::new(),
+        });
+        assert!(StepFailure::from(&scope).reason.ends_with(": needs write:issue"));
     }
 
     /// What stops a batch is what every later target would meet too: the credential refused or

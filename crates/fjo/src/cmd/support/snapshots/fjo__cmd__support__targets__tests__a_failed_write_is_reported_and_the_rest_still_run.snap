@@ -1,6 +1,5 @@
 ---
 source: crates/fjo/src/cmd/support/targets.rs
-assertion_line: 367
 expression: report
 ---
 stdout:
@@ -13,6 +12,7 @@ stderr:
 error: 1 of 3 targets failed
 
   failed: 2: request conflicts with the current state (HTTP 409)
+            server says: this issue is locked
             request: DELETE /api/v1/repos/o/r/issues/2
 
 what to do:
