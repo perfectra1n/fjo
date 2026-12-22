@@ -11,7 +11,7 @@ use forgejo_core::types::ids::{IssueId, IssueIndex, ProjectId};
 
 use super::meta::Rest;
 use crate::args::StateFilter;
-use crate::cmd::project::ops::{self as project, Scope};
+use crate::cmd::project::ops as project;
 use crate::cmd::support::resolve::{Matching, Miss, pick};
 use crate::cmd::support::usage;
 use crate::runtime::Runtime;
@@ -46,11 +46,11 @@ impl Move {
     pub async fn onto(rt: &mut Runtime, slug: &RepoSlug, title: &str) -> Result<Self> {
         crate::web::require_session(rt)?;
         let mut unread = String::new();
-        for (whose, scope) in [
-            (slug.to_string(), Scope::of_repo(slug)),
-            (slug.owner.clone(), Scope::of_owner(&slug.owner)),
+        for (whose, index) in [
+            (slug.to_string(), project::index_of_repo(slug)),
+            (slug.owner.clone(), project::index_of_owner(&slug.owner)),
         ] {
-            match among(rt, &whose, &scope, title).await {
+            match among(rt, &whose, &index, title).await {
                 Ok(Some(found)) => return Ok(found),
                 Ok(None) => {}
                 // Boards can be switched off for a repository and for an owner, and either may be
@@ -119,15 +119,15 @@ impl Move {
     }
 }
 
-/// The board of `scope` called `title`, an open one before a closed one.
+/// The board on the page `index` called `title`, an open one before a closed one.
 async fn among(
     rt: &mut Runtime,
     whose: &str,
-    scope: &Scope,
+    index: &str,
     title: &str,
 ) -> std::result::Result<Option<Move>, Error> {
     for state in [StateFilter::Open, StateFilter::Closed] {
-        let boards = project::list(rt, scope, state).await?;
+        let boards = project::list_at(rt, index, state).await?;
         match pick(&boards, title, |b| b.title.as_str(), Matching::IgnoreCase) {
             Ok(board) => {
                 return Ok(Some(Move::On { id: board.id, title: board.title.clone() }));
@@ -162,7 +162,8 @@ mod tests {
                 r#"<li class="milestone-card"><a class="muted tw-break-anywhere" href="/{base}/projects/{id}">{title}</a></li>"#
             )
         };
-        Canned::html(200, there.iter().map(card).collect::<String>())
+        let cards: String = there.iter().map(card).collect();
+        Canned::html(200, format!(r#"<div class="milestone-list">{cards}</div>"#))
     }
 
     /// `o/r` has the open boards Roadmap (1) and two called Twice, and the closed Old (4); `o` has

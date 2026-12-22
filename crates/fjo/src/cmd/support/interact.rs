@@ -752,6 +752,8 @@ pub enum Holds {
     Body,
     /// The description of a milestone: what `--description-file` reads.
     Description,
+    /// The notes of a release: what `--notes-file` reads.
+    Notes,
     /// A title on the first line, for `--title`, then a body.
     TitleAndBody,
     /// The name of a wiki page on the first line, an operand, then the page as it is.
@@ -807,7 +809,7 @@ impl Written {
         use forgejo_core::error::render::flag_and_value;
         let (mut flags, mut end) = (String::new(), String::new());
         let body = match self.holds {
-            Holds::Body | Holds::Description => self.text,
+            Holds::Body | Holds::Description | Holds::Notes => self.text,
             Holds::TitleAndBody => {
                 let split = super::split_editor_text(&self.text);
                 if let Some(title) = split.title {
@@ -829,6 +831,7 @@ impl Written {
         };
         let file = match self.holds {
             Holds::Description => "--description-file",
+            Holds::Notes => "--notes-file",
             Holds::Body | Holds::TitleAndBody | Holds::NameAndPage => "--body-file",
         };
         let path = shell_word(&save_body(&body, self.ext)?);

@@ -6,21 +6,29 @@ use super::{Case, checkout, no_checkout};
 const KEY_FILE: &str =
     concat!(env!("CARGO_MANIFEST_DIR"), "/src/cmd/dry_run_tests/fixtures/deploy_key.pub");
 
+/// A label file for `label import`.
+const LABEL_FILE: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/src/cmd/dry_run_tests/fixtures/labels.txt");
+
 /// Any readable file will do as a release asset; nothing is uploaded.
 const ASSET: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
 
 const REPO: &str = r#"{"id":1,"name":"r","full_name":"o/r","clone_url":"https://forge.test/o/r.git","owner":{"login":"o"}}"#;
 const RELEASE: &str = r#"{"id":5,"tag_name":"v1","name":"v1","assets":[{"id":9,"name":"a.bin"}]}"#;
-const LABELS: &str = r#"[{"id":1,"name":"bug","color":"ff0000"}]"#;
+const LABELS: &str =
+    r#"[{"id":1,"name":"bug","color":"ff0000"},{"id":2,"name":"docs","color":"00ff00"}]"#;
 const MILESTONES: &str = r#"[{"id":1,"title":"v1","state":"open"}]"#;
 /// The board every `project` case names: the one in the captured page [`BOARD_PAGE`].
 pub const BOARD_TITLE: &str = "Fixture Kanban Board";
 
 /// The projects index, one open board, in the shape `templates/projects/list.tmpl` renders.
-const PROJECTS_PAGE: &str = r##"<ul class="project list"><li class="milestone-card">
+const PROJECTS_PAGE: &str = r##"<div class="milestone-list"><li class="milestone-card">
     <h3><a class="muted tw-break-anywhere" href="/o/r/projects/1">Fixture Kanban Board</a></h3>
     <a class="link-action flex-text-inline" href data-url="/o/r/projects/1/close">Close</a>
-    </li></ul>"##;
+    </li></div>"##;
+
+/// The index of the closed ones, and every page past the first.
+const NO_PROJECTS: &str = r#"<div class="milestone-list"></div>"#;
 
 /// The board itself, as a real Forgejo rendered it. See `cmd::project::parse`.
 const BOARD_PAGE: &str = include_str!("../../../tests/fixtures/projects/view-16.0.5.html");
@@ -32,9 +40,22 @@ const ISSUE_PAGE: &str = r#"<div class="issue-title-header" data-issue-id="4"></
 /// Forgejo has no API for projects.
 pub const BOARD: &[(&str, &str)] = &[
     ("/o/r/projects?state=open&page=1", PROJECTS_PAGE),
+    ("/o/r/projects", NO_PROJECTS),
     ("/o/r/projects/1", BOARD_PAGE),
     ("/o/r/issues/4", ISSUE_PAGE),
 ];
+
+/// An issue's page that names the board it is on.
+const CARD_PAGE: &str = r#"<div class="issue-title-header" data-issue-id="4"></div>
+    <div class="ui jump select-project dropdown"></div>
+    <div class="ui select-project list"><div class="selected">
+    <a class="item muted sidebar-item-link" href="/o/r/projects/1"><svg></svg>Fixture Kanban Board</a>
+    </div></div>"#;
+
+/// A board's edit form, in the shape `templates/projects/new.tmpl` renders.
+const BOARD_FORM: &str = r#"<input name="title" placeholder="Title" value="Fixture Kanban Board" autofocus required>
+    <textarea name="content" placeholder="Description">what it is for</textarea>
+    <input type="hidden" name="card_type" value="images_and_text">"#;
 
 /// A hook whose stored `Authorization` header Forgejo returns, and which an edit sends back.
 pub const HOOK: &str = r#"{"id":3,"type":"forgejo","active":true,"events":["push"],
@@ -84,6 +105,11 @@ pub const CASES: &[Case] = &[
         git: checkout,
     },
     Case {
+        argv: &["release", "edit-asset", "v1", "a.bin", "--name", "b.bin", "-R", "o/r"],
+        reads: &[("/api/v1/repos/o/r/releases/tags/v1", RELEASE)],
+        git: checkout,
+    },
+    Case {
         argv: &["release", "upload", "v1", ASSET, "-R", "o/r"],
         reads: &[("/api/v1/repos/o/r/releases/tags/v1", RELEASE)],
         git: checkout,
@@ -96,17 +122,27 @@ pub const CASES: &[Case] = &[
     },
     Case {
         argv: &["label", "create", "bug", "-c", "ff0000", "-R", "o/r"],
-        reads: &[],
+        reads: &[("/api/v1/repos/o/r/labels", "[]")],
         git: checkout,
     },
     Case {
-        argv: &["label", "delete", "bug", "--yes", "-R", "o/r"],
+        argv: &["label", "create", "bug", "-c", "00ff00", "--update-existing", "-R", "o/r"],
+        reads: &[("/api/v1/repos/o/r/labels", LABELS)],
+        git: checkout,
+    },
+    Case {
+        argv: &["label", "delete", "bug", "docs", "--yes", "-R", "o/r"],
         reads: &[("/api/v1/repos/o/r/labels", LABELS)],
         git: checkout,
     },
     Case {
         argv: &["label", "edit", "bug", "--name", "x", "-R", "o/r"],
         reads: &[("/api/v1/repos/o/r/labels", LABELS)],
+        git: checkout,
+    },
+    Case {
+        argv: &["label", "import", LABEL_FILE, "-R", "o/r"],
+        reads: &[("/api/v1/repos/o/r/labels", "[]")],
         git: checkout,
     },
     // ----------------------------------------------------------------------- milestone
@@ -152,7 +188,16 @@ pub const CASES: &[Case] = &[
         git: checkout,
     },
     // ------------------------------------------------------------------------- project
-    Case { argv: &["project", "create", "B", "-R", "o/r"], reads: &[], git: checkout },
+    Case { argv: &["project", "create", "B", "-R", "o/r"], reads: BOARD, git: checkout },
+    Case {
+        argv: &["project", "edit", BOARD_TITLE, "--title", "X", "-R", "o/r"],
+        reads: &[
+            ("/o/r/projects?state=open&page=1", PROJECTS_PAGE),
+            ("/o/r/projects", NO_PROJECTS),
+            ("/o/r/projects/1/edit", BOARD_FORM),
+        ],
+        git: checkout,
+    },
     Case { argv: &["project", "close", BOARD_TITLE, "-R", "o/r"], reads: BOARD, git: checkout },
     Case { argv: &["project", "reopen", BOARD_TITLE, "-R", "o/r"], reads: BOARD, git: checkout },
     Case {
@@ -179,6 +224,11 @@ pub const CASES: &[Case] = &[
             "o/r",
         ],
         reads: BOARD,
+        git: checkout,
+    },
+    Case {
+        argv: &["project", "card", "remove", "4", "-R", "o/r"],
+        reads: &[("/o/r/issues/4", CARD_PAGE)],
         git: checkout,
     },
     Case {

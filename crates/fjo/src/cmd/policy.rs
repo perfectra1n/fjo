@@ -186,6 +186,7 @@ pub const READ_ONLY: &[Reads] = &[
     Reads::only("issue list"),
     Reads::only("issue timeline"),
     Reads::only("issue view"),
+    Reads::only("label export"),
     Reads::only("label list"),
     // `man --dir` writes files, and refuses a dry run itself; without it, it only prints.
     Reads { leaf: "man", writes_with: &["dir"] },

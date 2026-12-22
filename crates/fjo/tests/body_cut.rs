@@ -62,6 +62,7 @@ fn an_answer_cut_short_is_a_network_failure_everywhere() {
         let said = said.split_whitespace().collect::<Vec<_>>().join(" ");
         let advice = "Check the result before retrying a write.";
         assert!(said.contains(advice), "{argv:?}: {said}");
+        assert_eq!(said.contains("may have arrived"), argv.contains(&"POST"), "{argv:?}: {said}");
         assert!(!std::path::Path::new(file).exists(), "{argv:?} left half a file");
     }
 }

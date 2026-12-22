@@ -1801,6 +1801,13 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(
                 Line::step(1, here(ctx, Some(host), "api version", None))
                     .and_text("  (check server availability)"),
+            )
+            .todo(
+                Line::text(
+                    "2. if a large file always stops partway, a proxy in front of the server may \
+                     limit how long or how large an answer can be",
+                )
+                .hang(3),
             ),
 
         Proxy { proxy, cause } => a
