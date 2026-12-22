@@ -102,8 +102,8 @@ impl PowerShellWords {
 /// What bash knows about the line that its words lose: `COMP_LINE`, `COMP_POINT` (a count of
 /// characters) and `COMP_WORDBREAKS`. `COMP_WORDS` splits `localhost:3000` and `--flag=value` into
 /// three words each, and readline replaces only the part of the word after its last break
-/// character, so fjo reads the words from the line itself ([`BashLine::words`]) and hands back
-/// each candidate without the part already typed before that break ([`BashLine::read`]).
+/// character, so fjo reads the words from the line itself and hands back each candidate without the
+/// part already typed before that break ([`BashLine::read`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BashLine {
     pub line: String,
