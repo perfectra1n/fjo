@@ -87,7 +87,8 @@ without a header or added newline.
 
   fjo wiki view Home
   fjo wiki view Home > Home.md
-  fjo wiki view Home --sidebar")]
+  fjo wiki view Home --sidebar
+  fjo wiki view 'Release Process' --web")]
 pub struct ViewArgs {
     /// Page title, or its dashed form
     #[arg(value_name = "PAGE")]
@@ -104,6 +105,10 @@ pub struct ViewArgs {
     /// Print the page's metadata rather than its content
     #[arg(long, conflicts_with_all = ["sidebar", "footer"])]
     pub meta: bool,
+
+    /// Open the page in the browser instead (prints the address when piped)
+    #[arg(short = 'w', long, conflicts_with = "meta")]
+    pub web: bool,
 }
 
 /// `-b`'s help on the wiki's leaves.
@@ -226,6 +231,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         let slug = rt.repo(globals)?.slug.clone();
         match &args.command {
             Cmd::List => list(&api, globals, &slug, emit).await,
+            Cmd::View(a) if a.web => view_web(rt, &slug, a),
             Cmd::View(a) => view(rt, &api, globals, &slug, a, emit).await,
             Cmd::Create(a) => create(rt, globals, &api, &slug, a, emit).await,
             Cmd::Edit(a) => edit(rt, &api, &slug, a, emit).await,
@@ -327,6 +333,18 @@ async fn view(
     );
     pager.finish(|out| out.write_all(body.as_bytes()))?;
     Ok(())
+}
+
+/// `wiki view --web`: the page's address, built locally, so it costs no request. The sidebar and
+/// footer are pages of their own, `_Sidebar` and `_Footer`.
+fn view_web(rt: &Runtime, slug: &RepoSlug, args: &ViewArgs) -> Result<()> {
+    let page = match (args.sidebar, args.footer) {
+        (true, _) => "_Sidebar".to_owned(),
+        (_, true) => "_Footer".to_owned(),
+        (false, false) => wire_name(&args.page),
+    };
+    let url = support::WebUrl::root(rt).repo(slug)?.segment("wiki")?.segment(&page)?;
+    support::Interact::of(rt).open(&url)
 }
 
 /// The rendered page, for a terminal: an underlined title, the markdown, and a pointer at the
@@ -1015,6 +1033,24 @@ mod tests {
             forgejo_core::error::render::render(&e, forgejo_core::error::render::Color::Never);
         assert!(msg.contains("no wiki page"), "{msg}");
         assert!(msg.contains("switched off"), "{msg}");
+    }
+
+    /// `--web` builds the page's address from its dashed name, with no request; the sidebar and
+    /// footer are their own pages.
+    #[test]
+    fn wiki_view_web_builds_the_dashed_page_url() {
+        use crate::cmd::support::testing as t;
+        let fake = std::sync::Arc::new(t::transport());
+        for (argv, want) in [
+            (&["wiki", "view", "Release Process", "--web"][..], "wiki/Release-Process"),
+            (&["wiki", "view", "Home", "-w", "--sidebar"], "wiki/_Sidebar"),
+            (&["wiki", "view", "Home", "-w", "--footer"], "wiki/_Footer"),
+        ] {
+            let (r, out) = t::run_captured(argv, std::sync::Arc::clone(&fake), t::checkout);
+            r.unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+            assert_eq!(out, format!("https://forge.test/o/r/{want}\n"), "{argv:?}");
+        }
+        assert!(t::requests(&fake).is_empty(), "{:?}", t::requests(&fake));
     }
 }
 
