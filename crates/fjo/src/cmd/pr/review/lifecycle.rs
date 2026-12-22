@@ -194,14 +194,17 @@ pub async fn run_submit(
         .map_err(|e| missing_review(e, &found, id))?;
     interact::delivered();
 
-    if sent.id != id || sent.state != event {
-        support::warn(&format!(
+    let ended = if sent.id == id && sent.state == event {
+        Ok(())
+    } else {
+        let why = format!(
             "Forgejo answered with review {} as {}, not {id} as {}",
             sent.id,
             sent.state.as_str(),
             event.as_str()
-        ));
-    }
+        );
+        Err(support::not_made(why).look_with(super::read::view(&found, id)))
+    };
     if verdict {
         super::recorded(&found, &sent, head.as_deref(), false);
     } else if of != head.as_deref() {
@@ -210,8 +213,10 @@ pub async fn run_submit(
              review of the head as it is now"
         ));
     }
-    emit.one_text(&sent, |_| {
-        format!("Submitted review {} on #{n} as {}\n", sent.id, event.as_str())
+    support::print_and_end(ended, || {
+        emit.one_text(&sent, |_| {
+            format!("Submitted review {} on #{n} as {}\n", sent.id, sent.state.as_str())
+        })
     })
 }
 
@@ -378,7 +383,7 @@ pub async fn run_dismiss(
         .await
         .map_err(|e| missing_review(e, &found, id))?;
     interact::delivered();
-    settled(&review, true);
+    settled(&found, &review, true)?;
     emit.one_text(&review, |_| format!("Dismissed review {id} on #{n}\n"))
 }
 
@@ -401,16 +406,18 @@ pub async fn run_undismiss(
         .un_dismiss_pull_review(&found.slug.owner, &found.slug.name, found.index(), id.get())
         .await
         .map_err(|e| missing_review(e, &found, id))?;
-    settled(&review, false);
+    settled(&found, &review, false)?;
     emit.one_text(&review, |_| format!("Restored review {id} on #{n}\n"))
 }
 
-/// Say when the answer to a dismissal, or to taking one back, is not what was asked for.
-fn settled(review: &PullReview, dismissed: bool) {
-    if review.dismissed != dismissed {
-        let now = if review.dismissed { "dismissed" } else { "not dismissed" };
-        support::warn(&format!("Forgejo answered that review {} is {now}", review.id));
+/// Refuses `review`, the answer to a dismissal or to taking one back, that is not what was asked for.
+fn settled(found: &Found, review: &PullReview, dismissed: bool) -> Result<()> {
+    if review.dismissed == dismissed {
+        return Ok(());
     }
+    let now = if review.dismissed { "dismissed" } else { "not dismissed" };
+    let why = format!("Forgejo answered that review {} is {now}", review.id);
+    Err(support::not_made(why).look_with(super::read::view(found, review.id)))
 }
 
 #[cfg(test)]
@@ -599,7 +606,10 @@ mod tests {
         let answer = |dismissed: bool| {
             Canned::json(200, format!(r#"{{"id":9,"state":"APPROVED","dismissed":{dismissed}}}"#))
         };
-        let f = testing::on(f, "POST", &format!("{BASE}/9"), answer(false));
+        let f = testing::on_fn(f, "POST", &format!("{BASE}/9"), |call| {
+            let sent: serde_json::Value = serde_json::from_str(&call.body_str()).unwrap();
+            Canned::json(200, format!(r#"{{"id":9,"state":{}}}"#, sent["event"]))
+        });
         let f = testing::on(f, "POST", &format!("{BASE}/9/dismissals"), answer(true));
         Arc::new(testing::on(f, "POST", &format!("{BASE}/9/undismissals"), answer(false)))
     }

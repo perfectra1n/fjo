@@ -59,35 +59,44 @@ pub struct Args {
 
 #[derive(Debug, Subcommand)]
 pub enum Cmd {
-    /// Create a new repository
+    #[command(about = "Create a new repository")]
     // Boxed: the largest `Args` in the tree, and every command line is one of these enums.
     Create(Box<create::Args>),
-    /// Clone a repository locally, wiring up `upstream` for a fork
+    #[command(about = "Clone a repository locally, wiring up `upstream` for a fork")]
     Clone(clone::Args),
-    /// Fork a repository, and optionally clone it
+    #[command(about = "Fork a repository, and optionally clone it")]
     Fork(fork::Args),
-    /// Import a repository from another forge or a git address
+    #[command(about = "Import a repository from another forge or a git address")]
     Migrate(migrate::Args),
-    /// Show a repository, with its README on a terminal
+    #[command(about = "Show a repository, with its README on a terminal")]
     View(view::Args),
-    /// List repositories for a user or organization
+    #[command(about = "List repositories for a user or organization")]
     List(list::Args),
-    /// Delete a repository
+    #[command(about = "Delete a repository")]
     Delete(archive::DeleteArgs),
-    /// Rename a repository
+    #[command(about = "Rename a repository")]
     Rename(edit::RenameArgs),
-    /// Change a repository's settings
+    #[command(about = "Change a repository's settings")]
     Edit(edit::Args),
-    /// Archive a repository, making it read-only
+    #[command(about = "Archive a repository, making it read-only")]
     Archive(archive::Args),
-    /// Un-archive a repository
+    #[command(
+        about = "Un-archive a repository",
+        long_about = "\
+Un-archive a repository, so that it can be written to again.
+
+  fjo repo unarchive
+  fjo repo unarchive them/proj --yes"
+    )]
     Unarchive(archive::Args),
-    /// Bring a fork's branch up to date with its upstream
+    #[command(about = "Bring a fork's branch up to date with its upstream")]
     Sync(sync::Args),
-    /// Record which remote `fjo` should treat as the repository
-    #[command(name = "set-default")]
+    #[command(
+        about = "Record which remote `fjo` should treat as the repository",
+        name = "set-default"
+    )]
     SetDefault(set_default::Args),
-    /// Show what happened in a repository: pushes, issues, reviews, releases
+    #[command(about = "Show what happened in a repository: pushes, issues, reviews, releases")]
     Activity(activity::Args),
     /// List and view the licence templates `repo create --license` takes
     License {

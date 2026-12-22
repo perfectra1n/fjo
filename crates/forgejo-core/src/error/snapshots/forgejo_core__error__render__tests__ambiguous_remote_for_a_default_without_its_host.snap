@@ -1,0 +1,17 @@
+---
+source: crates/forgejo-core/src/error/render.rs
+expression: "snap(ErrorKind::AmbiguousRemote\n{ candidates: three.collect(), saved: Some(\"o/r\".into()) },\nRequestCtx::default())"
+---
+error: multiple Git remotes match; select a repository
+
+  remotes: r0 → git.example.org/me/r0
+           r1 → codeberg.org/me/r1
+           r2 → git.example.org/me/r2
+  default: o/r, saved without its host
+
+what to do:
+  say which instance the default is on.
+  1. run it again with --host git.example.org  (for one command)
+  or save the choice in Git config, with one of these:
+  2. fjo repo set-default o/r --host git.example.org
+  3. fjo repo set-default o/r --host codeberg.org

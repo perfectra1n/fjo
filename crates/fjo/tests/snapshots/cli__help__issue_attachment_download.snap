@@ -11,8 +11,8 @@ Arguments:
           Issue number, as you would write it: 42 or '#42'
 
   [NAME]...
-          Attachments to download, by name, or by a pattern when none is called that: `*` and `?`
-          stand for any characters and for one
+          Attachments to download, by name, or by a glob when none is called that: `*`, `?`,
+          `[a-z]`, `{a,b}`
 
 Options:
   -p, --pattern <GLOB>

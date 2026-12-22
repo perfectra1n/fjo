@@ -58,7 +58,14 @@ impl Glob {
     /// Whether the whole of `text` matches.
     pub fn matches(&self, text: &str) -> bool {
         let text: Vec<char> = text.chars().collect();
-        self.alternatives.iter().any(|tokens| Matcher::new(tokens, &text).run())
+        self.alternatives.iter().any(|tokens| Matcher::new(tokens, &text, Some('/')).run())
+    }
+
+    /// [`Glob::matches`] for the name of one thing rather than a path: a `/` in it is a character
+    /// like any other, which `*` matches too.
+    pub fn matches_name(&self, name: &str) -> bool {
+        let name: Vec<char> = name.chars().collect();
+        self.alternatives.iter().any(|tokens| Matcher::new(tokens, &name, None).run())
     }
 }
 
@@ -251,13 +258,16 @@ fn class(body: &[char]) -> Token {
 struct Matcher<'a> {
     tokens: &'a [Token],
     text: &'a [char],
+    /// What `*`, `?` and a class stop at.
+    separator: Option<char>,
     /// `failed[t * (text.len() + 1) + i]`: token `t` at text position `i` is known not to match.
     failed: Vec<bool>,
 }
 
 impl<'a> Matcher<'a> {
-    fn new(tokens: &'a [Token], text: &'a [char]) -> Self {
-        Self { tokens, text, failed: vec![false; (tokens.len() + 1) * (text.len() + 1)] }
+    fn new(tokens: &'a [Token], text: &'a [char], separator: Option<char>) -> Self {
+        let failed = vec![false; (tokens.len() + 1) * (text.len() + 1)];
+        Self { tokens, text, separator, failed }
     }
 
     fn run(&mut self) -> bool {
@@ -281,15 +291,15 @@ impl<'a> Matcher<'a> {
         let here = self.text.get(i).copied();
         match token {
             Token::Literal(c) => here == Some(*c) && self.at(t + 1, i + 1),
-            Token::One => here.is_some_and(|c| c != '/') && self.at(t + 1, i + 1),
+            Token::One => here.is_some() && here != self.separator && self.at(t + 1, i + 1),
             Token::Class { negated, ranges } => {
                 let Some(c) = here else { return false };
                 let inside = ranges.iter().any(|(lo, hi)| (*lo..=*hi).contains(&c));
-                inside != *negated && c != '/' && self.at(t + 1, i + 1)
+                inside != *negated && here != self.separator && self.at(t + 1, i + 1)
             }
             Token::Star => {
                 // Zero characters, or one more and stay on the star.
-                self.at(t + 1, i) || (here.is_some_and(|c| c != '/') && self.at(t, i + 1))
+                self.at(t + 1, i) || (here.is_some() && here != self.separator && self.at(t, i + 1))
             }
             Token::Globstar => self.at(t + 1, i) || (here.is_some() && self.at(t, i + 1)),
             Token::Dirs => {

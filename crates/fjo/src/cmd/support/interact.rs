@@ -848,15 +848,14 @@ pub fn delivered() {
 /// command ends here.
 pub fn rescue(result: Result<()>) -> Result<()> {
     let written = WRITTEN.with(|w| w.borrow_mut().take());
-    // A dry run's withheld request is not a failure: it printed the text it would have sent.
-    if let Err(e) = &result
-        && !forgejo_core::dry_run::withheld(e)
-        && let Some(written) = written
-        && let whence = written.whence
-        && let Some(how) = written.save()
-    {
-        let what = whence.said();
-        super::warn(&match super::arrival(e) {
+    result.map_err(|e| {
+        // A dry run's withheld request is not a failure: it printed the text it would have sent.
+        let Some(written) = written.filter(|_| !forgejo_core::dry_run::withheld(&e)) else {
+            return e;
+        };
+        let what = written.whence.said();
+        let Some(how) = written.save() else { return e };
+        super::say_kept(e, |arrival| match arrival {
             None => format!(
                 "{what} was not sent, and is saved; run the command again \
                  with {how}"
@@ -865,9 +864,8 @@ pub fn rescue(result: Result<()>) -> Result<()> {
                 "{what} {arrival}. It is saved: run the command again with \
                  {how}"
             ),
-        });
-    }
-    result
+        })
+    })
 }
 
 impl Written {

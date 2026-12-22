@@ -5,7 +5,7 @@
 //! exclusive scope (`prio/low` and `prio/high`) Forgejo keeps the last of a set, but the new one
 //! of an addition.
 
-use forgejo_core::error::render::{Carried, Command};
+use forgejo_core::error::render::Command;
 use forgejo_core::error::{Error, Result};
 use forgejo_core::http::{Request, encode};
 use forgejo_core::types::ids::IssueIndex;
@@ -87,12 +87,13 @@ impl LabelEdit {
             rest.done(format!("label {} was added to #{this}", names(&there)));
         }
         let left_out = names(&left);
-        let e = support::usage(format!(
+        let e = support::not_made(format!(
             "Forgejo left out label {left_out} and gave no reason. See the labels of {} with \
              `{}`: it may be gone, or of one exclusive scope with another",
             at.slug,
             support::command("label list").with_repo(at.slug),
-        ));
+        ))
+        .look_with(view(at, this));
         rest.failed_first(format!("add label {left_out} to #{this}"), e, |cmd| ask(cmd, &left))
     }
 
@@ -109,7 +110,9 @@ impl LabelEdit {
         }
         match read(at, this).await {
             Ok(now) => self.settle(at, this, now, rest).await.map(|_| ()),
-            Err(e) => rest.failed_apart(&self.read_back(this, rest), e, Some(view(at, this))),
+            Err(e) => {
+                rest.failed_apart(&self.read_back(this, rest), e, Some(view(at, this).into()))
+            }
         }
     }
 
@@ -154,7 +157,7 @@ impl LabelEdit {
                     rest.done(removed(label));
                     continue;
                 }
-                Ok(false) => still_attached(at.slug, this, label),
+                Ok(false) => still_attached(at, this, label),
                 Err(e) => e,
             };
             rest.failed_apart(&remove(label), e, None)?;
@@ -165,13 +168,13 @@ impl LabelEdit {
         let now = match read(at, this).await {
             Ok(now) => now,
             Err(e) => {
-                rest.failed_apart(&self.read_back(this, rest), e, Some(view(at, this)))?;
+                rest.failed_apart(&self.read_back(this, rest), e, Some(view(at, this).into()))?;
                 return Ok(now);
             }
         };
         for label in missed(&now, rest) {
             rest.not_done(&removed(&label));
-            rest.failed_apart(&remove(&label), still_attached(at.slug, this, &label), None)?;
+            rest.failed_apart(&remove(&label), still_attached(at, this, &label), None)?;
         }
         Ok(now)
     }
@@ -184,8 +187,8 @@ async fn read(at: At<'_>, this: IssueIndex) -> Result<Vec<Label>> {
 }
 
 /// The command that shows `this`.
-fn view(at: At<'_>, this: IssueIndex) -> Carried {
-    support::command("issue view").operand(&this.to_string()).with_repo(at.slug).into()
+fn view(at: At<'_>, this: IssueIndex) -> Command {
+    support::command("issue view").operand(&this.to_string()).with_repo(at.slug)
 }
 
 /// `cmd`, an `edit`, with the flags that add `labels`.
@@ -270,11 +273,12 @@ fn is_an_organizations(label: &Label) -> bool {
 
 /// A label [`detach`] was asked to take off and the issue still carries: Forgejo took the
 /// identifier for another label, and answers a removal of one that is not attached with success.
-fn still_attached(slug: &RepoSlug, this: IssueIndex, label: &Label) -> Error {
-    support::usage(format!(
-        "label {:?} is still attached to #{this}: another label of {slug} has that name or \
+fn still_attached(at: At<'_>, this: IssueIndex, label: &Label) -> Error {
+    support::not_made(format!(
+        "label {:?} is still attached to #{this}: another label of {} has that name or \
          number, and Forgejo resolves a removal to it. Rename one of the two, or remove the label \
          in a browser",
-        label.name,
+        label.name, at.slug,
     ))
+    .look_with(view(at, this))
 }

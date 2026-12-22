@@ -6,6 +6,7 @@
 use clap::Args as ClapArgs;
 use forgejo_client::Api;
 use forgejo_core::error::Resource;
+use forgejo_core::error::render::Command;
 use forgejo_core::types::ids::ReviewId;
 use forgejo_core::{Error, Result};
 use forgejo_model::{PullReview, PullReviewComment};
@@ -131,6 +132,12 @@ pub(super) async fn get(api: &Api, found: &Found, id: ReviewId) -> Result<PullRe
         .get_pull_review(&found.slug.owner, &found.slug.name, found.index(), id.get())
         .await
         .map_err(|e| missing_review(e, found, id))
+}
+
+/// The command that shows review `id` of `found`.
+pub(super) fn view(found: &Found, id: ReviewId) -> Command {
+    let view = found.command("pr review view").operand(&found.pr.number.to_string());
+    view.flag_value("--review", &id.to_string())
 }
 
 /// A 404 from a review route as "review N does not exist": the pull request was just found.

@@ -2,7 +2,12 @@
 source: crates/fjo/tests/cli.rs
 expression: help
 ---
-Archive a repository, making it read-only
+Archive a repository.
+
+An archived repository is read-only until it is un-archived.
+
+  fjo repo archive
+  fjo repo archive them/proj --yes
 
 Usage: fjo repo archive [OPTIONS] [REPOSITORY]
 

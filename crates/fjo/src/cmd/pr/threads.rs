@@ -238,18 +238,21 @@ pub(crate) async fn run_reply(
         .await?;
     support::interact::delivered();
 
-    // Printed before the next step can fail: a script needs the reply's id either way. An output
-    // that cannot be written does not keep the thread from being resolved.
-    let printed = if emit.machine() { emit.json(&reply) } else { emit.line(&reply.html_url) };
-    if args.resolve {
+    let ended = if args.resolve {
         set_resolved(rt, &found.slug, thread, true).await.map_err(|e| {
             let mut steps = Steps::default();
             steps.done(format!("the reply was added ({})", reply.html_url));
             let retry = resolving(globals, &found, true, &[thread]);
             steps.failed(format!("resolve the thread of comment {}", root.id), e, [retry])
-        })?;
-    }
-    printed
+        })
+    } else {
+        Ok(())
+    };
+    // A script needs the reply's id either way, and an output that cannot be written does not keep
+    // the thread from being resolved.
+    support::print_and_end(ended, || {
+        if emit.machine() { emit.json(&reply) } else { emit.line(&reply.html_url) }
+    })
 }
 
 // ------------------------------------------------------------------------------ resolve/unresolve

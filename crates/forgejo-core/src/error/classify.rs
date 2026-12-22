@@ -940,6 +940,19 @@ pub fn repo_slug_of(path: &str) -> Option<String> {
     }
 }
 
+/// Whether `body` is a 404 that Forgejo's API wrote itself, rather than a proxy in front of it or a
+/// web page: the message with the address of the API's documentation beside it (`APINotFound` and
+/// `APIError` in `services/context/api.go`), or `null`, which the attachment routes answer.
+pub fn is_forgejos_404(body: &[u8]) -> bool {
+    match serde_json::from_slice(body) {
+        Ok(serde_json::Value::Null) => true,
+        Ok(serde_json::Value::Object(said)) => {
+            ["message", "url"].iter().all(|key| said.get(*key).is_some_and(|v| v.is_string()))
+        }
+        _ => false,
+    }
+}
+
 /// Whether a 404 on this path warrants the one cheap `GET /repos/{owner}/{repo}` probe.
 ///
 /// Only for paths *under* a repository — probing `/repos/{o}/{r}` itself would just repeat the

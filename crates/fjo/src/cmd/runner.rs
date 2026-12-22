@@ -395,7 +395,7 @@ impl<'a> Runners<'a> {
             RunnerRef::Id(id) => return self.get(*id).await,
             RunnerRef::Name(name) => {
                 let all = self.all().await?;
-                return named(&all.runners, name).cloned().map_err(|miss| {
+                return named(&all.runners, name, Matching::IgnoreCase).cloned().map_err(|miss| {
                     match (miss, all.settled) {
                         (Miss::None { .. }, false) => self.moved(name),
                         (miss, _) => self.missed(name, miss),
@@ -410,7 +410,7 @@ impl<'a> Runners<'a> {
         };
         // The 404 is the answer to what was asked: a list that cannot be read does not replace it.
         let Ok(all) = self.all().await else { return Err(miss) };
-        match named(&all.runners, typed) {
+        match named(&all.runners, typed, Matching::IgnoreCase) {
             Ok(r) => {
                 support::warn(&format!(
                     "note: no runner of {} has id {id}; this is the one named {typed} (id {})",
@@ -428,7 +428,9 @@ impl<'a> Runners<'a> {
     async fn to_change(&self, all: Option<&All>, wanted: &RunnerRef) -> Result<ActionRunner> {
         let (id, typed) = match (wanted, all) {
             (RunnerRef::Name(name), Some(all)) if all.settled => {
-                return named(&all.runners, name).cloned().map_err(|miss| self.missed(name, miss));
+                return named(&all.runners, name, Matching::Exact)
+                    .cloned()
+                    .map_err(|miss| self.missed(name, miss));
             }
             (RunnerRef::Name(name), _) => return Err(self.moved(name)),
             (RunnerRef::Id(id), _) => return self.get(*id).await,
@@ -440,7 +442,7 @@ impl<'a> Runners<'a> {
         };
         // Said when it can be; the 404 is the answer either way.
         if let Ok(all) = self.all().await
-            && !matches!(named(&all.runners, typed), Err(Miss::None { .. }))
+            && !matches!(named(&all.runners, typed, Matching::Exact), Err(Miss::None { .. }))
         {
             support::warn(&format!(
                 "note: {typed} is read as an id, and no runner of {} has it; one is named that: \
@@ -557,11 +559,14 @@ struct All {
 const LOOKUP_PAGE: i32 = 50;
 const LIST_READS: usize = 3;
 
+/// The one of `all` called `name`: by [`Matching::Exact`] to unregister it, since a second run would
+/// otherwise take the one that differs only in case.
 fn named<'a>(
     all: &'a [ActionRunner],
     name: &str,
+    rule: Matching,
 ) -> std::result::Result<&'a ActionRunner, Miss<'a, ActionRunner>> {
-    pick(all, name, |r| r.name.as_str(), Matching::IgnoreCase)
+    pick(all, name, |r| r.name.as_str(), rule)
 }
 
 /// What unregistering a runner does to the job it is running: Forgejo refuses every later report

@@ -249,17 +249,14 @@ async fn single(
     // body as well would double it. `-i` is the explicit request to see it regardless. Nor is the
     // body of a 404 that means the deletion was done an answer to print.
     if args.include || (failure.is_none() && !resp.gone) {
-        let written = write_response(rt, globals, args, pipeline, &req, &resp);
+        let write = || write_response(rt, globals, args, pipeline, &req, &resp);
         let answered = || serde_json::from_slice(&resp.body).ok();
-        match failure {
-            None => return crate::cmd::support::emit::printed(written, answered),
-            Some(_) => written?,
-        }
+        return match failure {
+            None => crate::cmd::support::emit::printed(write(), answered),
+            Some(e) => crate::cmd::support::print_and_end(Err(e), write),
+        };
     }
-    match failure {
-        Some(e) => Err(e),
-        None => Ok(()),
-    }
+    failure.map_or(Ok(()), Err)
 }
 
 fn write_response(

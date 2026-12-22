@@ -2,7 +2,9 @@
 source: crates/fjo/tests/cli.rs
 expression: help
 ---
-Usage against the rules that apply
+Show usage against the quota rules for a user or organization.
+
+No checkout is required. The USED column totals the usage covered by each rule.
 
 Usage: fjo quota status [OPTIONS]
 

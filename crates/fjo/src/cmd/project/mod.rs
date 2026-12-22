@@ -24,6 +24,7 @@ use forgejo_core::types::ids::{IssueId, IssueIndex, ProjectId};
 pub use parse::{Board, Card, Column, ProjectRef, parse_board, parse_index, parse_issue_id};
 
 use crate::args::{ColorEdit, StateFilter, YesArg};
+use crate::cmd::support::resolve::Matching;
 use crate::cmd::support::steps::Steps;
 use crate::cmd::support::targets::Plan;
 use crate::cmd::support::{self, Emit, FieldTable, Prepared, Shown, Window};
@@ -43,8 +44,9 @@ const LONG_ABOUT: &str = "\
 Manage project boards (kanban).
 
 Boards are named by title, not by id. Titles match ignoring case, an exact
-match wins, and an ambiguous title is refused rather than guessed. Closed
-boards are searched too, so closing one does not make it unreachable.
+match wins, and an ambiguous title is refused rather than guessed. `edit` and
+`delete` take the exact title. Closed boards are searched too, so closing one
+does not make it unreachable.
 
 These are web-only routes: Forgejo has no REST API for projects, so they
 need a session rather than a token. Sign in with
@@ -550,7 +552,8 @@ async fn cmd_edit(
     patch.check()?;
     let scope = Scope::resolve(rt, globals, a.name.scope.owner.as_deref())?;
     let all = ops::list(rt, &scope, StateFilter::All).await?;
-    let board = ops::find_in(&all, &scope, &a.name.title, By::TitleOrId(a.name.id))?;
+    let board =
+        ops::find_in(&all, &scope, &a.name.title, By::TitleOrId(a.name.id), Matching::Exact)?;
     if let Some(title) = &a.new_title {
         let others = all.iter().filter(|other| other.id != board.id);
         if let Some(other) = ops::taken(others, &scope, title)? {
@@ -573,7 +576,7 @@ async fn set_state(
     emit: &mut Emit,
 ) -> Result<()> {
     let scope = Scope::resolve(rt, globals, a.scope.owner.as_deref())?;
-    let plan = boards(rt, &scope, a).await?;
+    let plan = boards(rt, &scope, a, Matching::IgnoreCase).await?;
     plan.run(async |found| {
         ops::set_state(rt, &scope, found.id, action).await?;
         emit.line(&format!("✓ {said} board {:?}", found.title))
@@ -588,7 +591,7 @@ async fn cmd_delete(
     emit: &mut Emit,
 ) -> Result<()> {
     let scope = Scope::resolve(rt, globals, a.targets.scope.owner.as_deref())?;
-    let plan = boards(rt, &scope, &a.targets).await?;
+    let plan = boards(rt, &scope, &a.targets, Matching::Exact).await?;
     // Deleting a board destroys its columns and its cards' placement. Confirming is the house
     // rule for a destructive verb, and `--yes` is how a script says it meant it.
     plan.confirm(a.yes, |found| format!("delete board {:?} and its columns", found.title))?;
@@ -599,15 +602,20 @@ async fn cmd_delete(
     .await
 }
 
-/// Every board named, found before any is changed.
-async fn boards(rt: &mut Runtime, scope: &Scope<'_>, a: &TargetsArgs) -> Result<Plan<ProjectRef>> {
+/// Every board named, found by `rule` before any is changed.
+async fn boards(
+    rt: &mut Runtime,
+    scope: &Scope<'_>,
+    a: &TargetsArgs,
+    rule: Matching,
+) -> Result<Plan<ProjectRef>> {
     if a.id.is_some() && a.titles.len() > 1 {
         return Err(usage("--id picks one board, so it takes one title"));
     }
     let all = ops::list(rt, scope, StateFilter::All).await?;
     Plan::resolve(
         &a.titles,
-        async |title: &String| ops::find_in(&all, scope, title, By::TitleOrId(a.id)).cloned(),
+        async |title: &String| ops::find_in(&all, scope, title, By::TitleOrId(a.id), rule).cloned(),
         |board| board.id,
     )
     .await

@@ -66,15 +66,15 @@ pub struct Args {
 pub enum Cmd {
     /// List the pages
     List,
-    /// Show one page
+    #[command(about = "Show one page")]
     View(ViewArgs),
-    /// Create a page
+    #[command(about = "Create a page")]
     Create(CreateArgs),
-    /// Change a page's content or title
+    #[command(about = "Change a page's content or title")]
     Edit(EditArgs),
     /// Delete a page
     Delete(DeleteArgs),
-    /// A page's commit history
+    #[command(about = "A page's commit history")]
     Revisions(RevisionsArgs),
 }
 

@@ -20,7 +20,7 @@ use std::iter;
 use std::str::FromStr;
 
 use forgejo_client::Api;
-use forgejo_core::error::Result;
+use forgejo_core::error::{Error, Result};
 use forgejo_core::types::RepoSlug;
 use forgejo_model::{BranchProtection, TagProtection};
 use serde::Serialize;
@@ -285,6 +285,23 @@ pub fn find<'a, R: Rule>(
     lookup: RuleLookup<'_>,
     slug: &RepoSlug,
 ) -> Result<Option<&'a R>> {
+    if let Some(rule) = find_exact(rules, lookup, slug)? {
+        return Ok(Some(rule));
+    }
+    let typed = lookup.to_string();
+    Ok(rules.iter().find(|r| {
+        R::NAMES_IGNORE_CASE
+            && !glob::is_glob(r.pattern())
+            && resolve::same_name_ci(r.pattern(), &typed)
+    }))
+}
+
+/// [`find`], but only the rule spelled as `lookup` is.
+fn find_exact<'a, R: Rule>(
+    rules: &'a [R],
+    lookup: RuleLookup<'_>,
+    slug: &RepoSlug,
+) -> Result<Option<&'a R>> {
     for name in lookup.tries() {
         match resolve::pick(rules, &name, |r| r.pattern(), Matching::Exact) {
             Ok(rule) => return Ok(Some(rule)),
@@ -295,12 +312,7 @@ pub fn find<'a, R: Rule>(
             }
         }
     }
-    let typed = lookup.to_string();
-    Ok(rules.iter().find(|r| {
-        R::NAMES_IGNORE_CASE
-            && !glob::is_glob(r.pattern())
-            && resolve::same_name_ci(r.pattern(), &typed)
-    }))
+    Ok(None)
 }
 
 /// The rule Forgejo applies to the branch `name` among `rules`, in the order it lists them: names
@@ -328,16 +340,28 @@ pub fn require<'a, R: Rule>(
     lookup: RuleLookup<'_>,
     slug: &RepoSlug,
 ) -> Result<&'a R> {
-    find(rules, lookup, slug)?.ok_or_else(|| {
-        Miss::<R>::None { known: rules.iter().map(Rule::pattern).collect() }.into_error(
-            R::NOUN,
-            &lookup.to_string(),
-            slug,
-            // A miss lists patterns, never a route.
-            "",
-            |r: &R| r.key().to_string(),
-        )
-    })
+    find(rules, lookup, slug)?.ok_or_else(|| no_rule(rules, lookup, slug))
+}
+
+/// [`require`] for a removal, which takes the exact name: a repository can have the rules `main`
+/// and `Main`, and an `unprotect main` typed twice would otherwise remove both.
+pub fn require_exact<'a, R: Rule>(
+    rules: &'a [R],
+    lookup: RuleLookup<'_>,
+    slug: &RepoSlug,
+) -> Result<&'a R> {
+    find_exact(rules, lookup, slug)?.ok_or_else(|| no_rule(rules, lookup, slug))
+}
+
+fn no_rule<R: Rule>(rules: &[R], lookup: RuleLookup<'_>, slug: &RepoSlug) -> Error {
+    Miss::<R>::None { known: rules.iter().map(Rule::pattern).collect() }.into_error(
+        R::NOUN,
+        &lookup.to_string(),
+        slug,
+        // A miss lists patterns, never a route.
+        "",
+        |r: &R| r.key().to_string(),
+    )
 }
 
 /// Refuse, before any write, an `ORG/TEAM` that cannot be on an allow-list of `slug`: one of an

@@ -2,7 +2,13 @@
 source: crates/fjo/tests/cli.rs
 expression: help
 ---
-Create a rule (admin)
+Create a quota rule (admin required).
+
+Attach it to a group with `fjo quota groups add-rule GROUP RULE` to apply it.
+
+  fjo quota rules create small --bytes 1GiB --subject size:all
+  fjo quota rules create no-lfs --bytes 0 --subject size:git:lfs
+  fjo quota rules create exempt --bytes unlimited --subject size:all
 
 Usage: fjo quota rules create [OPTIONS] --bytes <SIZE> --subject <SUBJECT> <NAME>
 

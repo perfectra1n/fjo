@@ -9,5 +9,7 @@ error: multiple Git remotes match; select a repository
 
 what to do:
   choose which remote repository to use.
-  1. fjo repo set-default  (save the choice in Git config)
-  2. run it again with -R OWNER/NAME  (choose for one command)
+  1. run it again with --host git.example.org  (for one command)
+  or save the choice in Git config, with one of these:
+  2. fjo repo set-default me/fjo --host git.example.org
+  3. fjo repo set-default perf3ct/fjo --host codeberg.org

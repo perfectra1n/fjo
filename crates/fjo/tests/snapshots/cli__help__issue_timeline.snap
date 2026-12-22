@@ -2,7 +2,13 @@
 source: crates/fjo/tests/cli.rs
 expression: help
 ---
-Show what happened on an issue, oldest first
+Show what happened on an issue, oldest first: comments, labels, assignments,
+state changes, references and the rest.
+
+--json has the text of the comments as well.
+
+  fjo issue timeline 42
+  fjo issue timeline 42 --since 7d
 
 Usage: fjo issue timeline [OPTIONS] <NUMBER>
 

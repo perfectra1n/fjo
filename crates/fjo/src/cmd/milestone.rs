@@ -606,6 +606,8 @@ async fn members(cx: &mut Cx, a: &MembersArgs, change: Change) -> Result<()> {
     let plan = Plan::resolve(&a.numbers, get, |issue| issue.number).await?;
     let within = |issue: &Issue| issue.milestone.as_ref().is_some_and(|m| m.id == milestone.id);
     let wanted = change == Change::Add;
+    let view =
+        |n: IssueIndex| support::command("issue view").with_repo(&slug).operand(&n.to_string());
     plan.run(async |issue| {
         let (now, changed) = if within(&issue) == wanted {
             (issue, false)
@@ -617,10 +619,10 @@ async fn members(cx: &mut Cx, a: &MembersArgs, change: Change) -> Result<()> {
             let id = |issue: &Issue| issue.milestone.as_ref().map(|m| m.id);
             if within(&now) != wanted && id(&now) != id(&issue) {
                 let title = now.milestone.as_ref().map(|m| m.title.as_str());
-                return Err(meta::moved(now.number, title));
+                return Err(meta::moved(now.number, title).look_with(view(now.number)));
             }
             if within(&now) != wanted {
-                return Err(meta::not_made("milestone", &slug));
+                return Err(meta::not_made("milestone", &slug).look_with(view(now.number)));
             }
             (now, true)
         };
