@@ -676,7 +676,7 @@ async fn token_create(
         // repository`, which is how this command failed on every server until now.
         repositories: None,
     };
-    let created = basic.user().create_token(&username, &body).await?;
+    let created = support::token::create(basic.client(), &username, &body).await?;
 
     // The value, once. On stderr so that `--jq .sha1` (stdout) stays clean.
     support::note(rt.term(), "save this token now; Forgejo will not show it again");

@@ -1040,7 +1040,16 @@ impl Client {
         }
         let (status, headers, body) = resp.into_parts();
         let bytes = collect(body).await.unwrap_or_default();
-        Err(self.error_from(req, status.as_u16(), &headers, &bytes).await)
+        let e = self.error_from(req, status.as_u16(), &headers, &bytes).await;
+        let to = headers.get(http::header::LOCATION).and_then(|to| to.to_str().ok());
+        Err(match to {
+            Some(to) if req.no_redirects && status.is_redirection() => e.with_hint(format!(
+                "the server redirected this to {}, and fjo does not follow a redirect of it; use \
+                 the address the instance itself uses",
+                redact::url(to)
+            )),
+            _ => e,
+        })
     }
 
     /// Send with retry, returning whatever status came back.

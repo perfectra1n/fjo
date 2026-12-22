@@ -741,6 +741,57 @@ fn a_token_in_an_unreadable_answer_is_not_printed() {
     }
 }
 
+/// Bug this prevents: an empty token saved as the login, or printed as the result; a redirect
+/// followed as a `GET`, whose answer is no new token; and a token left on the account by an
+/// answer that was lost, which the error did not name.
+#[test]
+fn a_token_that_may_have_been_made_is_named_and_never_saved_empty() {
+    let answers: [(Answer, bool); 5] = [
+        (Answer(201, Vec::new(), r#"{"id":7,"name":"ci","sha1":""}"#.into()), true),
+        (Answer(200, Vec::new(), "{}".into()), true),
+        (Answer(201, Vec::new(), "<html>".into()), true),
+        (Answer(502, Vec::new(), "{}".into()), true),
+        (Answer(303, vec![("Location", "/api/v1/user".into())], String::new()), false),
+    ];
+    for (answer, may_be_there) in answers {
+        let dir = tmp();
+        let said = answer.0;
+        let server = Server::start(move |asked| match asked.method.as_str() {
+            "POST" => Answer(answer.0, answer.1.clone(), answer.2.clone()),
+            _ => Answer::user("ada"),
+        });
+        let login = ["auth", "login", "--with-password", "--create-token", "--login", "ada"];
+        let makes: [&[&str]; 2] = [
+            &[&login[..], &["--token-name", "ci"]].concat(),
+            &["user", "token", "create", "ci", "--username", "ada", "--scope", "read:user"],
+        ];
+        for args in makes {
+            let mut run = cmd(dir.path());
+            if args[0] == "user" {
+                run.env("FORGEJO_TOKEN", "tok");
+            }
+            let out = run
+                .args(args)
+                .args(["--host", &server.base])
+                .write_stdin("hunter2\n")
+                .output()
+                .unwrap();
+            let err = String::from_utf8_lossy(&out.stderr);
+            // A note is wrapped to the width.
+            let err = err.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(!out.status.success() && out.stdout.is_empty(), "{said} {args:?}: {err}");
+            let page = format!("{}/user/settings/applications", server.base);
+            assert_eq!(err.contains("a token named ci may have been made"), may_be_there, "{err}");
+            assert_eq!(err.contains(&page), may_be_there, "{err}");
+            assert_eq!(err.contains("does not follow a redirect"), said == 303, "{err}");
+            assert!(!dir.path().join("hosts.toml").exists(), "{said}");
+            let asked = server.take();
+            assert_eq!(asked.iter().filter(|a| a.method == "POST").count(), 1, "{asked:?}");
+            assert_eq!(asked.last().unwrap().method, "POST", "{said}: nothing after it: {asked:?}");
+        }
+    }
+}
+
 /// Bug this prevents: a flag that means nothing alone ignored, or `--scope`, the spelling `user
 /// token create` has, refused or dropping what `--scopes` named.
 #[test]

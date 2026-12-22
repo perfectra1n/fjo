@@ -390,7 +390,7 @@ fn as_message(v: &serde_json::Value) -> Option<String> {
 }
 
 /// What an error says for the body of an answer that can hold a credential.
-pub(crate) const WITHHELD: &str = "(not shown: this answer can hold a credential)";
+pub const WITHHELD: &str = "(not shown: this answer can hold a credential)";
 
 /// The start of a body, for an error that quotes it. Its URLs lose their credentials, and its
 /// fields named for a secret their values, before it is cut: in half a userinfo nothing says that

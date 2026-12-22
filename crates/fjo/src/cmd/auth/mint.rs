@@ -174,14 +174,13 @@ fn mint(
 /// `POST /users/{login}/tokens` on a password-authenticated `client`. The login is asked of
 /// `GET /user`: an email address signs in as well, and that route knows accounts by login alone.
 async fn mint_with(client: &Client, name: &TokenName, scopes: &[Scope]) -> Result<Minted> {
-    let api = User::new(client);
-    let login = api.get_current().await?.login;
+    let login = User::new(client).get_current().await?.login;
     let body = CreateAccessTokenOption {
         name: name.0.clone(),
         scopes: Some(scopes.iter().map(ToString::to_string).collect()),
         repositories: None,
     };
-    let made = api.create_token(&login, &body).await.map_err(|e| {
+    let made = support::token::create(client, &login, &body).await.map_err(|e| {
         if name_in_use(&e) {
             support::usage(format!(
                 "{login} already has a token named {}; choose another name with --token-name",
