@@ -56,6 +56,7 @@ pub mod schema;
 pub mod search;
 pub mod secret;
 pub mod status;
+pub mod status_checks;
 pub mod stopwatch;
 pub mod support;
 pub mod team;

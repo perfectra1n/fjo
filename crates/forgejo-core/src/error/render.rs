@@ -27,10 +27,10 @@ use anstyle::{AnsiColor, Style};
 
 use super::read_back::{ReadBack, read_back};
 use super::{
-    AgitRemedy, Attempt, CallbackFailure, CredentialKind, Error, ErrorKind, FailedCheck, FailedRun,
-    FetchFailure, FieldError, KeyringCause, Phase, RedirectRefusal, RemoteCandidate, RequestCtx,
-    Resource, StepFailure, TargetsPhase, TlsProblem, TokenSource, UpgradeProblem, WarningFix,
-    WebAnswer,
+    AgitRemedy, Attempt, CallbackFailure, CheckSubject, CredentialKind, Error, ErrorKind,
+    FailedCheck, FailedRun, FetchFailure, FieldError, KeyringCause, Phase, RedirectRefusal,
+    RemoteCandidate, RequestCtx, Resource, StepFailure, TargetsPhase, TlsProblem, TokenSource,
+    UpgradeProblem, WarningFix, WebAnswer,
 };
 use crate::config::HostFlag;
 use crate::types::{RepoRef, RepoSlug};
@@ -494,7 +494,7 @@ fn not_found_headline(
 /// Rust string literal (`"my team"`), which keeps a name with a space in it one name and shows a
 /// control character as an escape rather than sending it to the terminal. Prose, not a command:
 /// a command quotes with [`shell_word`](crate::dry_run::shell_word).
-fn prose_name(name: &str) -> std::borrow::Cow<'_, str> {
+pub(crate) fn prose_name(name: &str) -> std::borrow::Cow<'_, str> {
     if name.is_empty() || name.chars().any(|c| c.is_whitespace() || c.is_control()) {
         format!("{name:?}").into()
     } else {
@@ -614,14 +614,17 @@ pub fn headline(kind: &ErrorKind) -> String {
                 None => format!("operation unavailable in the current state of {what}"),
             }
         }
-        ChecksPending { pr, .. } => {
-            format!("checks are pending on pull request {pr}")
+        ChecksPending { subject, .. } => {
+            format!("checks are pending on {}", subject.describe())
         }
-        ChecksFailed { pr, failed, .. } => match failed.len() {
-            1 => format!("a check on pull request {pr} failed"),
-            0 => format!("the checks on pull request {pr} did not pass"),
-            n => format!("{n} checks on pull request {pr} failed"),
-        },
+        ChecksFailed { subject, failed, .. } => {
+            let what = subject.describe();
+            match failed.len() {
+                1 => format!("a check on {what} failed"),
+                0 => format!("the checks on {what} did not pass"),
+                n => format!("{n} checks on {what} failed"),
+            }
+        }
         RunFailed { run, conclusion, .. } => match conclusion.trim() {
             "" => format!("workflow run {run} did not succeed"),
             c => format!("workflow run {run} ended in {c}"),
@@ -1152,7 +1155,7 @@ impl Command {
         let settled = self.host.is_some()
             && !filled
             && !among(words, CHECKOUT)
-            && !(among(words, &["pr"]) && self.operands.is_empty())
+            && !(among(words, &["commit", "pr"]) && self.operands.is_empty())
             && (self.repo.is_some() || among(words, INSTANCE));
         let dir = self.cwd.as_deref().filter(|_| !settled && !among(words, LOCAL))?;
         Some(dir.to_string_lossy())
@@ -1386,6 +1389,12 @@ pub fn ci_command(
     }
 }
 
+/// The command that shows `subject`'s checks again, with its operand quoted.
+fn recheck(subject: &CheckSubject, host: Option<&str>, repo: Option<&RepoSlug>) -> Command {
+    let (words, operand) = subject.recheck();
+    command_with(words, &[operand], host, repo)
+}
+
 /// [`command`] on the instance the command ran against ([`RequestCtx::instance`]), or on
 /// `fallback` — the host the error itself names — until that is known.
 fn here(ctx: &RequestCtx, fallback: Option<&str>, words: &str, repo: Option<&RepoSlug>) -> String {
@@ -1530,6 +1539,19 @@ fn fields_facts(mut a: Advice, fields: &[FieldError]) -> Advice {
         };
     }
     a
+}
+
+/// What a set of checks was about, as the first fact: `pull request: 42`, or `commit: main`
+/// with the resolved full SHA unless the revision is that SHA (in any case), so the reader
+/// always sees which commit the checks are on.
+fn subject_fact(a: Advice, subject: &CheckSubject) -> Advice {
+    match subject {
+        CheckSubject::PullRequest { index } => a.fact("pull request", index),
+        CheckSubject::Commit { rev, sha } if rev.eq_ignore_ascii_case(sha.as_str()) => {
+            a.fact("commit", rev)
+        }
+        CheckSubject::Commit { rev, sha } => a.fact("commit", format!("{rev} ({sha})")),
+    }
 }
 
 /// A porcelain command that lists things of this kind, for a `ResourceNotFound` remedy: in
@@ -2556,26 +2578,30 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 "changing token scopes does not resolve a state conflict.",
             )),
 
-        ChecksPending { repo, pr, pending } => {
+        ChecksPending { repo, subject, pending } => {
             let (host, slug) = addressed(repo.as_ref(), ctx);
             let host = host.as_deref();
-            let a = a
-                .fact("pull request", pr)
+            let a = subject_fact(a, subject)
                 .fact("repository", repo.as_ref().map(ToString::to_string).unwrap_or_default())
                 .fact(
                     "still running",
                     if pending.is_empty() { String::new() } else { pending.join(", ") },
                 );
-            a.todo(Line::text(
-                "wait for the pending checks to finish.",
-            ))
-            .todo(Line::step(1, command(&format!("pr checks {pr}"), host, slug)).and_text("  (run it again in a minute)"))
-            .todo(
-                Line::text("2. or enable automatic merge: ")
-                    .and_cmd(command_with(&format!("pr merge {pr}"), &[], host, slug).flag("--auto"))
-                    .hang(3),
-            )
-            .todo(Line::note(
+            let a = a
+                .todo(Line::text(
+                    "wait for the pending checks to finish.",
+                ))
+                .todo(Line::step(1, recheck(subject, host, slug)).and_text("  (run it again in a minute)"));
+            // Only a pull request has a merge to automate.
+            let a = match subject {
+                CheckSubject::PullRequest { index } => a.todo(
+                    Line::text("2. or enable automatic merge: ")
+                        .and_cmd(command_with("pr merge", &[index], host, slug).flag("--auto"))
+                        .hang(3),
+                ),
+                CheckSubject::Commit { .. } => a,
+            };
+            a.todo(Line::note(
                 "pending checks return exit code 8. Rate limits also use this code.",
             ))
         }
@@ -2583,10 +2609,10 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
         // No invented remedy. The checks table printed directly above already names the check
         // that failed, and fjo does not know why it failed — a status check is a name, a state
         // and a URL. So the advice is the URL, and the reason there is no `fjo run view` here.
-        ChecksFailed { repo, pr, failed } => {
+        ChecksFailed { repo, subject, failed } => {
             let (host, slug) = addressed(repo.as_ref(), ctx);
             let host = host.as_deref();
-            let mut a = a.fact("pull request", pr).fact("repository", repo.as_ref().map(ToString::to_string).unwrap_or_default());
+            let mut a = subject_fact(a, subject).fact("repository", repo.as_ref().map(ToString::to_string).unwrap_or_default());
             for (i, FailedCheck { name, url }) in failed.iter().enumerate() {
                 let text = match url.as_deref() {
                     Some(u) => format!("{name} — {u}"),
@@ -2613,15 +2639,19 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                     .hang(3),
                 )
             };
-            a.todo(
-                Line::step(2, command_with(&format!("pr checks {pr}"), &[], host, slug).flag("--web"))
-                    .and_text("  (the same checks in a browser)"),
-            )
-            .todo(Line::note(
+            // Forgejo shows a commit's checks on no page of their own.
+            let a = match subject {
+                CheckSubject::PullRequest { .. } => a.todo(
+                    Line::step(2, recheck(subject, host, slug).flag("--web"))
+                        .and_text("  (the same checks in a browser)"),
+                ),
+                CheckSubject::Commit { .. } => a,
+            };
+            a.todo(Line::note(
                 "checks may come from external services. For Forgejo Actions, this prints the failed \
                  jobs' logs:",
             ))
-            .todo(Line::text("      ").and_cmd(ci_command("logs", Some(pr), None, host, slug)))
+            .todo(Line::text("      ").and_cmd(ci_command("logs", Some(subject.ci_target()), None, host, slug)))
         }
 
         RunFailed { repo, run, conclusion, failed_jobs, url } => {
@@ -3922,13 +3952,13 @@ mod tests {
             },
             ChecksPending {
                 repo: Some(RepoSlug::new("perf3ct", "fjo").into()),
-                pr: "4212".into(),
+                subject: CheckSubject::PullRequest { index: "4212".into() },
                 pending: vec!["build / test (pull_request)".into()],
             },
-            ChecksPending { repo: None, pr: "4212".into(), pending: vec![] },
+            ChecksPending { repo: None, subject: CheckSubject::PullRequest { index: "4212".into() }, pending: vec![] },
             ChecksFailed {
                 repo: Some(RepoSlug::new("perf3ct", "fjo").into()),
-                pr: "4212".into(),
+                subject: CheckSubject::PullRequest { index: "4212".into() },
                 failed: vec![FailedCheck::new(
                     "build / test (pull_request)",
                     Some("https://ci.example.org/runs/9".into()),
@@ -3937,10 +3967,10 @@ mod tests {
             // A check that published no URL: the advice must not tell the reader to open one.
             ChecksFailed {
                 repo: None,
-                pr: "4212".into(),
+                subject: CheckSubject::PullRequest { index: "4212".into() },
                 failed: vec![FailedCheck::new("lint", None)],
             },
-            ChecksFailed { repo: None, pr: "4212".into(), failed: vec![] },
+            ChecksFailed { repo: None, subject: CheckSubject::PullRequest { index: "4212".into() }, failed: vec![] },
             RunFailed {
                 repo: Some(RepoSlug::new("perf3ct", "fjo").into()),
                 run: "918".into(),
@@ -5009,7 +5039,7 @@ mod tests {
         insta::assert_snapshot!(snap(
             ErrorKind::ChecksPending {
                 repo: Some(RepoSlug::new("perf3ct", "fjo").into()),
-                pr: "4212".into(),
+                subject: CheckSubject::PullRequest { index: "4212".into() },
                 pending: vec!["build / test (pull_request)".into(), "lint".into()],
             },
             c
@@ -5027,7 +5057,7 @@ mod tests {
         insta::assert_snapshot!(snap(
             ErrorKind::ChecksFailed {
                 repo: Some(RepoSlug::new("perf3ct", "fjo").into()),
-                pr: "4212".into(),
+                subject: CheckSubject::PullRequest { index: "4212".into() },
                 failed: vec![
                     FailedCheck::new(
                         "build / test (pull_request)",
@@ -5040,6 +5070,54 @@ mod tests {
         ));
     }
 
+    /// Bug this prevents: `commit: ad` for branch `ad` whose tip is `ad41…`, hiding which commit
+    /// the checks were on, and `commit: F36D1A7 (f36d1a7)` for an id typed in capitals. The full
+    /// id shows unless the revision is that id, in any case.
+    #[test]
+    fn the_commit_fact_shows_the_full_id_unless_the_revision_is_it() {
+        let sha: crate::types::CommitSha =
+            "ad41a7c0ffee0ddba11f00dfeedface0b5e55ed0".parse().expect("a full id");
+        let fact = |rev: &str| {
+            let subject = CheckSubject::Commit { rev: rev.into(), sha: sha.clone() };
+            let text = snap(
+                ErrorKind::ChecksFailed { repo: None, subject, failed: vec![] },
+                RequestCtx::default(),
+            );
+            text.lines().find(|l| l.trim_start().starts_with("commit:")).unwrap_or("").to_owned()
+        };
+        assert!(fact("ad").contains(&format!("ad ({sha})")));
+        assert!(fact("AD41A7").contains(&format!("AD41A7 ({sha})")));
+        let upper = sha.as_str().to_ascii_uppercase();
+        let shown = fact(&upper);
+        assert!(shown.contains(&upper) && !shown.contains('('), "{shown}");
+    }
+
+    /// A commit's checks: the advice re-runs `fjo commit status`, offers no automatic merge
+    /// (there is no pull request to merge), and points `fjo ci` at the commit, not the branch.
+    #[test]
+    fn snapshot_checks_on_a_commit() {
+        let sha: crate::types::CommitSha =
+            "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".parse().expect("a full id");
+        let subject = CheckSubject::Commit { rev: "main".into(), sha };
+        let pending = snap(
+            ErrorKind::ChecksPending {
+                repo: Some(RepoSlug::new("perf3ct", "fjo").into()),
+                subject: subject.clone(),
+                pending: vec!["lint".into()],
+            },
+            RequestCtx::default(),
+        );
+        let failed = snap(
+            ErrorKind::ChecksFailed {
+                repo: None,
+                subject,
+                failed: vec![FailedCheck::new("lint", None)],
+            },
+            RequestCtx::default(),
+        );
+        insta::assert_snapshot!(format!("{pending}\n----\n{failed}"));
+    }
+
     /// The whole reason this is not `Usage`: every check here published a URL and none of them
     /// is a Forgejo Actions run id, so the advice points at the URLs.
     #[test]
@@ -5047,7 +5125,7 @@ mod tests {
         insta::assert_snapshot!(snap(
             ErrorKind::ChecksFailed {
                 repo: None,
-                pr: "4212".into(),
+                subject: CheckSubject::PullRequest { index: "4212".into() },
                 failed: vec![FailedCheck::new("lint", None)],
             },
             RequestCtx::default()
@@ -5956,11 +6034,18 @@ mod tests {
         });
         assert!(run.contains(&format!("fjo run view 6442{scope} --log-failed")), "{run}");
         assert!(run.contains(&format!("fjo run logs 6442{scope}")), "{run}");
-        let pending =
-            out(ErrorKind::ChecksPending { repo: repo.clone(), pr: "42".into(), pending: vec![] });
+        let pending = out(ErrorKind::ChecksPending {
+            repo: repo.clone(),
+            subject: CheckSubject::PullRequest { index: "42".into() },
+            pending: vec![],
+        });
         assert!(pending.contains(&format!("fjo pr checks 42{scope}")), "{pending}");
         assert!(pending.contains(&format!("fjo pr merge 42{scope} --auto")), "{pending}");
-        let failed = out(ErrorKind::ChecksFailed { repo, pr: "42".into(), failed: vec![] });
+        let failed = out(ErrorKind::ChecksFailed {
+            repo,
+            subject: CheckSubject::PullRequest { index: "42".into() },
+            failed: vec![],
+        });
         assert!(failed.contains(&format!("fjo pr checks 42{scope} --web")), "{failed}");
         // The note wraps; the command in it is whole once the lines are joined.
         let joined = failed.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -6139,6 +6224,8 @@ mod tests {
                 (on("pr view"), true),
                 (on("pr edit").with_repo(&slug), true),
                 (on("pr edit").operand("5").with_repo(&slug), false),
+                (on("commit status").with_repo(&slug), true),
+                (on("commit status").operand("main").with_repo(&slug), false),
                 (on("issue close").operand("5"), true),
                 (on("issue close").operand("5").with_repo(&slug), false),
                 (on("api").operand("repos/{owner}/{repo}/pulls"), true),
