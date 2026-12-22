@@ -29,6 +29,7 @@ pub mod create;
 pub mod edit;
 pub mod fork;
 pub mod list;
+pub mod protocol;
 pub mod set_default;
 pub mod sync;
 pub mod view;

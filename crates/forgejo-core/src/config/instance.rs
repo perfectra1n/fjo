@@ -6,8 +6,9 @@ use std::ops::Deref;
 use std::sync::Arc;
 
 use super::hosts::{Address, split_segments};
-use super::{HostEntry, HostKey, Hosts, longest_subpath_prefix};
+use super::{HostEntry, HostKey, Hosts, SshHost, longest_subpath_prefix};
 use crate::context::JobCheckout;
+use crate::context::remote_url::RemoteTarget;
 use crate::dry_run::shell_word;
 use crate::error::{Result, usage};
 use crate::types::{RepoRef, RepoSlug};
@@ -22,14 +23,31 @@ use crate::types::{RepoRef, RepoSlug};
 #[derive(Clone)]
 pub struct Instance {
     key: HostKey,
-    known: Arc<[(HostKey, Address)]>,
+    known: Arc<[Known]>,
     job: Option<Arc<JobCheckout>>,
+}
+
+/// A host fjo knows: what it is called, where it is, and what SSH remotes call it.
+struct Known {
+    name: HostKey,
+    at: Address,
+    ssh_host: Option<SshHost>,
+}
+
+impl Known {
+    fn of(host: &HostEntry) -> Self {
+        Self {
+            name: host.name.clone(),
+            at: host.address(),
+            ssh_host: host.settings.ssh_host.clone(),
+        }
+    }
 }
 
 impl Instance {
     /// `key` among `hosts`.
     pub fn new(key: HostKey, hosts: &Hosts) -> Self {
-        let known = hosts.hosts().iter().map(|h| (h.name.clone(), h.address())).collect();
+        let known = hosts.hosts().iter().map(Known::of).collect();
         Self { key, known, job: None }
     }
 
@@ -41,8 +59,7 @@ impl Instance {
     /// The one host at `url`, with no other known.
     pub fn alone(url: &str) -> Result<Self> {
         let host = HostEntry::from_input(url)?;
-        let at = host.address();
-        Ok(Self { key: host.name.clone(), known: Arc::new([(host.name, at)]), job: None })
+        Ok(Self { key: host.name.clone(), known: Arc::new([Known::of(&host)]), job: None })
     }
 
     pub fn key(&self) -> &HostKey {
@@ -53,9 +70,17 @@ impl Instance {
         self.job.as_deref()
     }
 
-    /// Every host fjo knows.
-    pub(crate) fn known_keys(&self) -> Vec<HostKey> {
-        self.known.iter().map(|(name, _)| name.clone()).collect()
+    /// Every host fjo knows, as a remote's URL is held against it.
+    pub(crate) fn known_targets(&self) -> Vec<RemoteTarget<'_>> {
+        self.known
+            .iter()
+            .map(|on| RemoteTarget { key: &on.name, ssh_host: on.ssh_host.as_ref() })
+            .collect()
+    }
+
+    /// The name this instance goes by in SSH remotes, when its `ssh_host` gives it one.
+    pub fn ssh_host(&self) -> Option<&SshHost> {
+        self.known.iter().find(|on| on.name == self.key).and_then(|on| on.ssh_host.as_ref())
     }
 
     /// Whether `on`, a host fjo knows, is this instance: itself, or saved under a second name.
@@ -81,14 +106,14 @@ impl Instance {
         let Some(named) = &repo.host else { return true };
         let mut segments = split_segments(named.key().subpath());
         segments.extend([repo.slug.owner.as_str(), repo.slug.name.as_str()]);
-        let there = self.known.iter().filter(|(_, at)| named.reaches(at));
-        let there = there.map(|(name, _)| (name, name.read_subpath()));
+        let there = self.known.iter().filter(|on| named.reaches(&on.at));
+        let there = there.map(|on| (&on.name, on.name.read_subpath()));
         longest_subpath_prefix(there, &segments)
             .is_some_and(|(on, skip)| segments.len() == skip + 2 && self.is_same(on))
     }
 
     fn at(&self, key: &HostKey) -> Option<&Address> {
-        self.known.iter().find(|(name, _)| name == key).map(|(_, at)| at)
+        self.known.iter().find(|on| on.name == *key).map(|on| &on.at)
     }
 
     fn is_at(&self, other: &Address) -> bool {

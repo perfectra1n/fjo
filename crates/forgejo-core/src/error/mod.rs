@@ -1135,6 +1135,8 @@ pub enum ErrorKind {
     RemoteHostUnknown {
         remote: String,
         host: String,
+        /// The configured host an SSH remote's `host` is most likely an alias of, for the advice.
+        ssh_alias_for: Option<String>,
     },
 
     // ------------------------------------------------------------ API semantics

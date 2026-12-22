@@ -14,10 +14,11 @@
 //! | `owner/name` or `host/owner/name` | the repository, named directly — no URL parsing at all |
 //! | `NONE` | stop asking: this checkout has no Forgejo repository |
 //!
-//! The middle form is the escape hatch that matters. A remote written through an SSH alias
-//! (`git@work-forge:whatever/thing.git`) cannot be parsed into a host and a slug by anything, and
-//! `set-default` is how such a checkout is made to work at all — which is why the resolver reads
-//! that value *verbatim* rather than looking at the URL again.
+//! The middle form is the escape hatch that matters. A remote whose URL fjo cannot place, such as
+//! one written through an SSH alias no `ssh_host` names (`git@work-forge:whatever/thing.git`),
+//! cannot be parsed into a host and a slug, and `set-default` is how such a checkout is made to
+//! work without one — which is why the resolver reads that value *verbatim* rather than looking at
+//! the URL again.
 
 use clap::Args as ClapArgs;
 use forgejo_core::context::git::GitCtx;

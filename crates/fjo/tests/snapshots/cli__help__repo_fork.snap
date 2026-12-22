@@ -34,7 +34,10 @@ Options:
           [default: upstream]
 
       --ssh
-          Clone or add remotes over SSH instead of HTTPS
+          Use SSH for the remote (default: git_protocol in config, else HTTPS)
+
+      --https
+          Use HTTPS for the remote, overriding git_protocol
 
   -h, --help
           Print help (see a summary with '-h')

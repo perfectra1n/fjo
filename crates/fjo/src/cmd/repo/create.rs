@@ -23,6 +23,7 @@ use forgejo_model::{
     ObjectFormatName, Repository,
 };
 
+use super::protocol::ProtocolArgs;
 use crate::args::{DefaultOwner, RepoArg, known_enum};
 use crate::cmd::support::resolve::same_name_ci;
 use crate::cmd::support::steps::{self, Local, Steps};
@@ -76,6 +77,9 @@ pub struct Args {
     /// Name for the git remote that is added to --source
     #[arg(short = 'r', long, value_name = "NAME", default_value = "origin")]
     pub remote: String,
+
+    #[command(flatten)]
+    pub protocol: ProtocolArgs,
 
     /// Add a README, so the repository is not empty
     #[arg(long, conflicts_with_all = ["source", "mirror_from"])]
@@ -311,19 +315,21 @@ async fn named(rt: &Runtime, api: &Api, arg: &RepoArg) -> Result<(RepoSlug, Opti
 fn after(rt: &Runtime, args: &Args, repo: &Repository) -> Result<()> {
     rt.learn_instance_root(repo);
     let remote = args.remote.as_str();
+    let url = args.protocol.url_of(rt, repo);
+    let url = url.as_str();
     let mut plan: Vec<Local<'_>> = Vec::new();
     if let Some(source) = args.source.as_deref() {
         plan.push(Local {
             doing: format!("add remote {remote}"),
             done: format!("remote {remote} is there"),
-            by: steps::git(Some(source), &["remote", "add", remote, &repo.clone_url]),
+            by: steps::git(Some(source), &["remote", "add", remote, url]),
             act: Box::new(move || {
                 let git = rt.git_in(source);
                 let said = if git.remote_exists(remote)? {
                     format!("remote {remote} already exists; leaving it alone")
                 } else {
-                    git.remote_add(remote, &repo.clone_url)?;
-                    format!("added remote {remote} -> {}", repo.clone_url)
+                    git.remote_add(remote, url)?;
+                    format!("added remote {remote} -> {url}")
                 };
                 support::note(rt.term(), &said);
                 Ok(())
@@ -348,9 +354,12 @@ fn after(rt: &Runtime, args: &Args, repo: &Repository) -> Result<()> {
         plan.push(Local {
             doing: "clone it".to_owned(),
             done: "it was cloned".to_owned(),
-            by: support::command("repo clone").operand(&repo.full_name).into(),
+            by: support::command("repo clone")
+                .flags(args.protocol.as_given())
+                .operand(&repo.full_name)
+                .into(),
             act: Box::new(move || {
-                rt.git().clone_repo(&CloneSpec::new(&repo.clone_url).into_dir(&repo.name))?;
+                rt.git().clone_repo(&CloneSpec::new(url).into_dir(&repo.name))?;
                 Ok(())
             }),
         });

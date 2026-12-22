@@ -647,6 +647,136 @@ fn a_stored_configuration_value_survives_the_file_and_reaches_a_live_command() {
     );
 }
 
+/// `config path` names the files the other `config` leaves really read and write, and
+/// `config get --show-source` says which one a value came from.
+#[test]
+fn config_path_names_the_files_in_use() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["config path", "config get"]);
+
+    let cfg = Config::new("config-path");
+    let env = cfg.env();
+    let run = inst.fjo_env(Path::new("."), &env, ["config", "path", "--json", "config,hosts"]);
+    run.assert_ok("fjo config path --json");
+    let doc = run.json();
+    let config_file = cfg.dir.join("config.toml");
+    assert_eq!(doc["config"].as_str(), config_file.to_str(), "{}", run.stdout);
+    assert_eq!(doc["hosts"].as_str(), cfg.dir.join("hosts.toml").to_str(), "{}", run.stdout);
+    assert!(!config_file.exists(), "config path must not create the file it names");
+
+    inst.fjo_env(Path::new("."), &env, ["config", "set", "editor", "hx"])
+        .assert_ok("fjo config set editor");
+    assert!(config_file.exists(), "config set wrote somewhere other than config path said");
+    let shown = inst.fjo_env(Path::new("."), &env, ["config", "get", "editor", "--show-source"]);
+    shown.assert_ok("fjo config get editor --show-source");
+    assert_eq!(shown.stdout, "hx\tconfig\n");
+}
+
+/// `git_protocol = "ssh"` gives every remote fjo writes the `ssh_url` the server advertises:
+/// `repo clone`, `repo create --source` and `repo fork --remote`; `--https` takes it back. No
+/// SSH connection is made: the clone is a dry run, and the other two only add a remote.
+#[test]
+fn git_protocol_ssh_makes_every_new_remote_an_ssh_one() {
+    let inst = instance_or_skip!();
+    cover!(
+        porcelain: ["config set", "repo clone", "repo create", "repo fork"],
+        hits: ["repoGet"],
+    );
+
+    let repo = TestRepo::create_initialized(inst, "git-protocol");
+    let (code, body) = repo.api("GET", "", None);
+    assert_eq!(code, 200, "{body}");
+    let found: serde_json::Value = serde_json::from_str(&body).expect("a repository");
+    let ssh_url = found["ssh_url"].as_str().expect("an ssh_url").to_owned();
+    let clone_url = found["clone_url"].as_str().expect("a clone_url").to_owned();
+    assert!(!ssh_url.is_empty() && ssh_url != clone_url, "the instance advertises SSH: {body}");
+
+    let cfg = Config::new("git-protocol");
+    // The harness's FJO_HOST/FJO_TOKEN authenticate; only the configuration directory is ours.
+    let env = [("FJO_CONFIG_DIR", cfg.path.as_str())];
+    let here = Scratch::new("git-protocol");
+    inst.fjo_env(here.path(), &env, ["config", "set", "git_protocol", "ssh"])
+        .assert_ok("fjo config set git_protocol ssh");
+
+    let ssh = inst.fjo_env(here.path(), &env, ["repo", "clone", &repo.slug(), "--dry-run"]);
+    ssh.assert_ok("fjo repo clone --dry-run under git_protocol = ssh");
+    ssh.assert_says(&ssh_url);
+    let https =
+        inst.fjo_env(here.path(), &env, ["repo", "clone", &repo.slug(), "--https", "--dry-run"]);
+    https.assert_ok("fjo repo clone --https --dry-run");
+    https.assert_says(&clone_url);
+    assert!(!https.stdout.contains(&ssh_url), "--https still used SSH:\n{}", https.stdout);
+
+    let url_of = |dir: &Path, remote: &str| {
+        let (ok, text) = git_try(dir, &[], &["config", "--local", &format!("remote.{remote}.url")]);
+        assert!(ok, "no remote {remote}: {text}");
+        text.trim().to_owned()
+    };
+    let source = here.path().join("source");
+    std::fs::create_dir_all(&source).unwrap();
+    fjo_itest::git(&source, &["init", "--quiet"]);
+    let name = inst.unique_repo_name("git-protocol-new");
+    let new = format!("{}/{name}", inst.user);
+    let source_arg = source.to_string_lossy().into_owned();
+    inst.fjo_env(here.path(), &env, ["repo", "create", &new, "--private", "--source", &source_arg])
+        .assert_ok("fjo repo create --source");
+    assert_eq!(url_of(&source, "origin"), ssh_url.replace(&repo.slug(), &new));
+    inst.api("DELETE", &format!("repos/{new}"), None);
+
+    let checkout = here.path().join("checkout");
+    repo.clone_to(&checkout);
+    let fork = inst.unique_repo_name("git-protocol-fork");
+    let org = inst.unique_repo_name("gpo");
+    let (code, body) = inst.api("POST", "orgs", Some(&format!(r#"{{"username":"{org}"}}"#)));
+    assert!((200..300).contains(&code), "{code}: {body}");
+    let args = ["repo", "fork", "--remote", "--org", &org, "--fork-name", &fork];
+    inst.fjo_env(&checkout, &env, args).assert_ok("fjo repo fork --remote");
+    assert_eq!(
+        url_of(&checkout, "origin"),
+        ssh_url.replace(&repo.slug(), &format!("{org}/{fork}"))
+    );
+    inst.api("DELETE", &format!("repos/{org}/{fork}"), None);
+    inst.api("DELETE", &format!("orgs/{org}"), None);
+}
+
+/// A checkout whose remote goes through an `~/.ssh/config` alias resolves once the instance's
+/// `ssh_host` names the alias. Only remote parsing is involved: no SSH connection is made.
+#[test]
+fn an_ssh_alias_remote_resolves_once_ssh_host_names_it() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["config set", "pr list"], hits: ["repoListPullRequests"]);
+
+    let repo = TestRepo::create_initialized(inst, "ssh-alias");
+    let work = Scratch::new("ssh-alias");
+    let dir = work.path().join("checkout");
+    repo.clone_to(&dir);
+    let alias_url = format!("git@work-forge:{}.git", repo.slug());
+    fjo_itest::git(&dir, &["remote", "set-url", "origin", &alias_url]);
+
+    let cfg = Config::new("ssh-alias");
+    login(inst, &cfg, &inst.token);
+    // The host comes from hosts.toml and the checkout, not from the harness's FJO_HOST, which
+    // would skip remote resolution altogether. Empty counts as unset.
+    let mut env = cfg.env();
+    env.extend([("FJO_HOST", ""), ("FJO_TOKEN", "")]);
+    let cwd = dir.to_string_lossy().into_owned();
+
+    let unknown = inst.fjo_env(Path::new("."), &env, ["pr", "list", "--cwd", &cwd]);
+    unknown.assert_code(1, "fjo pr list in a checkout on an unnamed SSH alias");
+    unknown.assert_says("fjo config set ssh_host work-forge --host");
+
+    inst.fjo_env(
+        Path::new("."),
+        &env,
+        ["config", "set", "ssh_host", "work-forge", "--host", &inst.base_url],
+    )
+    .assert_ok("fjo config set ssh_host");
+    let listed =
+        inst.fjo_env(Path::new("."), &env, ["pr", "list", "--cwd", &cwd, "--json", "number"]);
+    listed.assert_ok("fjo pr list once ssh_host names the alias");
+    assert_eq!(listed.json(), serde_json::json!([]), "{}", listed.stdout);
+}
+
 // ------------------------------------------------------------------------------------- alias
 
 /// The claim the whole alias feature makes: `fjo alias set X '<command>'` then `fjo X` runs that

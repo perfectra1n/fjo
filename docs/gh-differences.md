@@ -175,6 +175,10 @@ Per-host connection settings have no `gh` counterpart either. `fjo config set ca
 
 `fjo config path` prints where `config.toml` and `hosts.toml` live, and `fjo config get KEY --show-source` prints the value in effect and where it came from (`host`, `config`, `instance` or `default`). `gh` has neither. Bare `config get` prints the stored value only, so an unset key is an empty line.
 
+`git_protocol` is `gh`'s key with `gh`'s values (`https`, `ssh`; per host with `--host`). It chooses the URL of the remotes `repo clone`, `repo fork` and `repo create` add, and `--ssh` or `--https` on those commands overrides it for one run; `gh` has neither flag.
+
+`ssh_host` has no `gh` counterpart, because GitHub's SSH host is fixed. An instance is often reached over SSH through an `~/.ssh/config` alias (`git@work-forge:o/r.git`), which names no instance by itself. `fjo config set ssh_host work-forge --host git.example.org` says which: such remotes then resolve to that instance, and the SSH remotes `fjo` writes use the alias too, on the instance's advertised SSH port unless `ssh_host` names one (`work-forge:22`), since a port written in the remote outranks a `Port` in `~/.ssh/config`. `~/.ssh/config` itself is not read.
+
 ## 9. Global flags `gh` does not have
 
 - **`--dry-run` is global and stops at the first write.** `gh` has `--dry-run` on a handful of commands, each implemented separately. In `fjo` the API client and the `git` runner withhold every write, so any command can be previewed; the command stops at its first write, because the steps after it usually depend on the server's answer (the number of the pull request it would have created). The report is printed and the exit code is 0. Commands whose effect is local — `config set`, `auth login`, `upgrade`, `release download`, `browse` — refuse `--dry-run` rather than pretending. For a single `fjo raw` operation, `--dry-run` describes the request and sends nothing at all, reads included.

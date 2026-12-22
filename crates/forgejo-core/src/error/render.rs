@@ -592,7 +592,7 @@ pub fn headline(kind: &ErrorKind) -> String {
         NotAGitRepo => "not in a Git checkout; specify a repository with -R".to_owned(),
         RepoNotResolved { .. } => "could not determine the repository".to_owned(),
         AmbiguousRemote { .. } => "multiple Git remotes match; select a repository".to_owned(),
-        RemoteHostUnknown { remote, host } => {
+        RemoteHostUnknown { remote, host, .. } => {
             format!("remote {remote} uses unconfigured host {host}")
         }
 
@@ -2429,14 +2429,29 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(again_with(2, "-R OWNER/NAME").and_text("  (choose for one command)"))
         }
 
-        RemoteHostUnknown { remote, host } => a
+        RemoteHostUnknown { remote, host, ssh_alias_for: Some(configured) } => a
+            .fact("remote", remote)
+            .fact("host", host)
+            .todo(Line::text("name the SSH alias, log in to the remote host, or select another repository."))
+            .todo(
+                Line::step(
+                    1,
+                    Command::new("config set ssh_host").operand(host).with_host(configured),
+                )
+                .and_text(format!("  (if {host} is an SSH alias for {configured})")),
+            )
+            .todo(Line::step(2, login_at(host)))
+            .todo(Line::step(3, "fjo repo set-default").and_text("  (select a repository explicitly)"))
+            .todo(Line::note("~/.ssh/config is not read; ssh_host names an alias for fjo.")),
+
+        RemoteHostUnknown { remote, host, ssh_alias_for: None } => a
             .fact("remote", remote)
             .fact("host", host)
             .todo(Line::text("log in to the remote host, or select another repository."))
             .todo(Line::step(1, login_at(host)))
             .todo(Line::step(2, "fjo repo set-default").and_text("  (select a repository explicitly)"))
             .todo(Line::note(
-                "SSH Host aliases are not supported. Use fjo repo set-default instead.",
+                "an SSH alias resolves once the instance's ssh_host setting names it; see `fjo config --help`.",
             )),
 
         // --------------------------------------------------------------- API semantics
@@ -3934,7 +3949,16 @@ mod tests {
                     },
                 ],
             },
-            RemoteHostUnknown { remote: "origin".into(), host: "work-forge".into() },
+            RemoteHostUnknown {
+                remote: "origin".into(),
+                host: "work-forge".into(),
+                ssh_alias_for: None,
+            },
+            RemoteHostUnknown {
+                remote: "origin".into(),
+                host: "work-forge".into(),
+                ssh_alias_for: Some("git.example.org".into()),
+            },
             RepoNotFound {
                 slug: "perf3ct/fjo".into(),
                 host: "git.example.org".into(),
@@ -4364,6 +4388,24 @@ mod tests {
         let e = ErrorKind::CredFilePermissions { path, mode: 0o644 };
         let text = snap(e, RequestCtx::default());
         assert!(text.contains(r"chmod 600 '/home/u/my dir'\''s/hosts.toml'"), "{text}");
+    }
+
+    /// With one host configured, an unknown SSH host is most likely an alias for it, and the
+    /// first remedy is the line that names it.
+    #[test]
+    fn remote_host_unknown_suggests_ssh_host_with_one_host() {
+        let text = snap(
+            ErrorKind::RemoteHostUnknown {
+                remote: "origin".into(),
+                host: "work-forge".into(),
+                ssh_alias_for: Some("git.example.org".into()),
+            },
+            RequestCtx::default(),
+        );
+        let ssh_host = text.find("fjo config set ssh_host work-forge --host git.example.org");
+        let set_default = text.find("fjo repo set-default");
+        assert!(ssh_host.is_some() && ssh_host < set_default, "{text}");
+        insta::assert_snapshot!(text);
     }
 
     #[test]

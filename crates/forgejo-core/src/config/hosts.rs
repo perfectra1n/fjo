@@ -31,6 +31,7 @@ use super::settings::{
     HeaderSpec, Insecure, InstanceKey, InstanceSettings, PemPath, holds_private_key,
 };
 use super::{Env, HOSTS_FILE, invalid_toml, write_atomic};
+use crate::context::remote_url::RemoteTarget;
 use crate::error::render::{Command, command};
 use crate::error::{Error, ErrorKind, Result, WarningFix, local_failure, usage};
 use crate::http::connection::{IdentityError, IdentityFault, load_identity, load_roots};
@@ -1004,6 +1005,15 @@ impl Hosts {
     /// instance's from another's ([`crate::http::ClientBuilder::neighbours`]).
     pub fn urls(&self) -> impl Iterator<Item = &str> {
         self.data.hosts.iter().map(|h| h.url.as_str())
+    }
+
+    /// Every saved host as a remote's URL is held against it: its name, and the one it goes by in
+    /// SSH remotes.
+    pub fn remote_targets(&self) -> Vec<RemoteTarget<'_>> {
+        self.hosts()
+            .iter()
+            .map(|h| RemoteTarget { key: &h.name, ssh_host: h.settings.ssh_host.as_ref() })
+            .collect()
     }
 
     pub fn keys(&self) -> Vec<HostKey> {

@@ -138,6 +138,11 @@ git takes `ca_file` differently from fjo: as its whole CA bundle for the instanc
 holding only a private CA is enough for fjo's own requests, but for git it must hold
 every CA the instance's certificate chains to. `fjo config set ca_file` says so.
 
+`ssh_host`, set the same way, is the name the instance goes by in SSH remotes, such as a
+`Host` alias in `~/.ssh/config`, which fjo does not read. A remote on that name then
+belongs to the instance, and the SSH remotes fjo adds use it. `git_protocol` in
+config.toml (`https` or `ssh`, for every host or one) chooses which kind those are.
+
 A header value written `$NAME` (or `${NAME}`) is read from the environment variable NAME
 each time fjo runs, and is never written to disk; put it in single quotes, or the shell
 fills it in first. An unset variable drops the header with a warning. Any other value is

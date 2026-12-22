@@ -26,7 +26,7 @@ use forgejo_core::types::RepoSlug;
 use forgejo_core::{ErrorKind, Result};
 use forgejo_model::{CreateForkOption, Repository};
 
-use super::clone::clone_url;
+use super::protocol::ProtocolArgs;
 use crate::args::RepoArg;
 use crate::cmd::support::steps::{self, Local, Steps};
 use crate::cmd::support::usage;
@@ -76,9 +76,8 @@ pub struct Args {
     #[arg(long, value_name = "NAME", default_value = "upstream")]
     pub upstream_name: String,
 
-    /// Clone or add remotes over SSH instead of HTTPS
-    #[arg(long)]
-    pub ssh: bool,
+    #[command(flatten)]
+    pub protocol: ProtocolArgs,
 }
 
 pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emit) -> Result<()> {
@@ -202,11 +201,11 @@ fn clone_the_fork(
     // The directory is named explicitly rather than left to git, so that the remotes below are
     // wired into the directory the clone actually landed in — see `repo clone`, which does the
     // same for the same reason.
-    let url = clone_url(fork, args.ssh);
+    let url = args.protocol.url_of(rt, fork);
     let dir = Path::new(&fork.name);
     rt.learn_instance_root(fork);
     let upstream = args.upstream_name.as_str();
-    let source_url = clone_url(source, args.ssh);
+    let source_url = args.protocol.url_of(rt, source);
     let landed = std::cell::OnceCell::new();
     // Where the clone landed. The steps that ask run after the one that says.
     let there = || rt.git_in(landed.get().map_or(dir, PathBuf::as_path));
@@ -312,7 +311,7 @@ impl Rewiring {
             Some(existing) if existing == *upstream => Upstream::Named,
             Some(existing) => Upstream::Rename(existing),
             None => {
-                let url = source_url(rt, source, args.ssh)?;
+                let url = args.protocol.url_of_slug(rt, source)?;
                 Upstream::Add { source: source.clone(), url }
             }
         };
@@ -335,7 +334,7 @@ fn rewire_here(
     let git = rt.git();
     let upstream = args.upstream_name.as_str();
     let name = args.remote_name.as_str();
-    let url = clone_url(fork, args.ssh);
+    let url = args.protocol.url_of(rt, fork);
     let done = format!("remote {upstream} is there");
     let mut plan: Vec<Local<'_>> = Vec::new();
     match &rewiring.upstream {
@@ -385,20 +384,6 @@ fn rewire_here(
     };
     plan.extend(super::set_default::default_is(git, upstream, RESOLVED_BASE, renamed)?);
     steps.take(plan)
-}
-
-/// A clone URL for the source repository built from the instance's own web base, for the rare
-/// case where this checkout has no remote pointing at it at all.
-fn source_url(rt: &Runtime, source: &RepoSlug, ssh: bool) -> Result<String> {
-    if ssh {
-        // No API field to read here, so this is assembled: `git@<host>:<owner>/<name>.git` is the
-        // shape Forgejo advertises, and `insteadOf` rules still get their say.
-        return Ok(format!("git@{}:{source}.git", rt.client().host()));
-    }
-    Ok(crate::cmd::support::WebUrl::root(rt)
-        .segment(&source.owner)?
-        .segment(&format!("{}.git", source.name))?
-        .into())
 }
 
 #[cfg(test)]
