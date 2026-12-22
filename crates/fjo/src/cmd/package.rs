@@ -663,12 +663,13 @@ async fn unlink(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &PackageArg
     .await?;
     // Sent even when no version shows a link: Forgejo leaves the repository out of a package it
     // links to one the caller cannot see, so "no link shown" is not "not linked". Forgejo refuses
-    // to unlink a package with no link (400), which, when none was shown, is the answer.
+    // to unlink a package with no link, which, when none was shown, is the answer: a 400 in its own
+    // words, since a proxy that cannot take the address answers one too.
     let current = package.linked_to().map(str::to_owned);
     let shown = &package.name;
     match api.package().unlink_package(&owner, &package.r#type, &package.name).await {
         Ok(()) => {}
-        Err(e) if current.is_none() && e.ctx.status == Some(400) => {
+        Err(e) if current.is_none() && refused_as_unlinked(&e) => {
             support::note(rt.term(), &format!("{shown} is not linked to a repository"));
             return Ok(());
         }
@@ -691,6 +692,13 @@ async fn unlink(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &PackageArg
         },
     );
     Ok(())
+}
+
+/// Forgejo's refusal to unlink a package that has no link (`util.ErrInvalidArgument`, which its
+/// route answers for nothing else).
+fn refused_as_unlinked(e: &Error) -> bool {
+    e.ctx.status == Some(400)
+        && e.kind().server_message().is_some_and(|said| said.contains("invalid argument"))
 }
 
 /// The repository name `link` sends: `NAME`, or `OWNER/NAME` whose owner is the package's.
@@ -2375,6 +2383,18 @@ mod whole_package {
             t::requests(&fake),
             ["GET /api/v1/packages/acme", "POST /api/v1/packages/acme/generic/tool/-/unlink"]
         );
+    }
+
+    /// Bug this prevents: "is not linked to a repository", exit 0, for a 400 from something in
+    /// front of Forgejo, with the link still there.
+    #[test]
+    fn a_400_that_is_not_forgejos_does_not_mean_unlinked() {
+        for answer in [Canned::html(400, "<h1>400 Bad Request</h1>"), Canned::new(400)] {
+            let fake = t::on(t::transport(), "GET", "/api/v1/packages/acme", t::one_page(VERSIONS));
+            let fake = t::on(fake, "POST", "/api/v1/packages/acme/generic/tool/-/unlink", answer);
+            let (result, _) = run(&["package", "unlink", "tool", "--owner", "acme"], fake);
+            assert_eq!(result.unwrap_err().exit_code(), 1);
+        }
     }
 
     /// Bug this prevents: a bare 400 when the package is linked to a repository the caller
