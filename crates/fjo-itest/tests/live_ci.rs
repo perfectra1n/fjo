@@ -977,6 +977,15 @@ fn a_running_run_times_out_with_exit_8_and_its_log_is_followed_to_the_end() {
     for marker in [&early, &late] {
         assert_eq!(followed.stdout.matches(marker).count(), 1, "{marker}:\n{}", followed.stdout);
     }
+
+    // What the follow rests on: a poll is sent only what comes after the last line it printed.
+    let jobs = inst.fjo(["run", "jobs", &id, "--json", "id", "-R", &slug]);
+    let job = &jobs.assert_ok("fjo run jobs").json()[0]["id"];
+    let log = format!("repos/{slug}/actions/jobs/{job}/logs");
+    let whole = inst.fjo(["api", &log]).assert_ok("the whole log").stdout.clone();
+    let part = inst.fjo(["api", "-i", &log, "-H", "Range: bytes=9-"]);
+    part.assert_ok("the log from its tenth byte").assert_says("content-range: bytes 9-");
+    assert!(part.stdout.contains(whole[9..].trim_end()), "{}", part.stdout);
 }
 
 /// Bug this prevents: artifacts unpacked into one another, or a ZIP saved for one that was asked

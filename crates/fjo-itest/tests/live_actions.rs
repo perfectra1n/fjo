@@ -907,7 +907,18 @@ fn a_runner_is_created_named_and_unregistered_at_the_scope_it_belongs_to() {
     inst.fjo(["runner", "view", &shared, "--admin"])
         .assert_code(USAGE, "fjo runner view of a name no runner has");
 
-    inst.fjo(["runner", "delete", &name, "--yes", "-R", &slug]).assert_ok("fjo runner delete");
+    // Named like the id of the first, which is what the digits delete.
+    let digits = id.to_string();
+    inst.fjo(["runner", "create", &digits, "-R", &slug]).assert_ok("fjo runner create of digits");
+    inst.fjo(["runner", "delete", &digits, "--yes", "-R", &slug])
+        .assert_ok("fjo runner delete of an id");
+    let left = inst.fjo(["runner", "list", "--owned-only", "--jq", ".[].name", "-R", &slug]);
+    assert_eq!(left.assert_ok("fjo runner list").stdout.trim(), digits);
+    inst.fjo(["runner", "delete", &digits, "--yes", "-R", &slug])
+        .assert_code(NOT_FOUND, "fjo runner delete of an id that is gone")
+        .assert_says(&format!("name:{digits}"));
+    inst.fjo(["runner", "delete", &format!("name:{digits}"), "--yes", "-R", &slug])
+        .assert_ok("fjo runner delete by name");
     let (code, body) = repo.api("GET", &format!("actions/runners/{id}"), None);
     assert_eq!(code, 404, "the runner should be gone: {body}");
 
