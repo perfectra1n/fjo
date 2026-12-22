@@ -382,6 +382,9 @@ mod output_contract {
             Canned::json(500, r#"{"message":"boom"}"#),
         ));
         let fake = fake();
+        let web = t::on(t::transport(), "GET", "/o/r/pulls/5/data", Canned::json(200, PR));
+        let boom = Canned::json(500, r#"{"message":"boom"}"#);
+        let web = Arc::new(t::on(web, "GET", "/o/r/pulls/5/refused", boom));
         let runs: &[(&[&str], &Arc<forgejo_core::http::FakeTransport>)] = &[
             (&["pr", "diff", "5", "--name-only"], &refused),
             (&["pr", "view", "5", "--jq", ".title.nope"], &fake),
@@ -389,6 +392,11 @@ mod output_contract {
             (&["pr", "list", "--template", "{{range .}}{{index .title 3 4}}{{end}}"], &fake),
             (&["api", "repos/o/r/pulls/5", "--jq", ".title.nope"], &fake),
             (&["api", "repos/o/r/pulls", "--paginate", "--jq", ".[].title.nope"], &fake),
+            (&["raw", "repo", "get-pull-request", "o", "r", "5", "--jq", ".title.nope"], &fake),
+            (&["raw", "repo", "get-pull-request-files", "o", "r", "5", "--paginate"], &refused),
+            (&["web", "o/r/pulls/5/data", "--jq", ".title.nope"], &web),
+            (&["web", "o/r/pulls/5/data", "--template", "{{index .title 3 4}}"], &web),
+            (&["web", "o/r/pulls/5/refused"], &web),
         ];
         for (argv, fake) in runs {
             let (e, left) = t::stale_after_failure(argv, fake, t::checkout);

@@ -253,13 +253,15 @@ pub fn run_argv(
     let mut words: Vec<std::ffi::OsString> = vec!["fjo".into()];
     words.extend(argv.iter().map(Into::into));
     let result = match Parsed::from_argv(&words) {
+        Ok(Parsed { cli: crate::cli::Cli { command: Cmd::Raw { .. }, .. }, .. }) => run_raw(&words),
         Ok(parsed) => {
             let mut globals = parsed.globals();
             crate::cli::start(&mut globals, &parsed.leaf_path(), parsed.leaf()).and_then(|()| {
                 match &parsed.cli.command {
                     Cmd::Porcelain(p) => p.run(&globals),
                     Cmd::Api(args) => crate::api::run(&globals, args, parsed.leaf()),
-                    Cmd::Web(_) | Cmd::Raw { .. } => Ok(()),
+                    Cmd::Web(args) => crate::web::run(&globals, args, parsed.leaf()),
+                    Cmd::Raw { .. } => unreachable!("matched above"),
                 }
             })
         }
@@ -268,6 +270,21 @@ pub fn run_argv(
     seam::clear();
     crate::session::begin(&GlobalOpts::default());
     result
+}
+
+/// One `fjo raw <group> <command>`, parsed and run as `main` does.
+fn run_raw(words: &[std::ffi::OsString]) -> forgejo_core::Result<()> {
+    let peeked = fjo_raw::peek(words).expect("a `raw` command line");
+    let matches = crate::raw::parse(words, peeked.group, peeked.leaf)
+        .unwrap_or_else(|e| panic!("{words:?} does not parse: {e:?}"));
+    let raw = matches.subcommand_matches("raw").expect("`raw`");
+    let (group, in_group) = raw.subcommand().expect("a group");
+    let (command, leaf) = in_group.subcommand().expect("a command");
+    let op = forgejo_client::meta::lookup::op(forgejo_client::meta::OPS, group, command)
+        .expect("an operation");
+    let mut globals = GlobalOpts::from_chain(&[leaf, in_group, raw, &matches]);
+    crate::cli::start(&mut globals, &format!("raw {group} {command}"), leaf)?;
+    crate::raw::run(&globals, op, leaf)
 }
 
 /// A checkout of `o/r` on branch `feature`, whose `origin` is the seam's instance.
