@@ -414,6 +414,13 @@ mod tests {
                 &["fjo repo clone o/r"],
             ),
             (
+                &["repo", "create", "r", "--private", "--clone", "--cwd", "/"],
+                &[("GET user", 200, r#"{"login":"o"}"#), ("POST user/repos", 201, REPO)],
+                &["o/r was created (https://forge.test/o/r)"],
+                "clone it",
+                &["fjo repo clone o/r --cwd /"],
+            ),
+            (
                 &["repo", "fork", "o/r", "--clone"],
                 &[("GET repos/o/r", 200, REPO), ("POST repos/o/r/forks", 202, FORK)],
                 &["fork me/r was created (https://forge.test/me/r)"],

@@ -108,6 +108,7 @@ pub fn begin(globals: &GlobalOpts) {
     });
     forgejo_core::error::render::act_as(globals.identity());
     let work_dir = globals.cwd.as_ref().map(|d| d.path().to_path_buf());
+    forgejo_core::error::render::work_in(work_dir.clone());
     CURRENT.with(|s| {
         *s.borrow_mut() = Session {
             dry_run,

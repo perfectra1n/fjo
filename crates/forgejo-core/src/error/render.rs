@@ -930,18 +930,49 @@ pub fn act_as(identity: Identity) {
 /// The first words of the commands that act on this machine alone, so on no account.
 const LOCAL: &[&str] = &["alias", "completion", "config", "raw search", "schema", "upgrade"];
 
+/// The first words of the commands that act on an instance alone, in no repository.
+const INSTANCE: &[&str] = &["admin", "api", "auth", "nodeinfo", "notification"];
+
+/// The first words of the commands that use the checkout they run in, whatever `-R` says: they
+/// write there, or read a branch or a commit from it.
+const CHECKOUT: &[&str] = &[
+    "browse",
+    "ci",
+    "pr checkout",
+    "pr close",
+    "pr create",
+    "pr merge",
+    "repo clone",
+    "repo create",
+    "repo fork",
+    "repo set-default",
+    "repo sync",
+    "workflow run",
+];
+
+/// Whether `words` start with one of `groups`.
+fn among(words: &str, groups: &[&str]) -> bool {
+    groups.iter().any(|group| {
+        words.strip_prefix(group).is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+    })
+}
+
+/// Have every `fjo` command this thread builds from now on that depends on the directory it runs
+/// in name `dir`, this run's `--cwd`, so that pasted elsewhere it finds the same checkout. Set
+/// where [`act_as`] is.
+pub fn work_in(dir: Option<std::path::PathBuf>) {
+    WORK_DIR.with(|d| *d.borrow_mut() = dir);
+}
+
 impl Identity {
     /// Who `fjo <words>` acts as when this run suggests it. `fjo auth` handles the credentials
     /// themselves, which `--sudo` does not change, so it keeps `--login` alone.
     fn suggested(words: &str) -> Self {
-        let of = |group: &str| {
-            words.strip_prefix(group).is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
-        };
-        if LOCAL.iter().any(|group| of(group)) {
+        if among(words, LOCAL) {
             return Self::default();
         }
         let acting = IDENTITY.with(|i| i.borrow().clone());
-        if of("auth") { Self { sudo: None, ..acting } } else { acting }
+        if among(words, &["auth"]) { Self { sudo: None, ..acting } } else { acting }
     }
 }
 
@@ -952,7 +983,7 @@ impl Identity {
 /// `--host`, the repository as `-R`, who it acts as (this run's `--login` and `--sudo`, see
 /// [`act_as`]), flags added afterwards, and the operands: data the user named, which are
 /// shell-quoted when printed. Printed, it reads
-/// `fjo <words> [operands] [--host h] [-R o/r] [--login l] [--sudo u] [flags]`, or, when an
+/// `fjo <words> [operands] [--host h] [-R o/r] [--cwd d] [--login l] [--sudo u] [flags]`, or, when an
 /// operand starts with `-` and would be read as a flag, the same with `-- <operands>` last. So a
 /// flag added with [`Command::flag`] or a host with [`Command::with_host`] always lands before
 /// the `--`, never among the operands, and an operand containing ` -- ` stays one quoted word.
@@ -968,6 +999,8 @@ pub struct Command {
     repo: Option<String>,
     /// `--login` and `--sudo`, unquoted; quoted when printed.
     identity: Identity,
+    /// This run's `--cwd`, printed where the command depends on it ([`Command::cwd`]).
+    cwd: Option<std::path::PathBuf>,
     /// Flags added after the command was built, pasted as given.
     flags: Vec<String>,
     /// Operands, unquoted; quoted when printed.
@@ -984,6 +1017,7 @@ impl Command {
             host: None,
             repo: None,
             identity: Identity::suggested(words),
+            cwd: WORK_DIR.with(|d| d.borrow().clone()),
             flags: Vec::new(),
             operands: Vec::new(),
         }
@@ -1021,10 +1055,11 @@ impl Command {
     }
 
     /// This command for someone else to run: without this run's `--login`, which names one of
-    /// the caller's saved accounts, or `--sudo`, which acts as whoever the caller named.
+    /// the caller's saved accounts, or `--sudo`, which acts as whoever the caller named, or its
+    /// `--cwd`, a directory of the caller's.
     #[must_use]
     pub fn for_another(self) -> Self {
-        self.acting_as(Identity::default())
+        Self { cwd: None, ..self }.acting_as(Identity::default())
     }
 
     /// This command without `--sudo`, for one that refuses it (a package registry write acts as
@@ -1069,6 +1104,22 @@ impl Command {
         self
     }
 
+    /// `--cwd`'s value, for a command that means something else in another directory: one that
+    /// uses the checkout, or that would find its instance, its repository or its pull request in
+    /// it, having none of its own.
+    fn cwd(&self) -> Option<std::borrow::Cow<'_, str>> {
+        let words = self.words.as_str();
+        // `fjo api 'repos/{owner}/{repo}'` is filled in from the checkout.
+        let filled = words.contains('{') || self.operands.iter().any(|o| o.contains('{'));
+        let settled = self.host.is_some()
+            && !filled
+            && !among(words, CHECKOUT)
+            && !(among(words, &["pr"]) && self.operands.is_empty())
+            && (self.repo.is_some() || among(words, INSTANCE));
+        let dir = self.cwd.as_deref().filter(|_| !settled && !among(words, LOCAL))?;
+        Some(dir.to_string_lossy())
+    }
+
     /// Whether the command names its instance with `--host`.
     pub fn has_host(&self) -> bool {
         self.host.is_some()
@@ -1097,6 +1148,9 @@ impl std::fmt::Display for Command {
         }
         if let Some(r) = &self.repo {
             write!(f, " {r}")?;
+        }
+        if let Some(dir) = self.cwd() {
+            write!(f, " {}", flag_and_value("--cwd", &dir))?;
         }
         for (name, value) in [("--login", &self.identity.login), ("--sudo", &self.identity.sudo)] {
             if let Some(value) = value {
@@ -1175,6 +1229,9 @@ thread_local! {
     /// Who a printed command acts as; see [`act_as`].
     static IDENTITY: std::cell::RefCell<Identity> =
         const { std::cell::RefCell::new(Identity { login: None, sudo: None }) };
+    /// This run's `--cwd`; see [`work_in`].
+    static WORK_DIR: std::cell::RefCell<Option<std::path::PathBuf>> =
+        const { std::cell::RefCell::new(None) };
     /// The root URL of each saved host, by its name; see [`root_is`].
     static ROOTS: std::cell::RefCell<Vec<(String, String)>> =
         const { std::cell::RefCell::new(Vec::new()) };
@@ -5971,6 +6028,42 @@ mod tests {
                 assert!(cmd.contains(" --host "), "{name}: {cmd}");
             }
         }
+    }
+
+    /// Bug this prevents: a command run with `--cwd` answering with one that, pasted where it ran,
+    /// clones into another directory or reads another repository. `--cwd` is named wherever the
+    /// command depends on the directory, and nowhere else.
+    #[test]
+    fn a_command_that_depends_on_the_directory_names_cwd() {
+        let slug = RepoSlug::new("o", "r");
+        let on = |words: &str| Command::new(words).with_host("h.example");
+        let cases = || {
+            [
+                (on("repo clone").operand("o/r"), true),
+                (on("repo create").operand("r"), true),
+                (on("pr checkout").operand("5").with_repo(&slug), true),
+                (on("pr view"), true),
+                (on("pr edit").with_repo(&slug), true),
+                (on("pr edit").operand("5").with_repo(&slug), false),
+                (on("issue close").operand("5"), true),
+                (on("issue close").operand("5").with_repo(&slug), false),
+                (on("api").operand("repos/{owner}/{repo}/pulls"), true),
+                (on("api").operand("user"), false),
+                (Command::new("api").operand("user"), true),
+                (on("notification read").operand("1"), false),
+                (on("auth login"), false),
+                (Command::new("alias list"), false),
+                (on("pr checkout").operand("5").for_another(), false),
+            ]
+        };
+        for (cmd, _) in cases() {
+            assert!(!cmd.to_string().contains("--cwd"), "{cmd}");
+        }
+        work_in(Some("/a b".into()));
+        for (cmd, depends) in cases() {
+            assert_eq!(cmd.to_string().contains(" --cwd '/a b'"), depends, "{cmd}");
+        }
+        work_in(None);
     }
 
     /// Bug this prevents: a 403 on `--login ops --sudo bob` advising `fjo api user` to "confirm

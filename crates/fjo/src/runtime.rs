@@ -1458,7 +1458,7 @@ pub mod testing {
             login: Some("tester".to_owned()),
             client,
             term: TERM.with(|t| *t.borrow()).unwrap_or_else(Term::piped),
-            git: guarded(GitCli::default(), None),
+            git: guarded(checkout_git(crate::session::checkout_path(None).as_ref()), None),
             debug: false,
             tls: TlsPolicy::Verify,
             trusted: TrustedRoots::default(),
