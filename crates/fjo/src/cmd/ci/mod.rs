@@ -450,7 +450,10 @@ async fn rerun(
         return emit.nothing();
     }
     let workflow = args.workflow.as_deref();
-    let reruns = rerun_failed(api, &resolved.slug, &selected, support::warn).await;
+    let mut reruns = rerun_failed(api, &resolved.slug, &selected, support::warn).await;
+    let repo = repo_flag(&resolved, globals, FollowUp::Run);
+    reruns.refuse_stuck(&resolved, repo, support::warn);
+    let underway = reruns.underway;
     // The reruns that went through are worth watching even when another was refused, or the
     // token or the connection failed on a later one.
     let printed = if reruns.reran > 0 {
@@ -465,11 +468,13 @@ async fn rerun(
     if reran == 0 {
         // Nothing printed, but `--output`'s file must still hold this run's empty answer.
         emit.nothing()?;
-        support::warn(&format!(
-            "no run failed for {} ({}); there is nothing to rerun",
-            resolved.sha.short(),
-            resolved.label
-        ));
+        if !underway {
+            support::warn(&format!(
+                "no run failed for {} ({}); there is nothing to rerun",
+                resolved.sha.short(),
+                resolved.label
+            ));
+        }
     }
     Ok(())
 }
@@ -484,11 +489,44 @@ pub(crate) struct Reruns {
     stopped: Option<Error>,
     /// Each run the server refused to rerun (fully), in order; each was reported as it happened.
     refused: Vec<Error>,
+    /// The runs that failed and still have, with no failed job to rerun: the run failed before its
+    /// jobs did, or each was rerun meanwhile. [`Reruns::refuse_stuck`] answers for them.
+    stuck: Vec<ActionRun>,
+    /// Whether a run that had failed was found rerun by someone else; it was reported.
+    underway: bool,
     /// The first rerun a dry run withheld, which is the command's answer when nothing failed.
     withheld: Option<Error>,
 }
 
 impl Reruns {
+    /// Count each stuck run as refused, and say what does rerun it: the whole run.
+    fn refuse_stuck(
+        &mut self,
+        resolved: &Resolved,
+        repo: Option<RepoRef>,
+        mut say: impl FnMut(&str),
+    ) {
+        for run in std::mem::take(&mut self.stuck) {
+            let whole = forgejo_core::error::render::command(
+                &format!("run rerun {}", run.id),
+                Some(&resolved.host.to_string()),
+                repo.as_ref().map(|r| &r.slug),
+            );
+            say(&format!(
+                "could not rerun {} (run {}): it ended {}, but no failed job is left in it to \
+                 rerun; `{whole}` reruns every job",
+                run.workflow_id, run.id, run.status
+            ));
+            self.refused.push(Error::new(ErrorKind::RunFailed {
+                repo: repo.clone(),
+                run: run.id.to_string(),
+                conclusion: run.status,
+                failed_jobs: Vec::new(),
+                url: Some(run.html_url).filter(|url| !url.is_empty()),
+            }));
+        }
+    }
+
     /// How many runs were rerun, or what stopped the loop, or the first refusal once every run
     /// was tried (its own exit code: 1 for a run the server will not rerun), or the dry run's
     /// withheld write.
@@ -507,6 +545,9 @@ impl Reruns {
 /// stand between the user and rerunning the others; any other failure — a token refused, a
 /// permission missing, the connection gone — would fail every run alike, so it stops the loop and
 /// is [`Reruns::into_result`]'s answer, with the reruns before it still counted.
+///
+/// A run with nothing to rerun is read again: still failed, it is [`Reruns::stuck`], and otherwise
+/// it is being rerun already, which is only said.
 pub(crate) async fn rerun_failed(
     api: &Api,
     slug: &RepoSlug,
@@ -515,10 +556,23 @@ pub(crate) async fn rerun_failed(
 ) -> Reruns {
     let mut reruns = Reruns::default();
     for run in selected.iter().filter(|r| r.verdict() == Verdict::Failed) {
-        let (reran, error) = match rerun_failed_jobs(api, slug, run).await {
+        let (reran, mut error) = match rerun_failed_jobs(api, slug, run).await {
             Ok(done) => (done.reran, done.error),
             Err(e) => (Vec::new(), Some(e)),
         };
+        if reran.is_empty() && error.is_none() {
+            match api.run().view(&slug.owner, &slug.name, run.id.get()).await {
+                Ok(now) if now.verdict() == Verdict::Failed => reruns.stuck.push(now),
+                Ok(now) => {
+                    say(&format!(
+                        "{} (run {}) was rerun already; it is {} now",
+                        run.workflow_id, run.id, now.status
+                    ));
+                    reruns.underway = true;
+                }
+                Err(e) => error = Some(e),
+            }
+        }
         if !reran.is_empty() {
             say(&format!("reran {} of {} (run {})", reran.join(", "), run.workflow_id, run.id));
             reruns.reran += 1;

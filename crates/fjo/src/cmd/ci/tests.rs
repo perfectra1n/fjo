@@ -1238,6 +1238,43 @@ fn rerun_with_nothing_to_rerun_replaces_an_old_output_file() {
     }
 }
 
+/// Bug this prevents: `fjo ci rerun` saying "no run failed" and exiting 0 for a run that failed
+/// before any of its jobs did, or whose failed jobs were rerun and failed again meanwhile. A run
+/// that is no longer failed is being rerun, and that is not a failure.
+#[tokio::test]
+async fn a_failed_run_with_no_failed_job_is_not_a_success() {
+    for (now, code) in [("failure", 1), ("cancelled", 1), ("running", 0), ("success", 0)] {
+        let runs = [run(6442, "ci.yml", "failure")];
+        let listed = runs_body(&runs);
+        let jobs = Canned::json(200, jobs_body(&[job(11, "build", "success")]));
+        let fake = on_fn(testing::transport(), "GET", RUNS, move |c| testing::paged(c, &listed));
+        let fake = on(fake, "GET", &jobs_path(6442), jobs);
+        let again = Canned::json(200, json!(run(6442, "ci.yml", now)).to_string());
+        let fake = on(fake, "GET", &format!("{RUNS}/6442"), again);
+        let fake = Arc::new(fake);
+
+        let selected = select(&runs, false, None);
+        let mut said = Vec::new();
+        let api = testing::api(fake.clone());
+        let mut done = rerun_failed(&api, &slug(), &selected, |l| said.push(l.to_owned())).await;
+        let repo = repo_flag(
+            &resolved(None),
+            &GlobalOpts { repo: Some("o/r".parse().unwrap()), ..GlobalOpts::default() },
+            FollowUp::Run,
+        );
+        done.refuse_stuck(&resolved(None), repo, |l| said.push(l.to_owned()));
+        let [line] = said.as_slice() else { panic!("{now}: {said:?}") };
+        assert!(line.contains("ci.yml (run 6442)"), "{line}");
+        assert_eq!(line.contains("`fjo run rerun 6442 --host"), code == 1, "{now}: {line}");
+
+        let result = tokio::task::spawn_blocking(move || {
+            testing::run_argv(&["ci", "rerun", SHA], fake, testing::checkout)
+        });
+        let exit = result.await.unwrap().map_or_else(|e| e.exit_code(), |()| 0);
+        assert_eq!(exit, code, "{now}");
+    }
+}
+
 /// Bug this prevents: `fjo ci rerun`, with one run refused by the server and nowhere to print the
 /// `next:` line, saying "the command itself succeeded". The refusal is the answer.
 #[test]
