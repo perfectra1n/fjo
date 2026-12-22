@@ -914,6 +914,7 @@ mod tests {
             timeout: None,
             instance: None,
             signer: None,
+            no_redirects: false,
         }
     }
 

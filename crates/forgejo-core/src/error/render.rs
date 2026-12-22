@@ -2209,6 +2209,17 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 "Forgejo scopes use read:<area> and write:<area>.",
             )),
 
+        // A newer Forgejo asks it of other routes too (adding an SSH key), which fjo has no
+        // password for.
+        PasswordRequired { host } if ctx.path.as_deref().is_some_and(|p| !p.contains("/tokens")) => {
+            a.fact("host", host).todo(Line::text(
+                "your login is fine. Forgejo takes only the account's password for this, and fjo \
+                 has a token: make the change in the account's settings on the web.",
+            ))
+            .todo(Line::text("address: ").and_url(format!("{}/user/settings", web_base(ctx, Some(host)))))
+            .todo(Line::text("account: ").and_cmd(here(ctx, Some(host), "auth status", None)))
+        }
+
         PasswordRequired { host } => a.fact("host", host).todo(Line::text(
             "your login is fine. Forgejo takes only the account's password for access tokens; \
              the user token commands ask for it:",
@@ -5762,10 +5773,14 @@ mod tests {
             web_root: Some("https://git.example.org".into()),
             ..RequestCtx::default()
         };
-        let out: Vec<String> = kinds
+        let mut out: Vec<String> = kinds
             .into_iter()
             .map(|k| render(&Error { kind: Box::new(k), ctx: Box::new(ctx()) }, Color::Never))
             .collect();
+        let ctx = RequestCtx { path: Some("/api/v1/user/keys".into()), ..ctx() };
+        let keys = ErrorKind::PasswordRequired { host: host() };
+        let e = Error { kind: Box::new(keys), ctx: Box::new(ctx) };
+        out.push(render(&e, Color::Never));
         insta::assert_snapshot!(out.join("\n"));
     }
 

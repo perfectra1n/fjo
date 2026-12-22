@@ -508,6 +508,29 @@ fn a_signing_login_has_no_token_to_hand_out() {
     cmd(dir.path()).args(["config", "list"]).assert().success();
 }
 
+/// Bug this prevents: an upload that looks at the version first and is then refused, or is sent
+/// as nobody to a registry that reads no signature.
+#[test]
+fn a_signing_login_uploads_no_package() {
+    let server = Server::of("me");
+    let dir = tmp();
+    let key = ssh_fixture("ed25519");
+    cmd(dir.path())
+        .args(["auth", "login", "--host", &server.base, "--ssh-key", &key])
+        .assert()
+        .success();
+    server.take();
+    let file = dir.path().join("f.bin");
+    std::fs::write(&file, "x").unwrap();
+    cmd(dir.path())
+        .args(["package", "upload", "tool", "1.0"])
+        .arg(&file)
+        .assert()
+        .code(2)
+        .stderr(contains("package registry does not accept").and(contains("--with-token")));
+    assert!(server.take().is_empty());
+}
+
 // ------------------------------------------------------------------------ a token by a password
 
 /// An instance, at the root and under `/forge`, that makes tokens as Forgejo does: for `ada`'s

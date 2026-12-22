@@ -203,6 +203,7 @@ impl Source<'_> {
             timeout: Some(timeout),
             instance: None,
             signer: None,
+            no_redirects: false,
         };
         // The one header beyond the transport's `User-Agent`. No `Authorization`, ever.
         if let Ok(accept) =

@@ -96,6 +96,8 @@ pub struct HttpRequest {
     /// never signed, a retry and each redirect on the instance are signed afresh, and a request
     /// that left the instance is not signed at all.
     pub signer: Option<Arc<dyn SshSigner>>,
+    /// Take a redirect as the answer rather than follow it.
+    pub no_redirects: bool,
 }
 
 impl fmt::Debug for HttpRequest {
@@ -549,6 +551,7 @@ fn next_hop(
         timeout: req.timeout,
         instance: Some(instance),
         signer,
+        no_redirects: req.no_redirects,
     };
     Ok(Some(Hop { req, leaves }))
 }
@@ -591,7 +594,9 @@ fn may_follow(start: &reqwest::Url, next: &reqwest::Url) -> bool {
 impl Transport for ReqwestTransport {
     fn execute(&self, req: HttpRequest) -> BoxFuture<'_, Result<Response>> {
         Box::pin(async move {
-            let Some(follow) = &self.follow else { return self.send(req, false).await };
+            let Some(follow) = self.follow.as_ref().filter(|_| !req.no_redirects) else {
+                return self.send(req, false).await;
+            };
             // An unusable URL is reqwest's to report.
             let Ok(start) = reqwest::Url::parse(&req.url) else {
                 return self.send(req, false).await;
@@ -1522,6 +1527,7 @@ mod tests {
             timeout: None,
             instance: None,
             signer: None,
+            no_redirects: false,
         }
     }
 
@@ -1703,6 +1709,22 @@ mod tests {
         }
     }
 
+    /// Bug this prevents: a request that takes a redirect as its answer sent on all the same,
+    /// signed again or stripped, because the instance has settings of its own.
+    #[tokio::test]
+    async fn a_request_that_follows_no_redirect_is_signed_and_sent_once() {
+        for location in ["/api/v1/next", "http://localhost:{port}/next"] {
+            let (port, seen) = recording_server(303, location);
+            let mut req = signing(Method::PUT, port, "", OutBody::Empty);
+            req.no_redirects = true;
+            let (resp, seen) = send_in("", req, port, &seen).await;
+
+            assert_eq!(resp.expect("the redirect").status, 303, "{location}");
+            assert_eq!(seen.len(), 1, "{location}");
+            sign::tests::verify("put /api/v1/start?page=2", |n| seen[0].header(n));
+        }
+    }
+
     /// Bug this prevents: a redirect repeated with the signature (and digest) of the request
     /// before it, which names another method, path and body.
     #[tokio::test]
@@ -1776,6 +1798,7 @@ mod tests {
             timeout: None,
             instance: None,
             signer: None,
+            no_redirects: false,
         }
     }
 
@@ -1843,6 +1866,7 @@ mod tests {
             timeout: None,
             instance: None,
             signer: None,
+            no_redirects: false,
         };
         let d = format!("{req:?}");
         assert!(!d.contains("s3cret"), "{d}");

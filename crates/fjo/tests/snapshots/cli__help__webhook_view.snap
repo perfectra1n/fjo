@@ -11,6 +11,9 @@ Arguments:
           The webhook's numeric id, as shown by `fjo webhook list`
 
 Options:
+      --reveal-url
+          Show the delivery URL whole instead of redacted
+
       --org <NAME>
           Act on an organization's webhooks
 

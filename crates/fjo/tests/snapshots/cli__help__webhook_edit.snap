@@ -18,10 +18,11 @@ Options:
           Payload encoding: json or form
 
       --add-event <EVENT>
-          Add an event to the set; repeatable
+          Add an event to the set; repeatable. `issues` and `pull_request` stand for every event of
+          their kind, `issues_only` and `pull_request_only` for the bare one
 
       --remove-event <EVENT>
-          Remove an event from the set; repeatable
+          Remove an event from the set; repeatable, with the same names as --add-event
 
       --branch-filter <GLOB>
           Only deliver pushes whose branch matches this glob
@@ -29,8 +30,16 @@ Options:
       --authorization-header <HEADER>
           Value for the Authorization header the server will send
 
+      --authorization-header-file <FILE>
+          Read the Authorization header value from a file; '-' reads stdin
+
   -f, --field <KEY=VALUE>
           Set a configuration key; repeatable
+
+      --unset-all-events
+          Edit a webhook that reads back with every event. If it is set to all events, the edit ends
+          that, and with it the events the API cannot switch on again: package, workflow runs and
+          jobs
 
       --active
           Switch the hook on

@@ -233,6 +233,30 @@ pub fn warn(message: &str) {
     let _ = writeln!(crate::output::stderr(), "{message}");
 }
 
+/// Say what a removal that Forgejo answered with a success did: it answers 204 whether or not there
+/// was anything to remove. `before` is the lookup made ahead of it, which tells the two apart;
+/// made after it, it would find nothing either way. It decides the words and nothing else, since
+/// it has fewer answers than the removal: a 404 is also what an outsider is told of a member who is
+/// not public. `removed` is `removed ada from acme`, and `absent` `ada is not in acme`.
+pub fn removal(term: &Term, before: forgejo_core::Result<()>, removed: &str, absent: &str) {
+    match removal_words(before, absent) {
+        None => note(term, removed),
+        Some(words) => warn(&words),
+    }
+}
+
+/// What to say of a removal that is not known to have removed anything.
+fn removal_words(before: forgejo_core::Result<()>, absent: &str) -> Option<String> {
+    match before {
+        Ok(()) => None,
+        Err(e) if e.answered_not_found() => Some(format!("{absent}; nothing to remove")),
+        Err(e) => Some(format!(
+            "{absent} now; fjo could not read whether that was so before: {}",
+            forgejo_core::error::render::error_line(&e)
+        )),
+    }
+}
+
 /// [`render::arrival`](forgejo_core::error::render::arrival) of `e`, on the instance this command
 /// runs against.
 pub fn arrival(e: &Error) -> Option<String> {
@@ -618,5 +642,40 @@ mod tests {
         let e = read_stdin("", &mut &[0xff][..]).unwrap_err();
         let ErrorKind::Usage(m) = e.kind() else { panic!("{:?}", e.kind()) };
         assert!(m.starts_with("could not read stdin: "), "{m}");
+    }
+}
+
+#[cfg(test)]
+mod removal_tests {
+    use forgejo_core::ErrorKind;
+
+    use super::{Error, removal_words};
+
+    /// Bug this prevents: `removed ada from acme` for somebody who was not in it, and "nothing to
+    /// remove" after a lookup that failed, which does not say that.
+    #[test]
+    fn only_a_lookup_that_answered_says_there_was_nothing_to_remove() {
+        let failed = |kind| removal_words(Err(Error::new(kind)), "ada is not in acme");
+        assert_eq!(removal_words(Ok(()), "ada is not in acme"), None);
+        let absent = failed(ErrorKind::ResourceNotFound {
+            kind: forgejo_core::error::Resource::User,
+            id: "ada".to_owned(),
+            slug: None,
+            org: None,
+            server_message: None,
+        });
+        assert_eq!(absent.as_deref(), Some("ada is not in acme; nothing to remove"));
+        for kind in [
+            ErrorKind::ServerError { status: 500, server_message: String::new() },
+            ErrorKind::Forbidden { server_message: String::new() },
+            ErrorKind::RouteNotFound {
+                method: "GET".to_owned(),
+                path: "/x".to_owned(),
+                instance: None,
+            },
+        ] {
+            let said = failed(kind).unwrap();
+            assert!(said.contains("could not read") && !said.contains("nothing to"), "{said}");
+        }
     }
 }

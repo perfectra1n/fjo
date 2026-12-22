@@ -12,13 +12,14 @@ Options:
 
       --type <TYPE>
           Delivery format. The spec lists forgejo, gitea, gogs, slack, discord, dingtalk, telegram,
-          msteams, feishu, wechatwork, matrix and packagist; an unlisted value is sent verbatim, so
-          a newer instance's type still works
+          msteams, feishu, wechatwork, matrix, packagist and sourcehut_builds; an unlisted value is
+          sent verbatim, so a newer instance's type still works
           
           [default: forgejo]
 
   -e, --event <EVENT>
-          Events to deliver; repeatable. Defaults to `push`
+          Events to deliver; repeatable. Defaults to `push`. `issues` and `pull_request` stand for
+          every event of their kind, `issues_only` and `pull_request_only` for the bare one
 
       --content-type <TYPE>
           Payload encoding: json or form
@@ -31,8 +32,14 @@ Options:
       --authorization-header <HEADER>
           Value for the Authorization header the server will send
 
+      --authorization-header-file <FILE>
+          Read the Authorization header value from a file; '-' reads stdin
+
+      --secret-file <FILE>
+          Read the signing secret from a file; '-' reads stdin
+
   -f, --field <KEY=VALUE>
-          Any other configuration key: -f secret=hunter2. Repeatable, and passed through unvalidated
+          Any other configuration key: -f channel=#ci. Repeatable, and passed through unvalidated
           because the API models the config as an untyped object
 
       --inactive
