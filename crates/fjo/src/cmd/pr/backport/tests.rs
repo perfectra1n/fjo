@@ -381,10 +381,15 @@ async fn a_kept_conflict_is_finished_once_it_is_resolved() {
     let opening =
         Opening { git: &git, api: &api, found: &scene.1, pushing: &origin(), milestone: None };
     opening.finish(&record).await.unwrap();
-    remove_worktree(&git, &dir, false);
+    let tree = GitCli::in_dir(&dir);
+    let remove = || remove_worktree(&git, &dir, Some(&tree));
+    remove();
     assert!(dir.join("notes").exists(), "a file nobody committed is not deleted");
+    std::fs::write(clone.here().join(".git/info/exclude"), "notes\n").unwrap();
+    remove();
+    assert!(dir.join("notes").exists(), "and not when git ignores it");
     std::fs::remove_file(dir.join("notes")).unwrap();
-    remove_worktree(&git, &dir, false);
+    remove();
     clone.sh(&["branch", "-q", "-D", "backport-42-release-1"]);
     clone.assert_nothing_left();
 }

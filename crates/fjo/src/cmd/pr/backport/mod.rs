@@ -293,7 +293,7 @@ impl Backport<'_> {
         // The branch has it all now, and is what is pushed.
         if let Some(worktree) = record.worktree.take() {
             record.write(git)?;
-            remove_worktree(git, &worktree, true);
+            remove_worktree(git, &worktree, None);
         }
         self.to.finish(&record).await.map(Some)
     }
@@ -454,7 +454,7 @@ async fn resume(
     let opened = opening.finish(&record).await?;
     // Last, since this may be running in it.
     if let Some(worktree) = &record.worktree {
-        remove_worktree(git, worktree, false);
+        remove_worktree(git, worktree, Some(rt.git_in(worktree).as_ref()));
     }
     emit.one_text(&opened, |_| format!("{}\n", opened.html_url))
 }
@@ -529,7 +529,7 @@ fn left_open(record: &Record, e: Error) -> Error {
 /// by this command.
 fn undo(git: &dyn GitCtx, record: &Record) {
     if let Some(worktree) = &record.worktree {
-        remove_worktree(git, worktree, true);
+        remove_worktree(git, worktree, None);
     }
     // Its record goes with it.
     if !git.delete_branch(&record.branch, true).unwrap_or(false) {
@@ -541,20 +541,21 @@ fn undo(git: &dyn GitCtx, record: &Record) {
     }
 }
 
-/// Remove a backport's worktree. Unless it is `ours`, somebody has worked in it, and what git will
-/// not remove unforced stays: files that are not committed.
-fn remove_worktree(git: &dyn GitCtx, worktree: &Path, ours: bool) {
+/// Remove a backport's worktree. `worked_in` is git there, when somebody has worked in it: then a
+/// file that is not committed keeps it.
+fn remove_worktree(git: &dyn GitCtx, worktree: &Path, worked_in: Option<&dyn GitCtx>) {
     let dir = worktree.to_string_lossy();
     let mut argv = vec!["worktree", "remove"];
-    argv.extend(ours.then_some("--force"));
+    argv.extend(worked_in.is_none().then_some("--force"));
     argv.push(&dir);
-    let removed = match git.try_run(&argv) {
+    let remove = || match git.try_run(&argv) {
         Ok(out) if out.ok => Ok(()),
         // It was never made.
         _ if !worktree.exists() => Ok(()),
         Ok(out) => Err(out.stderr.trim().to_owned()),
         Err(e) => Err(e.to_string()),
     };
+    let removed = worked_in.map_or(Ok(()), nothing_ignored).and_then(|()| remove());
     match removed {
         // `fjo/backport`, once the last is gone.
         Ok(()) => worktree.ancestors().skip(1).take(2).all(|d| std::fs::remove_dir(d).is_ok()),
@@ -566,4 +567,21 @@ fn remove_worktree(git: &dyn GitCtx, worktree: &Path, ours: bool) {
             false
         }
     };
+}
+
+/// git removes a worktree with the files it ignores in it, unforced as well.
+fn nothing_ignored(tree: &dyn GitCtx) -> Result<(), String> {
+    const SHOWN: usize = 5;
+    let argv = ["ls-files", "--others", "--ignored", "--exclude-standard", "--directory"];
+    let ignored = tree.stdout_of(&argv).map_err(|e| e.to_string())?;
+    let files: Vec<&str> = ignored.lines().collect();
+    if files.is_empty() {
+        return Ok(());
+    }
+    let mut files: Vec<String> = files.iter().take(SHOWN).map(ToString::to_string).collect();
+    match ignored.lines().count() - files.len() {
+        0 => {}
+        more => files.push(format!("and {more} more")),
+    }
+    Err(format!("it has files that git ignores: {}", files.join(", ")))
 }
