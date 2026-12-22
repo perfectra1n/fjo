@@ -6,10 +6,8 @@
 //! preference.
 
 use clap::Args as ClapArgs;
-use forgejo_core::Result;
 use forgejo_core::config::{GitProtocol, SshHost};
 use forgejo_core::context::remote_url::with_ssh_host;
-use forgejo_core::types::RepoSlug;
 use forgejo_model::Repository;
 
 use crate::runtime::Runtime;
@@ -30,22 +28,6 @@ impl ProtocolArgs {
     /// The URL a remote for `repo` gets: see [`remote_url`].
     pub fn url_of(self, rt: &Runtime, repo: &Repository) -> String {
         remote_url(repo, self.resolve(rt), rt.host().ssh_host())
-    }
-
-    /// [`ProtocolArgs::url_of`] for a repository of this instance that nothing was read about.
-    pub fn url_of_slug(self, rt: &Runtime, slug: &RepoSlug) -> Result<String> {
-        match self.resolve(rt) {
-            // `git@<host>:<owner>/<name>.git` is the shape Forgejo advertises. The host name
-            // alone: the API's port is not the SSH server's, its path prefix is not in an SSH
-            // path, and in this form whatever follows the `:` is the path.
-            GitProtocol::Ssh => {
-                Ok(ssh_url(format!("git@{}:{slug}.git", rt.host().host()), rt.host().ssh_host()))
-            }
-            GitProtocol::Https => Ok(crate::cmd::support::WebUrl::root(rt)
-                .segment(&slug.owner)?
-                .segment(&format!("{}.git", slug.name))?
-                .into()),
-        }
     }
 
     /// The flag as it was given, for a command that is suggested to go on from this one.

@@ -993,6 +993,13 @@ fn git_protocol_ssh_makes_every_new_remote_an_ssh_one() {
         url_of(&checkout, "origin"),
         ssh_url.replace(&repo.slug(), &format!("{org}/{fork}"))
     );
+    // In a checkout of something else the source has no remote yet, and gets the server's address.
+    let other = here.path().join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    fjo_itest::git(&other, &["init", "--quiet"]);
+    let args = ["repo", "fork", &repo.slug(), "--remote", "--org", &org, "--fork-name", &fork];
+    inst.fjo_env(&other, &env, args).assert_ok("fjo repo fork --remote elsewhere");
+    assert_eq!(url_of(&other, "upstream"), ssh_url);
     inst.api("DELETE", &format!("repos/{org}/{fork}"), None);
     inst.api("DELETE", &format!("orgs/{org}"), None);
 }
