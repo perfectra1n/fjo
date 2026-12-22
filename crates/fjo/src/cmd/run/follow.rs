@@ -230,11 +230,16 @@ impl Follow {
         let mut started = false;
         let mut announced = false;
         let mut vanished = 0;
+        // Whether it had a runner when last seen, which a rerun takes away.
+        let mut taken = true;
         let mut ended: Option<ActionRunJob> = None;
         loop {
             if ended.is_none() {
                 match outages.status.record(self.now(api, slug, job.id).await)? {
-                    Some(Some(now)) => ended = Some(now).filter(|j| j.run_status().is_finished()),
+                    Some(Some(now)) => {
+                        taken = ran(&now);
+                        ended = Some(now).filter(|j| j.run_status().is_finished());
+                    }
                     Some(None) => {
                         let gone = support::not_found(Resource::Job, job.id, slug);
                         if started {
@@ -264,11 +269,18 @@ impl Follow {
                 read => read,
             };
             if let Some(read) = log {
-                let (log, missing) = match read {
+                let (log, mut missing) = match read {
                     Ok(log) => (log, None),
                     Err(e) => (LogPart::default(), Some(e)),
                 };
                 vanished = 0;
+                if let Some(e) = missing.take_if(|_| started && taken) {
+                    support::warn(&format!(
+                        "{}: its log is gone, and what was printed may not be all of it",
+                        job.name
+                    ));
+                    return Err(e);
+                }
                 let Some(text) = lines.next(&log, ended.is_some()) else {
                     let again = self.again(wait, Some(job.id));
                     return Err(support::usage(format!(
@@ -594,6 +606,29 @@ mod tests {
         let (result, out) = followed(fake, &["--timeout", "1m"]);
         result.unwrap();
         assert_eq!(out, "shard (1)\tone\n");
+    }
+
+    /// Bug this prevents: a log deleted meanwhile said to be another one, of a job that was rerun.
+    #[test]
+    fn a_log_that_stays_missing_is_gone() {
+        for last in [job("running", 1), job("success", 1)] {
+            let (result, out) = follow(
+                vec![job("running", 1), last],
+                vec![Canned::text(200, "a\nhalf"), missing()],
+                &["--timeout", "1m"],
+            );
+            let e = result.unwrap_err();
+            assert_eq!(e.exit_code(), 5, "{e}");
+            assert_eq!(out, "a\n");
+        }
+        // One that waits for a runner again was rerun.
+        let (result, _) = follow(
+            vec![job("running", 1), job("waiting", 0)],
+            vec![Canned::text(200, "a\n"), missing()],
+            &["--timeout", "1m"],
+        );
+        let e = result.unwrap_err();
+        assert!(e.to_string().contains("is not the one that was followed"), "{e}");
     }
 
     /// Bug this prevents: a rerun's log printed from its middle as the end of the log before it.
