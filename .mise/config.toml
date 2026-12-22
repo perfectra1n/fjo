@@ -99,9 +99,17 @@ description = "Supply-chain + license audit against deny.toml"
 run = "cargo deny check"
 
 [tasks.docs]
-description = "Build the published crates' rustdoc; any warning is an error"
-env = { RUSTDOCFLAGS = "-D warnings" }
-run = "cargo doc --no-deps --locked -p forgejo-core -p forgejo-model -p forgejo-client"
+description = "Build the published crates' rustdoc (any warning is an error), and check every other crate's intra-doc links"
+run = '''
+set -eu
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked -p forgejo-core -p forgejo-model -p forgejo-client
+# The binary and tooling crates are not published, so only their links are held to account: a
+# `[`name`]` that resolves to nothing (a renamed or removed item) or to two things is an error.
+# Private items included, since that is where most of these crates' docs are. A few seconds
+# once the crates are built for clippy.
+RUSTDOCFLAGS="-D rustdoc::broken_intra_doc_links" cargo doc --no-deps --locked \
+  --document-private-items -p fjo -p fjo-raw -p fjo-itest -p xtask
+'''
 
 # ---------------------------------------------------------------------------
 # Codegen
@@ -188,7 +196,7 @@ set -eu
 # directories, `#[cfg(test)]` items, `#[cfg(test)] mod x;` file-modules, and the
 # `fjo-itest` crate — a `publish = false` container harness whose unwraps fail a
 # test loudly, which is what you want there. See docs/ratchets.md.
-BUDGET=43
+BUDGET=29
 COUNT=$(python3 .mise/scan.py panic)
 echo "==> panicking constructs in shipping code: $COUNT (budget: $BUDGET)"
 if [ "$COUNT" -gt "$BUDGET" ]; then
@@ -311,7 +319,7 @@ set -eu
 # on a planted defect in that same file. A classifier nobody has seen fail is
 # not known to work.
 BUDGET=0
-python3 .mise/scan.py selftest
+python3 .mise/scan.py selftest zero
 COUNT=$(python3 .mise/scan.py zero)
 echo "==> zero values in omittable request-body fields: $COUNT (budget: $BUDGET)"
 if [ "$COUNT" -gt "$BUDGET" ]; then
@@ -324,6 +332,54 @@ if [ "$COUNT" -gt "$BUDGET" ]; then
 fi
 if [ "$COUNT" -lt "$BUDGET" ]; then
   echo "note: zero-valued body fields dropped below the budget; lower BUDGET to $COUNT in .mise/config.toml"
+fi
+'''
+
+[tasks.plumbing-check]
+description = "Ratchet gate: fail if shared-plumbing bypasses outside the owning modules grow"
+run = '''
+set -eu
+# RATCHET: constructs that bypass the porcelain's shared plumbing must never
+# GROW, and the target is ZERO.
+#
+# Every cross-cutting job has one owner: prompts and the browser live in
+# crates/fjo/src/cmd/support/ (`interact`), rendering in crates/fjo/src/output/,
+# typed flag grammar in crates/fjo/src/args/, the usage error in
+# forgejo_core::error::usage, environment variables in crates/fjo/src/env.rs. A
+# command that reaches past them still compiles and usually still works, which
+# is why it needs a gate: the second copy drifts from the first (a prompt that
+# ignores --no-input, a browser launch that blocks in a pipe, a state compared
+# as a string after clap already typed it), and nothing fails until a user hits
+# the difference.
+#
+# Counted outside those owners, tests and generated/: `inquire::`,
+# `open::that*`/`open::with*`, `Pipeline::new(`, `fn usage(`,
+# `ErrorKind::Usage(` (outside forgejo-core/src/error/), `value_parser = [`,
+# `.as_str() == "` / `match ...as_str()` on a state/status/conclusion receiver,
+# `std::env::var("FJO_` (outside env.rs/runtime.rs), `eprintln!`/`eprint!`
+# (outside main.rs/exit.rs and xtask), and, everywhere, `#[allow(` without a
+# `reason =`. The selftest runs first: prose and #[cfg(test)] must count zero,
+# the same file with real code must count one per pattern, and each owner is
+# exempt from exactly what it owns. See docs/ratchets.md.
+#
+# Set `VERBOSE=1` to list every offender even when the count is within budget.
+BUDGET=0
+python3 .mise/scan.py selftest plumbing
+COUNT=$(python3 .mise/scan.py plumbing)
+echo "==> shared-plumbing bypasses outside the owning modules: $COUNT (budget: $BUDGET)"
+python3 .mise/scan.py plumbing --summary
+if [ "$COUNT" -gt "$BUDGET" ] || [ -n "${VERBOSE:-}" ]; then
+  python3 .mise/scan.py plumbing --list
+fi
+if [ "$COUNT" -gt "$BUDGET" ]; then
+  echo "error: shared-plumbing bypasses grew ($COUNT > $BUDGET)." >&2
+  echo "Use the owner instead: support::interact for prompts and the browser, support::emit" >&2
+  echo "for output, fjo::args for typed flags, support::usage for usage errors, crate::env" >&2
+  echo "for FJO_ variables; give every #[allow] a reason. Do not raise BUDGET." >&2
+  exit 1
+fi
+if [ "$COUNT" -lt "$BUDGET" ]; then
+  echo "note: plumbing bypasses dropped below the budget; lower BUDGET to $COUNT in .mise/config.toml"
 fi
 '''
 
@@ -590,7 +646,7 @@ description = "Every ratchet gate, in one go"
 # coverage-check is deliberately NOT here: it needs Docker, and `mise run
 # ratchets` is the fast text-scan gate a developer runs constantly. CI runs it
 # as part of the integration job instead.
-depends = ["panic-check", "exit-check", "support-check", "zero-check", "complexity-check"]
+depends = ["panic-check", "exit-check", "support-check", "zero-check", "plumbing-check", "complexity-check"]
 
 [tasks.ci]
 description = "The full local gate, in CI's order: format, ratchets, lint, build, test, drift, docs, audit, budgets, release-binary checks"
@@ -604,6 +660,7 @@ run = [
   "mise run exit-check",
   "mise run support-check",
   "mise run zero-check",
+  "mise run plumbing-check",
   "mise run clippy",
   "mise run complexity-check",
   "mise run build",
