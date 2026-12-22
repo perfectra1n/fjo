@@ -676,11 +676,13 @@ impl<'a> Shown<'a> {
     }
 
     /// What an empty list says when `window` starts past the end: `page 3 is empty (41 total)`,
-    /// whatever it says otherwise. Give [`Shown::total`] first.
+    /// whatever it says otherwise, and without the header of a table that has no rows there. Give
+    /// [`Shown::total`] first.
     #[must_use]
     pub fn window(mut self, window: super::Window) -> Self {
-        let (Empty::Note(message) | Empty::Table(message)) = &mut self.empty;
-        *message = window.empty_note(self.total, std::mem::take(message));
+        if window.skips() {
+            self.empty = Empty::Note(window.empty_note(self.total, String::new()));
+        }
         self
     }
 
@@ -1035,6 +1037,26 @@ mod tests {
             })
             .unwrap();
             assert_eq!(std::fs::read_to_string(&path).unwrap(), "", "{shown:?}");
+        }
+    }
+
+    /// Bug this prevents: `workflow list --page 3` past the end printing the header of a table with
+    /// no rows where `label list --page 4` prints nothing but the note. Every list says it alike.
+    #[test]
+    fn a_page_past_the_end_prints_no_header() {
+        let g = GlobalOpts {
+            page: Some("3".parse().expect("a page")),
+            limit: Some(10),
+            ..GlobalOpts::default()
+        };
+        let window = crate::cmd::support::Window::new(&g);
+        for shown in [Shown::counted("webhooks"), Shown::truncated("workflows").total(Some(4))] {
+            let (mut e, buf) = ready(&GlobalOpts::default(), FieldTable::REPORTS, &Term::tty(80));
+            e.list::<Value>(&[], shown.window(window), |t| {
+                t.headers(["NAME"]);
+            })
+            .unwrap();
+            assert_eq!(buf.text(), "");
         }
     }
 
