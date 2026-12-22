@@ -295,7 +295,7 @@ async fn replace(
         Err(mut e) => {
             e = with_room_made(cx, to.release, old, e);
             if e.may_have_arrived() {
-                e = e.with_hint(format!(
+                e = e.with_arrival(format!(
                     "if the new file did arrive, it is the asset {interim}, and uploading {name} \
                      again with --clobber replaces that too"
                 ));

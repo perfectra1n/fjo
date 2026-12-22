@@ -480,11 +480,11 @@ async fn delete_one(api: &Api, slug: &RepoSlug, milestone: &Milestone) -> Result
     match api.issue().delete_milestone(&slug.owner, &slug.name, id.get()).await {
         Err(e) if e.may_have_arrived() => match support::resolve::milestones(api, slug).await {
             Ok(all) if all.iter().all(|m| m.id != id) => Ok(()),
-            Ok(_) => Err(e.with_hint(format!(
+            Ok(_) => Err(e.with_arrival(format!(
                 "the milestone is still there; `{}` deletes it",
                 command("milestone delete").operand(&milestone.title).flag("--yes")
             ))),
-            Err(_) => Err(e.with_hint(format!(
+            Err(_) => Err(e.with_arrival(format!(
                 "the milestone may have been deleted all the same; `{}` lists those there are",
                 command("milestone list").flag_value("--state", "all")
             ))),
@@ -1283,6 +1283,11 @@ mod writes {
             (slow(), t::one_page(both), None),
             (down(), t::one_page(both), Some("is still there; `fjo milestone delete Beta ")),
             (Canned::lost(), Canned::json(403, "{}"), Some("may have been deleted all the same")),
+            (
+                Canned::json(200, "{}").cut_off(),
+                Canned::json(403, "{}"),
+                Some("may have been deleted all the same"),
+            ),
         ] {
             let fake = t::on(t::transport(), "GET", STONES, after);
             let slow = answer.status == 429;
@@ -1311,6 +1316,7 @@ mod writes {
             let said = said.split_whitespace().collect::<Vec<_>>().join(" ");
             assert!(said.contains(says), "{said}");
             assert!(!said.contains("-X DELETE"), "{said}");
+            assert!(!said.contains("before retrying a write"), "said twice: {said}");
             t::assert_pasteable(&said);
         }
     }

@@ -2556,6 +2556,21 @@ fn a_text_that_may_have_arrived_is_not_said_to_be_unsent() {
     }
 }
 
+/// Bug this prevents: where the error has words of its own for a write that may have arrived, as for
+/// a merge to be scheduled, the line about the saved text saying it as well.
+#[cfg(unix)]
+#[test]
+fn a_text_that_may_have_arrived_is_said_to_once() {
+    let dir = tmp();
+    let routes = [&[("POST /api/v1/repos/o/r/pulls/5/merge", LOST)][..], READABLE].concat();
+    let argv = &["pr", "merge", "5", "--squash", "--auto", "-e"];
+    let (said, ran) = write_in_an_editor_to(&routes, dir.path(), argv, "First line\n\nText\n");
+    let said = said.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(ran && said.contains("may have arrived: see below. It is saved"), "{said}");
+    assert!(said.contains("may be scheduled all the same"), "{said}");
+    assert!(!said.contains("may have arrived: check"), "{said}");
+}
+
 /// Bug this prevents: a label or a login that is not there noticed only once the text was
 /// written. What the flags name is looked up before the editor opens.
 #[cfg(unix)]

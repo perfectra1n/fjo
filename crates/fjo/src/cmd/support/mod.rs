@@ -270,10 +270,15 @@ fn removal_words(before: forgejo_core::Result<()>, absent: &str) -> Option<Strin
 /// the words, given that the write may have arrived all the same and how to find out
 /// ([`render::arrival`](forgejo_core::error::render::arrival)), which it has to repeat. The error
 /// that comes back does not say that a second time, unless it is written as JSON: a program reads
-/// the error and not the line before it.
+/// the error and not the line before it. Where the command has explained it in the error already
+/// ([`Error::with_arrival`]), `say` points there instead.
 pub fn say_kept(e: Error, say: impl FnOnce(Option<&str>) -> String) -> Error {
     let instance = crate::session::instance().map(String::from);
     let arrival = forgejo_core::error::render::arrival(&e, instance.as_deref());
+    if arrival.is_some() && e.ctx.says_arrival {
+        warn(&say(Some("may have arrived: see below")));
+        return e;
+    }
     warn(&say(arrival.as_deref()));
     let read_alone = matches!(ErrorFormat::from_env(), Ok(ErrorFormat::Json));
     if arrival.is_some() && !read_alone { e.having_said_arrival() } else { e }

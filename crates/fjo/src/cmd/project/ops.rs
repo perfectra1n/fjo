@@ -399,7 +399,7 @@ pub async fn edit(
             // An edit that changes nothing cannot be told from one that did not arrive.
             if wanted == now || !after.is_ok_and(|after| after == wanted) {
                 // By its new title, which it has once the edit has arrived.
-                return Err(e.with_hint(format!(
+                return Err(e.with_arrival(format!(
                     "the board was closed, and the edit opens it when it arrives, which it may \
                      still do; `{}` then closes it again",
                     close(&wanted.title)

@@ -444,6 +444,8 @@ fn a_replacement_with_no_answer_names_what_it_may_have_left() {
     let e = result.expect_err("no answer");
     let hint = e.ctx.hint.as_deref().unwrap_or_default();
     assert!(hint.contains("it is the asset fjo-replacing-a.tgz"), "{hint}");
+    let said = forgejo_core::error::render::render(&e, forgejo_core::error::render::Color::Never);
+    assert!(!said.contains("may have arrived"), "said twice: {said}");
     assert_eq!(writes, ["POST "]);
 
     // Lost while renaming: the asset may have either name, and only another upload fits both.
