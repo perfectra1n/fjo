@@ -24,6 +24,7 @@ pub mod create;
 pub mod diff_review;
 pub mod last_look;
 pub mod lifecycle;
+pub mod mentions;
 pub mod pending;
 pub mod place;
 pub mod read;
@@ -63,8 +64,9 @@ unless the base branch ignores stale approvals, so fjo asks before it sends a ve
 --pending keeps inline comments to yourself until fjo pr review submit, which also
 takes the text. The first one needs a web session (fjo auth login --with-password):
 Forgejo's API cannot start a pending review without sending it to everybody who
-watches the pull request. It does that with a pending review that has a body, so fjo
-asks first; --yes answers for a script.
+watches the pull request. It does that with a pending review that has a body, and it
+shows a comment that mentions an issue (#12, owner/repo#12, or its URL) on that issue
+at once, so fjo asks before either. --yes answers for a script.
 
 To review a branch named like a verb, put -- before it: fjo pr review -a -- list
 

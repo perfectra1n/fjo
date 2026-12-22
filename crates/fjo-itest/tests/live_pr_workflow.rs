@@ -640,6 +640,20 @@ fn nobody_hears_of_a_pending_review_before_it_is_submitted() {
     assert!(!unread().iter().any(|url| url.ends_with(&pull)), "{:?}", unread());
     assert_eq!(seen("quiet as"), (0, 0));
 
+    // Except for one that mentions an issue, which is on that issue at once.
+    let elsewhere = format!("repos/{slug}/issues/{other}/timeline");
+    let seen_there = || seen_by(inst, token, &elsewhere).to_string().contains("quiet no more");
+    let mention = format!("f.txt:1=quiet no more, see #{other}");
+    let third = [n.as_str(), "--pending", "--line", &mention];
+    let refused = review(&third);
+    refused.assert_code(2, "nobody to ask");
+    assert!(refused.stderr.contains(&format!("f.txt:1 mentions #{other}")), "{refused:?}");
+    assert_eq!((reviews(&repo, index)[0].2, seen_there()), (2, false));
+    review(&[&third[..], &["--yes"]].concat()).assert_ok("told to");
+    assert_eq!(reviews(&repo, index)[0].1, "PENDING");
+    assert!(seen_there(), "somebody else reads it there");
+    assert_eq!(seen("quiet no more"), (0, 0), "and not on the pull request");
+
     review(&["submit", &n, "-c", "-b", "said aloud"]).assert_ok("submit it");
     assert!(hears_of(index), "and now they do");
     assert!(seen("said aloud").0 > 0, "{:?}", seen_by(inst, token, &timeline));

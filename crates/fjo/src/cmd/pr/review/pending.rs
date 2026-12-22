@@ -16,6 +16,9 @@
 //! that is given to `pr review submit`. A pending review with a text can only be sent the loud way,
 //! which is asked about first.
 //!
+//! A comment that mentions an issue is heard of all the same: Forgejo shows it on that issue at once
+//! ([`super::mentions`]), so it is asked about as well.
+//!
 //! Each request here is private only while the review it adds to is pending, so [`look`] comes right
 //! before every one of them.
 //!
@@ -37,6 +40,7 @@ use forgejo_model::{
 use super::super::common::Found;
 use super::create::{self, Args, LineComment};
 use super::last_look::{Goes, look};
+use super::mentions;
 use super::place::{self, Shown};
 use crate::cmd::support::interact::{self, Action, Interact};
 use crate::cmd::support::steps::Steps;
@@ -129,8 +133,31 @@ async fn add_to(
         (comments, shown)
     };
     let placed = shown.place(found, &comments)?;
+    heard_at_once(found, args, &comments)?;
     let review = add(api, found, Steps::default(), id, &comments, placed).await?;
     said(rt, found, &review, "added to", emit)
+}
+
+/// Ask before a comment that mentions an issue is filed: whoever can read that issue can read the
+/// comment there from then on, although the review is pending.
+fn heard_at_once(found: &Found, args: &Args, comments: &[LineComment]) -> Result<()> {
+    let page = found.pr.html_url.split_once("//").and_then(|(_, rest)| rest.split('/').next());
+    let mention = |c: &LineComment| {
+        let to = mentions::first(&c.body, found.pr.number, page)?;
+        Some(format!("{}:{} mentions {to}", c.path, c.line))
+    };
+    let all: Vec<String> = comments.iter().filter_map(mention).collect();
+    if all.is_empty() {
+        return Ok(());
+    }
+    interact::confirm(
+        args.yes,
+        Action::Question(&format!(
+            "{}. Forgejo shows such a comment on the issue at once, to everybody who can read that \
+             issue, although the review stays pending. File it?",
+            all.join(", ")
+        )),
+    )
 }
 
 /// File `placed`, which are `comments`, in the pending review `id`, one by one: the route takes no
@@ -211,6 +238,7 @@ pub async fn start(
         )));
     }
     can_be_quiet(rt, api).await?;
+    heard_at_once(found, args, comments)?;
     // One started meanwhile takes the comment as well, on its own commit's lines.
     look(api, found, Goes::First).await?;
     let commit = shown.commit.as_deref().unwrap_or_default();
@@ -511,6 +539,25 @@ mod tests {
         let said = rendered(&review(&TWO[..3], &blind()).result.unwrap_err());
         assert!(said.contains("the comment on README.md:1 was filed"), "{said}");
         assert!(!said.contains("--comments-file"), "nothing is left: {said}");
+    }
+
+    /// Bug this prevents: a comment read in an issue it mentions while its author takes it for private.
+    #[test]
+    fn a_comment_that_mentions_an_issue_is_asked_about_first() {
+        for started in [true, false] {
+            web_session_of(Some("me"));
+            let fake = fake(started, filed);
+            let words =
+                ["--pending", "--line", "README.md:1=fine", "--line", "README.md:2=as in #12"];
+            let e = review(&words, &fake).result.unwrap_err();
+            assert_eq!(e.exit_code(), 2, "{e}");
+            let said = e.to_string();
+            assert!(said.contains("README.md:2 mentions #12") && said.contains("--yes"), "{said}");
+            assert_eq!(writes(&fake), [""; 0]);
+            web_session_of(Some("me"));
+            review(&[&words[..], &["--yes"]].concat(), &fake).result.unwrap();
+            assert_eq!(writes(&fake).len(), 2);
+        }
     }
 
     /// What can only be sent to everybody is asked about, and never sent by itself.
