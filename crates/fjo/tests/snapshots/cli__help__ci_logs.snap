@@ -27,6 +27,12 @@ Options:
   -W, --workflow <FILE>
           Only runs of this workflow file, e.g. `ci.yml`
 
+      --timestamps
+          Keep the timestamp Forgejo starts every log line with
+
+      --tail <N>
+          Only the last N lines of each job's log
+
   -h, --help
           Print help (see a summary with '-h')
 

@@ -149,6 +149,11 @@ impl<T> Plan<T> {
         }
     }
 
+    /// What was checked, in order.
+    pub fn values(&self) -> impl Iterator<Item = &T> {
+        self.targets.iter().map(|t| &t.value)
+    }
+
     /// The one confirmation for every target: `describe` gives each one's fragment
     /// (`"delete webhook 4"`), exactly as the command worded it for a single target.
     ///

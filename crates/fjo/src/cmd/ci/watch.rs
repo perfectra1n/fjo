@@ -28,7 +28,7 @@ use super::view::names;
 use super::{FollowUp, Shown, WatchArgs, repo_flag, report, select};
 use crate::args::ActionsOutcome;
 use crate::cmd::support::poll::{Observation, changes};
-use crate::cmd::support::{self, Emit};
+use crate::cmd::support::{self, Emit, Interval, Outage};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -43,7 +43,7 @@ pub(super) async fn run(
     let resolved = target::resolve_target(rt, globals, api, args.target.as_ref()).await?;
     let poll = Poll {
         workflow: args.workflow.as_deref(),
-        interval: args.interval.get(),
+        interval: args.interval,
         appear_timeout: Duration::from_secs(args.appear_timeout),
     };
     let runs =
@@ -52,7 +52,7 @@ pub(super) async fn run(
     let selected = select(&runs, false, poll.workflow);
     let shown =
         Shown { resolved: &resolved, runs: &runs, selected: &selected, workflow: poll.workflow };
-    report(rt, emit, globals, api, &shown).await?;
+    report(emit, globals, api, &shown).await?;
     // An empty list is success for `status`. Here it is CI that never looked at the commit, which
     // `fjo ci watch && fjo pr merge` must not take for one that passed.
     if selected.is_empty() {
@@ -70,7 +70,7 @@ pub(super) async fn run(
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Poll<'a> {
     pub workflow: Option<&'a str>,
-    pub interval: Duration,
+    pub interval: Interval,
     pub appear_timeout: Duration,
 }
 
@@ -94,8 +94,23 @@ where
     let mut seen: Option<Vec<State>> = None;
     let mut waited = Duration::ZERO;
     let mut announced = false;
+    let mut outage: Option<Outage> = None;
     loop {
-        let runs = target::runs_for_sha(api, &resolved.slug, &resolved.sha).await?;
+        let read = target::runs_for_sha(api, &resolved.slug, &resolved.sha).await;
+        // Nothing may have been asked before the first poll, so its failure is the answer: the
+        // server may never have been there.
+        let read = match &mut outage {
+            None => Some(read?),
+            Some(outage) => outage.record(read)?,
+        };
+        let ridden_out = outage.get_or_insert_with(|| Outage::every(poll.interval).answered());
+        let Some(runs) = read else {
+            let asked = ridden_out.asked_to_wait().unwrap_or_default();
+            let pause = poll.interval.get().max(asked);
+            sleep(pause).await;
+            waited += pause;
+            continue;
+        };
         let selected = select(&runs, false, poll.workflow);
         if selected.is_empty() {
             if waited >= poll.appear_timeout {
@@ -127,8 +142,8 @@ where
                 return Ok(runs);
             }
         }
-        sleep(poll.interval).await;
-        waited += poll.interval;
+        sleep(poll.interval.get()).await;
+        waited += poll.interval.get();
     }
 }
 

@@ -40,6 +40,10 @@ bytes.workspace = true
 # `fjo upgrade` verifies its download. Already linked through forgejo-core, which uses it for
 # OAuth PKCE, so this names an existing dependency rather than adding one.
 sha2.workspace = true
+# An artifact is kept in a temporary file until it is unpacked. Already linked through inquire,
+# so this names an existing dependency rather than adding one.
+tempfile.workspace = true
+zip.workspace = true
 
 jaq-core.workspace = true
 jaq-json.workspace = true
@@ -57,4 +61,3 @@ tokio = { workspace = true, features = ["test-util"] }
 insta.workspace = true
 assert_cmd.workspace = true
 predicates.workspace = true
-tempfile.workspace = true

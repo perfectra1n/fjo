@@ -134,6 +134,11 @@ predicates = "3"
 tempfile = "3"
 tokio-rustls = { version = "0.26", default-features = false }
 
+# --- archives ---
+# `fjo run download` unpacks artifacts, which Forgejo serves as ZIP archives. Deflate only, through
+# the zlib-rs backend flate2 already links, so what it costs is the zip crate itself.
+zip = { version = "9.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
 [profile.dev.package.forgejo-model]
 debug = false
 

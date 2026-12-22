@@ -171,7 +171,7 @@ pub fn secrets_in_json(text: &str) -> Cow<'_, str> {
         let start = text.len() - value.len();
         let end = match value.as_bytes().first() {
             Some(b'"') => string_end(text, start),
-            Some(b'[') => text[start..].find(']').map_or(text.len(), |i| start + i + 1),
+            Some(b'[') => list_end(text, start),
             Some(b'{') | None => continue,
             Some(_) => text[start..].find([',', '}', ']']).map_or(text.len(), |i| start + i),
         };
@@ -190,6 +190,21 @@ pub fn secrets_in_json(text: &str) -> Cow<'_, str> {
     }
     out.push_str(&text[kept..]);
     Cow::Owned(out)
+}
+
+/// The end of the JSON list that opens at `open`: past its closing bracket, or the end of the text.
+fn list_end(text: &str, open: usize) -> usize {
+    let (mut at, mut depth) = (open, 0usize);
+    while let Some(i) = text[at..].find(['[', ']', '"']).map(|i| at + i) {
+        at = i + 1;
+        match text.as_bytes()[i] {
+            b'"' => at = string_end(text, i),
+            b'[' => depth += 1,
+            _ if depth <= 1 => return at,
+            _ => depth -= 1,
+        }
+    }
+    text.len()
 }
 
 /// The end of the JSON string whose opening quote is at `open`: past its closing quote, or the
@@ -1154,6 +1169,8 @@ mod tests {
             (r#"[{"client_secret":"s3cret""#, r#"[{"client_secret":<redacted>"#),
             (r#"{"token":s3cret,"a":1}"#, r#"{"token":<redacted>,"a":1}"#),
             (r#"{"tokens":["s3cret","s3cret"],"a":1}"#, r#"{"tokens":<redacted>,"a":1}"#),
+            (r#"{"tokens":[["s3]cret"],"s3cret"],"a":1}"#, r#"{"tokens":<redacted>,"a":1}"#),
+            (r#"{"tokens":["s3]cret","s3c"#, r#"{"tokens":<redacted>"#),
             (r#"{"token":{"sha1":"s3cret","a":1}}"#, r#"{"token":{"sha1":<redacted>,"a":1}}"#),
         ] {
             assert_eq!(secrets_in_json(text), masked);
@@ -1169,6 +1186,25 @@ mod tests {
         }
     }
 
+    /// Bug this prevents: the token of a runner just created printed in the error about its answer,
+    /// which is what gets pasted into an issue.
+    #[test]
+    fn a_quoted_answer_loses_the_secrets_in_it() {
+        for (body, want) in [
+            (r#"{"id":"x","token":"abc"}"#, r#"{"id":"x","token":<redacted>}"#),
+            (r#"{"token" : "a\"b", "name":"n"}"#, r#"{"token" : <redacted>, "name":"n"}"#),
+            (r#"[{"sha1":"abc","sha":"def"}]"#, r#"[{"sha1":<redacted>,"sha":"def"}]"#),
+            (r#"{"tokens":["a","b"],"n":"c"}"#, r#"{"tokens":<redacted>,"n":"c"}"#),
+            // Cut short in the middle of it.
+            (r#"{"token":"abc"#, r#"{"token":<redacted>"#),
+            (r#"{"token":null,"name":"n","code":404}"#, r#"{"token":null,"name":"n","code":404}"#),
+            (r#"{"message":"token is \"expired\""}"#, r#"{"message":"token is \"expired\""}"#),
+            ("say \"token\" or \"x\"", "say \"token\" or \"x\""),
+        ] {
+            assert_eq!(secrets_in_json(body), want);
+        }
+    }
+
     /// Bug this prevents: a crash on a path with a character of several bytes before a `//`, as
     /// in `fjo api 'repos/o/r/contents/日本a//b%20c'`. Everything here cuts strings at places it
     /// found, so every mix of what it looks for with what is several bytes wide is tried.
@@ -1180,6 +1216,11 @@ mod tests {
         ];
         let try_all = |s: &str| {
             let _ = (url(s), name(s), typed(s), userinfo(s), urls_in_text(s), argument(s));
+            let _ = (
+                secrets_in_json(s),
+                secrets_in_json(&format!("{{\"token\":\"{s}")).len(),
+                secrets_in_json(&format!("{{\"token\":[\"{s}")).len(),
+            );
             let _ = (without_credentials(s), without_userinfo(s), text(s, &["é"]));
             let _ = (header_value("location", s), is_actions_secret_route(s), is_single_url(s));
             let _ = (is_sensitive_query(s, s), is_sensitive_body_key(s, Some(s)));

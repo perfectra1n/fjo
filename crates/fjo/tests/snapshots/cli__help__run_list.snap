@@ -7,11 +7,11 @@ List Actions runs in this repository
 Usage: fjo run list [OPTIONS]
 
 Options:
-      --workflow <FILE>
-          Only runs of this workflow file, e.g. `ci.yml`
+  -W, --workflow <WORKFLOW>
+          Only runs of this workflow: its file (`ci.yml`) or its `name:`
 
-      --status <STATUS>
-          Only runs with this status; repeatable
+  -s, --status <STATUS>
+          Only runs with this status; several (`-s failure,cancelled`) match any of them
           
           [possible values: unknown, waiting, running, success, failure, cancelled, skipped,
           blocked]
@@ -19,11 +19,23 @@ Options:
       --event <EVENT>
           Only runs triggered by this event, e.g. `push`, `workflow_dispatch`; repeatable
 
-      --ref <REF>
-          Only runs for this git reference, e.g. `refs/heads/main`
+  -b, --branch <BRANCH>
+          Only runs on this branch. Not those of its pull requests, which have a ref of their own
 
-      --commit <SHA>
-          Only runs for this commit
+      --ref <REF>
+          Only runs for this git reference, e.g. `refs/tags/v1.0` or `refs/pull/12/head`
+
+      --commit <REV>
+          Only runs for this commit: a SHA, short or whole, or a revision such as `HEAD`
+
+  -u, --user <LOGIN>
+          Only runs triggered by this user; `@me` for yourself
+
+      --since <WHEN>
+          Only runs created at or after this: a date, an RFC 3339 instant, or a duration ago (`24h`)
+
+      --until <WHEN>
+          Only runs created up to this point, same formats as --since; a date includes that day
 
   -h, --help
           Print help (see a summary with '-h')

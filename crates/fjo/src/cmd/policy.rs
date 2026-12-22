@@ -12,10 +12,9 @@
 //! - It changes something else — a file, `config.toml`, the keyring, a browser — add it to
 //!   [`DRY_RUN_REFUSED`] with the reason, and any flag under which it only reads.
 //! - It is a list that drains through `support::page::Window`: add it to [`PAGED`].
-//! - It waits for something behind a flag: `--follow` (id `follow`) is refused already; a flag
-//!   with another id (`--watch`) gets its own `DRY_RUN_REFUSED_FLAGS` entry. A dry run of a
-//!   write withholds what the wait would watch, so it would never finish. A leaf that only
-//!   reads and watches (`run watch`) needs nothing: its dry run is the read.
+//! - It waits for something: nothing to do here. A write withheld by a dry run ends the command
+//!   before the wait (`workflow run --follow`), and a leaf that only reads and watches (`run
+//!   watch`, `run logs --follow`) does so in a dry run too.
 
 use clap::ArgMatches;
 use clap::parser::ValueSource;
@@ -61,6 +60,7 @@ pub const DRY_RUN_REFUSED: &[Refused] = &[
     Refused::always("config set", "it edits config.toml or hosts.toml"),
     Refused::always("config unset", "it edits config.toml or hosts.toml"),
     Refused::always("release download", "it writes the assets to disk"),
+    Refused::always("run download", "it writes the artifacts or the logs to disk"),
     // `--check` only asks GitHub for the newest release.
     Refused { leaf: "upgrade", unless: &["check"], why: "it replaces the fjo executable" },
 ];
@@ -239,6 +239,8 @@ pub const READ_ONLY: &[Reads] = &[
     Reads::only("run runners"),
     Reads::only("run view"),
     Reads::only("run watch"),
+    Reads::only("runner list"),
+    Reads::only("runner view"),
     Reads::only("schema"),
     Reads::only("search code"),
     Reads::only("search issues"),
@@ -380,6 +382,7 @@ pub const PAGED: &[&str] = &[
     "run jobs",
     "run list",
     "run runners",
+    "runner list",
     "search issues",
     "search prs",
     "search repos",

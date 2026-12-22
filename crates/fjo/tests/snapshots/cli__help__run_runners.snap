@@ -14,10 +14,13 @@ Options:
           Your own runners instead of this repository's
 
       --admin
-          Every runner on the instance (admin only)
+          Runners of the instance; a list has those of every scope (admin only)
 
       --owned-only
           Only runners registered directly against the scope, excluding inherited ones
+
+      --status <STATUS>
+          Only runners whose status matches: offline, idle or active
 
   -h, --help
           Print help (see a summary with '-h')

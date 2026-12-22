@@ -25,7 +25,9 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use fjo_itest::runner::{WORKFLOW_DIR, echo_unseen, unique_marker, workflow_yaml};
+use fjo_itest::runner::{
+    RUN_SHELL, RUNS_ON, WORKFLOW_DIR, echo_unseen, store_artifact, unique_marker, workflow_yaml,
+};
 use fjo_itest::{
     Instance, TestRepo, commit_and_push, cover, git, instance_or_skip, runner_or_skip,
 };
@@ -53,18 +55,17 @@ impl Pushed {
         on: &str,
         jobs: &[(&str, &str)],
     ) -> Self {
+        Self::with_workflow(inst, prefix, branch, &workflow_yaml(on, jobs))
+    }
+
+    /// As [`Pushed::new`], with the whole workflow file given.
+    fn with_workflow(inst: &'static Instance, prefix: &str, branch: &str, yaml: &str) -> Self {
         let repo = TestRepo::create_initialized(inst, prefix);
         let dir = tempfile::tempdir().expect("a scratch directory");
         let clone = dir.path().join("clone");
         repo.clone_to(&clone);
         std::fs::create_dir_all(clone.join(WORKFLOW_DIR)).expect("create the workflow dir");
-        commit_and_push(
-            &clone,
-            branch,
-            &format!("{WORKFLOW_DIR}/ci.yml"),
-            &workflow_yaml(on, jobs),
-            "Add CI",
-        );
+        commit_and_push(&clone, branch, &format!("{WORKFLOW_DIR}/ci.yml"), yaml, "Add CI");
         let sha = git(&clone, &["rev-parse", "HEAD"]).trim().to_owned();
         Self { repo, _dir: dir, clone, branch: branch.to_owned(), sha }
     }
@@ -869,4 +870,224 @@ fn run_rerun_reruns_only_the_failed_jobs_one_job_or_the_whole_run() {
         attempt_of(j, "ok") == 3 && attempt_of(j, "bad") == 3
     });
     assert_eq!((status_of(&last, "ok"), status_of(&last, "bad")), ("success", "failure"));
+}
+
+/// A workflow whose `bad` job passes one step and fails the next, and whose `later` job needs
+/// `bad`, so it is skipped.
+fn bad_then_skipped(fine: &str, broken: &str) -> String {
+    format!(
+        "name: Release checks\non: [push]\ndefaults:\n  run:\n    shell: {RUN_SHELL}\njobs:\n  \
+         bad:\n    runs-on: {RUNS_ON}\n    steps:\n      - name: fine\n        run: {fine}\n      \
+         - name: broken\n        run: |\n          {broken}\n          exit 1\n  \
+         later:\n    needs: bad\n    runs-on: {RUNS_ON}\n    steps:\n      - run: echo never\n"
+    )
+}
+
+/// Bug this prevents: `run logs` printing the wrong part of a job, or failing over a job that has
+/// no log to print. Forgejo starts each line with a timestamp, answers 404 for the log of a
+/// skipped job, and says which lines are a step's only through the step's offsets.
+///
+/// The same run then answers what only a finished run can: it is found by a short SHA, its
+/// workflow's `name:`, its branch and its user; a watch of it says when it is of another commit;
+/// and cancelling it is refused, where Forgejo would answer 204 and change nothing.
+#[test]
+fn a_failed_runs_logs_are_text_and_failed_prints_only_the_failed_steps() {
+    let inst = instance_or_skip!();
+    let runner = runner_or_skip!(inst);
+    cover!(
+        porcelain: ["run logs", "run list", "run watch", "run cancel"],
+        hits: ["repoGetActionJobLogs", "ListActionRunJobs", "ListActionRuns", "ActionRun"],
+    );
+    let (fine, broken) = (unique_marker("fine"), unique_marker("broken"));
+    let p = Pushed::with_workflow(
+        inst,
+        "run-logs",
+        "main",
+        &bad_then_skipped(&echo_unseen(&fine), &echo_unseen(&broken)),
+    );
+    let slug = p.slug();
+    let runs = p.wait(1, runner);
+    p.settled(&runs, &[&fine, &broken], runner);
+    let id = id_of(&runs[0]).to_string();
+    assert_eq!(status_of(&p.jobs(id_of(&runs[0])), "later"), "skipped", "the premise");
+
+    let stamped = |out: &str| out.lines().any(|l| l.contains("T") && l.contains("Z "));
+    let logs = inst.fjo(["run", "logs", &id, "-R", &slug]);
+    logs.assert_ok("fjo run logs of a run with a skipped job").assert_says(&fine);
+    assert!(logs.stdout.contains(&broken), "{}", logs.stdout);
+    let line = logs.stdout.lines().find(|l| l.contains(&fine)).unwrap_or_default();
+    assert!(!stamped(line), "a log line has no timestamp unless asked: {line}");
+    let kept = inst.fjo(["run", "logs", &id, "--timestamps", "-R", &slug]);
+    let line = kept.stdout.lines().find(|l| l.contains(&fine)).unwrap_or_default();
+    assert!(stamped(line), "--timestamps keeps Forgejo's own: {line}");
+
+    let failed = inst.fjo(["run", "logs", &id, "--failed", "-R", &slug]);
+    failed.assert_ok("fjo run logs --failed").assert_says(&broken);
+    assert!(!failed.stdout.contains(&fine), "a passing step was printed:\n{}", failed.stdout);
+
+    let me = inst.user.as_str();
+    let short = &p.sha[..8];
+    for (flag, hit, miss) in [
+        ("--commit", short, "0000000"),
+        ("--workflow", "release checks", "Nightly"),
+        ("--branch", "main", "feature-other"),
+        ("--user", me, "ghost-user-nobody"),
+        ("--since", "1d", "2999-01-01"),
+    ] {
+        let listed = inst.fjo(["run", "list", flag, hit, "--json", "id", "-R", &slug]);
+        listed.assert_ok(&format!("fjo run list {flag} {hit}"));
+        assert_eq!(listed.json(), serde_json::json!([{"id": id_of(&runs[0])}]), "{flag} {hit}");
+        let none = inst.fjo(["run", "list", flag, miss, "--json", "id", "-R", &slug]);
+        assert!(!none.stdout.contains(&id), "{flag} {miss} selected the run: {}", none.stdout);
+    }
+
+    inst.fjo(["run", "watch", &id, "--expect-head", short, "-R", &slug])
+        .assert_ok("fjo run watch of the commit asked for");
+    let before = git(&p.clone, &["rev-parse", "HEAD~1"]).trim().to_owned();
+    inst.fjo(["run", "watch", &id, "--expect-head", &before, "-R", &slug])
+        .assert_code(1, "fjo run watch of a run of another commit");
+
+    inst.fjo(["run", "cancel", &id, "-R", &slug])
+        .assert_code(2, "fjo run cancel of a run that has ended")
+        .assert_says("already ended (failure)");
+}
+
+/// Bug this prevents: a wait that reports a run it gave up on as passed, and a follow that stops
+/// at the log written so far. The job prints, sleeps and prints again.
+#[test]
+fn a_running_run_times_out_with_exit_8_and_its_log_is_followed_to_the_end() {
+    let inst = instance_or_skip!();
+    let runner = runner_or_skip!(inst);
+    cover!(porcelain: ["run watch", "run logs"], hits: ["ActionRun", "repoGetActionJobLogs"]);
+    let (early, late) = (unique_marker("early"), unique_marker("late"));
+    let script = format!("{}\nsleep 12\n{}", echo_unseen(&early), echo_unseen(&late));
+    let p = Pushed::new(inst, "run-follow", "feature-follow", "[push]", &[("slow", &script)]);
+    let slug = p.slug();
+    let id = fjo_itest::eventually(RUN_DEADLINE, || {
+        let (_, body) = p.repo.api("GET", &format!("actions/runs?head_sha={}", p.sha), None);
+        serde_json::from_str::<Value>(&body).ok()?["workflow_runs"][0]["id"].as_i64()
+    })
+    .unwrap_or_else(|| panic!("no run was created\nrunner logs:\n{}", runner.logs()))
+    .to_string();
+
+    inst.fjo(["run", "watch", &id, "-i", "1", "--timeout", "2s", "--exit-status", "-R", &slug])
+        .assert_code(8, "fjo run watch at its deadline");
+    let followed = inst.fjo(["run", "logs", &id, "--follow", "-i", "1", "-R", &slug]);
+    followed.assert_ok("fjo run logs --follow of a run that passes").assert_says(&early);
+    for marker in [&early, &late] {
+        assert_eq!(followed.stdout.matches(marker).count(), 1, "{marker}:\n{}", followed.stdout);
+    }
+
+    // What the follow rests on: a poll is sent only what comes after the last line it printed.
+    let jobs = inst.fjo(["run", "jobs", &id, "--json", "id", "-R", &slug]);
+    let job = &jobs.assert_ok("fjo run jobs").json()[0]["id"];
+    let log = format!("repos/{slug}/actions/jobs/{job}/logs");
+    let whole = inst.fjo(["api", &log]).assert_ok("the whole log").stdout.clone();
+    let part = inst.fjo(["api", "-i", &log, "-H", "Range: bytes=9-"]);
+    part.assert_ok("the log from its tenth byte").assert_says("content-range: bytes 9-");
+    assert!(part.stdout.contains(whole[9..].trim_end()), "{}", part.stdout);
+}
+
+/// Bug this prevents: artifacts unpacked into one another, or a ZIP saved for one that was asked
+/// for as files. Two artifacts hold a file of the same name, so each needs its own directory.
+#[test]
+fn run_download_unpacks_each_artifact_and_saves_the_runs_logs() {
+    let inst = instance_or_skip!();
+    let runner = runner_or_skip!(inst);
+    cover!(
+        porcelain: ["run download", "run artifacts"],
+        hits: ["ListActionRunArtifacts", "DownloadActionArtifact", "repoGetActionRunLogs"],
+    );
+    let marker = unique_marker("packed");
+    let p = Pushed::new(
+        inst,
+        "run-download",
+        "feature-download",
+        "[push]",
+        &[(
+            "pack",
+            &format!(
+                "{}\n{}\n{}",
+                store_artifact("linux", "bin/tool.txt", "for linux"),
+                store_artifact("windows", "bin/tool.txt", "for windows"),
+                echo_unseen(&marker)
+            ),
+        )],
+    );
+    let slug = p.slug();
+    let runs = p.wait(1, runner);
+    let id = id_of(&runs[0]).to_string();
+    let said = inst.fjo(["run", "logs", &id, "-R", &slug]);
+    assert_eq!(runs[0]["status"], "success", "the job's log:\n{}", said.stdout);
+    p.settled(&runs, &[&marker], runner);
+
+    let out = tempfile::tempdir().expect("a scratch directory");
+    let dir = out.path().to_str().expect("a UTF-8 path");
+    inst.fjo(["run", "download", &id, "-D", dir, "-R", &slug]).assert_ok("fjo run download");
+    let read = |path: &str| std::fs::read_to_string(out.path().join(path)).unwrap_or_default();
+    assert_eq!(read("linux/bin/tool.txt"), "for linux");
+    assert_eq!(read("windows/bin/tool.txt"), "for windows");
+
+    let again = inst.fjo(["run", "download", &id, "-D", dir, "-R", &slug]);
+    assert!(!again.ok(), "a file that exists is not overwritten unasked:\n{}", again.stdout);
+
+    inst.fjo(["run", "download", &id, "-n", "linux", "--zip", "-D", dir, "-R", &slug])
+        .assert_ok("fjo run download --zip");
+    inst.fjo(["run", "download", &id, "--logs", "-D", dir, "-R", &slug])
+        .assert_ok("fjo run download --logs");
+    let zips: Vec<PathBuf> = std::fs::read_dir(out.path())
+        .expect("the directory")
+        .filter_map(|e| Some(e.ok()?.path()))
+        .filter(|p| p.is_file())
+        .collect();
+    assert_eq!(zips.len(), 2, "the artifact's archive and the logs': {zips:?}");
+    for zip in &zips {
+        assert!(std::fs::read(zip).expect("readable").starts_with(b"PK"), "{zip:?} is a ZIP");
+    }
+
+    inst.fjo(["run", "download", &id, "-n", "macos", "-D", dir, "-R", &slug])
+        .assert_code(2, "fjo run download of an artifact the run does not have")
+        .assert_says("linux");
+}
+
+/// Bug this prevents: `workflow run --follow` reporting the dispatch's success for a run that
+/// failed, and a workflow that can only be named by its file.
+#[test]
+fn a_workflow_started_by_name_is_followed_to_its_failure() {
+    let inst = instance_or_skip!();
+    let _runner = runner_or_skip!(inst);
+    cover!(
+        porcelain: ["workflow run"],
+        hits: ["DispatchWorkflow", "ActionRun", "ListActionRunJobs", "repoGetActionJobLogs"],
+    );
+    let marker = unique_marker("dispatched");
+    let script = format!("{}\nexit 1", echo_unseen(&marker));
+    let on = "\n  workflow_dispatch:\n    inputs:\n      target:\n        required: true";
+    let p = Pushed::new(inst, "wf-follow", "main", on, &[("deploy", &script)]);
+    let slug = p.slug();
+
+    // Both before the request: Forgejo would drop the misspelled one and ask for the other.
+    inst.fjo(["workflow", "run", "ci", "-r", "main", "-R", &slug])
+        .assert_code(2, "fjo workflow run without a required input")
+        .assert_says("target");
+    inst.fjo([
+        "workflow", "run", "ci", "-r", "main", "-f", "target=x", "-f", "tagret=y", "-R", &slug,
+    ])
+    .assert_code(2, "fjo workflow run with an input the file does not declare")
+    .assert_says("did you mean \"target\"");
+    let run = [
+        "workflow",
+        "run",
+        "ci",
+        "-r",
+        "main",
+        "-f",
+        "target=staging",
+        "--follow",
+        "-i",
+        "1",
+        "-R",
+        &slug,
+    ];
+    inst.fjo(run).assert_code(1, "fjo workflow run --follow of a failing run").assert_says(&marker);
 }

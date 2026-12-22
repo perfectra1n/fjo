@@ -75,6 +75,7 @@ pub mod targets;
 pub mod testing;
 pub mod token;
 pub mod transfer;
+pub mod unzip;
 pub mod value_file;
 pub mod web;
 
@@ -534,7 +535,7 @@ mod tests {
         // The subject of a sentence, not something to run.
         ("raw.rs", "raw {} {}"),
         ("web.rs", "web takes"),
-        ("cmd/run.rs", "ci finds"),
+        ("cmd/run/list.rs", "ci finds"),
         ("cmd/nodeinfo.rs", "quota and AGit"),
         ("cmd/auth/status.rs", "web and"),
         ("cmd/auth/status.rs", "project"),

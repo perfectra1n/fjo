@@ -22,7 +22,8 @@
 
 use clap::{Args as ClapArgs, Subcommand};
 use forgejo_client::{Api, query};
-use forgejo_core::error::{Error, Result};
+use forgejo_core::error::render::Command;
+use forgejo_core::error::{Error, ErrorKind, Result};
 use forgejo_core::types::RepoSlug;
 use forgejo_model::CreateOrUpdateSecretOption;
 
@@ -77,6 +78,24 @@ impl ScopeArgs {
     }
 }
 
+impl Scope {
+    /// `fjo <set> --env-file FILE` for this scope, once more.
+    pub(crate) fn again(
+        &self,
+        set: &str,
+        globals: &GlobalOpts,
+        file: &support::FileArg,
+    ) -> Command {
+        let set =
+            support::Reach::of(globals).command(set).flag_value("--env-file", &file.to_string());
+        match self {
+            Scope::Repo(slug) => set.with_repo(slug),
+            Scope::Org(org) => set.flag_value("--org", org),
+            Scope::User => set.flag("--user"),
+        }
+    }
+}
+
 impl std::fmt::Display for Scope {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -112,10 +131,11 @@ pub struct ListArgs {
 }
 
 #[derive(Debug, ClapArgs)]
+#[command(group(clap::ArgGroup::new("what").required(true).args(["name", "env_file"])))]
 pub struct SetArgs {
     /// The secret's name, e.g. `REGISTRY_TOKEN`
     #[arg(value_name = "NAME")]
-    pub name: String,
+    pub name: Option<String>,
     #[command(flatten)]
     pub scope: ScopeArgs,
     /// The value, inline. Note that this puts the secret in your shell history
@@ -124,6 +144,10 @@ pub struct SetArgs {
     /// Read the value from a file; `-` means stdin. Bytes are sent verbatim
     #[arg(short = 'F', long = "body-file", value_name = "FILE")]
     pub body_file: Option<support::FileArg>,
+    /// Set every NAME=value of a dotenv file; `-` means stdin
+    #[arg(short = 'f', long = "env-file", value_name = "FILE",
+          conflicts_with_all = ["body", "body_file"])]
+    pub env_file: Option<support::FileArg>,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -219,21 +243,146 @@ async fn list(
 }
 
 async fn set(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &SetArgs) -> Result<()> {
-    let scope = args.scope.resolve(rt, globals)?;
-    let value = read_value(rt.term(), support::can_prompt(rt), args)?;
-    let body = CreateOrUpdateSecretOption { data: value };
-
-    match &scope {
-        Scope::Repo(slug) => {
-            api.repo().update_repo_secret(&slug.owner, &slug.name, &args.name, &body).await?
+    // The name and the scope are said, never the value. `PUT` is an upsert here, so this does not
+    // claim to have created anything.
+    let put = async |scope: &Scope, name: &str, value: String| {
+        let body = CreateOrUpdateSecretOption { data: value };
+        match scope {
+            Scope::Repo(s) => api.repo().update_repo_secret(&s.owner, &s.name, name, &body).await,
+            Scope::Org(org) => api.org().update_org_secret(org, name, &body).await,
+            Scope::User => api.user().update_user_secret(name, &body).await,
+        }?;
+        support::note(rt.term(), &format!("set {name} for {scope}"));
+        Ok(())
+    };
+    match (&args.name, &args.env_file) {
+        (Some(name), _) => {
+            check_name(name).map_err(usage)?;
+            let scope = args.scope.resolve(rt, globals)?;
+            let value = read_value(rt.term(), support::can_prompt(rt), name, args)?;
+            put(&scope, name, value).await
         }
-        Scope::Org(org) => api.org().update_org_secret(org, &args.name, &body).await?,
-        Scope::User => api.user().update_user_secret(&args.name, &body).await?,
+        (None, Some(file)) => {
+            let pairs = read_env_file(file, check_name)?;
+            let scope = args.scope.resolve(rt, globals)?;
+            let again = scope.again("secret set", globals, file);
+            set_each(&pairs, again, async |name, value| put(&scope, name, value.to_owned()).await)
+                .await
+        }
+        (None, None) => Err(usage("pass the secret's NAME, or --env-file")),
     }
-    // The name and the scope, never the value. `PUT` is an upsert here, so this deliberately does
-    // not claim to have "created" anything.
-    support::note(rt.term(), &format!("set {} for {}", args.name, scope));
+}
+
+/// The `NAME=value` pairs of an `--env-file`, every one checked before anything is sent: a
+/// valid name, a value that is not empty (Forgejo refuses one), named by its line when it is not.
+///
+/// A name given twice — Forgejo's names are case-insensitive, so `token` and `TOKEN` are one —
+/// is set once, to its last value, as a shell sourcing the file would; a warning names it.
+pub(crate) fn read_env_file(
+    file: &support::FileArg,
+    check: fn(&str) -> std::result::Result<(), String>,
+) -> Result<Vec<(String, String)>> {
+    let text = support::value_file::read_value("--env-file", file, support::Shape::Verbatim)?;
+    let crate::args::DotEnv(entries) =
+        crate::args::parse_dotenv(&text).map_err(|e| usage(format!("--env-file {file}: {e}")))?;
+    if entries.is_empty() {
+        return Err(usage(format!("--env-file {file} sets nothing")));
+    }
+    let mut pairs: Vec<(String, String)> = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let at = |why: String| usage(format!("--env-file {file}: line {}: {why}", entry.line));
+        // Not the name the line was read as: when its separator is not `=` (`KEY: value`,
+        // `export KEY value`), the text before the first `=` holds part of the value.
+        if !is_name(&entry.name) {
+            return Err(at(
+                "the text before the first `=` is not a valid name (letters, digits and _, not \
+                 starting with a digit); write each line as NAME=value"
+                    .to_owned(),
+            ));
+        }
+        check(&entry.name).map_err(at)?;
+        if entry.value.is_empty() {
+            return Err(at(format!("{} has an empty value", entry.name)));
+        }
+        match pairs.iter_mut().find(|(n, _)| n.eq_ignore_ascii_case(&entry.name)) {
+            Some(earlier) => {
+                support::warn(&format!(
+                    "warning: --env-file {file} sets {} more than once; line {} wins",
+                    entry.name, entry.line
+                ));
+                *earlier = (entry.name, entry.value);
+            }
+            None => pairs.push((entry.name, entry.value)),
+        }
+    }
+    Ok(pairs)
+}
+
+/// Whether `name` is shaped as a secret's or a variable's name: a letter or `_`, then letters,
+/// digits and `_`.
+fn is_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// A name Forgejo accepts for a secret: a letter or `_`, then letters, digits and `_`, and not one
+/// of the prefixes it keeps for itself (`ValidateName` in `models/secret/secret.go`).
+pub(crate) fn check_name(name: &str) -> std::result::Result<(), String> {
+    if !is_name(name) {
+        return Err(format!(
+            "{name:?} is not a valid name: use letters, digits and _, not starting with a digit"
+        ));
+    }
+    let upper = name.to_ascii_uppercase();
+    if let Some(prefix) =
+        ["FORGEJO_", "GITEA_", "GITHUB_"].into_iter().find(|p| upper.starts_with(p))
+    {
+        return Err(format!("{name}: names starting with {prefix} are reserved by Forgejo"));
+    }
     Ok(())
+}
+
+/// Set every pair through `set`, one after another, reporting each failure and exiting 1 when
+/// any failed: the contract of [`Plan`], with the values never named.
+///
+/// When not all were set, those that were are said on stderr, since no document lists them. What
+/// does the rest is `again`, the same command: setting one again to the value it has changes
+/// nothing.
+pub(crate) async fn set_each(
+    pairs: &[(String, String)],
+    again: Command,
+    mut set: impl AsyncFnMut(&str, &str) -> Result<()>,
+) -> Result<()> {
+    let names: Vec<&str> = pairs.iter().map(|(n, _)| n.as_str()).collect();
+    let plan =
+        Plan::resolve(&names, async |name: &&str| Ok(*name), |name| name.to_ascii_uppercase())
+            .await?;
+    let mut done: Vec<&str> = Vec::with_capacity(pairs.len());
+    let ended = plan
+        .run(async |name| {
+            let value = pairs.iter().find(|(n, _)| n == name).map_or("", |(_, v)| v.as_str());
+            set(name, value).await?;
+            done.push(name);
+            Ok(())
+        })
+        .await;
+    let Err(e) = ended else { return Ok(()) };
+    if pairs.len() == 1 || forgejo_core::dry_run::withheld(&e) {
+        return Err(e);
+    }
+    if !done.is_empty() {
+        support::warn(&format!("set: {}", done.join(", ")));
+    }
+    Err(match e.kind() {
+        ErrorKind::TargetsFailed { phase, failed, total, .. } => {
+            let (phase, failed, total) = (*phase, failed.clone(), *total);
+            Error::new(ErrorKind::TargetsFailed { phase, failed, total, retry: vec![again] })
+        }
+        _ => e.with_hint(format!(
+            "`{again}` sets the rest; those already set are set to the same value again"
+        )),
+    })
 }
 
 async fn delete(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &DeleteArgs) -> Result<()> {
@@ -274,7 +423,7 @@ async fn delete(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &DeleteArgs
 ///
 /// Steps 2 to 4 are [`support::interact::read_secret`]'s: an empty value is refused, and a dry
 /// run reads none of them.
-fn read_value(term: &Term, may_prompt: bool, args: &SetArgs) -> Result<String> {
+fn read_value(term: &Term, may_prompt: bool, name: &str, args: &SetArgs) -> Result<String> {
     use support::interact::{Ask, InDryRun, Needed, SecretAsk, SecretSource};
     let given = if let Some(b) = &args.body {
         support::note(
@@ -296,10 +445,9 @@ fn read_value(term: &Term, may_prompt: bool, args: &SetArgs) -> Result<String> {
         &SecretAsk {
             may_prompt,
             needed: Needed::Flag("-b/--body"),
-            prompt: &format!("Value for {}", args.name),
+            prompt: &format!("Value for {name}"),
             missing: &format!(
-                "no value for {}: pass -b VALUE, --body-file FILE (or -), or pipe it in",
-                args.name
+                "no value for {name}: pass -b VALUE, --body-file FILE (or -), or pipe it in"
             ),
             piped: support::Shape::TrimNewline,
             ask: Ask::Once,
@@ -413,12 +561,13 @@ mod tests {
         let path = dir.path().join("key.pem");
         std::fs::write(&path, PEM).unwrap();
         let args = SetArgs {
-            name: "KEY".to_owned(),
+            name: Some("KEY".to_owned()),
             scope: ScopeArgs { org: None, user: false },
             body: None,
             body_file: Some(support::FileArg::Path(path)),
+            env_file: None,
         };
-        assert_eq!(read_value(&Term::piped(), false, &args).unwrap(), PEM);
+        assert_eq!(read_value(&Term::piped(), false, "KEY", &args).unwrap(), PEM);
     }
 
     /// `-b` is honoured, and warns — the warning goes to stderr and only on a terminal, so it
@@ -426,12 +575,13 @@ mod tests {
     #[test]
     fn an_inline_body_is_used_as_given() {
         let args = SetArgs {
-            name: "K".to_owned(),
+            name: Some("K".to_owned()),
             scope: ScopeArgs { org: None, user: false },
             body: Some("  spaces kept  ".to_owned()),
             body_file: None,
+            env_file: None,
         };
-        assert_eq!(read_value(&Term::piped(), false, &args).unwrap(), "  spaces kept  ");
+        assert_eq!(read_value(&Term::piped(), false, "KEY", &args).unwrap(), "  spaces kept  ");
     }
 
     /// `secret get` must explain rather than 404, and must point at the two things that do work.
@@ -495,6 +645,8 @@ mod output_contract {
 
     use forgejo_core::http::transport::Canned;
 
+    use forgejo_core::error::Result;
+
     use crate::cmd::support::testing as t;
 
     const SECRETS: &str = r#"[{"name":"REGISTRY_TOKEN","created_at":"2020-01-01T00:00:00Z"}]"#;
@@ -531,5 +683,68 @@ mod output_contract {
             &["secret", "get", "TOKEN", "--jq", "."],
         ];
         insta::assert_snapshot!(t::output_report(&runs, &Arc::new(fake), t::checkout));
+    }
+
+    /// `fjo <group> set --env-file` of a file holding `text`: its result, output and requests.
+    fn set_file(group: &str, text: &str) -> (Result<()>, String, Vec<String>) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("actions.env");
+        std::fs::write(&path, text).unwrap();
+        let fake = ["REGION", "API_KEY", "THIRD"].into_iter().fold(t::transport(), |fake, name| {
+            let path = format!("/api/v1/repos/o/r/actions/secrets/{name}");
+            let answer = if name == "API_KEY" { Canned::new(500) } else { t::empty() };
+            t::on(fake, "PUT", &path, answer)
+        });
+        let fake = Arc::new(fake);
+        let argv = [group, "set", "--env-file", path.to_str().unwrap()];
+        let (result, out) = t::run_captured(&argv, Arc::clone(&fake), t::checkout);
+        (result, out, t::requests(&fake))
+    }
+
+    /// Bug this prevents: half of the file set before a bad line further down stops the rest,
+    /// or a refusal that prints what follows the wrong separator, which is the value.
+    #[test]
+    fn a_bad_line_is_refused_before_any_request_and_never_shows_a_value() {
+        for (text, said) in [
+            ("GOOD=1\nGITHUB_TOKEN=s3cr\n", "line 2: GITHUB_TOKEN"),
+            ("GOOD=1\ngitea_x=s3cr\n", "line 2: gitea_x"),
+            ("GOOD=1\nDB_PASSWORD: s3cr=etX\n", "line 2"),
+            ("GOOD=1\nexport DB_PASSWORD s3cr=etX\n", "line 2"),
+            ("GOOD=s3cr\nB=\n", "line 2: B has an empty value"),
+            ("# nothing\n", "sets nothing"),
+        ] {
+            for group in ["secret", "variable"] {
+                let (result, out, sent) = set_file(group, text);
+                let e = result.unwrap_err();
+                assert_eq!(e.exit_code(), 2, "{text:?}: {e}");
+                assert!(e.to_string().contains(said), "{text:?}: {e}");
+                assert!(!format!("{e:?}{out}").contains("s3cr"), "{text:?}: {e:?}");
+                assert!(sent.is_empty(), "{sent:?}");
+            }
+        }
+        // A variable cannot be CI; a secret can.
+        assert!(set_file("variable", "CI=1\n").0.unwrap_err().to_string().contains("line 1: CI"));
+        super::check_name("CI").unwrap();
+        for bad in ["1ABC", "A-B", "", "forgejo_x"] {
+            super::check_name(bad).unwrap_err();
+        }
+    }
+
+    /// Bug this prevents: one refused secret hiding that the ones after it were not set, or that
+    /// it was not: the rest are, the exit code says one failed, and no value is printed. A name
+    /// given twice, in any case, is set once to its last value.
+    #[test]
+    fn a_failure_does_not_stop_the_rest_or_read_as_success() {
+        let (result, out, sent) =
+            set_file("secret", "region=first\nAPI_KEY=\"hunter2\"\nTHIRD=3\nREGION=eu-west\n");
+        let e = result.unwrap_err();
+        let shown = {
+            use forgejo_core::error::render::{Color, render};
+            render(&e, Color::Never)
+        };
+        assert!(shown.contains("API_KEY"), "{shown}");
+        assert!(!format!("{e:?}{out}").contains("hunter2"), "{e:?} {out}");
+        let puts: Vec<&str> = sent.iter().filter_map(|r| r.rsplit_once('/')).map(|r| r.1).collect();
+        assert_eq!(puts, ["REGION", "API_KEY", "THIRD"]);
     }
 }

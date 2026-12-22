@@ -272,7 +272,7 @@ pub struct Save {
     #[arg(short = 'D', long, value_name = "DIR")]
     pub dir: Option<PathBuf>,
 
-    /// Write to this file; '-' is stdout. Only with a single asset
+    /// Write to this file; '-' is stdout. Only with a single download
     #[arg(short = 'O', value_name = "FILE")]
     pub output: Option<String>,
 
