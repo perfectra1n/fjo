@@ -56,6 +56,9 @@ Options:
       --blocks <NUMBER>
           This issue or pull request must wait for it. Repeatable
 
+  -p, --project <TITLE>
+          Put it on this project board, by title: the repository's, or else its owner's
+
   -r, --reviewer <USER>
           Request a review. Repeatable; `@me` is you
 

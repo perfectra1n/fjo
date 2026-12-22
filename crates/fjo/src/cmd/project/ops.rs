@@ -13,6 +13,7 @@
 
 use forgejo_core::error::{ErrorKind, Result, WebAnswer, usage};
 use forgejo_core::http::Method;
+use forgejo_core::types::RepoSlug;
 use forgejo_core::types::ids::{ColumnId, IssueId, ProjectId};
 use forgejo_core::web::WebBody;
 
@@ -34,12 +35,17 @@ impl Scope {
     pub fn resolve(rt: &Runtime, globals: &GlobalOpts, owner: Option<&str>) -> Result<Self> {
         match owner {
             // The `-` is Forgejo's own placeholder for "this owner, not a repository".
-            Some(o) => Ok(Self { base: format!("{o}/-/projects") }),
-            None => {
-                let repo = rt.repo(globals)?;
-                Ok(Self { base: format!("{}/{}/projects", repo.slug.owner, repo.slug.name) })
-            }
+            Some(o) => Ok(Self::of_owner(o)),
+            None => Ok(Self::of_repo(&rt.repo(globals)?.slug)),
         }
+    }
+
+    pub fn of_repo(slug: &RepoSlug) -> Self {
+        Self { base: format!("{slug}/projects") }
+    }
+
+    pub fn of_owner(owner: &str) -> Self {
+        Self { base: format!("{owner}/-/projects") }
     }
 
     pub fn index(&self) -> &str {
@@ -297,17 +303,20 @@ pub async fn delete_column(
     })
 }
 
-/// Put issues on a board. They land in its default column.
-pub async fn add_cards(
+/// Put issues of `slug` on a board, where they land in its default column, or take them off the
+/// one they are on (`None`). An issue is on one board at most, so putting it on one takes it off
+/// another.
+pub async fn assign_cards(
     rt: &mut Runtime,
-    scope: &Scope,
-    project: ProjectId,
+    slug: &RepoSlug,
+    project: Option<ProjectId>,
     issues: &[IssueId],
 ) -> Result<()> {
     // A single comma-joined field, not repeated parameters -- verified against a real instance.
     let joined = issues.iter().map(IssueId::to_string).collect::<Vec<_>>().join(",");
-    let base = scope.index().trim_end_matches("/projects");
-    let path = format!("{base}/issues/projects?id={project}");
+    // The route is the repository's, whosever the board is, and 0 is its "no board".
+    let project = project.map_or(0, ProjectId::get);
+    let path = format!("{slug}/issues/projects?id={project}");
     crate::web::submit(
         rt,
         Method::POST,

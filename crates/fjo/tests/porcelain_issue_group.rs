@@ -30,7 +30,7 @@ struct Root {
 
 #[derive(Subcommand)]
 enum Group {
-    Issue(fjo::cmd::issue::Args),
+    Issue(Box<fjo::cmd::issue::Args>),
     Label(fjo::cmd::label::Args),
     Milestone(fjo::cmd::milestone::Args),
     Release(fjo::cmd::release::Args),

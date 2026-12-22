@@ -70,6 +70,7 @@ use futures::StreamExt;
 use super::common;
 use crate::args::{DueDay, StateFilter, UserArg, resolve_users};
 
+use crate::cmd::issue::board::Move;
 use crate::cmd::issue::meta::{At, Links, LinksArg, Rest, Written};
 use crate::cmd::support::resolve::IdFallback;
 use crate::cmd::support::steps::Steps;
@@ -147,6 +148,10 @@ pub struct Args {
     #[command(flatten)]
     pub links: LinksArg,
 
+    /// Put it on this project board, by title: the repository's, or else its owner's
+    #[arg(short = 'p', long, value_name = "TITLE")]
+    pub project: Option<String>,
+
     /// Request a review. Repeatable; `@me` is you
     #[arg(short = 'r', long, value_name = "USER")]
     pub reviewer: Vec<UserArg>,
@@ -172,7 +177,45 @@ pub struct Args {
     pub remote: Option<String>,
 }
 
-pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emit) -> Result<()> {
+pub async fn run(
+    rt: &mut Runtime,
+    globals: &GlobalOpts,
+    args: &Args,
+    emit: &mut Emit,
+) -> Result<()> {
+    // Read here and written last: both take the web session, which no other step does.
+    let board = match &args.project {
+        Some(title) if !args.web => {
+            let slug = rt.repo(globals)?.slug.clone();
+            Some(Move::onto(rt, &slug, title).await?)
+        }
+        _ => None,
+    };
+    let Some((pr, slug, mut rest)) = open(rt, globals, args, board.as_ref()).await? else {
+        return Ok(());
+    };
+    if let Some(board) = &board {
+        let api = support::api(rt);
+        match api.issue().get_issue(&slug.owner, &slug.name, pr.number.get()).await {
+            // A pull request's own id is another number.
+            Ok(issue) => board.write(rt, &slug, (pr.number, issue.id), &mut rest).await?,
+            Err(e) => {
+                rest.failed(format!("read #{} as an issue", pr.number), e, |cmd| board.flag(cmd))?;
+            }
+        }
+    }
+    rest.finish()?;
+    emit.one_text(&pr, |_| format!("{}\n", pr.html_url))
+}
+
+/// Everything `pr create` does but its board, which is `board`, for a report that names it.
+/// `None` when it opened a browser and nothing else.
+async fn open(
+    rt: &Runtime,
+    globals: &GlobalOpts,
+    args: &Args,
+    board: Option<&Move>,
+) -> Result<Option<(PullRequest, RepoSlug, Rest)>> {
     let api = support::api(rt);
     let repo = rt.repo(globals)?;
     let slug = repo.slug.clone();
@@ -215,12 +258,13 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
                 ("--deadline", args.deadline.is_some()),
                 ("--blocked-by", !args.links.blocked_by.is_empty()),
                 ("--blocks", !args.links.blocks.is_empty()),
+                ("--project", args.project.is_some()),
                 ("--reviewer", !args.reviewer.is_empty()),
                 ("--recover", args.recover),
                 ("--agit", args.agit),
             ],
         );
-        return open_compare(rt, &slug, &base, head);
+        return open_compare(rt, &slug, &base, head).map(|()| None);
     }
     // Resolved once: `--fill` needs it to find the base's remote-tracking ref, and `--agit`
     // needs it to know where to push.
@@ -264,15 +308,21 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
 
     let edit = support::Reach::of(globals).in_repo("pr edit", &slug);
     if let Some(Unread { number }) = unread
-        && !(reviewers.is_empty() && links.is_empty())
+        && !(reviewers.is_empty() && links.is_empty() && board.is_none())
     {
         let number = number.map_or_else(|| "NUMBER".to_owned(), |n| n.to_string());
         let why = "the pull request could not be read back, so this was not tried";
         let mut failed = Vec::new();
         let mut retry: Vec<Carried> = Vec::new();
+        if !links.is_empty() || board.is_some() {
+            let again = links.flags(edit.operand(&number));
+            retry.push(board.map_or(again.clone(), |board| board.flag(again)).into());
+        }
         if !links.is_empty() {
             failed.push(("record its dependencies".to_owned(), StepFailure::from(why)));
-            retry.push(links.flags(edit.operand(&number)).into());
+        }
+        if board.is_some() {
+            failed.push(("put it on its board".to_owned(), StepFailure::from(why)));
         }
         if !reviewers.is_empty() {
             failed.push(("request the reviews".to_owned(), StepFailure::from(why)));
@@ -293,8 +343,7 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
         let other = ask_reviewers(&reviewers, &slug, &number);
         rest.failed_apart("request the reviews", e, other)?;
     }
-    rest.finish()?;
-    emit.one_text(&pr, |_| format!("{}\n", pr.html_url))
+    Ok(Some((pr, slug, rest)))
 }
 
 /// One run of the command, with what it knows once its base branch is known.
@@ -582,6 +631,7 @@ fn replay(args: &Args, head: Option<&str>) -> String {
         ("--deadline", args.deadline.iter().map(DueDay::to_string).collect()),
         ("--blocked-by", numbers(&args.links.blocked_by)),
         ("--blocks", numbers(&args.links.blocks)),
+        ("--project", one(&args.project)),
         ("--label", args.label.clone()),
         ("--assignee", users(&args.assignee)),
         ("--reviewer", users(&args.reviewer)),

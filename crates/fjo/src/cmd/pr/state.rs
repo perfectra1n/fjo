@@ -30,6 +30,7 @@ use serde_json::{Map, Value};
 use super::common;
 use super::head_branch::{Closed, HeadBranch};
 use crate::args::{PrSelector, UserArg, resolve_users};
+use crate::cmd::issue::board::{BoardEdit, Move};
 use crate::cmd::issue::meta::{
     Asked, At, DueEdit, Got, Link, Links, LinksEdit, Rest, Written, not_made,
 };
@@ -410,8 +411,8 @@ pub async fn run_comment(
 
 #[derive(Debug, ClapArgs)]
 #[command(long_about = "\
-Edit a pull request: its text, base branch, labels, assignees, milestone, due date
-or dependencies.
+Edit a pull request: its text, base branch, labels, assignees, milestone, due date,
+dependencies or project board.
 
 Use --add-label/--remove-label and --add-assignee/--remove-assignee to change sets.
 Use --title for titles; -t is reserved for output templates.
@@ -460,6 +461,9 @@ pub struct EditArgs {
 
     #[command(flatten)]
     pub links: LinksEdit,
+
+    #[command(flatten)]
+    pub board: BoardEdit,
 }
 
 /// `pr edit`'s label and assignee changes, each checked for a value both added and removed.
@@ -488,7 +492,7 @@ impl<'a> EditSets<'a> {
 }
 
 pub async fn run_edit(
-    rt: &Runtime,
+    rt: &mut Runtime,
     globals: &GlobalOpts,
     args: &EditArgs,
     sets: EditSets<'_>,
@@ -510,7 +514,7 @@ pub async fn run_edit(
 /// The notes come back only once every lookup has succeeded and the `PATCH` has too, so a
 /// refused edit prints no note about a change it never made.
 async fn edit(
-    rt: &Runtime,
+    rt: &mut Runtime,
     globals: &GlobalOpts,
     args: &EditArgs,
     EditSets { labels, assignees, links }: EditSets<'_>,
@@ -568,6 +572,15 @@ async fn edit(
     let resolved = futures::join!(resolve_milestone, resolve_labels, resolve_assignees);
     let (milestone, label_ids, assignee_names) = (resolved.0?, resolved.1?, resolved.2?);
     let links = Links::find(&api, &found.slug, Some(found.pr.number), links).await?;
+    let board = Move::asked(rt, &found.slug, &args.board).await?;
+    let issue = match &board {
+        // A pull request's own id is another number, and the board takes the issue's.
+        Some(_) => {
+            let (owner, name) = (&found.slug.owner, &found.slug.name);
+            Some(api.issue().get_issue(owner, name, found.index()).await?.id)
+        }
+        None => None,
+    };
 
     // Seeded with the current title and body, so `-e` opens what is there rather than a blank
     // buffer — an editor that discards the existing description is a trap, not a convenience —
@@ -619,7 +632,7 @@ async fn edit(
         body.insert("assignees".to_owned(), Value::from(names));
     }
 
-    if body.is_empty() && milestone.is_none() && links.is_empty() {
+    if body.is_empty() && milestone.is_none() && links.is_empty() && board.is_none() {
         return Err(usage(
             "no changes specified; see `fjo pr edit --help` for settings".to_owned(),
         ));
@@ -671,6 +684,9 @@ async fn edit(
     links
         .write(At { api: &api, slug, term: rt.term() }, number, Written::Before, &mut rest)
         .await?;
+    if let (Some(board), Some(id)) = (&board, issue) {
+        board.write(rt, slug, (number, id), &mut rest).await?;
+    }
     rest.finish()?;
     Ok((updated, notes))
 }
@@ -778,8 +794,8 @@ mod tests {
                 .build()
                 .expect("a runtime");
             let result = tokio.block_on(async {
-                let rt = Runtime::new(&globals)?;
-                edit(&rt, &globals, &line.edit, sets).await
+                let mut rt = Runtime::new(&globals)?;
+                edit(&mut rt, &globals, &line.edit, sets).await
             });
             seam::clear();
             result

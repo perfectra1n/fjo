@@ -23,6 +23,7 @@ use crate::args::{DueDay, UserArg, resolve_users};
 use crate::cmd::support::render::Blank;
 use crate::global::GlobalOpts;
 use crate::output::escape;
+use crate::runtime::Runtime;
 
 use super::list::list;
 use super::meta::{Asked, Change, Direction, Got, IssueRef, Link, Links, LinksArg, Rest, Written};
@@ -31,7 +32,7 @@ use super::{
     Args, Cmd, CommentArgs, CreateArgs, DependsArgs, DependsCmd, EditArgs, PinArgs, TargetArgs,
     ViewArgs,
 };
-use super::{state, timeline};
+use super::{board, state, timeline};
 use crate::cmd::support::editor::BodySource;
 use crate::cmd::support::emit::{Emit, FieldTable, Prepared};
 use crate::cmd::support::interact::{Holds, Needed};
@@ -66,13 +67,13 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     support::with_runtime(globals, async |rt| {
         let cx = &mut Cx::in_repo(rt, globals, emit)?;
         match &args.command {
-            Cmd::Create(a) => create(cx, a).await,
+            Cmd::Create(a) => create(cx, rt, a).await,
             Cmd::List(a) => list(cx, globals, a).await,
             Cmd::View(a) => view(cx, a).await,
             Cmd::Close(a) => state::close(cx, a).await,
             Cmd::Reopen(a) => state::reopen(cx, a).await,
             Cmd::Comment(a) => comment(cx, a).await,
-            Cmd::Edit(a) => edit(cx, a).await,
+            Cmd::Edit(a) => edit(cx, rt, a).await,
             Cmd::Delete(a) => state::delete(cx, a).await,
             Cmd::Pin(a) => pin(cx, a).await,
             Cmd::Unpin(a) => unpin(cx, a).await,
@@ -113,9 +114,11 @@ struct Draft {
     refers_to: Option<IssueRef>,
     #[serde(flatten)]
     links: LinksArg,
+    #[serde(default)]
+    project: Option<String>,
 }
 
-async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
+async fn create(cx: &mut Cx, rt: &mut Runtime, a: &CreateArgs) -> Result<()> {
     let (mut draft, template) = compose(cx, a).await?;
     if a.web {
         if a.editor {
@@ -129,6 +132,10 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
     // Looked up before the editor opens: a label that is not there must not cost the text.
     let option = create_option(cx, &draft).await?;
     let links = Links::find(&cx.api, cx.repo()?, None, draft.links.links()?).await?;
+    let board = match &draft.project {
+        Some(title) => Some(board::Move::onto(rt, cx.repo()?, title).await?),
+        None => None,
+    };
     let asked = Asked {
         labels: option.labels.clone().map(|ids| ids.into_iter().map(LabelId::new).collect()),
         milestone: option.milestone,
@@ -176,6 +183,9 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
     let edit = cx.command("issue edit").operand(&issue.number.to_string());
     let mut rest = Rest::after(steps, edit);
     links.write(cx.at()?, issue.number, Written::Now, &mut rest).await?;
+    if let Some(board) = board {
+        board.write(rt, cx.repo()?, (issue.number, issue.id), &mut rest).await?;
+    }
     rest.finish()?;
     state::emit(cx, &issue, "Created")
 }
@@ -224,6 +234,7 @@ async fn compose(
             deadline: a.deadline,
             refers_to: a.refers_to.clone(),
             links: a.links.clone(),
+            project: a.project.clone(),
             ..Draft::default()
         },
     };
@@ -264,6 +275,7 @@ fn recovered(cx: &Cx, a: &CreateArgs, path: &std::path::Path) -> Result<Draft> {
         deadline: a.deadline.or(saved.deadline),
         refers_to: a.refers_to.clone().or(saved.refers_to),
         links: if a.links.is_empty() { saved.links } else { a.links.clone() },
+        project: a.project.clone().or(saved.project),
         title: saved.title,
         body: saved.body,
     })
@@ -367,6 +379,7 @@ async fn open_new_issue(
             ("--ref", draft.refers_to.is_some()),
             ("--blocked-by", !draft.links.blocked_by.is_empty()),
             ("--blocks", !draft.links.blocks.is_empty()),
+            ("--project", draft.project.is_some()),
             ("--body", lost && a.body.is_some()),
             ("--body-file", lost && a.body_file.is_some()),
             ("--editor", lost && a.editor),
@@ -599,8 +612,8 @@ async fn existing_comment(cx: &Cx, id: CommentId) -> Result<Comment> {
 
 // ----------------------------------------------------------------------------------- edit
 
-async fn edit(cx: &mut Cx, a: &EditArgs) -> Result<()> {
-    let (issue, notes) = apply_edit(cx, a).await?;
+async fn edit(cx: &mut Cx, rt: &mut Runtime, a: &EditArgs) -> Result<()> {
+    let (issue, notes) = apply_edit(cx, rt, a).await?;
     for note in &notes {
         support::note(&cx.term, note);
     }
@@ -610,7 +623,7 @@ async fn edit(cx: &mut Cx, a: &EditArgs) -> Result<()> {
 /// The edit `a` asks for, written, and the issue as it is now with the notes about the edit (a
 /// `--remove-label` naming a label that is not attached). The notes come back only once the last
 /// write has gone through, so a failed edit never prints a note about a change it did not make.
-async fn apply_edit(cx: &mut Cx, a: &EditArgs) -> Result<(Issue, Vec<String>)> {
+async fn apply_edit(cx: &mut Cx, rt: &mut Runtime, a: &EditArgs) -> Result<(Issue, Vec<String>)> {
     let assignees = validate_edit(a)?;
 
     // Read up front when a flag will need it, so a missing issue is reported before stdin or
@@ -621,6 +634,7 @@ async fn apply_edit(cx: &mut Cx, a: &EditArgs) -> Result<(Issue, Vec<String>)> {
     }
     let number = a.target.number;
     let links = Links::find(&cx.api, cx.repo()?, Some(number), a.links.links()?).await?;
+    let board = board::Move::asked(rt, cx.repo()?, &a.board).await?;
 
     // Everything the flags name is looked up before the text is read, so that no mistake in them
     // costs what is typed in the editor.
@@ -649,7 +663,7 @@ async fn apply_edit(cx: &mut Cx, a: &EditArgs) -> Result<(Issue, Vec<String>)> {
     edit_text(cx, a, &mut current, &mut patch).await?;
 
     let mut steps = Steps::default();
-    let edit = Edit { args: a, patch: &patch, links: &links };
+    let edit = Edit { args: a, patch: &patch, links: &links, board: board.as_ref() };
     edit_labels(cx, &edit, &labels, &mut steps).await?;
 
     let issue = if patch.is_empty() {
@@ -670,6 +684,9 @@ async fn apply_edit(cx: &mut Cx, a: &EditArgs) -> Result<(Issue, Vec<String>)> {
     let issue = detach_missed(cx, number, issue, detached, &mut steps).await?;
     let mut rest = Rest::after(steps, cx.command("issue edit").operand(&number.to_string()));
     links.write(cx.at()?, number, Written::Before, &mut rest).await?;
+    if let Some(board) = &board {
+        board.write(rt, cx.repo()?, (number, issue.id), &mut rest).await?;
+    }
     rest.finish()?;
     Ok((issue, labels.notes))
 }
@@ -684,6 +701,7 @@ struct Edit<'a> {
     args: &'a EditArgs,
     patch: &'a IssuePatch,
     links: &'a Links,
+    board: Option<&'a board::Move>,
 }
 
 impl Edit<'_> {
@@ -691,7 +709,7 @@ impl Edit<'_> {
     /// off, and make its other changes. A body that is in no file and does not fit on the
     /// command line (it came from the editor or a pipe, or has several lines) is saved in one.
     fn rest(&self, cx: &Cx, labels: &[Label]) -> Command {
-        let Self { args: a, patch, links } = *self;
+        let Self { args: a, patch, links, board } = *self;
         let mut cmd = cx.command("issue edit").operand(&a.target.number.to_string());
         for label in labels {
             cmd = cmd.flag_value("--remove-label", &label.name);
@@ -731,7 +749,11 @@ impl Edit<'_> {
         if let Some(due) = patch.due {
             cmd = due.flag(cmd);
         }
-        links.flags(a.refers_to.flag(cmd))
+        let cmd = links.flags(a.refers_to.flag(cmd));
+        match board {
+            Some(board) => board.flag(cmd),
+            None => cmd,
+        }
     }
 }
 
@@ -756,7 +778,8 @@ fn validate_edit(a: &EditArgs) -> Result<SetEdit<'_, UserArg>> {
         && !a.remove_milestone
         && a.due.change().is_none()
         && a.refers_to.change().is_none()
-        && a.links.links()?.is_empty();
+        && a.links.links()?.is_empty()
+        && a.board.is_empty();
     if nothing {
         return Err(support::usage(
             "nothing to change; pass --title, -b/--body, -e/--editor, --add-label, \
@@ -1137,6 +1160,14 @@ mod tests {
         RepoSlug::new("perf3ct", "fjo")
     }
 
+    /// A runtime of its own, for what goes through a web session: nothing here does.
+    fn rt() -> Runtime {
+        use crate::cmd::support::testing;
+        use crate::runtime::testing::{Seam, install};
+        install(Seam { transport: Arc::new(testing::transport()), git: testing::checkout });
+        Runtime::new(&GlobalOpts::default()).expect("a runtime")
+    }
+
     fn cx(fake: Arc<FakeTransport>, buf: &Buffer, globals: &GlobalOpts, term: Term) -> Cx {
         let client = Client::builder("https://git.example.org", Auth::token("t"))
             .transport(fake)
@@ -1293,8 +1324,9 @@ mod tests {
             due: Default::default(),
             refers_to: Default::default(),
             links: Default::default(),
+            board: Default::default(),
         };
-        edit(&mut cx, &args).await.unwrap();
+        edit(&mut cx, &mut rt(), &args).await.unwrap();
 
         let posts = fake.calls_to(&method!("POST"), "/api/v1/repos/perf3ct/fjo/issues/42/labels");
         assert_eq!(posts.len(), 1, "one additive call");
@@ -1331,6 +1363,7 @@ mod tests {
             due: Default::default(),
             refers_to: Default::default(),
             links: Default::default(),
+            board: Default::default(),
         }
     }
 
@@ -1357,7 +1390,7 @@ mod tests {
             let buf = Buffer::default();
             let globals = GlobalOpts::default();
             let mut cx = cx(fake.clone(), &buf, &globals, Term::piped());
-            let done = edit(&mut cx, &remove_label("bug")).await;
+            let done = edit(&mut cx, &mut rt(), &remove_label("bug")).await;
             assert_eq!(fake.calls_to(&method!("DELETE"), path).len(), 1, "{:?}", fake.calls());
             match done {
                 Ok(()) => assert!(removed),
@@ -1389,7 +1422,7 @@ mod tests {
         let globals = GlobalOpts::default();
         let mut cx = cx(fake.clone(), &buf, &globals, Term::piped());
         let args = remove_label("BUG");
-        edit(&mut cx, &args).await.unwrap();
+        edit(&mut cx, &mut rt(), &args).await.unwrap();
 
         let deletes =
             fake.calls_to(&method!("DELETE"), "/api/v1/repos/perf3ct/fjo/issues/42/labels/bug");
@@ -1452,7 +1485,7 @@ mod tests {
             let buf = Buffer::default();
             let globals = GlobalOpts::default();
             let mut cx = cx(Arc::new(fake), &buf, &globals, Term::piped());
-            edit(&mut cx, &remove_label(name)).await.unwrap();
+            edit(&mut cx, &mut rt(), &remove_label(name)).await.unwrap();
             let ids: Vec<i64> = labels.lock().unwrap().iter().map(|(id, _)| *id).collect();
             assert_eq!(&ids, left, "removing {name} from {attached:?}");
         }
@@ -1522,7 +1555,7 @@ mod tests {
             let globals = GlobalOpts::default();
             let fake = Arc::new(fake);
             let mut cx = cx(fake.clone(), &buf, &globals, Term::piped());
-            let done = edit(&mut cx, &remove_label(name)).await;
+            let done = edit(&mut cx, &mut rt(), &remove_label(name)).await;
             assert_eq!((done.is_ok(), *gone.lock().unwrap()), (*goes, *goes), "{repo:?}: {done:?}");
             // A number that is another label's name is not sent at all.
             let by_id = format!("{base}/issues/42/labels/{id}");
@@ -2035,18 +2068,19 @@ mod tests {
             due: Default::default(),
             refers_to: Default::default(),
             links: Default::default(),
+            board: Default::default(),
         };
         let buf = Buffer::default();
         let globals = GlobalOpts::default();
 
         let fake = routes(Canned::json(500, r#"{"message":"boom"}"#));
         let mut failing = cx(fake, &buf, &globals, Term::piped());
-        apply_edit(&mut failing, &args).await.expect_err("the PATCH fails");
+        apply_edit(&mut failing, &mut rt(), &args).await.expect_err("the PATCH fails");
 
         let patched = r#"{"number":4,"title":"x","state":"open","labels":[]}"#;
         let fake = routes(Canned::json(200, patched));
         let mut working = cx(fake, &buf, &globals, Term::piped());
-        let (issue, notes) = apply_edit(&mut working, &args).await.expect("edited");
+        let (issue, notes) = apply_edit(&mut working, &mut rt(), &args).await.expect("edited");
         assert_eq!(issue.title, "x");
         assert_eq!(notes, [r#"label "docs" is not attached; nothing to remove"#]);
     }
@@ -2074,8 +2108,9 @@ mod tests {
             due: Default::default(),
             refers_to: Default::default(),
             links: Default::default(),
+            board: Default::default(),
         };
-        let e = edit(&mut cx, &args).await.unwrap_err();
+        let e = edit(&mut cx, &mut rt(), &args).await.unwrap_err();
         assert_eq!(e.exit_code(), 2);
         assert!(e.to_string().contains("--add-label"), "{e}");
         assert_eq!(fake.call_count(), 0);

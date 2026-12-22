@@ -551,7 +551,8 @@ async fn cmd_card(
                 }
                 None => None,
             };
-            ops::add_cards(rt, &scope, found.id, &[internal]).await?;
+            let slug = rt.repo(globals)?.slug.clone();
+            ops::assign_cards(rt, &slug, Some(found.id), &[internal]).await?;
             if let Some((col, id)) = column {
                 ops::move_cards(rt, &scope, found.id, id, &[internal]).await.map_err(|e| {
                     let mut steps = Steps::default();

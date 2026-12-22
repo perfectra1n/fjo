@@ -26,6 +26,7 @@
 //! `/issues/42/dependencies` is *what blocks 42*, `/issues/42/blocks` is *what 42 blocks*.
 //! `--blocked-by` and `--blocks` name the direction the way a human says it out loud.
 
+pub mod board;
 pub mod list;
 pub mod lock;
 pub mod meta;
@@ -79,7 +80,7 @@ pub enum Cmd {
     Reopen(TargetsArgs),
     /// Add a comment to an issue
     Comment(CommentArgs),
-    /// Change an issue: its text, labels, assignees, milestone, due date or dependencies
+    /// Change an issue: its text, labels, assignees, milestone, due date, dependencies or board
     Edit(EditArgs),
     /// Delete one or more issues permanently
     Delete(DeleteArgs),
@@ -163,6 +164,10 @@ pub struct CreateArgs {
 
     #[command(flatten)]
     pub links: meta::LinksArg,
+
+    /// Put it on this project board, by title: the repository's, or else its owner's
+    #[arg(short = 'p', long, value_name = "TITLE")]
+    pub project: Option<String>,
 
     /// Start from a repository issue template, by name or file name
     #[arg(short = 'T', value_name = "NAME")]
@@ -328,6 +333,9 @@ pub struct EditArgs {
 
     #[command(flatten)]
     pub links: meta::LinksEdit,
+
+    #[command(flatten)]
+    pub board: board::BoardEdit,
 }
 
 #[derive(Debug, ClapArgs)]

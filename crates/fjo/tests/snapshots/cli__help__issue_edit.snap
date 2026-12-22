@@ -2,7 +2,7 @@
 source: crates/fjo/tests/cli.rs
 expression: help
 ---
-Change an issue: its text, labels, assignees, milestone, due date or dependencies
+Change an issue: its text, labels, assignees, milestone, due date, dependencies or board
 
 Usage: fjo issue edit [OPTIONS] <NUMBER>
 
@@ -64,6 +64,12 @@ Options:
 
       --remove-blocks <NUMBER>
           Stop this issue or pull request waiting for it. Repeatable
+
+  -p, --project <TITLE>
+          Put it on this project board, by title, and take it off the one it is on
+
+      --remove-project
+          Take it off its project board
 
   -h, --help
           Print help (see a summary with '-h')

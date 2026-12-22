@@ -319,6 +319,73 @@ fn a_board_round_trips_through_the_porcelain() {
     run(&["project", "delete", "Roadmap", "--yes"]);
 }
 
+/// An issue and a pull request put on a board while they are made or edited, moved to another
+/// board, and taken off it.
+///
+/// Bug this prevents: the id of the pull request sent for the id of its issue. Forgejo answers
+/// 200 to both, and puts another issue on the board.
+#[test]
+fn issues_and_pulls_are_put_on_a_board_from_create_and_edit() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["issue create", "issue edit", "pr create", "pr edit"]);
+    let Some(pass) = password_or_skip(inst) else { return };
+
+    let repo = TestRepo::create_initialized(inst, "boardset");
+    enable_projects(&repo);
+    let s = Session::login(inst, "boardset", pass);
+    // Beside the session, a token: an issue is written through the API, its board is not.
+    let (code, _, err) = s.run_stdin(
+        &["auth", "login", "--host", &inst.base_url, "--login", &inst.user, "--with-token"],
+        Some(&inst.token),
+    );
+    assert_eq!(code, Some(0), "adding a token failed: {err}");
+    let r = repo.flag();
+    let run = |args: &[&str]| {
+        let full: Vec<&str> = args.iter().copied().chain(r.iter().map(String::as_str)).collect();
+        let (code, out, err) = s.run(&full);
+        assert_eq!(code, Some(0), "`fjo {}` failed\nstdout: {out}\nstderr: {err}", args.join(" "));
+        out
+    };
+    let cards = |board: &str| {
+        let out = run(&["project", "view", board, "--json", BOARD]);
+        let board: serde_json::Value = serde_json::from_str(&out).expect("a board");
+        let mut on: Vec<i64> = board["columns"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|c| c["cards"].as_array().cloned().unwrap_or_default())
+            .filter_map(|c| c["number"].as_i64())
+            .collect();
+        on.sort_unstable();
+        on
+    };
+
+    run(&["project", "create", "Roadmap", "--from-template", "basic-kanban"]);
+    run(&["project", "create", "Later", "--from-template", "basic-kanban"]);
+    run(&["issue", "create", "--title", "first", "-b", "x", "-p", "Roadmap"]);
+    run(&["issue", "create", "--title", "second", "-b", "x"]);
+    let (code, body) = repo.api(
+        "POST",
+        "/contents/card.txt",
+        Some(r#"{"content":"eA==","message":"a change","new_branch":"card"}"#),
+    );
+    assert!((200..300).contains(&code), "seeding a branch failed ({code}): {body}");
+    run(&[
+        "pr", "create", "-H", "card", "-B", "main", "--title", "third", "-b", "", "-p", "Roadmap",
+    ]);
+    assert_eq!(cards("Roadmap"), [1, 3]);
+
+    run(&["issue", "edit", "1", "-p", "Later"]);
+    run(&["issue", "edit", "2", "-p", "Later"]);
+    run(&["pr", "edit", "3", "-p", "later"]);
+    assert_eq!(cards("Later"), [1, 2, 3]);
+    assert_eq!(cards("Roadmap"), [0i64; 0], "an issue is on one board at a time");
+
+    run(&["issue", "edit", "1", "--remove-project"]);
+    run(&["pr", "edit", "3", "--remove-project"]);
+    assert_eq!(cards("Later"), [2]);
+}
+
 /// The reliability property: a dead session is renewed from the remember token without the user
 /// noticing, and without a password.
 ///

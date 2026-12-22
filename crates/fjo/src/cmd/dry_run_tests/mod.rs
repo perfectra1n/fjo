@@ -232,6 +232,11 @@ fn is_web_write(w: &Withheld) -> bool {
 const WEB_WRITES: &[&[&str]] =
     &[&["project"], &["pr", "resolve"], &["workflow", "enable"], &["workflow", "disable"]];
 
+/// Whether `case` ends in a write to a web route.
+fn writes_to_the_web(case: &Case) -> bool {
+    WEB_WRITES.iter().any(|w| case.argv.starts_with(w)) || case.argv.contains(&"--remove-project")
+}
+
 /// Writes that go through the signed-in web session, which is a different client from the API's
 /// with a transport of its own, are withheld too: every `project` write, `pr
 /// resolve`, and `workflow enable` and `disable`.
@@ -241,13 +246,10 @@ const WEB_WRITES: &[&[&str]] =
 /// because the fake never sees web traffic.
 #[test]
 fn every_web_session_write_is_withheld_and_is_really_sent_without_the_flag() {
-    let web: Vec<&Case> = all_cases()
-        .into_iter()
-        .filter(|c| WEB_WRITES.iter().any(|w| c.argv.starts_with(w)))
-        .collect();
+    let web: Vec<&Case> = all_cases().into_iter().filter(|c| writes_to_the_web(c)).collect();
     let leaves: std::collections::BTreeSet<String> =
         web.iter().map(|c| parse(c.argv).leaf_path()).collect();
-    assert_eq!(leaves.len(), 13, "ten project writes and three others: {leaves:?}");
+    assert_eq!(leaves.len(), 15, "ten project writes and five others: {leaves:?}");
     for case in web {
         let line = case.argv.join(" ");
         let dry = run(case);
@@ -289,7 +291,7 @@ fn a_web_write_is_done_only_when_the_route_says_so() {
     };
     let web = all_cases()
         .into_iter()
-        .filter(|c| WEB_WRITES.iter().any(|w| c.argv.starts_with(w)) || c.argv[1] == "unresolve")
+        .filter(|c| writes_to_the_web(c) || c.argv[1] == "unresolve")
         .chain([&reply]);
     let mut wrong = Vec::new();
     for case in web {
