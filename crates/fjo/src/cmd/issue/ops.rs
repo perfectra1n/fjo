@@ -659,28 +659,40 @@ async fn apply_edit(cx: &Cx, a: &EditArgs) -> Result<(Issue, Vec<String>)> {
         detached = change.remove;
     }
 
-    let mut issue = if patch.is_empty() {
+    let issue = if patch.is_empty() {
         shared::get_issue(cx, a.target.number).await?
     } else {
         shared::patch_issue(cx, a.target.number, &patch).await?
     };
-    // The name went to another label of that name, which the issue does not carry.
+    Ok((detach_missed(cx, a.target.number, issue, &detached).await?, notes))
+}
+
+/// Take off by id what is left on `issue` of the labels `detached` by name: the name went to
+/// another label called that, which the issue does not carry. Answers the issue as it then is,
+/// or the refusal of a label that no request takes off.
+async fn detach_missed(
+    cx: &Cx,
+    index: IssueIndex,
+    issue: Issue,
+    detached: &[LabelId],
+) -> Result<Issue> {
     let left = |issue: &Issue| -> Vec<forgejo_model::Label> {
         issue.labels.iter().filter(|l| detached.contains(&l.id)).cloned().collect()
     };
     let missed = left(&issue);
-    if !missed.is_empty() {
-        for label in &missed {
-            if !shared::detach_label_by_id(cx, a.target.number, label).await? {
-                return Err(shared::still_attached(cx, a.target.number, label));
-            }
+    if missed.is_empty() {
+        return Ok(issue);
+    }
+    for label in &missed {
+        if !shared::detach_label_by_id(cx, index, label).await? {
+            return Err(shared::still_attached(cx, index, label));
         }
-        issue = shared::get_issue(cx, a.target.number).await?;
     }
-    if let Some(label) = left(&issue).first() {
-        return Err(shared::still_attached(cx, a.target.number, label));
+    let issue = shared::get_issue(cx, index).await?;
+    match left(&issue).first() {
+        Some(label) => Err(shared::still_attached(cx, index, label)),
+        None => Ok(issue),
     }
-    Ok((issue, notes))
 }
 
 // ------------------------------------------------------------------------------ pin, unpin
