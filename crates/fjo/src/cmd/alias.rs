@@ -543,12 +543,37 @@ fn unquote(value: &str) -> Option<String> {
 /// [`check_name`] already refused any alias that shadows a command — and not building the tree
 /// here is what keeps this off the startup budget.
 pub fn expand(argv: &[OsString]) -> Result<Vec<OsString>> {
+    expand_with(argv, |shadowed| common::warn(&shadowed))
+}
+
+/// [`expand`], handing `shadowed` the warning for a user alias that has a command's name rather
+/// than printing it: shell completion, whose stderr lands on the prompt, says nothing.
+///
+/// `alias set` refuses a name a command has, but a command added by a later fjo (`doctor`) can
+/// take the name of an alias saved before it. The command wins, as the alias was never meant to
+/// hide one, wherever the name comes up: typed, or reached through another alias (`d = doctor`).
+/// The warning saying how to rename the alias comes each time the name is reached, without
+/// remembering anything between runs. Whether a name is a command is read from [`COMMANDS`], so
+/// no command tree is built here.
+pub fn expand_with(argv: &[OsString], shadowed: impl FnOnce(Error)) -> Result<Vec<OsString>> {
     let Some(at) = command_word_index(argv) else { return Ok(argv.to_vec()) };
     let Some(word) = argv[at].to_str() else { return Ok(argv.to_vec()) };
 
-    let config = Config::load(common::env())?;
-    let aliases = with_builtins(config.aliases());
+    let config = match Config::load(common::env()) {
+        Ok(config) => config,
+        // It needs no alias, and may be what repairs the file, or says what is wrong with it.
+        Err(_) if is_command(word) => return Ok(argv.to_vec()),
+        Err(e) => return Err(e),
+    };
+    let user = config.aliases();
+    let aliases = with_builtins(user.clone());
     if !aliases.contains_key(word) {
+        return Ok(argv.to_vec());
+    }
+    if let Some(expansion) = user.get(word)
+        && is_command(word)
+    {
+        shadowed(shadow_warning(&user, word, expansion));
         return Ok(argv.to_vec());
     }
 
@@ -567,7 +592,12 @@ pub fn expand(argv: &[OsString]) -> Result<Vec<OsString>> {
             }
         }
     }
-    let expanded = expand_words(word, &tail, &aliases)?;
+    let (expanded, hidden) = expand_words(word, &tail, &aliases, &user)?;
+    if let Some(name) = hidden
+        && let Some(expansion) = user.get(&name)
+    {
+        shadowed(shadow_warning(&user, &name, expansion));
+    }
 
     let mut out = head;
     out.extend(expanded.into_iter().map(OsString::from));
@@ -583,6 +613,98 @@ fn with_builtins(mut user: BTreeMap<String, String>) -> BTreeMap<String, String>
         user.entry((*name).to_owned()).or_insert_with(|| (*expansion).to_owned());
     }
     user
+}
+
+/// fjo's top-level commands, and `raw`'s hidden alias `x`, as a list: telling an alias a later
+/// command hides from one that runs needs no command tree, which would cost every run whose first
+/// word is an alias. A test holds it to the tree, so it cannot drift.
+pub const COMMANDS: &[&str] = &[
+    "activity",
+    "admin",
+    "alias",
+    "api",
+    "auth",
+    "block",
+    "branch",
+    "browse",
+    "ci",
+    "commit",
+    "completion",
+    "config",
+    "deploy-key",
+    "doctor",
+    "git-hook",
+    "help",
+    "issue",
+    "label",
+    "man",
+    "milestone",
+    "mirror",
+    "nodeinfo",
+    "notification",
+    "org",
+    "package",
+    "pr",
+    "project",
+    "quota",
+    "raw",
+    "reaction",
+    "release",
+    "repo",
+    "run",
+    "runner",
+    "schema",
+    "search",
+    "secret",
+    "status",
+    "stopwatch",
+    "tag",
+    "team",
+    "times",
+    "topic",
+    "transfer",
+    "upgrade",
+    "user",
+    "variable",
+    "web",
+    "webhook",
+    "wiki",
+    "workflow",
+    "x",
+];
+
+/// Whether `word` is one of fjo's own top-level commands.
+pub fn is_command(word: &str) -> bool {
+    COMMANDS.contains(&word)
+}
+
+/// The warning for a user alias named `name` that a command of the same name now hides, with
+/// the commands that save it under a free name (`aliases` are the user's) and remove it.
+pub fn shadow_warning(aliases: &BTreeMap<String, String>, name: &str, expansion: &str) -> Error {
+    Error::new(ErrorKind::Warning {
+        problem: format!("the alias {name} is never used: fjo now has a command named {name}"),
+        fix: WarningFix::RenameAlias {
+            name: name.to_owned(),
+            to: free_name(aliases, name),
+            expansion: expansion.to_owned(),
+        },
+    })
+}
+
+/// A name for the alias `name` to be saved under that no alias and no command has:
+/// `{name}-alias`, or `{name}-alias-2`, `-3`, … when that is taken.
+pub fn free_name(aliases: &BTreeMap<String, String>, name: &str) -> String {
+    let taken = |candidate: &str| aliases.contains_key(candidate) || is_command(candidate);
+    let first = format!("{name}-alias");
+    if !taken(&first) {
+        return first;
+    }
+    (2..).map(|n| format!("{first}-{n}")).find(|c| !taken(c)).unwrap_or(first)
+}
+
+/// The user's aliases a command now hides, with their expansions.
+pub fn shadowed(config: &Config) -> Vec<(String, String)> {
+    config.aliases().into_iter().filter(|(name, _)| is_command(name)).collect()
 }
 
 /// The index of the first token that is a command word rather than a flag or a flag's value.
@@ -607,12 +729,15 @@ fn command_word_index(argv: &[OsString]) -> Option<usize> {
     None
 }
 
-/// Resolve `name` plus `args` into the words `fjo` should actually parse.
+/// Resolve `name` plus `args` into the words `fjo` should actually parse, and the user alias a
+/// command hid on the way, if the chain reached one (`d = doctor`, with a `doctor` alias saved):
+/// there the command is taken, and the chain stops.
 fn expand_words(
     name: &str,
     args: &[String],
     aliases: &BTreeMap<String, String>,
-) -> Result<Vec<String>> {
+    user: &BTreeMap<String, String>,
+) -> Result<(Vec<String>, Option<String>)> {
     let mut seen: Vec<String> = Vec::new();
     let mut head = name.to_owned();
     let mut args: Vec<String> = args.to_vec();
@@ -629,11 +754,17 @@ fn expand_words(
                 seen.join(" -> ")
             )));
         }
-        let Some(expansion) = aliases.get(&head) else {
-            // Not an alias: `head` is the real command, and everything else follows it.
-            prefix.push(head);
-            prefix.extend(args);
-            return Ok(prefix);
+        // A user alias a command now has the name of is the command, past the first word too.
+        let hidden = !seen.is_empty() && user.contains_key(&head) && is_command(&head);
+        let expansion = match aliases.get(&head) {
+            Some(expansion) if !hidden => expansion,
+            Some(_) | None => {
+                // Not an alias: `head` is the real command, and everything else follows it.
+                let hid = hidden.then(|| head.clone());
+                prefix.push(head);
+                prefix.extend(args);
+                return Ok((prefix, hid));
+            }
         };
         let words = split(expansion)?;
         let (mut substituted, leftover) = substitute(name, &words, &args)?;
@@ -775,7 +906,44 @@ mod tests {
 
     fn words(name: &str, args: &[&str], pairs: &[(&str, &str)]) -> Result<Vec<String>> {
         let args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
-        expand_words(name, &args, &table(pairs))
+        let table = table(pairs);
+        expand_words(name, &args, &table, &table).map(|(words, _)| words)
+    }
+
+    /// Bug this prevents: an alias chain (`d = doctor`) reaching a user alias that a command
+    /// added later has the name of, and running the alias in the command's place. The chain
+    /// stops at the command, and says which alias it passed over.
+    #[test]
+    fn a_chain_stops_at_a_command_an_old_alias_has_the_name_of() {
+        let user = table(&[("d", "doctor --offline"), ("doctor", "pr list")]);
+        let args: Vec<String> = Vec::new();
+        let (words, hidden) = expand_words("d", &args, &user, &user).unwrap();
+        assert_eq!(words, ["doctor", "--offline"]);
+        assert_eq!(hidden.as_deref(), Some("doctor"));
+        // An alias chain through names no command has still expands to the end.
+        let user = table(&[("a", "b x"), ("b", "pr list")]);
+        let (words, hidden) = expand_words("a", &args, &user, &user).unwrap();
+        assert_eq!(words, ["pr", "list", "x"]);
+        assert_eq!(hidden, None);
+    }
+
+    /// Bug this prevents: a command added to the tree and not to [`COMMANDS`], so an old alias
+    /// of its name would still run in its place.
+    #[test]
+    fn the_command_list_is_the_trees() {
+        let mut listed: Vec<&str> = COMMANDS.to_vec();
+        listed.sort_unstable();
+        let tree: Vec<&str> =
+            super::super::completion::command_names().iter().map(String::as_str).collect();
+        assert_eq!(listed, tree);
+    }
+
+    /// The name a hidden alias is to be saved under is free: no alias and no command has it.
+    #[test]
+    fn a_hidden_alias_is_renamed_to_a_free_name() {
+        assert_eq!(free_name(&table(&[("doctor", "pr list")]), "doctor"), "doctor-alias");
+        let taken = table(&[("doctor", "x"), ("doctor-alias", "y"), ("doctor-alias-2", "z")]);
+        assert_eq!(free_name(&taken, "doctor"), "doctor-alias-3");
     }
 
     #[test]
@@ -910,7 +1078,9 @@ mod tests {
         let builtins = with_builtins(BTreeMap::new());
         let go = |name: &str, args: &[&str]| -> Vec<String> {
             let args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
-            expand_words(name, &args, &builtins).expect("a built-in alias expands")
+            expand_words(name, &args, &builtins, &BTreeMap::new())
+                .expect("a built-in alias expands")
+                .0
         };
         assert_eq!(go("pull", &["ls", "--state", "all"]), ["pr", "ls", "--state", "all"]);
         assert_eq!(go("labels", &["list"]), ["label", "list"]);

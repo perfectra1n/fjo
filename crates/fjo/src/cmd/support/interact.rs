@@ -59,6 +59,8 @@ pub enum Why {
     Config,
     /// stdin or stdout is not a terminal.
     NotATerminal,
+    /// `fjo doctor` or shell completion, which only look (see `crate::session::begin_inspect`).
+    Inspect,
 }
 
 impl Prompting {
@@ -76,6 +78,7 @@ impl std::fmt::Display for Why {
             Self::Env => "FJO_PROMPT_DISABLED is set",
             Self::Config => "prompt = \"disabled\" is configured",
             Self::NotATerminal => "stdin or stdout is not a terminal",
+            Self::Inspect => "fjo doctor and shell completion never ask",
         })
     }
 }
@@ -109,7 +112,9 @@ pub enum Asking {
 /// streams to be terminals. `config_disabled` is that host setting, read by a caller that has
 /// the configuration; once a runtime has adopted its host's setting the session carries it too.
 pub fn refusal(asking: Asking, config_disabled: bool) -> Option<Why> {
-    if crate::session::previews_writes() {
+    if crate::session::inspecting() {
+        Some(Why::Inspect)
+    } else if crate::session::previews_writes() {
         Some(Why::DryRun)
     } else if let Some(why) = switched_off(config_disabled) {
         Some(why)
@@ -122,10 +127,10 @@ pub fn refusal(asking: Asking, config_disabled: bool) -> Option<Why> {
 
 /// Whether git may ask for a password or a passphrase, which it does on `/dev/tty` rather than
 /// through fjo: not once prompting has been switched off (`--no-input`, `FJO_PROMPT_DISABLED`,
-/// `prompt = "disabled"`), and not in a dry run. A redirected stdin or stdout does not stop it, as
+/// `prompt = "disabled"`), and not in a dry run or while only looking. A redirected stdin or stdout does not stop it, as
 /// it does not stop git itself.
 pub fn git_may_prompt(config_disabled: bool) -> bool {
-    crate::session::dry_run().is_none() && switched_off(config_disabled).is_none()
+    crate::session::withholding_log().is_none() && switched_off(config_disabled).is_none()
 }
 
 /// Why prompting has been switched off, if it has: `--no-input`, `FJO_PROMPT_DISABLED`, or the

@@ -577,7 +577,7 @@ mod tests {
             "warning: a token is still exported in your environment (FJO_TOKEN and \
              FORGEJO_TOKEN), and fjo keeps using it: no process can unset a variable in its \
              parent shell\n\nwhat to do:\n  \
-             only the shell that set it can clear it: unset FJO_TOKEN FORGEJO_TOKEN\n"
+             clear FJO_TOKEN and FORGEJO_TOKEN in the shell that set it\n"
         );
         assert_eq!(
             text(crate::cmd::config::unknown_keys(

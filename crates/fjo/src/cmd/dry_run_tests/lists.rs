@@ -39,6 +39,7 @@ const NOT_LISTS: &[(&str, &str)] = &[
     ("ci logs", "one log"),
     ("ci status", "a summary of one commit"),
     ("ci watch", "a summary of one commit"),
+    ("doctor", "every check, always"),
     ("commit compare", "one comparison; a cut list would say HEAD has less than it has"),
     ("commit diff", "one diff"),
     ("commit pr", "one pull request"),

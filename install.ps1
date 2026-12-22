@@ -89,6 +89,7 @@ try {
 
     # PowerShell completions are loaded from the profile, and rewriting someone's
     # profile is a bigger intrusion than appending to PATH -- so this one prints.
+    # The script calls fjo back on each TAB, so it needs fjo on PATH.
     $comp = Join-Path $tmp "$stage\completions\fjo.powershell"
     if (Test-Path $comp) {
         $dest = Join-Path $InstallDir 'fjo.completion.ps1'

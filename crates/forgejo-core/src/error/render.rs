@@ -537,6 +537,10 @@ pub fn headline(kind: &ErrorKind) -> String {
         JobTokenElsewhere { host, .. } => {
             format!("the token of this Forgejo Actions job is not for {host}")
         }
+        UnknownLogin { host, login, var: None, .. } => format!("{host} has no login {login}"),
+        UnknownLogin { host, login, var: Some(var), .. } => {
+            format!("{host} has no login {login}, which ${var} names")
+        }
         WebSessionMissing { host } => format!("no web session for {host}"),
         WebSessionExpired { host } => format!("your web session for {host} has expired"),
         WebRefused { path, status, answer } => match answer {
@@ -741,6 +745,10 @@ pub fn headline(kind: &ErrorKind) -> String {
             1 => format!("1 workflow run failed for commit {}", sha.short()),
             n => format!("{n} workflow runs failed for commit {}", sha.short()),
         },
+        DoctorFailed { failed, total, .. } => {
+            let checks = if *total == 1 { "check" } else { "checks" };
+            format!("{failed} of {total} {checks} failed")
+        }
         CiPending { sha, pending, .. } => match pending.len() {
             0 | 1 => format!("CI is still running for commit {}", sha.short()),
             n => format!("{n} workflow runs are still running for commit {}", sha.short()),
@@ -1089,6 +1097,16 @@ pub fn act_as(identity: Identity) {
     IDENTITY.with(|i| *i.borrow_mut() = identity);
 }
 
+/// Have the commands for credentials that this thread builds from now on name `login` on the host
+/// saved as `host`, which this run acts as because a variable says so: those commands go by
+/// `--login` alone, and would otherwise be about the active login.
+pub fn act_as_chosen(host: &str, login: &str) {
+    CHOSEN.with(|c| *c.borrow_mut() = Some((host.to_owned(), login.to_owned())));
+}
+
+/// The commands that no variable chooses the login of.
+const BY_FLAG: &[&str] = &["auth export", "auth login", "auth logout", "auth token"];
+
 /// The first words of the commands that act on this machine alone, so on no account.
 const LOCAL: &[&str] = &["alias", "completion", "config", "raw search", "schema", "upgrade"];
 
@@ -1162,6 +1180,9 @@ pub struct Command {
     repo: Option<String>,
     /// `--login` and `--sudo`, unquoted; quoted when printed.
     identity: Identity,
+    /// The host and login of [`act_as_chosen`], printed where the command is for that host and
+    /// `identity` names no login.
+    chosen: Option<Box<(String, String)>>,
     /// This run's `--cwd`, printed where the command depends on it ([`Command::cwd`]).
     cwd: Option<std::path::PathBuf>,
     /// Flags added after the command was built, pasted as given.
@@ -1180,6 +1201,10 @@ impl Command {
             host: None,
             repo: None,
             identity: Identity::suggested(words),
+            chosen: CHOSEN
+                .with(|c| c.borrow().clone())
+                .filter(|_| among(words, BY_FLAG))
+                .map(Box::new),
             cwd: WORK_DIR.with(|d| d.borrow().clone()),
             flags: Vec::new(),
             operands: Vec::new(),
@@ -1207,6 +1232,7 @@ impl Command {
     #[must_use]
     pub fn acting_as(mut self, identity: Identity) -> Self {
         self.identity = identity;
+        self.chosen = None;
         self
     }
 
@@ -1255,6 +1281,7 @@ impl Command {
     #[must_use]
     pub fn with_host(mut self, host: &str) -> Self {
         if !host.is_empty() {
+            self.chosen = self.chosen.filter(|chosen| chosen.0 == host);
             self.host = Some(host_word(host));
         }
         self
@@ -1315,7 +1342,9 @@ impl std::fmt::Display for Command {
         if let Some(dir) = self.cwd() {
             write!(f, " {}", flag_and_value("--cwd", &dir))?;
         }
-        for (name, value) in [("--login", &self.identity.login), ("--sudo", &self.identity.sudo)] {
+        let chosen = self.chosen.as_ref().map(|chosen| &chosen.1);
+        let login = self.identity.login.as_ref().or(chosen);
+        for (name, value) in [("--login", login), ("--sudo", self.identity.sudo.as_ref())] {
             if let Some(value) = value {
                 write!(f, " {}", flag_and_value(name, value))?;
             }
@@ -1392,6 +1421,9 @@ thread_local! {
     /// Who a printed command acts as; see [`act_as`].
     static IDENTITY: std::cell::RefCell<Identity> =
         const { std::cell::RefCell::new(Identity { login: None, sudo: None }) };
+    /// The host and the login a variable chose; see [`act_as_chosen`].
+    static CHOSEN: std::cell::RefCell<Option<(String, String)>> =
+        const { std::cell::RefCell::new(None) };
     /// This run's `--cwd`; see [`work_in`].
     static WORK_DIR: std::cell::RefCell<Option<std::path::PathBuf>> =
         const { std::cell::RefCell::new(None) };
@@ -2040,6 +2072,17 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                  -R or a pasted URL is never sent the token in the environment.",
             )),
 
+        UnknownLogin { host, login, var, known } => a
+            .fact("logins", if known.is_empty() { "none".to_owned() } else { known.join(", ") })
+            .todos(var.map(|var| {
+                Line::text(format!(
+                    "use another login with --login, or the active one: clear ${var} in your shell"
+                ))
+            }))
+            .todo(Line::text(format!("{} as {login}:", if var.is_some() { "or log in" } else { "log in" })))
+            .todo(Line::step(1, sign_in(ctx, host).with_login(login)))
+            .todo(Line::note("or pick one of the logins above with --login.")),
+
         NotAuthenticated { host } => a
             .fact("host", host)
             .todo(Line::text("this endpoint requires authentication."))
@@ -2610,6 +2653,10 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             Line::text("replace it with ")
                 .and_cmd(command_with("alias import --clobber", &[file], None, None)),
         ),
+        Warning { fix: WarningFix::RenameAlias { name, to, expansion }, .. } => a
+            .todo(Line::text("save it under another name, then remove this one:"))
+            .todo(Line::step(1, command_with("alias set", &[to, expansion], None, None)))
+            .todo(Line::step(2, command_with("alias delete", &[name], None, None))),
         Warning { fix: WarningFix::CorrectAlias { name, file }, .. } => {
             // `-` is stdin, which `alias import` takes as its operand, not a flag to put `--`
             // ahead of. What was read from it is gone, so it has to be piped in again.
@@ -2637,8 +2684,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             }
         }
         Warning { fix: WarningFix::Unset(vars), .. } => a.todo(
-            Line::text("only the shell that set it can clear it: ")
-                .and_cmd(format!("unset {}", vars.join(" "))),
+            Line::text(format!("clear {} in the shell that set it", vars.join(" and "))),
         ),
         Warning { fix: WarningFix::SetOneOf { var, values }, .. } => a.todo(
             Line::text(format!("set it to one of the values fjo reads ({}): ", values.join(", ")))
@@ -3337,6 +3383,10 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
         // `fjo run view` per run: the user asked about a commit, and `ci logs` acts on every
         // failed run of it at once. The target is repeated exactly as the user gave it
         // (or omitted for "here"), so the advice resolves to the same commit when pasted back.
+        DoctorFailed { rerun, .. } => a
+            .todo(Line::text("each failed check above names its fix, then:"))
+            .todo(Line::step(1, rerun.clone())),
+
         CiFailed { repo, target, sha, failed, workflow } => {
             let (host, slug) = addressed(repo.as_ref(), ctx);
             let host = host.as_deref();
@@ -3868,9 +3918,8 @@ fn installer_command(tag: Option<&str>, dir: Option<&std::path::Path>, windows: 
             let _ = write!(vars, "$env:FJO_VERSION='{t}'; ");
         }
         if let Some(d) = dir {
-            // PowerShell writes a quote inside single quotes twice.
-            let d = d.display().to_string().replace('\'', "''");
-            let _ = write!(vars, "$env:FJO_INSTALL_DIR='{d}'; ");
+            let d = crate::dry_run::powershell_quoted(&d.display().to_string());
+            let _ = write!(vars, "$env:FJO_INSTALL_DIR={d}; ");
         }
         return format!("{vars}irm {INSTALL_PS1} | iex");
     }
@@ -4179,6 +4228,7 @@ mod tests {
             UnknownHost { .. } => "UnknownHost",
             NotAuthenticated { .. } => "NotAuthenticated",
             JobTokenElsewhere { .. } => "JobTokenElsewhere",
+            UnknownLogin { .. } => "UnknownLogin",
             WebSessionMissing { .. } => "WebSessionMissing",
             WebSessionExpired { .. } => "WebSessionExpired",
             WebRefused { .. } => "WebRefused",
@@ -4228,6 +4278,7 @@ mod tests {
             RunFailed { .. } => "RunFailed",
             RunHeadMismatch { .. } => "RunHeadMismatch",
             CiFailed { .. } => "CiFailed",
+            DoctorFailed { .. } => "DoctorFailed",
             CiPending { .. } => "CiPending",
             CiNoRuns { .. } => "CiNoRuns",
             StillPending { .. } => "StillPending",
@@ -4410,6 +4461,18 @@ mod tests {
             JobTokenElsewhere {
                 host: "codeberg.org".into(),
                 instance: Some("https://git.example.org".into()),
+            },
+            UnknownLogin {
+                host: "git.example.org".into(),
+                login: "bob".into(),
+                var: None,
+                known: vec!["perf3ct".into()],
+            },
+            UnknownLogin {
+                host: "git.example.org".into(),
+                login: "bob".into(),
+                var: Some("FJO_USER"),
+                known: vec!["perf3ct".into()],
             },
             WebSessionMissing { host: "git.example.org".into() },
             WebSessionExpired { host: "git.example.org".into() },
@@ -4908,6 +4971,7 @@ mod tests {
                 remedy: AgitRemedy::Unrecognised,
                 stderr: String::new(),
             },
+            DoctorFailed { failed: 1, total: 11, rerun: command_with("doctor", &[], None, None) },
             UpdateAvailable { current: "0.3.4".into(), latest: "0.3.5".into() },
             Io(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "permission denied")),
             TargetsFailed {
@@ -4954,6 +5018,7 @@ mod tests {
             LogOut(_) => "LogOut",
             RemoveCredentialsOrEntry { .. } => "RemoveCredentialsOrEntry",
             ReplaceAlias { .. } => "ReplaceAlias",
+            RenameAlias { .. } => "RenameAlias",
             CorrectAlias { .. } => "CorrectAlias",
             LogInAs { .. } => "LogInAs",
             Unset(_) => "Unset",
@@ -4988,6 +5053,11 @@ mod tests {
                 ],
             },
             ReplaceAlias { file: "my aliases.toml".into() },
+            RenameAlias {
+                name: "doctor".into(),
+                to: "doctor-alias".into(),
+                expansion: "pr list".into(),
+            },
             CorrectAlias { name: "co".into(), file: "-".into() },
             LogInAs { asked: "alice".into(), host: "git.example.org".into(), with: Proof::Token },
             Unset(vec!["FJO_TOKEN".into(), "FORGEJO_TOKEN".into()]),
@@ -5027,7 +5097,28 @@ mod tests {
     fn every_warning_fix_is_put_in_front_of_the_remedy_test() {
         let named: std::collections::BTreeSet<&str> =
             all_warning_fixes().iter().map(fix_name).collect();
-        assert_eq!(named.len(), 15, "a fix has no fixture in all_warning_fixes: {named:?}");
+        assert_eq!(named.len(), 16, "a fix has no fixture in all_warning_fixes: {named:?}");
+    }
+
+    /// Every command a report gives as a failure's `fix`, by kind; a kind that is not here has
+    /// none. `fjo`'s own tests parse each one from this snapshot, so it has to run as it stands.
+    #[test]
+    fn every_remedy_is_a_complete_command() {
+        let warnings = all_warning_fixes()
+            .into_iter()
+            .map(|fix| (fix_name(&fix), ErrorKind::Warning { problem: "p".into(), fix }));
+        let kinds = all_variants().into_iter().map(|kind| (variant_name(&kind), kind));
+        let mut said = Vec::new();
+        for (name, kind) in kinds.filter(|(name, _)| *name != "Warning").chain(warnings) {
+            let fix = crate::error::remedy::remedy(&Error::new(kind));
+            said.extend(fix.map(|fix| format!("{name}: {fix}")));
+        }
+        insta::assert_snapshot!(said.join("\n"));
+        let of = |kind| crate::error::remedy::remedy(&Error::new(kind));
+        let hostile = of(ErrorKind::NotAuthenticated { host: "$(id)".into() });
+        assert_eq!(hostile.unwrap(), "fjo auth login --host '$(id)'");
+        let no_host = ErrorKind::UnknownHost { given: "a b; $(id)".into(), known: vec![] };
+        assert_eq!(of(no_host), None);
     }
 
     /// Bug this prevents: "check the result before retrying a write" beside "the request may have
@@ -5284,11 +5375,15 @@ mod tests {
             // So too a listing that never ended with no request to name: its remedy is the
             // user's own command with --limit.
             // So too a command cancelled before it sent anything.
+            // So too a variable to clear: the command is one of the reader's shell, which fjo does
+            // not know.
             // So too several targets' failure when the command could not be named: its remedy is
             // the user's own command, whole or with only the failed targets, said in words.
             let own_command = matches!(
                 kind,
-                ErrorKind::DryRunWithheld { .. } | ErrorKind::Cancelled { after_write: false }
+                ErrorKind::DryRunWithheld { .. }
+                    | ErrorKind::Cancelled { after_write: false }
+                    | ErrorKind::Warning { fix: WarningFix::Unset(_), .. }
             ) || matches!(&kind, ErrorKind::TargetsFailed { retry, .. } if retry.is_empty())
                 || (ctx.path.is_none()
                     && matches!(kind, ErrorKind::PaginationDidNotTerminate { .. }));
@@ -5391,6 +5486,15 @@ mod tests {
              fjo alias import --clobber aliases.toml",
         );
         ends(
+            WarningFix::RenameAlias {
+                name: "doctor".into(),
+                to: "doctor-alias".into(),
+                expansion: "pr list".into(),
+            },
+            "  save it under another name, then remove this one:\n  \
+             1. fjo alias set doctor-alias 'pr list'\n  2. fjo alias delete doctor",
+        );
+        ends(
             WarningFix::CorrectAlias { name: "co".into(), file: "aliases.toml".into() },
             "  correct co in aliases.toml, then fjo alias import aliases.toml",
         );
@@ -5428,7 +5532,7 @@ mod tests {
         );
         ends(
             WarningFix::Unset(vec!["FJO_TOKEN".into(), "FORGEJO_TOKEN".into()]),
-            "  only the shell that set it can clear it: unset FJO_TOKEN FORGEJO_TOKEN",
+            "  clear FJO_TOKEN and FORGEJO_TOKEN in the shell that set it",
         );
         ends(
             WarningFix::SetOneOf {
@@ -7501,6 +7605,7 @@ mod tests {
         "fjo alias ",
         "fjo upgrade",
         "fjo --version",
+        "fjo doctor",
     ];
 
     /// Every `fjo` command in a remedy's "what to do" lines.

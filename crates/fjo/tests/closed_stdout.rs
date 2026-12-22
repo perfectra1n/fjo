@@ -70,6 +70,7 @@ fn a_reader_that_has_gone_does_not_hide_the_failure() {
         (vec!["release", "create", "v2", asset, "-R", "o/r"], 7, "was created"),
         (vec!["release", "create", "v2", asset, "-R", "o/r", "--json", "id"], 7, "was created"),
         (vec!["api", "-i", "repos/o/r/labels/9"], 5, "404"),
+        (vec!["doctor", "--offline"], 1, "checks failed"),
     ] {
         let (reader, writer) = std::io::pipe().expect("a pipe");
         drop(reader);

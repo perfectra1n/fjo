@@ -19,6 +19,8 @@ NoHostConfigured             4
 UnknownHost                  4
 NotAuthenticated             4
 JobTokenElsewhere            4
+UnknownLogin                 2
+UnknownLogin                 2
 WebSessionMissing            1
 WebSessionExpired            1
 WebRefused                   1
@@ -119,6 +121,7 @@ AgitRefused                  1
 AgitRefused                  1
 AgitRefused                  1
 AgitRefused                  1
+DoctorFailed                 1
 UpdateAvailable              3
 Io                           1
 TargetsFailed                1
@@ -142,6 +145,7 @@ Upgrade(NotWritable)         1
 Upgrade(CargoManaged)        1
 Upgrade(ContainerImage)      1
 Upgrade(Replace)             1
+Warning                      1
 Warning                      1
 Warning                      1
 Warning                      1

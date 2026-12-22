@@ -417,17 +417,22 @@ impl Writer<'_> {
     }
 }
 
-/// Whether `value` is a helper entry some fjo wrote ([`helper_for`]), wherever that fjo was.
+/// Whether `value` is a helper entry some fjo wrote, wherever that fjo was.
 fn is_fjo_helper(value: &str) -> bool {
-    let exe = value.strip_prefix('!').and_then(|v| v.strip_suffix(" auth git-credential"));
-    let Some(exe) = exe else { return false };
+    fjo_of_helper(value).is_some()
+}
+
+/// The fjo that the helper entry `value` runs, if some fjo wrote it ([`helper_for`]).
+pub(crate) fn fjo_of_helper(value: &str) -> Option<std::path::PathBuf> {
+    let exe = value.strip_prefix('!')?.strip_suffix(" auth git-credential")?;
     // One word to a shell: a quoted path, or one with nothing to quote.
     let unquoted = exe.strip_prefix('\'').and_then(|e| e.strip_suffix('\'')).unwrap_or(exe);
-    if helper_for(&unquoted.replace(r"'\''", "'")) != value {
-        return false;
+    let exe = unquoted.replace(r"'\''", "'");
+    if helper_for(&exe) != value {
+        return None;
     }
-    let name = unquoted.rsplit(['/', '\\']).next().unwrap_or_default();
-    matches!(name, "fjo" | "fjo.exe")
+    let name = exe.rsplit(['/', '\\']).next().unwrap_or_default();
+    matches!(name, "fjo" | "fjo.exe").then(|| exe.into())
 }
 
 /// The extended regular expression that matches exactly `value`, as `git config` takes one.
@@ -445,7 +450,7 @@ fn exactly(value: &str) -> String {
 /// Whether the login the helper answers with, `entry`'s active one or else its only one, signs its
 /// requests, so that there is no token for git. By the advisory `kind`: nothing is read from the
 /// keyring, and the helper itself decides by the credential.
-fn active_login_signs(entry: &HostEntry) -> bool {
+pub(crate) fn active_login_signs(entry: &HostEntry) -> bool {
     let active = entry.active_login.as_deref().and_then(|user| entry.login(user));
     let answering = match (active, entry.logins.as_slice()) {
         (Some(login), _) | (None, [login]) => Some(login),
@@ -514,7 +519,7 @@ mod tests {
     #[test]
     fn a_helper_is_fjos_whatever_path_it_had() {
         for exe in ["/a/fjo", "/a b/fjo", "/it's/fjo", "/b/fjo.exe", r"C:\Program Files\fjo.exe"] {
-            assert!(is_fjo_helper(&helper_for(exe)), "{exe}");
+            assert_eq!(fjo_of_helper(&helper_for(exe)).as_deref(), Some(Path::new(exe)));
         }
         for other in [
             "",

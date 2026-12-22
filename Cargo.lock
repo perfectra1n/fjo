@@ -704,6 +704,9 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "037e2a1a92236d0aff7e845093f64661d6df4c02c9fcc61a60e9e1d736fa392f"
 dependencies = [
  "clap",
+ "clap_lex",
+ "is_executable",
+ "shlex",
 ]
 
 [[package]]
@@ -1308,6 +1311,7 @@ dependencies = [
  "indicatif",
  "inquire",
  "insta",
+ "is_executable",
  "jaq-core",
  "jaq-json",
  "jaq-std",
@@ -1433,7 +1437,10 @@ dependencies = [
  "jiff",
  "keyring",
  "reqwest",
+ "rustix",
  "secrecy",
+ "secret-service",
+ "security-framework",
  "serde",
  "serde_json",
  "serde_path_to_error",
@@ -2087,6 +2094,15 @@ checksum = "173609498df190136aa7dea1a91db051746d339e18476eed5ca40521f02d7aa5"
 dependencies = [
  "is-docker",
  "once_cell",
+]
+
+[[package]]
+name = "is_executable"
+version = "1.0.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "82cb6a9f675da968c63b6208c641b9dca58fc0133ae53375736b1767b0cab8bd"
+dependencies = [
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

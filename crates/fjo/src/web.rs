@@ -294,6 +294,28 @@ pub(crate) async fn request(
     send(&client, method, path, body, &cred).await
 }
 
+/// The web session as it is saved, for what only looks: `None` when there is none. One that has
+/// lapsed is not renewed, as signing in again starts a session and stores it.
+pub(crate) struct AsSaved {
+    client: WebClient,
+    cred: WebCredential,
+}
+
+impl AsSaved {
+    pub(crate) fn load(rt: &mut Runtime) -> Result<Option<Self>> {
+        let Some(cred) = rt.load_web_credential()?.filter(|cred| cred.session.is_some()) else {
+            return Ok(None);
+        };
+        Ok(Some(Self { client: rt.web_client()?, cred }))
+    }
+
+    /// The page at `path`, unless the server did not show it to this session.
+    pub(crate) async fn page(&self, path: &str) -> Option<WebResponse> {
+        let resp = send(&self.client, Method::GET, path, WebBody::None, &self.cred).await.ok()?;
+        resp.status.is_success().then_some(resp)
+    }
+}
+
 /// Refuse a command whose last step takes a web session before its first, when there is none. A
 /// dry run sends nothing that needs one.
 pub(crate) fn require_session(rt: &mut Runtime) -> Result<()> {

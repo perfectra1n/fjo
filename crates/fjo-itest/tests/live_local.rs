@@ -1500,15 +1500,176 @@ fn every_supported_shell_gets_its_own_non_empty_completion_script() {
         let run = inst.fjo_env(Path::new("."), &env, ["completion", shell]);
         run.assert_ok(&format!("fjo completion {shell}"));
         assert!(!run.stdout.trim().is_empty(), "the {shell} script is empty");
-        assert!(run.stdout.contains("fjo"), "the {shell} script does not name the binary");
+        assert!(run.stdout.contains("FJO_COMPLETE"), "the {shell} script does not call back");
+        let marker = run.stdout.trim_end().lines().last().unwrap_or_default();
+        assert!(
+            marker.starts_with("# fjo ") && marker.contains(" dynamic completion "),
+            "the {shell} script has no marker: {marker}"
+        );
         assert!(
             scripts.insert(run.stdout.clone()),
             "the {shell} script is byte-identical to another shell's, so <SHELL> was ignored"
         );
+        let fixed = inst.fjo_env(Path::new("."), &env, ["completion", shell, "--static"]);
+        fixed.assert_ok(&format!("fjo completion {shell} --static"));
+        assert!(fixed.stdout.contains("auth"), "the static {shell} script has no auth");
     }
     // Generating them must need no configuration at all — no host, no token, no files written.
     assert!(!cfg.exists("hosts.toml"), "completion wrote a credential file");
     assert!(!cfg.exists("config.toml"), "completion wrote a configuration file");
+}
+
+/// What the scripts call back into, against a real server: issue numbers and labels from the
+/// instance, field names offline, nothing on stderr, and nothing asked once `api_completion` is
+/// off.
+#[test]
+fn dynamic_completion_offers_values_from_the_instance() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["completion"], hits: ["issueListIssues", "issueListLabels"]);
+
+    let repo = TestRepo::create_initialized(inst, "complete");
+    let (code, body) = repo.api("POST", "issues", Some(r#"{"title":"Fix the widget"}"#));
+    assert!((200..300).contains(&code), "seeding the issue failed: HTTP {code}: {body}");
+    let number = serde_json::from_str::<serde_json::Value>(&body).expect("an issue")["number"]
+        .as_u64()
+        .expect("a number")
+        .to_string();
+    let (code, body) =
+        repo.api("POST", "labels", Some(r##"{"name":"kind/bug","color":"#ff0000"}"##));
+    assert!((200..300).contains(&code), "seeding the label failed: HTTP {code}: {body}");
+    let work = Scratch::new("complete");
+    let dir = work.path().join("checkout");
+    repo.clone_to(&dir);
+    let cfg = Config::new("complete");
+    login(inst, &cfg, &inst.token);
+    let mut env = cfg.env();
+    env.extend([("FJO_HOST", ""), ("FJO_TOKEN", "")]);
+
+    let tab = |words: &[&str]| {
+        let index = (words.len() - 1).to_string();
+        let mut e = env.clone();
+        e.extend([
+            ("FJO_COMPLETE", "bash"),
+            ("_CLAP_COMPLETE_INDEX", index.as_str()),
+            ("_CLAP_IFS", "\n"),
+        ]);
+        let mut args = vec!["--"];
+        args.extend_from_slice(words);
+        let run = inst.fjo_env(&dir, &e, &args);
+        run.assert_ok(&format!("completing {words:?}"));
+        assert!(run.stderr.is_empty(), "completing {words:?} printed: {}", run.stderr);
+        run.stdout.lines().map(str::to_owned).collect::<Vec<_>>()
+    };
+
+    let before = files_of(&cfg.dir);
+    let issues = tab(&["fjo", "issue", "view", ""]);
+    assert!(issues.contains(&number), "issue {number} not offered: {issues:?}");
+    let labels = tab(&["fjo", "issue", "edit", &number, "--add-label", ""]);
+    assert!(labels.contains(&"kind/bug".to_owned()), "{labels:?}");
+    let fields = tab(&["fjo", "-R", &repo.slug(), "pr", "list", "--json", "num"]);
+    assert_eq!(fields, ["number"]);
+    assert_eq!(files_of(&cfg.dir), before, "completing changed the configuration");
+
+    inst.fjo_env(Path::new("."), &env, ["config", "set", "api_completion", "disabled"])
+        .assert_ok("fjo config set api_completion disabled");
+    let issues = tab(&["fjo", "issue", "view", ""]);
+    assert!(!issues.contains(&number), "asked the instance with api_completion off: {issues:?}");
+}
+
+// ------------------------------------------------------------------------------------ doctor
+
+/// Every file of a directory and its bytes: what "nothing was written" is checked against.
+fn files_of(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    let mut out = std::collections::BTreeMap::new();
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_file() {
+            out.insert(path.clone(), std::fs::read(&path).unwrap_or_default());
+        }
+    }
+    out
+}
+
+/// The row of a `fjo doctor --json` report named `name`.
+fn doctor_row(run: &Run, name: &str) -> serde_json::Value {
+    run.json()
+        .as_array()
+        .and_then(|rows| rows.iter().find(|r| r["name"] == name).cloned())
+        .unwrap_or_else(|| panic!("no {name} row in {}", run.stdout))
+}
+
+/// `fjo doctor` in a checkout of a real repository: the instance, the account and the
+/// repository pass; a rejected token fails the account with the way out, without printing it;
+/// another saved host is never contacted; and a dry run writes nothing.
+#[test]
+fn doctor_reports_a_healthy_checkout_and_a_broken_token() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["doctor"], hits: ["getVersion", "userGetCurrent", "repoGet"]);
+
+    let repo = TestRepo::create_initialized(inst, "doctor");
+    let work = Scratch::new("doctor");
+    let dir = work.path().join("checkout");
+    repo.clone_to(&dir);
+    let cfg = Config::new("doctor");
+    login(inst, &cfg, &inst.token);
+    // The host comes from hosts.toml and the checkout, as a user's would.
+    let mut env = cfg.env();
+    env.extend([("FJO_HOST", ""), ("FJO_TOKEN", "")]);
+
+    let human = inst.fjo_env(&dir, &env, ["doctor"]);
+    human.assert_ok("fjo doctor in a healthy checkout");
+    for word in ["instance", "account", "repository", &repo.slug()] {
+        human.assert_says(word);
+    }
+    let report = inst.fjo_env(&dir, &env, ["doctor", "--json", "name,status"]);
+    report.assert_ok("fjo doctor --json");
+    for name in ["instance", "account", "repository", "host"] {
+        assert_eq!(doctor_row(&report, name)["status"], "ok", "{name}: {}", report.stdout);
+    }
+    assert!(!report.stdout.contains("\"failed\""), "{}", report.stdout);
+
+    // A rejected token from the environment, the CI pattern (FJO_HOST and FJO_TOKEN, nothing
+    // saved): the account fails, naming the variable, and the token itself appears nowhere.
+    let bogus = "bogus-doctor-token-5f0e";
+    let rejected =
+        inst.fjo_env(&dir, &[("FJO_TOKEN", bogus)], ["doctor", "--json", "name,status,detail,fix"]);
+    rejected.assert_code(1, "fjo doctor with a rejected token");
+    let account = doctor_row(&rejected, "account");
+    assert_eq!(account["status"], "failed", "{}", rejected.stdout);
+    // No command finds a valid token, so the line says it and there is no fix to paste.
+    let detail = account["detail"].as_str().unwrap_or_default();
+    assert!(detail.contains("export a valid token in $FJO_TOKEN"), "{account}");
+    assert!(account["fix"].is_null(), "{account}");
+    no_token_anywhere(&rejected, bogus, "fjo doctor with a rejected token");
+
+    // Another saved host nothing listens on: never contacted, never named.
+    let hosts = cfg.dir.join("hosts.toml");
+    let mut text = cfg.read("hosts.toml");
+    text.push_str("\n[[hosts]]\nname = \"127.0.0.1:9\"\nurl = \"http://127.0.0.1:9\"\n");
+    std::fs::write(&hosts, text).expect("add a second host");
+    let two = inst.fjo_env(&dir, &env, ["doctor"]);
+    two.assert_ok("fjo doctor with a second, unreachable host saved");
+    assert!(
+        !two.stdout.contains("127.0.0.1:9") && !two.stderr.contains("127.0.0.1:9"),
+        "{}",
+        two.stdout
+    );
+
+    // A dry run writes nothing, and reports nothing withheld.
+    let before = files_of(&cfg.dir);
+    let dry = inst.fjo_env(&dir, &env, ["--dry-run", "doctor"]);
+    dry.assert_ok("fjo --dry-run doctor");
+    assert!(!dry.stderr.contains("Dry run"), "{}", dry.stderr);
+    assert_eq!(files_of(&cfg.dir), before, "fjo --dry-run doctor changed the configuration");
+
+    // Offline, against the unreachable host: nothing is asked of it.
+    let offline = inst.fjo_env(
+        &dir,
+        &env,
+        ["doctor", "--offline", "--host", "127.0.0.1:9", "--json", "name,status"],
+    );
+    offline.assert_ok("fjo doctor --offline on an unreachable host");
+    assert_eq!(doctor_row(&offline, "instance")["status"], "skipped", "{}", offline.stdout);
 }
 
 // ----------------------------------------------------------------------------------- upgrade

@@ -216,6 +216,9 @@ fn an_edit_with_no_answer_does_not_leave_the_board_open() {
         let hint = e.ctx.hint.as_deref().unwrap_or_default();
         let close = format!("`fjo project close {title} --host forge.test --owner o --id 3`");
         assert!(hint.contains(&close) && hint.contains("may still"), "{hint}");
+        use forgejo_core::error::render::{Color, render};
+        let said = render(&e, Color::Never);
+        assert!(!said.contains("may have arrived"), "said twice: {said}");
     }
 }
 

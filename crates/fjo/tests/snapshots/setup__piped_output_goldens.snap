@@ -3,6 +3,7 @@ source: crates/fjo/tests/setup.rs
 expression: report
 ---
 == fjo config list
+api_completion	enabled	default
 browser		default
 color	never	env NO_COLOR
 credential_store	file	env FJO_CREDENTIAL_STORE

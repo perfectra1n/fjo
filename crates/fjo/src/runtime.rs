@@ -54,7 +54,7 @@ use forgejo_core::http::{
     Credentials as HttpCredentials, InsecureSource, RetryPolicy, TlsPolicy, WaitNotice,
 };
 use forgejo_core::oauth::StoredOauth;
-use forgejo_core::types::{InstanceUrl, RepoRef, RepoSlug};
+use forgejo_core::types::{HttpTimeout, InstanceUrl, RepoRef, RepoSlug};
 use forgejo_core::web::{WebClient, WebCredential};
 
 use crate::args::RepoArg;
@@ -80,6 +80,10 @@ pub struct Runtime {
     hosts: Hosts,
     host: Instance,
     login: Option<String>,
+    /// What the client sends, and where it came from; never its value.
+    credential: CredentialState,
+    /// What a runtime that only looks would have warned about; see [`Runtime::take_warnings`].
+    warnings: Kept,
     client: Client,
     term: Term,
     /// `git` in `--cwd` or the current directory, behind [`DryRunGit`] during a dry run.
@@ -112,6 +116,155 @@ pub struct Runtime {
     tied: Option<Tie>,
 }
 
+/// Warnings a runtime that only looks keeps instead of printing, shared with its client, which
+/// adds to them as it carries on.
+#[derive(Debug, Clone, Default)]
+pub struct Kept(std::sync::Arc<std::sync::Mutex<Vec<Warned>>>);
+
+/// One kept warning, as a report needs it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Warned {
+    pub about: About,
+    pub headline: String,
+    /// The command that clears it, if one does.
+    pub remedy: Option<String>,
+}
+
+/// What a kept warning is about, and so who reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum About {
+    /// The configuration or the connection settings: what `fjo doctor`'s local checks read
+    /// themselves.
+    Local,
+    /// Finding or using the credential (a keyring that would not answer).
+    Credential,
+    /// The client, as it carried on (an `http://` instance that redirects to `https://`).
+    Client,
+}
+
+impl Kept {
+    fn push(&self, warned: Warned) {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(warned);
+    }
+
+    fn keep(&self, about: About, warning: &Error) {
+        use forgejo_core::error::WarningFix::SetOneOf;
+        // A `$FJO_CREDENTIAL_STORE` that names no store is the environment's.
+        let about = match warning.kind() {
+            ErrorKind::Warning { fix: SetOneOf { .. }, .. } => About::Local,
+            _ => about,
+        };
+        self.push(Warned {
+            about,
+            headline: render::error_headline(warning),
+            remedy: forgejo_core::error::remedy::remedy(warning),
+        });
+    }
+
+    fn take(&self) -> Vec<Warned> {
+        std::mem::take(&mut *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+    }
+}
+
+/// The credential a runtime's client sends, described: its kind and where it was found, never
+/// its value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CredentialState {
+    /// Nothing was found for the host and login: requests go out anonymous.
+    None,
+    /// As [`CredentialState::None`], but the keyring is locked, so there may well be one.
+    Locked,
+    /// An access token.
+    Token { source: TokenSource },
+    /// An OAuth session. `renewable` is whether the next command would renew it.
+    Oauth { source: TokenSource, expires_at: jiff::Timestamp, renewable: bool },
+    /// Requests signed with an SSH key.
+    Signed { source: TokenSource, signer: StoredSigner },
+}
+
+impl CredentialState {
+    /// The state when no store had a credential, and what looking warned about was `said`.
+    fn none(said: &[ErrorKind]) -> Self {
+        use forgejo_core::error::KeyringCause::{Denied, Locked};
+        let locked = said
+            .iter()
+            .any(|kind| matches!(kind, ErrorKind::KeyringUnavailable { cause: Locked | Denied }));
+        if locked { Self::Locked } else { Self::None }
+    }
+
+    pub fn source(&self) -> Option<&TokenSource> {
+        match self {
+            Self::None | Self::Locked => None,
+            Self::Token { source } | Self::Oauth { source, .. } | Self::Signed { source, .. } => {
+                Some(source)
+            }
+        }
+    }
+}
+
+/// What a runtime is built from before any credential is read: what the gate of
+/// [`Runtime::inspect_if`] decides on.
+pub struct Staged {
+    pub config: Config,
+    pub hosts: Hosts,
+    pub chosen: Chosen,
+    /// The repository resolution that chose the host, when it did.
+    pub repo: Option<RepoContext>,
+    /// What loading the configuration warned about.
+    warnings: Vec<Error>,
+    /// git where the host was worked out.
+    resolver: GitCli,
+}
+
+impl Staged {
+    /// The configuration and the host, as every command finds them.
+    fn load(globals: &GlobalOpts) -> Result<Self> {
+        #[cfg(test)]
+        if testing::active() {
+            return testing::staged(globals);
+        }
+        let env: &'static dyn Env = SYS_ENV;
+        let mut config = Config::load(env)?;
+        let mut hosts = Hosts::load_at(&config.hosts_path())?;
+        let mut warnings: Vec<Error> = hosts.take_warnings().into_iter().map(Error::new).collect();
+        // `None` is `--cwd`, or the current directory; see `session::checkout_path`. Resolution
+        // only reads, so the plain context is enough here; the one commands get is built later,
+        // once the TLS policy's trusted roots are known.
+        let resolver = checkout_git(crate::session::checkout_path(None).as_ref());
+        let (chosen, repo) = locate(globals, &mut hosts, &plain(resolver.clone()), env)?;
+        config.for_hosts(&hosts);
+        warnings.extend(config.unusable().into_iter().map(Error::new));
+        Ok(Self { config, hosts, chosen, repo, warnings, resolver })
+    }
+
+    /// [`Runtime::repo`], before there is a runtime: `None` when it would fail.
+    pub fn repository(&mut self, globals: &GlobalOpts) -> Option<RepoContext> {
+        if self.repo.is_none() {
+            let git = plain(self.resolver.clone().without_prompts(true));
+            self.repo = repo_here(globals, &mut self.hosts, &git, SYS_ENV).ok();
+        }
+        self.repo.clone().filter(|repo| *repo.host.key() == self.chosen.host)
+    }
+}
+
+/// What a runtime that only looks ([`Runtime::inspect`]) may spend on the instance.
+#[derive(Debug, Clone, Copy)]
+pub struct Inspect {
+    /// The longest a connection may stall, whatever `http_timeout` says.
+    pub request_timeout: Duration,
+    pub retry: RetryPolicy,
+}
+
+/// How [`Runtime::build`] behaves.
+#[derive(Debug, Clone, Copy)]
+enum Mode {
+    /// A command: renews an OAuth session about to lapse, records which credential store
+    /// answered, prints its warnings, may ask for a passphrase.
+    Command,
+    /// [`Runtime::inspect`].
+    Inspect(Inspect),
+}
+
 /// The host a repository on the command line is on, once that is certain. Only
 /// [`Runtime::host_of`] and [`Runtime::repository_host`] make one, and [`RepoArg::complete`] takes
 /// nothing else, so no command gets from what was typed to a repository on the active host when
@@ -137,39 +290,78 @@ impl Runtime {
         if let Some(seam) = testing::installed() {
             return testing::runtime(seam, globals);
         }
+        Self::build(globals, Staged::load(globals)?, Mode::Command)
+    }
+
+    /// A runtime that only looks, for `fjo doctor`: the host, login and repository a command here
+    /// would use, with a client to read with.
+    ///
+    /// It writes nothing: an OAuth session is used as stored and never renewed (a renewal writes
+    /// the new token back), `hosts.toml` is not saved, nothing is asked, the keyring's own dialog
+    /// included, and every client and git context it hands out withholds what would write (see
+    /// [`crate::session::begin_inspect`]). Its warnings are kept for [`Runtime::take_warnings`].
+    pub fn inspect(globals: &GlobalOpts, how: Inspect) -> Result<Self> {
+        crate::session::begin_inspect();
+        #[cfg(test)]
+        if let Some(seam) = testing::installed() {
+            return testing::runtime(seam, globals);
+        }
+        Self::build(globals, Staged::load(globals)?, Mode::Inspect(how))
+    }
+
+    /// [`Runtime::inspect`], if `gate` lets it go on once the configuration and the host are known
+    /// and before any credential is read: `Ok(None)` when it does not. For shell completion, which
+    /// must not touch the keyring on a TAB that asks the instance nothing.
+    pub fn inspect_if(
+        globals: &GlobalOpts,
+        how: Inspect,
+        gate: impl FnOnce(&mut Staged) -> bool,
+    ) -> Result<Option<Self>> {
+        crate::session::begin_inspect();
+        let mut staged = Staged::load(globals)?;
+        if !gate(&mut staged) {
+            return Ok(None);
+        }
+        #[cfg(test)]
+        if let Some(seam) = testing::installed() {
+            return testing::runtime(seam, globals).map(Some);
+        }
+        Self::build(globals, staged, Mode::Inspect(how)).map(Some)
+    }
+
+    fn build(globals: &GlobalOpts, staged: Staged, mode: Mode) -> Result<Self> {
         let env: &'static dyn Env = SYS_ENV;
-        let color = exit::color();
-        let mut warnings: Vec<Error> = Vec::new();
-
-        let mut config = Config::load(env)?;
-        let mut hosts = Hosts::load_at(&config.hosts_path())?;
-        warnings.extend(hosts.take_warnings().into_iter().map(Error::new));
-
-        // `None` is `--cwd`, or the current directory; see `session::checkout_path`. Resolution
-        // only reads, so the plain context is enough here; the one commands get is built below,
-        // once the TLS policy's trusted roots are known.
-        let resolver = checkout_git(crate::session::checkout_path(None).as_ref());
-        let (Chosen { host, env_secrets_for, tied }, resolved) =
-            locate(globals, &mut hosts, &plain(resolver.clone()), env)?;
-        config.for_hosts(&hosts);
-        warnings.extend(config.unusable().into_iter().map(Error::new));
+        let Staged { config, mut hosts, chosen, repo: resolved, mut warnings, resolver } = staged;
+        let Chosen { host, env_secrets_for, tied, .. } = chosen;
         // Before any request, the OAuth refresh's included: it reaches the instance too.
-        let conn = connection(globals, &config, hosts.get(&host))?;
+        let conn = match mode {
+            Mode::Command => connection(globals, &config, hosts.get(&host))?,
+            Mode::Inspect(how) => {
+                let cap = Some(how.request_timeout);
+                let (conn, said) = resolve_connection(globals, &config, hosts.get(&host), cap)?;
+                warnings.extend(said.into_iter().map(|w| Error::new(ErrorKind::from(w))));
+                conn
+            }
+        };
+        // What was warned about so far, `fjo doctor`'s local checks find themselves.
+        let local = warnings.len();
 
         // An explicitly named login that does not exist is a usage error. An *absent* default
         // is not: `fjo api version` needs no credential, and a 401 from the server carries a
         // far better message than anything we could say here.
-        let login = match globals.login.as_deref() {
-            Some(u) => Some(hosts.resolve_login(&host, Some(u))?),
-            None => hosts.resolve_login(&host, None).ok(),
-        };
+        let login = hosts.login_for(&host, globals.login.as_deref(), env)?;
+        let by_variable = globals.login.is_none() && hosts.login_variable(&host, env).is_some();
+        let picked = login.as_deref().filter(|_| by_variable || globals.login.is_some());
+        if let Some(login) = picked.filter(|_| by_variable) {
+            forgejo_core::error::render::act_as_chosen(host.as_str(), login);
+        }
 
-        let mut creds = forgejo_core::config::Credentials::new(env)
-            .with_preference(config.credential_store(Some(host.as_str())))
-            .with_env_secrets_for(env_secrets_for.clone());
+        let mut creds = credentials(&config, &host).with_env_secrets_for(env_secrets_for.clone());
         let token = read_token(&mut creds, &mut hosts, &host, login.as_deref())?;
         let warned = |kind| Error::new(kind).on_instance(host.as_str());
-        warnings.extend(creds.take_warnings().into_iter().map(warned));
+        let said = creds.take_warnings();
+        let none = CredentialState::none(&said);
+        warnings.extend(said.into_iter().map(warned));
         remember_store(&mut hosts);
         let has_session =
             env_holds_web_session(env) && env_secrets_for.web_session.as_ref() == Some(&host);
@@ -180,63 +372,21 @@ impl Runtime {
             return Err(e);
         }
 
-        // A personal access token parses as `None` here and nothing below runs: one byte
-        // comparison, no I/O, on the overwhelmingly common path.
-        let (auth, token_source) = match &token {
-            Some(t) => {
-                let source = Some(t.source().clone());
-                match StoredOauth::parse(t.expose()) {
-                    Some(stored) => {
-                        let entry_url = hosts.get(&host).map(|e| e.url.clone());
-                        let fresh = match (&login, &entry_url) {
-                            // Renewing writes the new session to a store; see `is_from_env`.
-                            (Some(l), Some(url))
-                                if !t.is_from_env()
-                                    && stored.can_refresh()
-                                    && stored.is_expiring(
-                                        oauth_refresh::SKEW,
-                                        jiff::Timestamp::now(),
-                                    ) =>
-                            {
-                                match oauth_refresh::refresh_blocking(
-                                    &stored, &mut hosts, &host, l, &mut creds, url, &conn,
-                                ) {
-                                    Ok((fresh, unsaved)) => {
-                                        warnings.extend(unsaved);
-                                        Some(fresh)
-                                    }
-                                    // Not fatal. The command proceeds with whatever life the
-                                    // old token has left, and if it has none the server's own
-                                    // 401 arrives with full request context — a better message
-                                    // than anything that could be produced here, where no
-                                    // request has been made yet. Failing outright would also
-                                    // break commands that need no credential at all.
-                                    Err(e) => {
-                                        warnings.push(e);
-                                        None
-                                    }
-                                }
-                            }
-                            _ => None,
-                        };
-                        let session = fresh.unwrap_or(stored);
-                        (Auth::Bearer(session.access_token.clone()), source)
-                    }
-                    None => match StoredSigner::parse(t.expose()) {
-                        Some(stored) => {
-                            let may_prompt =
-                                support::interact::may_prompt_for(&config, Some(host.as_str()));
-                            let signer = stored.signer_for_requests(host.as_str(), env, || {
-                                crate::cmd::auth::common::key_passphrase(may_prompt)
-                            })?;
-                            (Auth::Signed(signer), source)
-                        }
-                        None => (Auth::token(t.expose()), source),
-                    },
-                }
+        let (auth, credential) = match token {
+            None => (Auth::None, none),
+            Some(token) => {
+                let may_prompt = support::interact::may_prompt_for(&config, Some(host.as_str()));
+                let whose = AuthCtx {
+                    hosts: &mut hosts,
+                    host: &host,
+                    login: login.as_deref(),
+                    conn: &conn,
+                    may_prompt,
+                };
+                authenticate(&token, whose, &mut creds, mode, &mut warnings)?
             }
-            None => (Auth::None, None),
         };
+        let token_source = credential.source().cloned();
         let mut http_creds = HttpCredentials::new(auth);
         if let Some(user) = &globals.sudo {
             http_creds = http_creds.with_sudo(user);
@@ -249,17 +399,25 @@ impl Runtime {
         // already, unless `--host` made the job's instance irrelevant.
         let job = job_host(&mut hosts, env).ok().flatten();
         let entry = hosts.get(&host).ok_or_else(|| Error::new(ErrorKind::NoHostConfigured))?;
-        let mut builder = client_builder(&hosts, &entry.url, http_creds, &conn)
-            .retry(retry_policy(globals))
-            // A wait nobody announced reads as a hang, and the user reaches for Ctrl-C in the
-            // middle of a retry that was about to succeed.
-            .on_wait(|n: &WaitNotice| support::warn(&wait_line(n)))
-            .on_gone(|path: &str| support::warn(&gone_line(path)))
-            .on_upgrade({
-                let saved = entry.url.clone();
-                let said = std::sync::Once::new();
-                move |root: &str| said.call_once(|| support::warn(&upgraded_line(&saved, root)))
-            });
+        let kept = Kept::default();
+        let builder = client_builder(&hosts, &entry.url, http_creds, &conn);
+        let saved = entry.url.clone();
+        let said = std::sync::Once::new();
+        let mut builder = match mode {
+            Mode::Command => builder
+                .retry(retry_policy(globals))
+                // A wait nobody announced reads as a hang, and the user reaches for Ctrl-C in the
+                // middle of a retry that was about to succeed.
+                .on_wait(|n: &WaitNotice| support::warn(&wait_line(n)))
+                .on_gone(|path: &str| support::warn(&gone_line(path)))
+                .on_upgrade(move |root: &str| {
+                    said.call_once(|| support::warn(&upgraded_line(&saved, root)));
+                }),
+            Mode::Inspect(how) => builder.retry(how.retry).on_upgrade({
+                let kept = kept.clone();
+                move |root: &str| said.call_once(|| kept.push(upgraded(&saved, root)))
+            }),
+        };
         if let Some(source) = token_source.clone() {
             // So a 401 can say *which* token was rejected — the keyring entry, `hosts.toml`,
             // or `$FORGEJO_TOKEN` — which is the whole difference between an actionable auth
@@ -272,7 +430,7 @@ impl Runtime {
         let client = builder.build()?;
         // Only now is the instance known, and git's TLS settings are scoped to its root; the
         // ROOT_URL root joins the same shared set once a repository from the API reveals it.
-        let trusted = TrustedRoots::for_instance(client.web_base(), conn.git().clone());
+        let trusted = TrustedRoots::acting_as(client.web_base(), conn.git().clone(), picked);
         let git_prompts = crate::cmd::support::interact::git_may_prompt(
             config.prompt(Some(host.as_str())) == forgejo_core::config::Prompt::Disabled,
         );
@@ -288,6 +446,8 @@ impl Runtime {
             host: Instance::new(host, &hosts).in_job(crate::env::job_checkout(env)),
             hosts,
             login,
+            credential,
+            warnings: kept,
             client,
             term,
             git,
@@ -303,8 +463,14 @@ impl Runtime {
             tied,
         };
 
-        for warning in &warnings {
-            exit::warn(warning, color);
+        for (i, warning) in warnings.iter().enumerate() {
+            match mode {
+                Mode::Command => exit::warn(warning, exit::color()),
+                Mode::Inspect(_) => {
+                    let about = if i < local { About::Local } else { About::Credential };
+                    rt.warnings.keep(about, warning);
+                }
+            }
         }
         if rt.debug {
             rt.trace(&format!(
@@ -327,6 +493,28 @@ impl Runtime {
             }
         }
         Ok(rt)
+    }
+
+    /// The credential this runtime's client sends, described; never its value.
+    pub fn credential(&self) -> &CredentialState {
+        &self.credential
+    }
+
+    /// Keep `warning` with what a runtime that only looks would have warned about.
+    pub fn keep(&self, warning: Warned) {
+        self.warnings.push(warning);
+    }
+
+    /// Whether the credential is looked for in the environment alone, where no login is saved.
+    pub fn reads_only_the_environment(&self) -> bool {
+        let creds = credentials(&self.config, &self.host);
+        creds.effective_store(&self.hosts, &self.host) == forgejo_core::config::CredentialStore::Env
+    }
+
+    /// The warnings a runtime that only looks kept instead of printing, handed over once: call it
+    /// after the requests whose warnings should be among them.
+    pub fn take_warnings(&self) -> Vec<Warned> {
+        self.warnings.take()
     }
 
     pub fn client(&self) -> &Client {
@@ -553,25 +741,28 @@ impl Runtime {
         if let Some(cred) = &self.env_session {
             return Ok(Some(cred.clone()));
         }
-        let mut creds = forgejo_core::config::Credentials::new(SYS_ENV)
-            .with_preference(self.config.credential_store(Some(self.host.as_str())))
+        let mut creds = credentials(&self.config, &self.host)
             .with_env_secrets_for(self.env_secrets_for.clone());
         let token = match &self.login {
             Some(login) => creds.secret(&mut self.hosts, &self.host, login, Slot::Web)?,
             None => creds.env_secret(&self.hosts, &self.host, Slot::Web)?,
         };
         for kind in creds.take_warnings() {
-            exit::warn(&Error::new(kind).on_instance(self.host.as_str()), exit::color());
+            let warning = Error::new(kind).on_instance(self.host.as_str());
+            match crate::session::inspecting() {
+                true => self.warnings.keep(About::Credential, &warning),
+                false => exit::warn(&warning, exit::color()),
+            }
         }
         // `secret` looks but does not write; `hosts.toml` only changes here, once, regardless of
         // whether a credential was found.
         remember_store(&mut self.hosts);
         let Some(token) = token else { return Ok(None) };
-        let cred = WebCredential::parse(token.expose());
+        let cred = web_credential(&token, &self.host)?;
         if token.is_from_env() {
-            self.env_session.clone_from(&cred);
+            self.env_session = Some(cred.clone());
         }
-        Ok(cred)
+        Ok(Some(cred))
     }
 
     /// Persist a web credential — freshly minted or just renewed — for the active host and
@@ -609,6 +800,98 @@ impl Runtime {
         }
         Ok(())
     }
+}
+
+/// Where `host`'s credentials are kept. What only looks leaves a locked keyring locked, since
+/// unlocking it asks the user in a window.
+fn credentials(config: &Config, host: &HostKey) -> forgejo_core::config::Credentials<'static> {
+    let creds = forgejo_core::config::Credentials::new(SYS_ENV)
+        .with_preference(config.credential_store(Some(host.as_str())));
+    if crate::session::inspecting() { creds.unasked() } else { creds }
+}
+
+/// Whose credential [`authenticate`] is given.
+struct AuthCtx<'a> {
+    hosts: &'a mut Hosts,
+    host: &'a HostKey,
+    login: Option<&'a str>,
+    conn: &'a Connection,
+    may_prompt: bool,
+}
+
+/// What the client sends for a stored credential, and what that is.
+///
+/// A personal access token parses as neither document and nothing below runs but two byte
+/// comparisons, on the overwhelmingly common path. An OAuth session about to lapse is renewed
+/// first by a command, and used as stored by what only looks.
+fn authenticate(
+    token: &Token,
+    whose: AuthCtx<'_>,
+    creds: &mut forgejo_core::config::Credentials<'static>,
+    mode: Mode,
+    warnings: &mut Vec<Error>,
+) -> Result<(Auth, CredentialState)> {
+    let AuthCtx { hosts, host, login, conn, may_prompt } = whose;
+    let source = token.source().clone();
+    if let Some(stored) = StoredOauth::parse(token.expose()) {
+        // Renewing writes the new session to a store; see `is_from_env`.
+        let renewable = !token.is_from_env() && stored.can_refresh() && login.is_some();
+        let url = hosts.get(host).map(|e| e.url.clone());
+        let fresh = match (mode, login, &url) {
+            (Mode::Command, Some(l), Some(url))
+                if renewable && stored.is_expiring(oauth_refresh::SKEW, jiff::Timestamp::now()) =>
+            {
+                match oauth_refresh::refresh_blocking(&stored, hosts, host, l, creds, url, conn) {
+                    Ok((fresh, unsaved)) => {
+                        warnings.extend(unsaved);
+                        Some(fresh)
+                    }
+                    // Not fatal. The command proceeds with whatever life the old token has left,
+                    // and if it has none the server's own 401 arrives with full request context —
+                    // a better message than anything that could be produced here, where no request
+                    // has been made yet. Failing outright would also break commands that need no
+                    // credential at all.
+                    Err(e) => {
+                        warnings.push(e);
+                        None
+                    }
+                }
+            }
+            _ => None,
+        };
+        let session = fresh.unwrap_or(stored);
+        let expires_at = session.expires_at;
+        let state = CredentialState::Oauth { source, expires_at, renewable };
+        return Ok((Auth::Bearer(session.access_token.clone()), state));
+    }
+    Ok(match StoredSigner::parse(token.expose()) {
+        Some(stored) => {
+            let signer = stored.signer_for_requests(host.as_str(), SYS_ENV, || {
+                crate::cmd::auth::common::key_passphrase(may_prompt)
+            })?;
+            (Auth::Signed(signer), CredentialState::Signed { source, signer: stored })
+        }
+        None => (Auth::token(token.expose()), CredentialState::Token { source }),
+    })
+}
+
+/// A client for the host a command here would use that sends no credential, one attempt per
+/// request with a stall timeout of at most `timeout`: for `fjo doctor` to ask the instance who it
+/// is when no credential could be read. The host's name with it.
+pub fn anonymous_client(globals: &GlobalOpts, timeout: Duration) -> Result<(String, Client)> {
+    let staged = Staged::load(globals)?;
+    let host = &staged.chosen.host;
+    let entry = staged.hosts.get(host).ok_or_else(|| Error::new(ErrorKind::NoHostConfigured))?;
+    let (conn, _) = resolve_connection(globals, &staged.config, Some(entry), Some(timeout))?;
+    let builder =
+        client_builder(&staged.hosts, &entry.url, HttpCredentials::new(Auth::None), &conn)
+            .retry(RetryPolicy::none());
+    #[cfg(test)]
+    let builder = match testing::installed() {
+        Some(seam) => builder.transport(seam.transport).probe_404(false),
+        None => builder,
+    };
+    Ok((host.to_string(), builder.build()?))
 }
 
 /// Where a command would go, worked out without a credential: the instance's API base and the
@@ -676,10 +959,11 @@ fn is_where_fjo_started(dir: &Path) -> bool {
 /// `git` in `dir`, or in the current directory when `dir` is `None`. Plain, for reading:
 /// [`guarded`] is what makes one fit to hand to a command.
 fn checkout_git(dir: Option<&crate::session::ResolvedPath>) -> GitCli {
-    match dir {
+    let git = match dir {
         Some(dir) => GitCli::in_dir(dir.as_path()).elsewhere(!is_where_fjo_started(dir.as_path())),
         None => GitCli::default(),
-    }
+    };
+    git.limited(crate::session::git_limit())
 }
 
 /// `cli`, to run: every git this crate runs for a command comes through here. In this crate's
@@ -695,15 +979,15 @@ fn plain(cli: GitCli) -> testing::TestGit {
     testing::TestGit::new(&cli)
 }
 
-/// A git context as commands get it: behind [`DryRunGit`] during a dry run, so every write it
-/// would make is withheld — `repo clone` would otherwise clone, and `pr checkout` would check
+/// A git context as commands get it: behind [`DryRunGit`] during a dry run, or while only looking,
+/// so every write it would make is withheld — `repo clone` would otherwise clone, and `pr checkout` would check
 /// out, with `--dry-run` on the line. `shown_dir` is what the report names as `git -C`.
 fn guarded(cli: GitCli, shown_dir: Option<crate::session::ResolvedPath>) -> Box<dyn GitCtx> {
-    match crate::session::dry_run() {
-        Some(dry_run) => {
+    match crate::session::withholding_log() {
+        Some(log) => {
             let shown = shown_dir.or_else(|| crate::session::checkout_path(None));
             let shown = shown.map(crate::session::ResolvedPath::into_path_buf);
-            Box::new(DryRunGit::new(plain(cli), dry_run.log(), shown))
+            Box::new(DryRunGit::new(plain(cli), log, shown))
         }
         None => Box::new(plain(cli)),
     }
@@ -713,7 +997,8 @@ fn guarded(cli: GitCli, shown_dir: Option<crate::session::ResolvedPath>) -> Box<
 /// [`Runtime`]: one that reaches no instance, so with none's TLS settings.
 pub fn work_dir_git() -> Box<dyn GitCtx> {
     let dir = crate::session::checkout_path(None);
-    guarded(checkout_git(dir.as_ref()), dir)
+    let git_prompts = support::interact::git_may_prompt(false);
+    guarded(checkout_git(dir.as_ref()).without_prompts(!git_prompts), dir)
 }
 
 /// `fjo/0.1.0 (forgejo-api 17.0.2)`, so an instance's logs can attribute the traffic.
@@ -777,8 +1062,13 @@ pub fn locate(
             Ok((Chosen::new(ctx.host.key().clone(), from, hosts, env), Some(ctx)))
         }
         // The command named a host fjo does not know. Going on to another one is what nobody
-        // asked for.
-        Err(e) if repo_names_host(globals, env) => Err(e),
+        // asked for. The same goes for a login the checkout's host has not.
+        Err(e)
+            if repo_names_host(globals, env)
+                || matches!(*e.kind, ErrorKind::UnknownLogin { .. }) =>
+        {
+            Err(e)
+        }
         // `-R` was typed, so this is about a repository, whichever command it is and however it
         // reads the flag.
         Err(e) if globals.repo.is_some() && e.kind().tie().is_some() => Err(e),
@@ -839,6 +1129,17 @@ fn repo_for(
     find_repo(globals, hosts, job, git, env).and_then(|ctx| stay_on_the_job(globals, ctx, job, env))
 }
 
+/// [`Runtime::repo`], for what has no runtime.
+pub fn repo_here(
+    globals: &GlobalOpts,
+    hosts: &mut Hosts,
+    git: &dyn GitCtx,
+    env: &dyn Env,
+) -> Result<RepoContext> {
+    let job = job_host(hosts, env)?;
+    repo_for(globals, hosts, job.as_ref(), git, env)
+}
+
 /// `found`, or `None` when the repository is unknown because nothing said which it is. An error
 /// when the user named one with `-R` or `$FJO_REPO`, and when what was said contradicts itself or
 /// does not parse (a usage error): going on without the repository would hide that.
@@ -846,7 +1147,7 @@ fn unless_unsaid<T>(found: Result<T>, globals: &GlobalOpts, env: &dyn Env) -> Re
     match found {
         Ok(repo) => Ok(Some(repo)),
         Err(e) => match e.kind() {
-            ErrorKind::Usage(_) => Err(e),
+            ErrorKind::Usage(_) | ErrorKind::UnknownLogin { .. } => Err(e),
             kind if kind.tie().is_some() => Err(e),
             _ if matches!(named_repo(globals, env), Ok(None)) => Ok(None),
             _ => Err(e),
@@ -908,7 +1209,7 @@ fn stay_on_the_job(
 
 /// How a host was chosen, for [`Chosen`] to say whether the environment's token may go there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HostFrom {
+pub enum HostFrom {
     /// `--host`.
     Flag,
     /// `$FJO_HOST` or `$FORGEJO_HOST`.
@@ -925,6 +1226,50 @@ enum HostFrom {
     LastResort,
 }
 
+impl Chosen {
+    /// Why this host, in the words `fjo doctor` puts after its name. `repo` is the resolution that
+    /// chose it, when one did.
+    pub fn why(&self, repo: Option<&RepoContext>, hosts: &Hosts, env: &dyn Env) -> String {
+        match (self.from, repo) {
+            (HostFrom::Flag, _) => "from --host".to_owned(),
+            (HostFrom::Variable, _) => {
+                let var = if env.get("FJO_HOST").is_some() { "FJO_HOST" } else { "FORGEJO_HOST" };
+                format!("from ${var}")
+            }
+            (HostFrom::Repo | HostFrom::Checkout, Some(repo)) => match &repo.source {
+                RepoSource::Remote { remote, .. } => {
+                    format!("from the checkout's remote {remote:?}")
+                }
+                RepoSource::GitConfig { remote, .. } => {
+                    format!("from the repository set for remote {remote:?} (fjo repo set-default)")
+                }
+                source @ (RepoSource::Flag | RepoSource::Env { .. } | RepoSource::Url) => {
+                    format!("with the repository from {source}")
+                }
+            },
+            (HostFrom::Repo | HostFrom::Checkout, None) => "with the repository".to_owned(),
+            (HostFrom::Job, _) => {
+                "the instance this Forgejo Actions job runs on, from $FORGEJO_SERVER_URL".to_owned()
+            }
+            (HostFrom::Config, _) => match hosts.active() {
+                Ok(Some(active)) if *active == self.host => {
+                    "the active host in hosts.toml".to_owned()
+                }
+                _ => "the only host in hosts.toml".to_owned(),
+            },
+            (HostFrom::LastResort, _) => {
+                let first = env.get("FJ_FALLBACK_HOST").and_then(|v| NamedHost::parse(&v).ok());
+                let named = first.and_then(|named| hosts.resolve(&named).ok());
+                let var = match named.as_ref() == Some(&self.host) {
+                    true => "FJ_FALLBACK_HOST",
+                    false => "FORGEJO_SERVER_URL",
+                };
+                format!("from ${var}, since nothing else names one")
+            }
+        }
+    }
+}
+
 /// The host a command is about, and where the secrets in the environment may be sent.
 ///
 /// One value, because they are one decision: a token read from the environment says nothing about
@@ -937,6 +1282,8 @@ pub struct Chosen {
     /// nowhere when that instance is not known. The token the runner made for the job is for that
     /// instance whatever the user named.
     pub env_secrets_for: EnvSecrets,
+    /// What named it.
+    pub from: HostFrom,
     /// Set when `host` is only the active one, in a checkout that is on one of several.
     pub tied: Option<Tie>,
 }
@@ -962,7 +1309,7 @@ impl Chosen {
                 EnvSecrets { token: by_the_user.clone(), web_session: by_the_user }
             }
         };
-        Self { host, env_secrets_for, tied: None }
+        Self { host, env_secrets_for, from, tied: None }
     }
 }
 
@@ -1157,6 +1504,19 @@ fn repo_names_host(globals: &GlobalOpts, env: &dyn Env) -> bool {
     repo_with_host(globals, env).is_some()
 }
 
+/// The web session of `host` that `token` holds, or an error that says it is there and unreadable.
+pub fn web_credential(token: &Token, host: &HostKey) -> Result<WebCredential> {
+    WebCredential::parse(token.expose()).ok_or_else(|| {
+        let again = render::Command::new("auth login --with-password").with_host(host.as_str());
+        forgejo_core::error::usage(match token.is_from_env() {
+            true => {
+                "$FJO_WEB_SESSION is not a session that `fjo auth export --web` printed".to_owned()
+            }
+            false => format!("the saved web session cannot be read; make a new one: `{again}`"),
+        })
+    })
+}
+
 /// The token for `login` on `host`, or, with no login recorded there, the environment's. Either
 /// way the environment's is given only for the host `creds` was told it is for ([`Chosen`]). The
 /// one way a command reads the API token.
@@ -1176,10 +1536,10 @@ pub fn read_token(
 /// D-Bus round trip that will not work. Failing to is a warning, not worth failing the command
 /// over; for a file somebody else keeps it is not even that, or every command would say so.
 ///
-/// A dry run writes nothing, this included. (Renewing an OAuth token does save `hosts.toml` in
+/// A dry run writes nothing, this included, and neither does what only looks. (Renewing an OAuth token does save `hosts.toml` in
 /// one, through [`crate::oauth_refresh`]: the old refresh token is spent by then.)
 pub fn remember_store(hosts: &mut Hosts) {
-    if crate::session::dry_run().is_some() {
+    if crate::session::withholding_log().is_some() {
         return;
     }
     if hosts.save_failed() {
@@ -1241,11 +1601,31 @@ fn gone_line(path: &str) -> String {
 /// Said once for a host saved with `http://` that sends every request on to `https://`.
 fn upgraded_line(saved: &str, root: &str) -> String {
     format!(
-        "warning: {} redirects to {root}: each request goes out unencrypted first, with your \
-         credential. Log in at that address and fjo uses it from the start: `{}`",
-        forgejo_core::http::redact::url(saved),
-        render::Command::new("auth login").with_host(root)
+        "warning: {}: each request goes out unencrypted first, with your credential. Log in at \
+         that address and fjo uses it from the start: `{}`",
+        redirects(saved, root),
+        login_at(root)
     )
+}
+
+/// [`upgraded_line`], for a report.
+fn upgraded(saved: &str, root: &str) -> Warned {
+    Warned {
+        about: About::Client,
+        headline: format!(
+            "{}, so each request goes out unencrypted first, with your credential",
+            redirects(saved, root)
+        ),
+        remedy: Some(login_at(root).to_string()),
+    }
+}
+
+fn redirects(saved: &str, root: &str) -> String {
+    format!("{} redirects to {root}", forgejo_core::http::redact::url(saved))
+}
+
+fn login_at(root: &str) -> render::Command {
+    render::Command::new("auth login").with_host(root)
 }
 
 fn describe_source(source: Option<&TokenSource>) -> String {
@@ -1283,7 +1663,22 @@ pub fn spell_host(entry: &HostEntry) {
 
 /// Terminal detection, then the `--color` flag or the stored preference on top.
 fn term_for(globals: &GlobalOpts, config: &Config, host: &HostKey) -> Term {
-    let pref = globals.color.unwrap_or_else(|| config.color(Some(host.as_str())));
+    term_without_runtime(globals, Some(config), Some(host))
+}
+
+/// [`term_for`], as far as what is known goes: for `fjo doctor`, which reports on a configuration
+/// that may not load.
+pub fn term_without_runtime(
+    globals: &GlobalOpts,
+    config: Option<&Config>,
+    host: Option<&HostKey>,
+) -> Term {
+    #[cfg(test)]
+    if let Some(term) = testing::drawn_for() {
+        return term;
+    }
+    let stored = || config.map_or(ColorPref::Auto, |c| c.color(host.map(HostKey::as_str)));
+    let pref = globals.color.unwrap_or_else(stored);
     crate::session::set_color(match pref {
         ColorPref::Always => Some(true),
         ColorPref::Never => Some(false),
@@ -1375,12 +1770,28 @@ pub fn connection_unsaid(
     config: &Config,
     entry: Option<&HostEntry>,
 ) -> Result<(Connection, Vec<ConnectionWarning>)> {
+    resolve_connection(globals, config, entry, None)
+}
+
+/// [`connection_unsaid`], its stall timeout no longer than `cap`: what a runtime that only looks
+/// may wait, whatever `http_timeout` allows.
+fn resolve_connection(
+    globals: &GlobalOpts,
+    config: &Config,
+    entry: Option<&HostEntry>,
+    cap: Option<Duration>,
+) -> Result<(Connection, Vec<ConnectionWarning>)> {
     let host = entry.map(|e| &e.name);
+    let configured = config.http_timeout(host.map(HostKey::as_str));
+    let timeout = match cap {
+        Some(cap) => HttpTimeout::after(configured.get().map_or(cap, |set| set.min(cap))),
+        None => configured,
+    };
     let spec = ConnectionSpec {
         host,
         flag_insecure: globals.insecure_skip_tls_verify,
         settings: entry.map(|e| &e.settings),
-        timeout: config.http_timeout(host.map(HostKey::as_str)),
+        timeout,
     };
     Connection::resolve(spec, SYS_ENV)
 }
@@ -1400,8 +1811,8 @@ fn first_sight(source: &InsecureSource) -> bool {
     WARNED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(source.clone())
 }
 
-/// An API client builder with fjo's user agent and `conn`, and during a dry run the session's
-/// log, so that no client a command makes can send a write under `--dry-run`. The one place a
+/// An API client builder with fjo's user agent and `conn`, and during a dry run, or while only
+/// looking, the session's log, so that no client a command makes can send a write then. The one place a
 /// [`Client`] for a command starts.
 ///
 /// `hosts` is every instance fjo knows, for the client to keep `creds` from those beside its own
@@ -1414,8 +1825,8 @@ pub fn client_builder(
 ) -> ClientBuilder {
     let builder =
         upkeep_client_builder(hosts, url, creds, conn).on_write(crate::session::note_write);
-    match crate::session::dry_run() {
-        Some(dry_run) => builder.dry_run(dry_run.log()),
+    match crate::session::withholding_log() {
+        Some(log) => builder.dry_run(log),
         None => builder,
     }
 }
@@ -1448,8 +1859,8 @@ pub fn web_client(hosts: &Hosts, url: &str, conn: &Connection) -> Result<WebClie
 /// `client`, withholding its writes if this is a dry run, and saying when it sends one.
 fn withholding(client: WebClient) -> WebClient {
     let client = client.on_write(crate::session::note_write);
-    match crate::session::dry_run() {
-        Some(dry_run) => client.dry_run(dry_run.log()),
+    match crate::session::withholding_log() {
+        Some(log) => client.dry_run(log),
         None => client,
     }
 }
@@ -1468,6 +1879,7 @@ pub mod testing {
     use std::path::Path;
     use std::rc::Rc;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use forgejo_core::config::{Config, Hosts};
     use std::ffi::OsString;
@@ -1496,6 +1908,65 @@ pub mod testing {
         static TIED: Cell<bool> = const { Cell::new(false) };
         static WATCH: RefCell<Option<Watch>> = const { RefCell::new(None) };
         static WEB: RefCell<Option<Option<String>>> = const { RefCell::new(None) };
+        static CREDENTIAL: RefCell<Option<CredentialState>> = const { RefCell::new(None) };
+        static WARNINGS: RefCell<Vec<Warned>> = const { RefCell::new(Vec::new()) };
+        static BUILT: RefCell<Arc<AtomicUsize>> = RefCell::new(Arc::default());
+    }
+
+    /// How many runtimes, each of them with its credential read, this thread and the workers it
+    /// handed a [`Snapshot`] built.
+    pub fn runtimes_built() -> usize {
+        BUILT.with(|b| b.borrow().load(Ordering::SeqCst))
+    }
+
+    /// Have every runtime this thread builds until [`clear`] keep `warning`, as one that only
+    /// looks keeps what it would have printed.
+    pub fn warn(warning: Warned) {
+        WARNINGS.with(|w| w.borrow_mut().push(warning));
+    }
+
+    /// Have every runtime this thread builds until [`clear`] describe its credential as `state`; a
+    /// seam's client sends a fixed token whatever it says.
+    pub fn credential(state: CredentialState) {
+        CREDENTIAL.with(|c| *c.borrow_mut() = Some(state));
+    }
+
+    /// This thread's seam and what goes with it, for a worker thread that builds a runtime of its
+    /// own: all of it is per thread.
+    pub struct Snapshot {
+        seam: Option<Seam>,
+        settings: Vec<(&'static str, String)>,
+        credential: Option<CredentialState>,
+        web: Option<Option<String>>,
+        tied: bool,
+        built: Arc<AtomicUsize>,
+    }
+
+    impl Snapshot {
+        pub fn take() -> Self {
+            Self {
+                seam: installed(),
+                settings: SETTINGS.with(|c| c.borrow().clone()),
+                credential: CREDENTIAL.with(|c| c.borrow().clone()),
+                web: web_session(),
+                tied: TIED.get(),
+                built: BUILT.with(|b| b.borrow().clone()),
+            }
+        }
+
+        pub fn restore(self) {
+            SEAM.with(|s| *s.borrow_mut() = self.seam);
+            SETTINGS.with(|c| *c.borrow_mut() = self.settings);
+            CREDENTIAL.with(|c| *c.borrow_mut() = self.credential);
+            WEB.with(|w| *w.borrow_mut() = self.web);
+            TIED.set(self.tied);
+            BUILT.with(|b| *b.borrow_mut() = self.built);
+        }
+    }
+
+    /// The terminal [`draw_for`] set, if any.
+    pub(super) fn drawn_for() -> Option<Term> {
+        TERM.with(|t| *t.borrow())
     }
 
     /// Told of each git command as it is about to run, with the directory it runs in. What it
@@ -1532,6 +2003,8 @@ pub mod testing {
         TERM.with(|t| *t.borrow_mut() = None);
         SETTINGS.with(|c| c.borrow_mut().clear());
         WEB.with(|w| *w.borrow_mut() = None);
+        CREDENTIAL.with(|c| *c.borrow_mut() = None);
+        WARNINGS.with(|w| w.borrow_mut().clear());
     }
 
     /// Have the web session be `login`'s, or have none, until [`clear`]. It is the account's own
@@ -1651,7 +2124,17 @@ pub mod testing {
         }
     }
 
+    /// [`Staged`] from [`config`], the seam's checkout and no environment.
+    pub(super) fn staged(globals: &GlobalOpts) -> Result<Staged> {
+        let (config, mut hosts) = config()?;
+        let resolver = checkout_git(None);
+        let env = forgejo_core::config::MapEnv::new();
+        let (chosen, repo) = locate(globals, &mut hosts, &plain(resolver.clone()), &env)?;
+        Ok(Staged { config, hosts, chosen, repo, warnings: Vec::new(), resolver })
+    }
+
     pub(super) fn runtime(seam: Seam, globals: &GlobalOpts) -> Result<Runtime> {
+        BUILT.with(|b| b.borrow().fetch_add(1, Ordering::SeqCst));
         let (config, mut hosts) = config()?;
         let host =
             hosts.active()?.cloned().ok_or_else(|| Error::new(ErrorKind::NoHostConfigured))?;
@@ -1678,6 +2161,13 @@ pub mod testing {
             host: Instance::new(host, &hosts),
             hosts,
             login: Some("tester".to_owned()),
+            credential: CREDENTIAL.with(|c| c.borrow().clone()).unwrap_or_else(|| {
+                let entry = "fjo:tester@forge.test".to_owned();
+                CredentialState::Token { source: TokenSource::Keyring { entry } }
+            }),
+            warnings: Kept(std::sync::Arc::new(std::sync::Mutex::new(
+                WARNINGS.with(|w| w.borrow().clone()),
+            ))),
             client,
             term: TERM.with(|t| *t.borrow()).unwrap_or_else(Term::piped),
             git: guarded(checkout_git(crate::session::checkout_path(None).as_ref()), None),
@@ -1698,6 +2188,33 @@ pub mod testing {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: `--login bob` where there is no bob taken for "no repository here", and
+    /// the packages of whoever is logged in deleted.
+    #[test]
+    fn an_unknown_login_is_not_taken_for_no_repository() {
+        let env = forgejo_core::config::MapEnv::new();
+        let after = |kind| unless_unsaid::<()>(Err(Error::new(kind)), &GlobalOpts::default(), &env);
+        let unknown = ErrorKind::UnknownLogin {
+            host: "forge.test".into(),
+            login: "bob".into(),
+            var: None,
+            known: vec!["ada".into()],
+        };
+        assert!(matches!(after(unknown).unwrap_err().kind(), ErrorKind::UnknownLogin { .. }));
+        assert!(after(ErrorKind::NotAGitRepo).unwrap().is_none());
+    }
+
+    /// Bug this prevents: a keyring nobody has unlocked read as one with no login in it.
+    #[test]
+    fn a_locked_keyring_is_told_from_an_empty_one() {
+        use forgejo_core::error::KeyringCause::{Denied, Locked, NoBackend};
+        let after = |cause| CredentialState::none(&[ErrorKind::KeyringUnavailable { cause }]);
+        assert_eq!(after(Locked), CredentialState::Locked);
+        assert_eq!(after(Denied), CredentialState::Locked);
+        assert_eq!(after(NoBackend), CredentialState::None);
+        assert_eq!(CredentialState::none(&[]), CredentialState::None);
+    }
 
     /// Bug this prevents: a test of `repo create --source . --push` pushing the checkout it is
     /// run from to its real remote, because only [`Runtime::git`] was the seam's.
@@ -2174,6 +2691,108 @@ url = "https://active.example"
         let reason = forgejo_core::http::retry::RetryReason::TimedOut(Duration::from_secs(30));
         let line = wait_line(&WaitNotice { reason, ..n });
         assert!(line.contains("is not answering (http_timeout 30s); waiting"), "{line}");
+    }
+
+    /// Bug this prevents: what the client warns about while only looking (an `http://` instance
+    /// answering from `https://`) dropped instead of reported. It is kept, about the client.
+    #[test]
+    fn a_kept_client_warning_is_handed_over_once() {
+        let kept = Kept::default();
+        kept.push(upgraded("http://git.example.org", "https://git.example.org"));
+        let taken = kept.take();
+        assert_eq!(taken.len(), 1, "{taken:?}");
+        assert_eq!(taken[0].about, About::Client);
+        assert!(taken[0].headline.contains("https://git.example.org"), "{taken:?}");
+        assert!(taken[0].remedy.is_some(), "{taken:?}");
+        assert!(kept.take().is_empty(), "handed over once");
+    }
+
+    /// `fjo doctor` says why a command here would use its host, for each place one can come from.
+    #[test]
+    fn a_chosen_host_says_where_it_comes_from() {
+        use forgejo_core::config::MapEnv;
+        use forgejo_core::context::git::FakeGit;
+        let dir = tempfile::tempdir().unwrap();
+        let saved = |active: bool, extra: bool| {
+            let active = if active { "active = \"a.example\"\n" } else { "" };
+            let host = |n: &str| format!("[[hosts]]\nname = \"{n}\"\nurl = \"https://{n}\"\n");
+            let extra = if extra { host("b.example") } else { String::new() };
+            let path = dir.path().join("hosts.toml");
+            std::fs::write(&path, format!("{active}{}{extra}", host("a.example"))).unwrap();
+            Hosts::load_at(&path).unwrap()
+        };
+        let why = |globals: &GlobalOpts, mut hosts: Hosts, git: FakeGit, env: MapEnv| {
+            let (chosen, repo) = locate(globals, &mut hosts, &git, &env).unwrap();
+            assert_eq!(chosen.host.as_str(), "a.example");
+            chosen.why(repo.as_ref(), &hosts, &env)
+        };
+        let none = GlobalOpts::default();
+        let flag = GlobalOpts { host: Some("a.example".into()), ..GlobalOpts::default() };
+        let repo = GlobalOpts { repo: "a.example/o/r".parse().ok(), ..GlobalOpts::default() };
+        let checkout = || FakeGit::repo().with_remote("origin", "https://a.example/o/r.git");
+        let nowhere = FakeGit::not_a_repo;
+        let var = |name: &str| MapEnv::new().with(name, "a.example");
+
+        assert_eq!(why(&flag, saved(false, true), nowhere(), MapEnv::new()), "from --host");
+        assert_eq!(why(&none, saved(false, true), nowhere(), var("FJO_HOST")), "from $FJO_HOST");
+        assert_eq!(
+            why(&none, saved(false, true), nowhere(), var("FORGEJO_HOST")),
+            "from $FORGEJO_HOST"
+        );
+        assert_eq!(
+            why(&none, saved(false, true), checkout(), MapEnv::new()),
+            "from the checkout's remote \"origin\""
+        );
+        let from_flag = why(&repo, saved(false, true), nowhere(), MapEnv::new());
+        assert!(from_flag.starts_with("with the repository from"), "{from_flag}");
+        assert_eq!(
+            why(&none, saved(true, true), nowhere(), MapEnv::new()),
+            "the active host in hosts.toml"
+        );
+        assert_eq!(
+            why(&none, saved(false, false), nowhere(), MapEnv::new()),
+            "the only host in hosts.toml"
+        );
+        let fallback = why(&none, saved(false, true), nowhere(), var("FJ_FALLBACK_HOST"));
+        assert!(fallback.starts_with("from $FJ_FALLBACK_HOST"), "{fallback}");
+        let job =
+            var("FORGEJO_SERVER_URL").with("FORGEJO_ACTIONS", "true").with("FORGEJO_TOKEN", "t");
+        let job = why(&none, saved(false, true), nowhere(), job);
+        assert!(job.contains("Forgejo Actions job"), "{job}");
+    }
+
+    /// Bug this prevents: `fjo doctor` or a completion sending a write because a bug asked for
+    /// one. A runtime that only looks withholds it, `--dry-run` or not.
+    #[test]
+    fn inspect_withholds_a_write_even_without_dry_run() {
+        use forgejo_core::http::{Method, Request};
+        crate::session::begin(&GlobalOpts::default());
+        let fake = std::sync::Arc::new(crate::cmd::support::testing::transport());
+        testing::install(testing::Seam {
+            transport: fake.clone(),
+            git: forgejo_core::context::git::FakeGit::repo,
+        });
+        let how = Inspect { request_timeout: Duration::from_secs(1), retry: RetryPolicy::none() };
+        let rt = Runtime::inspect(&GlobalOpts::default(), how).unwrap();
+        let sent =
+            block_on_value(rt.client().empty(Request::new(Method::POST, "/repos/o/r/issues")));
+        testing::clear();
+        crate::session::begin(&GlobalOpts::default());
+        let e = sent.expect_err("withheld");
+        assert!(forgejo_core::dry_run::withheld(&e), "{e:?}");
+        assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+    }
+
+    /// Nothing may be asked while only looking, whatever the terminal.
+    #[test]
+    fn inspect_never_prompts() {
+        use crate::cmd::support::interact::{Asking, Why, refusal};
+        crate::session::begin(&GlobalOpts::default());
+        crate::session::begin_inspect();
+        assert_eq!(refusal(Asking::Question, false), Some(Why::Inspect));
+        assert_eq!(refusal(Asking::Editor, false), Some(Why::Inspect));
+        crate::session::begin(&GlobalOpts::default());
+        assert!(!crate::session::inspecting());
     }
 
     /// The token itself must never appear in a source description; only where it came from.

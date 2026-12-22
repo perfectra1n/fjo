@@ -22,6 +22,7 @@ fjo-raw.workspace = true
 clap.workspace = true
 clap_complete.workspace = true
 clap_mangen.workspace = true
+is_executable.workspace = true
 anstyle.workspace = true
 anstream.workspace = true
 terminal_size.workspace = true
@@ -53,7 +54,7 @@ jaq-std.workspace = true
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 # `access(2)`, which `std` does not offer. Already linked through terminal_size.
-rustix = { version = "1", features = ["fs"] }
+rustix = { version = "1", features = ["fs", "process"] }
 
 [dev-dependencies]
 fjo-testenv.workspace = true

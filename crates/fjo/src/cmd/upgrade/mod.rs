@@ -319,10 +319,10 @@ fn refresh_completions(exe: &Path, host: &guard::Host, term: &Term) {
             ),
             Err(cause) => support::warn(&format!(
                 "warning: fjo was upgraded, but the {} completions at {} were not refreshed: \
-                 {cause}. Regenerate them with `fjo completion {}`.",
+                 {cause}. Write the output of `fjo {}` there.",
                 file.shell,
                 file.path.display(),
-                file.shell
+                completions::again(&file).join(" ")
             )),
         }
     }

@@ -63,7 +63,7 @@ pub fn shown_text<'a>(term: &Term, text: &'a str) -> Cow<'a, str> {
 }
 
 /// `text` with control characters in caret notation: ESC is `^[`, BEL is `^G`, DEL is `^?`, and
-/// the C1 range, which has no caret spelling, is `\u{9b}`.
+/// what has no caret spelling, the C1 range and the marks that reorder text, is `\u{9b}`.
 ///
 /// `\t`, `\n` and `\r\n` survive: text containing them has to remain itself, and none can
 /// reprogram a terminal. A carriage return on its own is `^M`, because it moves the cursor back
@@ -370,8 +370,16 @@ pub fn visible_value(value: &Value) -> Value {
     }
 }
 
+/// Whether `c` steers a terminal rather than being text: a control character, or a mark that
+/// changes the direction text is shown in, so that a line reads as something it does not say. The
+/// joiners (U+200C, U+200D) are part of how some scripts and emoji are written.
+pub fn steers(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
 fn replace(text: &str, spell: impl Fn(char, &mut String)) -> Cow<'_, str> {
-    if !text.chars().any(char::is_control) {
+    if !text.chars().any(steers) {
         return Cow::Borrowed(text);
     }
     let mut out = String::with_capacity(text.len() + 8);
@@ -380,7 +388,7 @@ fn replace(text: &str, spell: impl Fn(char, &mut String)) -> Cow<'_, str> {
         let harmless = match c {
             '\t' | '\n' => true,
             '\r' => chars.peek() == Some(&'\n'),
-            c => !c.is_control(),
+            c => !steers(c),
         };
         if harmless {
             out.push(c);
@@ -400,6 +408,21 @@ mod tests {
     #[test]
     fn control_characters_become_visible_text() {
         assert_eq!(visible(HOSTILE), "a^[]0;owned^Gb^[[2J\\u{9b}2Jc^?^Md");
+    }
+
+    /// Bug this prevents: a name that reads as another, since a mark in it shows the rest from
+    /// right to left.
+    #[test]
+    fn marks_that_reorder_text_become_visible_and_joiners_stay() {
+        assert_eq!(
+            visible("a\u{202e}b\u{2066}c\u{200f}\u{61c}"),
+            "a\\u{202e}b\\u{2066}c\\u{200f}\\u{61c}"
+        );
+        let joined = "\u{1f469}\u{200d}\u{1f4bb} \u{646}\u{200c}\u{647}";
+        assert!(matches!(visible(joined), Cow::Borrowed(_)));
+        let mut out = Vec::new();
+        io::Write::write_all(&mut Guard::text_only(&mut out), "x\u{202e}y".as_bytes()).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "x\\u{202e}y");
     }
 
     /// Bug this prevents: `^I` and `^M` all over a file with tabs or Windows line endings, in

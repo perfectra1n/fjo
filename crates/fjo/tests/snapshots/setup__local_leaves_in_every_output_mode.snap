@@ -20,11 +20,11 @@ expansion
 -> Some(0)
 
 == fjo config list --json key,value
-[{"key":"browser","value":""},{"key":"color","value":"never"},{"key":"credential_store","value":"file"},{"key":"editor","value":"hx"},{"key":"git_protocol","value":"https"},{"key":"http_timeout","value":"0"},{"key":"oauth_client_id","value":""},{"key":"pager","value":""},{"key":"prompt","value":"disabled"}]
+[{"key":"api_completion","value":"enabled"},{"key":"browser","value":""},{"key":"color","value":"never"},{"key":"credential_store","value":"file"},{"key":"editor","value":"hx"},{"key":"git_protocol","value":"https"},{"key":"http_timeout","value":"0"},{"key":"oauth_client_id","value":""},{"key":"pager","value":""},{"key":"prompt","value":"disabled"}]
 -> Some(0)
 
 == fjo config list --jq .[0].key
-browser
+api_completion
 -> Some(0)
 
 == fjo config list --json
@@ -46,6 +46,7 @@ host
 url
 login
 active
+chosen_by
 active_host
 credential_store
 token_source

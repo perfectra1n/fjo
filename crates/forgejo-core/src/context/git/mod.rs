@@ -72,7 +72,7 @@ impl GitVersion {
         Some(Self(major, minor))
     }
 }
-pub use cli::GitCli;
+pub use cli::{GitCli, hung};
 pub use fake::{FakeGit, GitAction};
 pub use name::{BranchName, Rev, not_a_branch};
 pub use spec::{
@@ -587,6 +587,12 @@ pub trait GitCtx {
         None
     }
 
+    /// git's own options that a command which reaches a remote runs with for the instance (`-c
+    /// key=value`), for a report of what would be run. A failure names the command without them.
+    fn instance_args(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// [`GitCtx::exec`] plus "a non-zero exit is an error, carrying git's own words".
     ///
     /// Not part of the public surface anyone should call directly; it exists so the write
@@ -768,7 +774,7 @@ pub(super) fn failed<S: AsRef<OsStr>>(
 
 /// Decided by subcommand, not by git's words: `clone` and `fetch` print straight to the terminal,
 /// so what they said is not available here.
-fn contacts_a_remote<S: AsRef<OsStr>>(args: &[S]) -> bool {
+pub(crate) fn contacts_a_remote<S: AsRef<OsStr>>(args: &[S]) -> bool {
     const NETWORK: [&str; 6] = ["clone", "fetch", "ls-remote", "pull", "push", "submodule"];
     args.first().is_some_and(|first| NETWORK.iter().any(|n| first.as_ref() == *n))
 }

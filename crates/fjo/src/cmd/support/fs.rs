@@ -46,16 +46,17 @@ pub fn write_private(target: Target<'_>, contents: &[u8]) -> std::io::Result<Pat
     }
 }
 
-/// Where [`Target::Fresh`] files go.
+/// The temporary directory: where [`Target::Fresh`] files go, and whatever else fjo writes that has
+/// no place of its own.
 #[cfg(not(test))]
-fn fresh_dir() -> PathBuf {
+pub fn fresh_dir() -> PathBuf {
     std::env::temp_dir()
 }
 
-/// Where [`Target::Fresh`] files go in a unit test: a directory of the test's own thread, gone
+/// The temporary directory of a unit test: a directory of the test's own thread, gone
 /// with it, so a draft no test cares about is not left behind.
 #[cfg(test)]
-fn fresh_dir() -> PathBuf {
+pub fn fresh_dir() -> PathBuf {
     thread_local! {
         static DIR: tempfile::TempDir = tempfile::tempdir().unwrap();
     }
@@ -149,16 +150,16 @@ mod tests {
     }
 
     /// Bug this prevents: a user-authored body written with `std::fs::write` somewhere in a
-    /// command, bypassing the private-file rule. Writes the user aimed themselves (`--output`)
-    /// and fjo's own non-user files are the listed exceptions.
+    /// command, bypassing the private-file rule, or a file put in the temporary directory by a
+    /// way that a unit test cannot redirect. Writes the user aimed themselves (`--output`) and
+    /// fjo's own non-user files are the listed exceptions to the first.
     #[test]
     fn user_content_is_written_only_through_this_module() {
         const ALLOWED: &[&str] = &[
-            "cmd/support/fs.rs",
-            "output/mod.rs",   // --output FILE: the user's path, the user's choice
-            "output/whole.rs", // the same, for a body that is streamed there
+            "output/mod.rs",              // --output FILE: the user's path, the user's choice
+            "output/whole.rs",            // the same, for a body that is streamed there
             "cmd/upgrade/completions.rs", // generated completion scripts
-            "cmd/upgrade/guard.rs", // an empty probe for a writable directory
+            "cmd/upgrade/guard.rs",       // an empty probe for a writable directory
         ];
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut offenders = Vec::new();
@@ -173,15 +174,17 @@ mod tests {
                 let rel = path.strip_prefix(&src).unwrap().to_string_lossy().replace('\\', "/");
                 // Whole files that are test modules (`mod tests;` behind `#[cfg(test)]`).
                 let test_file = rel.ends_with("/tests.rs") || rel.contains("_tests/");
-                if !rel.ends_with(".rs") || test_file || ALLOWED.contains(&rel.as_str()) {
+                if !rel.ends_with(".rs") || test_file || rel == "cmd/support/fs.rs" {
                     continue;
                 }
                 let text = std::fs::read_to_string(&path).unwrap();
                 // Test modules write fixtures freely; only shipping code is held to the rule.
+                let writes = !ALLOWED.contains(&rel.as_str());
                 let shipping = text.split("#[cfg(test)]").next().unwrap_or("");
                 for (n, line) in shipping.lines().enumerate() {
                     let code = line.split("//").next().unwrap_or("");
-                    if code.contains("fs::write(") || code.contains("File::create(") {
+                    let write = code.contains("fs::write(") || code.contains("File::create(");
+                    if (writes && write) || code.contains("temp_dir()") {
                         offenders.push(format!("{rel}:{}: {}", n + 1, line.trim()));
                     }
                 }
@@ -189,7 +192,8 @@ mod tests {
         }
         assert!(
             offenders.is_empty(),
-            "write user content with support::fs::write_private:\n{}",
+            "write user content with support::fs::write_private, and take the temporary directory \
+             from support::fs::fresh_dir:\n{}",
             offenders.join("\n")
         );
     }
