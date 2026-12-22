@@ -729,8 +729,10 @@ fn stay_on_the_job(
             };
             Err(Error::new(ErrorKind::Usage(format!(
                 "this checkout's remote is on {remote}, but this Forgejo Actions job runs on \
-                 {job} and its token is for that instance only. {to_remote} pass --host {remote}; \
-                 to work on this instance, pass --host {job} -R owner/name"
+                 {job} and its token is for that instance only. {to_remote} pass --host {}; \
+                 to work on this instance, pass --host {} -R owner/name",
+                forgejo_core::dry_run::shell_word(&remote.to_string()),
+                forgejo_core::dry_run::shell_word(&job.to_string()),
             ))))
         }
         _ => Ok(ctx),

@@ -1040,6 +1040,7 @@ impl Client {
         };
         RequestCtx {
             host: Some(self.inner.host.clone()),
+            web_root: Some(redact::url(&self.inner.web_base).into_owned()),
             login: self.inner.login.clone(),
             method: Some(req.method.to_string()),
             repo: classify::repo_slug_of(&wire),
@@ -1937,7 +1938,7 @@ mod tests {
     /// would see in a browser or a proxy log.
     #[tokio::test]
     async fn a_subpath_install_reports_the_full_wire_path() {
-        let c = Client::builder("https://example.org/forgejo", Auth::None)
+        let c = Client::builder("http://example.org/forgejo", Auth::None)
             .transport(Arc::new(FakeTransport::new().on(
                 Method::GET,
                 "/forgejo/api/v1/user",
@@ -1947,6 +1948,7 @@ mod tests {
             .unwrap();
         let e = c.value(Request::get("/user")).await.unwrap_err();
         assert_eq!(e.ctx.path.as_deref(), Some("/forgejo/api/v1/user"));
+        assert_eq!(e.ctx.web_root.as_deref(), Some("http://example.org/forgejo"));
         assert!(matches!(e.kind(), ErrorKind::NotAuthenticated { .. }));
     }
 

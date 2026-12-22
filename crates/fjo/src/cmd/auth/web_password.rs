@@ -55,8 +55,8 @@ pub fn run(mut setup: Setup, ctx: Ctx<'_>) -> Result<()> {
         cred.user, ctx.key
     ))?;
     crate::cmd::support::say(format!(
-        "  renew it with `fjo auth login --host {} --with-password`",
-        ctx.key
+        "  renew it with `{}`",
+        forgejo_core::error::render::login_command(&ctx.key.to_string(), "--with-password")
     ))
 }
 

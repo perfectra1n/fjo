@@ -252,6 +252,8 @@ pub enum NotFound {
 #[derive(Debug, Default, Clone)]
 pub struct RequestCtx {
     pub host: Option<String>,
+    /// The instance's web address, with the scheme and any subpath it is served under.
+    pub web_root: Option<String>,
     pub login: Option<String>,
     pub method: Option<String>,
     pub path: Option<String>,

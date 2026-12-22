@@ -1173,7 +1173,8 @@ impl Hosts {
             return match host.login(u) {
                 Some(l) => Ok(l.user.clone()),
                 None => Err(Error::new(ErrorKind::Usage(format!(
-                    "no login {u:?} on {key}; run `fjo auth login --host {key}`"
+                    "no login {u:?} on {key}; run `{}`",
+                    crate::error::render::login_command(key.as_str(), "")
                 )))),
             };
         }
@@ -1461,7 +1462,8 @@ fn other_scheme(given: &str, host: &HostEntry) -> Error {
     let (key, url) = (&host.name, crate::http::redact::typed(&host.url));
     usage(format!(
         "{given} is not how fjo reaches {key}, which it knows as {url}; name it {url} to use that \
-         address, or run `fjo auth login --host {given}` to change it"
+         address, or run `{}` to change it",
+        crate::error::render::login_command(given, "")
     ))
 }
 

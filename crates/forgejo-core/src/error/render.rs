@@ -751,10 +751,7 @@ fn api_words(ctx: &RequestCtx, rel: &str, method: Option<&str>) -> String {
 
 /// A best-effort web URL for this instance, for "do it in the UI" advice.
 fn web_base(ctx: &RequestCtx) -> String {
-    match ctx.host.as_deref() {
-        Some(h) => format!("https://{h}"),
-        None => "https://your-instance".to_owned(),
-    }
+    ctx.web_root.clone().unwrap_or_else(|| "https://your-instance".to_owned())
 }
 
 fn settings_hint(ctx: &RequestCtx) -> String {
@@ -785,6 +782,14 @@ pub fn command(words: &str, host: Option<&str>, repo: Option<&RepoSlug>) -> Stri
         out.push_str(&word(&r.to_string()));
     }
     out
+}
+
+/// `fjo auth login` for `host`, quoted where a shell would split or expand it (an IPv6 literal is
+/// a glob), then `flags` as given.
+pub fn login_command(host: &str, flags: &str) -> String {
+    let host = crate::dry_run::shell_word(host);
+    let gap = if flags.is_empty() { "" } else { " " };
+    format!("fjo auth login --host {host}{gap}{flags}")
 }
 
 /// `fjo ci <verb> [target]` through [`command`]: the target when there was one (none means "the
@@ -1005,7 +1010,8 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             // answer about the right address beats a hint about a different one.
             .todo(Line::text("1. test the same address with curl:").hang(3))
             .todo(Line::text("   ").and_cmd(format!(
-                "curl -sS -o /dev/null -w '%{{http_code}}\\n' {scheme}://{with_port}/api/v1/version"
+                "curl -sS -o /dev/null -w '%{{http_code}}\\n' {}",
+                crate::dry_run::shell_word(&format!("{scheme}://{with_port}/api/v1/version"))
             )))
             .todo(
                 Line::text("2. if the port is wrong, log in with the correct port (example: 3000):")
@@ -1013,7 +1019,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             )
             .todo(
                 Line::text("   ")
-                    .and_cmd(format!("fjo auth login --host {scheme}://{host}:3000")),
+                    .and_cmd(login_command(&format!("{scheme}://{host}:3000"), "")),
             )
             .todo(Line::note("check whether a firewall or VPN is blocking the connection."))
         }
@@ -1068,10 +1074,11 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 TlsProblem::Plaintext => a
                     .todo(Line::text("the server replied with HTTP, but fjo used HTTPS."))
                     .todo(Line::text("1. use an explicit HTTP address:").hang(3))
-                    .todo(Line::text("   ").and_cmd(format!("fjo auth login --host http://{host}")))
+                    .todo(Line::text("   ").and_cmd(login_command(&format!("http://{host}"), "")))
                     .todo(Line::text("2. check the server response:").hang(3))
                     .todo(Line::text("   ").and_cmd(format!(
-                        "curl -sS -o /dev/null -w '%{{http_code}}\\n' http://{host}/api/v1/version"
+                        "curl -sS -o /dev/null -w '%{{http_code}}\\n' {}",
+                        crate::dry_run::shell_word(&format!("http://{host}/api/v1/version"))
                     )))
                     .todo(Line::note(
                         "non-loopback hosts default to HTTPS. Use http:// only if the server requires it.",
@@ -1125,7 +1132,10 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(Line::step(1, "env | grep -i proxy").and_text("  (proxy settings)"))
             .todo(
                 Line::text("2. exclude this host from the proxy: ")
-                    .and_cmd(format!("NO_PROXY={} fjo auth status", ctx.host.as_deref().unwrap_or("git.example.org")))
+                    .and_cmd(format!(
+                        "NO_PROXY={} fjo auth status",
+                        crate::dry_run::shell_word(ctx.host.as_deref().unwrap_or("git.example.org"))
+                    ))
                     .hang(3),
             ),
 
@@ -1140,9 +1150,9 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
         UnknownHost { given, known } => a
             .fact("asked for", given)
             .fact("configured", if known.is_empty() { "(none)".to_owned() } else { known.join(", ") })
-            .todo(Line::step(1, format!("fjo auth login --host {given}")).and_text("  (add it)"))
+            .todo(Line::step(1, login_command(given, "")).and_text("  (add it)"))
             .todo(Line::step(2, "fjo auth status").and_text("  (list configured hosts)"))
-            .todo(Line::step(3, format!("fjo ... --host {given}")).and_text(
+            .todo(Line::step(3, command("...", Some(given), None)).and_text(
                 "  (use the token in FJO_TOKEN or FORGEJO_TOKEN there, just this once)",
             ))
             .todo(Line::note(
@@ -1158,7 +1168,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                     .and_url(settings_hint(ctx))
                     .hang(3),
             )
-            .todo(Line::step(2, format!("fjo auth login --host {host}")))
+            .todo(Line::step(2, login_command(host, "")))
             .todo(Line::note(
                 "in CI, set FJO_TOKEN or FORGEJO_TOKEN instead of logging in.",
             )),
@@ -1185,7 +1195,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(Line::text(
                 "this is a web-only route, which needs a signed-in session rather than a token.",
             ))
-            .todo(Line::step(1, format!("fjo auth login --host {host} --with-password")))
+            .todo(Line::step(1, login_command(host, "--with-password")))
             .todo(Line::note(
                 "in CI, set FJO_WEB_SESSION to a session document instead of logging in.",
             )),
@@ -1196,7 +1206,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 "the sign-in that renews it has lapsed, been revoked, or followed a password \
                  change.",
             ))
-            .todo(Line::step(1, format!("fjo auth login --host {host} --with-password")))
+            .todo(Line::step(1, login_command(host, "--with-password")))
             .todo(Line::note(
                 "web sessions are renewed automatically; this means the remember token itself \
                  is gone.",
@@ -1261,7 +1271,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 None => a,
             };
             a.todo(Line::text("check the username and password, then try again."))
-                .todo(Line::step(1, format!("fjo auth login --host {host} --with-password")))
+                .todo(Line::step(1, login_command(host, "--with-password")))
                 .todo(Line::note(
                     "a token is not a password here; this route wants the one you type into the \
                      web UI.",
@@ -1274,7 +1284,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 "WebAuthn cannot be completed without a browser, so this account cannot sign in \
                  from the command line. Enrol TOTP alongside it, then:",
             ))
-            .todo(Line::step(1, format!("fjo auth login --host {host} --with-password --otp 123456")))
+            .todo(Line::step(1, login_command(host, "--with-password --otp 123456")))
             .todo(Line::note(
                 "or use a dedicated account for automation, with TOTP or no second factor.",
             ))
@@ -1291,8 +1301,8 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                     .todo(Line::text(
                         "your OAuth session has expired or been revoked.",
                     ))
-                    .todo(Line::step(1, format!("fjo auth login --host {host} --web")))
-                    .todo(Line::step(2, format!("fjo auth login --host {host}")))
+                    .todo(Line::step(1, login_command(host, "--web")))
+                    .todo(Line::step(2, login_command(host, "")))
                     .todo(Line::note(
                         "OAuth sessions lapse after about 30 days; a token made in the web UI does not.",
                     )),
@@ -1305,7 +1315,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                             .and_url(settings_url.clone())
                             .hang(3),
                     )
-                    .todo(Line::step(2, format!("fjo auth login --host {host}")))
+                    .todo(Line::step(2, login_command(host, "")))
                     .todo(Line::note(
                         "replacing a token requires creating a new one.",
                     )),
@@ -1318,7 +1328,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(Line::text(
                 "this instance answered nothing at its OAuth2 endpoints.",
             ))
-            .todo(Line::step(1, format!("fjo auth login --host {host}")))
+            .todo(Line::step(1, login_command(host, "")))
             .todo(Line::step(2, here(ctx, Some(host), "api version", None)))
             .todo(Line::note(
                 "an administrator can switch the built-in OAuth applications off with [oauth2] DEFAULT_APPLICATIONS.",
@@ -1328,8 +1338,8 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .fact("reason", oauth_reason(error, description))
             .fact("code", error)
             .todo(Line::text("the browser came back without authorizing fjo."))
-            .todo(Line::step(1, format!("fjo auth login --host {host} --web")))
-            .todo(Line::step(2, format!("fjo auth login --host {host}")))
+            .todo(Line::step(1, login_command(host, "--web")))
+            .todo(Line::step(2, login_command(host, "")))
             .todo(Line::note(
                 "access_denied usually means the Authorize button was not clicked.",
             )),
@@ -1339,7 +1349,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(Line::text(
                 "the reply did not carry the value fjo sent, so no code was exchanged.",
             ))
-            .todo(Line::step(1, format!("fjo auth login --host {host} --web")))
+            .todo(Line::step(1, login_command(host, "--web")))
             .todo(Line::note(
                 "this can mean two logins were running at once; run one at a time.",
             )),
@@ -1363,9 +1373,9 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             };
             a.todo(Line::step(
                 1,
-                format!("fjo auth login --host {host} --web --no-browser"),
+                login_command(host, "--web --no-browser"),
             ))
-            .todo(Line::step(2, format!("fjo auth login --host {host} --with-token")))
+            .todo(Line::step(2, login_command(host, "--with-token")))
             .todo(Line::note(
                 "over SSH, forward the port with ssh -L, or use --no-browser and paste the reply back.",
             ))
@@ -1375,8 +1385,8 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .fact("reason", oauth_reason(error, description))
             .fact("code", error)
             .todo(Line::text("the authorization code was refused."))
-            .todo(Line::step(1, format!("fjo auth login --host {host} --web")))
-            .todo(Line::step(2, format!("fjo auth login --host {host}")))
+            .todo(Line::step(1, login_command(host, "--web")))
+            .todo(Line::step(2, login_command(host, "")))
             .todo(Line::note(
                 "if this instance registers its own application, pass its --client-id.",
             )),
@@ -1390,8 +1400,8 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(Line::text(
                 "OAuth sessions last about 30 days and cannot be renewed once they lapse.",
             ))
-            .todo(Line::step(1, format!("fjo auth login --host {host} --web")))
-            .todo(Line::step(2, format!("fjo auth login --host {host}")))
+            .todo(Line::step(1, login_command(host, "--web")))
+            .todo(Line::step(2, login_command(host, "")))
             .todo(Line::note(
                 "a token created in the web UI never expires, which is what CI should use.",
             )),
@@ -1428,7 +1438,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 .hang(3),
             )
             .todo(Line::text("   ").and_url(settings_url.clone()))
-            .todo(Line::step(2, format!("fjo auth login --host {host}")))
+            .todo(Line::step(2, login_command(host, "")))
             .todo(Line::note(
                 "Forgejo scopes use read:<area> and write:<area>.",
             )),
@@ -1439,7 +1449,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 "password authentication requires a two-factor code for this account.",
             ))
             .todo(Line::step(1, here(ctx, Some(host), "--otp 123456 <command>", None)).and_text("  (the current code)"))
-            .todo(Line::step(2, format!("fjo auth login --host {host}")).and_text("  (store a token instead)"))
+            .todo(Line::step(2, login_command(host, "")).and_text("  (store a token instead)"))
             .todo(Line::note("API tokens do not require a two-factor code.")),
 
         KeyringUnavailable { cause } => a
@@ -1484,7 +1494,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             )
             .todo(
                 Line::text("a token belongs in ")
-                    .and_cmd(format!("fjo auth login --host {}", crate::dry_run::shell_word(host))),
+                    .and_cmd(login_command(host, "")),
             ),
         SavedHostName {
             fix: SavedNameFix::RemoveCredentialsOrEntry { masked, path, logout }, ..
@@ -1618,7 +1628,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .fact("remote", remote)
             .fact("host", host)
             .todo(Line::text("log in to the remote host, or select another repository."))
-            .todo(Line::step(1, format!("fjo auth login --host {host}")))
+            .todo(Line::step(1, login_command(host, "")))
             .todo(Line::step(2, "fjo repo set-default").and_text("  (select a repository explicitly)"))
             .todo(Line::note(
                 "SSH Host aliases are not supported. Use fjo repo set-default instead.",
@@ -1790,7 +1800,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 .todo(Line::text("archived repositories are read-only."))
                 .todo(
                     Line::text("1. unarchive it at ")
-                        .and_url(format!("https://{host}/{slug}/settings"))
+                        .and_url(format!("{}/{slug}/settings", web_base(ctx)))
                         .hang(3),
                 )
                 .todo(Line::text("2. then run the command again"));
@@ -2528,7 +2538,8 @@ fn s_client(host: &str) -> String {
     };
     let is_ip = name.starts_with('[') || name.parse::<std::net::IpAddr>().is_ok();
     let sni = if is_ip { String::new() } else { format!(" -servername {name}") };
-    format!("openssl s_client -connect {name}:{port}{sni}")
+    let address = crate::dry_run::shell_word(&format!("{name}:{port}"));
+    format!("openssl s_client -connect {address}{sni}")
 }
 
 #[cfg(test)]
@@ -2540,6 +2551,7 @@ mod tests {
     fn ctx() -> RequestCtx {
         RequestCtx {
             host: Some("git.example.org".into()),
+            web_root: Some("https://git.example.org".into()),
             login: Some("perf3ct".into()),
             method: Some("POST".into()),
             path: Some("/api/v1/repos/perf3ct/fjo/issues".into()),
@@ -4267,6 +4279,73 @@ mod tests {
         assert!(!https.contains("http://git.example.org"), "{https}");
     }
 
+    /// Bug this prevents: every remedy that names the instance writing `--host [::1]:3000`, which
+    /// zsh takes for a glob and refuses to run.
+    #[test]
+    fn an_ipv6_host_is_quoted_in_every_command() {
+        let host = || "[::1]:3000".to_owned();
+        let at = |web: &str| RequestCtx {
+            host: Some(host()),
+            web_root: Some(web.into()),
+            ..RequestCtx::default()
+        };
+        let connect = |port| ErrorKind::Connect {
+            host: "[::1]".into(),
+            port,
+            cause: "connection refused".into(),
+            scheme: "http".into(),
+        };
+        let tls = |problem| ErrorKind::Tls { host: host(), cause: "failed".into(), problem };
+        let kinds = [
+            connect(3000),
+            tls(TlsProblem::Plaintext),
+            tls(TlsProblem::Certificate),
+            tls(TlsProblem::ClientCertificate),
+            ErrorKind::UnknownHost { given: host(), known: vec![] },
+            ErrorKind::NotAuthenticated { host: host() },
+            ErrorKind::WebSessionMissing { host: host() },
+            ErrorKind::WebSessionExpired { host: host() },
+            ErrorKind::TokenRejected {
+                host: host(),
+                login: None,
+                settings_url: "http://[::1]:3000/user/settings/applications".into(),
+            },
+        ];
+        for kind in kinds {
+            let text = snap(kind, at("http://[::1]:3000"));
+            let mut commands = 0;
+            for line in text.lines().filter(|l| {
+                ["fjo ", "curl ", "openssl "].iter().any(|c| l.contains(c)) && l.contains("[::1]")
+            }) {
+                commands += 1;
+                // Every quoted word taken out, no bracket is left for a shell to read.
+                let bare: String = line.split('\'').step_by(2).collect();
+                assert!(!bare.contains('['), "{line}\n{text}");
+            }
+            assert!(commands > 0, "no command names the host:\n{text}");
+        }
+    }
+
+    /// Bug this prevents: "create a token at https://…" for an instance served over plain HTTP,
+    /// or without the path it is installed under, neither of which opens.
+    #[test]
+    fn a_web_link_uses_the_address_the_instance_is_reached_at() {
+        let at = RequestCtx {
+            host: Some("192.168.1.5:3000".into()),
+            web_root: Some("http://192.168.1.5:3000/forgejo".into()),
+            ..RequestCtx::default()
+        };
+        let login =
+            snap(ErrorKind::NotAuthenticated { host: "192.168.1.5:3000".into() }, at.clone());
+        assert!(
+            login.contains("http://192.168.1.5:3000/forgejo/user/settings/applications"),
+            "{login}"
+        );
+        let archived =
+            snap(ErrorKind::Archived { slug: "o/r".into(), host: "192.168.1.5:3000".into() }, at);
+        assert!(archived.contains("http://192.168.1.5:3000/forgejo/o/r/settings"), "{archived}");
+    }
+
     #[test]
     fn snapshot_network_failure() {
         insta::assert_snapshot!(snap(
@@ -4313,11 +4392,11 @@ mod tests {
         );
         assert_eq!(
             s_client_command("[::1]:8443"),
-            "openssl s_client -connect [::1]:8443 </dev/null | head -20"
+            "openssl s_client -connect '[::1]:8443' </dev/null | head -20"
         );
         assert_eq!(
             s_client_command("[2001:db8::1]"),
-            "openssl s_client -connect [2001:db8::1]:443 </dev/null | head -20"
+            "openssl s_client -connect '[2001:db8::1]:443' </dev/null | head -20"
         );
     }
 

@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use super::hosts::{Address, split_segments};
 use super::{HostEntry, HostKey, Hosts, longest_subpath_prefix};
+use crate::dry_run::shell_word;
 use crate::error::{Result, usage};
 use crate::types::{RepoRef, RepoSlug};
 
@@ -47,8 +48,9 @@ impl Instance {
     pub fn slug_of(&self, typed: &str, repo: &RepoRef) -> Result<RepoSlug> {
         match &repo.host {
             Some(named) if !self.holds(repo) => Err(usage(format!(
-                "{typed} names host {named}, but this command is talking to {}; add --host {named}",
-                self.key
+                "{typed} names host {named}, but this command is talking to {}; add --host {}",
+                self.key,
+                shell_word(&named.to_string())
             ))),
             _ => Ok(repo.slug.clone()),
         }

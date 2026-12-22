@@ -109,7 +109,8 @@ pub fn same_host(globals: &GlobalOpts, hosts: &Hosts, host: &HostKey) -> Result<
     let named = repo.host.map(|h| h.to_string()).unwrap_or_default();
     Err(crate::cmd::support::usage(format!(
         "{label} names a repository on {named}, but this command is about {host}; pass --host \
-         {named} to act on that instance, or drop {label}"
+         {} to act on that instance, or drop {label}",
+        forgejo_core::dry_run::shell_word(&named)
     )))
 }
 
