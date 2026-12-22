@@ -145,3 +145,36 @@ fn an_input_that_could_not_be_checked_is_warned_about() {
         assert!(stderr.contains(said), "{on}: {stderr}");
     }
 }
+
+/// Bug this prevents: a script's log that says a file of secrets stopped and not which of them are
+/// set by now, or advice that sets a part of the file only.
+#[test]
+fn a_file_of_secrets_that_is_not_all_set_says_what_became_of_each() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let file = dir.path().join("a.env");
+    std::fs::write(&file, "ONE=v1\nTWO=v2\nTHREE=v3\n").expect("write the file");
+    let file = file.to_str().expect("a path");
+    for (group, route) in [("secret", "secrets"), ("variable", "variables")] {
+        for (status, code, said) in [
+            (409, 1, &["set: ONE, THREE\n", "TWO: "][..]),
+            (502, 7, &["set: ONE\n", "not tried: THREE"]),
+        ] {
+            let refused = format!("PUT /{route}/TWO");
+            let forge = Server::start(move |asked| match asked {
+                a if *a == refused => (status, r#"{"message":"no"}"#.into()),
+                a if a.starts_with("GET /variables/") => ok(r#"{"name":"X","data":"y"}"#),
+                a if a.starts_with("PUT ") => (204, String::new()),
+                _ => not_found(),
+            });
+            let (exit, out, err) = forge.fjo(&[group, "set", "--env-file", file]);
+            assert_eq!(exit, code, "{group} {status}: {err}");
+            for said in said {
+                assert!(err.contains(said), "{group} {status}: {said:?}: {err}");
+            }
+            let again = format!(" -R o/r --env-file {file}");
+            let again = err.lines().find(|l| l.contains(&again)).expect(&err);
+            assert!(again.contains(&format!("fjo {group} set --host ")), "{again}");
+            assert!(!format!("{out}{err}").contains("v2"), "{err}");
+        }
+    }
+}

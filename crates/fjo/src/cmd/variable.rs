@@ -179,8 +179,9 @@ async fn set(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &SetArgs) -> R
         (None, Some(file)) => {
             let pairs = secret::read_env_file(file, check_name)?;
             let scope = args.scope.resolve(rt, globals)?;
-            secret::set_each(&pairs, async |name, value| put(&scope, name, value.to_owned()).await)
-                .await
+            let again = scope.again("variable set", globals, file);
+            let put = async |name: &str, value: &str| put(&scope, name, value.to_owned()).await;
+            secret::set_each(&pairs, again, put).await
         }
         (None, None) => Err(support::usage("pass the variable's NAME, or --env-file")),
     }

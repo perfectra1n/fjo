@@ -22,7 +22,8 @@
 
 use clap::{Args as ClapArgs, Subcommand};
 use forgejo_client::{Api, query};
-use forgejo_core::error::{Error, Result};
+use forgejo_core::error::render::Command;
+use forgejo_core::error::{Error, ErrorKind, Result};
 use forgejo_core::types::RepoSlug;
 use forgejo_model::CreateOrUpdateSecretOption;
 
@@ -74,6 +75,24 @@ impl ScopeArgs {
             return Ok(Scope::Org(org.clone()));
         }
         Ok(Scope::Repo(rt.repo(globals)?.slug.clone()))
+    }
+}
+
+impl Scope {
+    /// `fjo <set> --env-file FILE` for this scope, once more.
+    pub(crate) fn again(
+        &self,
+        set: &str,
+        globals: &GlobalOpts,
+        file: &support::FileArg,
+    ) -> Command {
+        let set =
+            support::Reach::of(globals).command(set).flag_value("--env-file", &file.to_string());
+        match self {
+            Scope::Repo(slug) => set.with_repo(slug),
+            Scope::Org(org) => set.flag_value("--org", org),
+            Scope::User => set.flag("--user"),
+        }
     }
 }
 
@@ -246,7 +265,9 @@ async fn set(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &SetArgs) -> R
         (None, Some(file)) => {
             let pairs = read_env_file(file, check_name)?;
             let scope = args.scope.resolve(rt, globals)?;
-            set_each(&pairs, async |name, value| put(&scope, name, value.to_owned()).await).await
+            let again = scope.again("secret set", globals, file);
+            set_each(&pairs, again, async |name, value| put(&scope, name, value.to_owned()).await)
+                .await
         }
         (None, None) => Err(usage("pass the secret's NAME, or --env-file")),
     }
@@ -324,19 +345,44 @@ pub(crate) fn check_name(name: &str) -> std::result::Result<(), String> {
 
 /// Set every pair through `set`, one after another, reporting each failure and exiting 1 when
 /// any failed: the contract of [`Plan`], with the values never named.
+///
+/// When not all were set, those that were are said on stderr, since no document lists them. What
+/// does the rest is `again`, the same command: setting one again to the value it has changes
+/// nothing.
 pub(crate) async fn set_each(
     pairs: &[(String, String)],
+    again: Command,
     mut set: impl AsyncFnMut(&str, &str) -> Result<()>,
 ) -> Result<()> {
     let names: Vec<&str> = pairs.iter().map(|(n, _)| n.as_str()).collect();
     let plan =
         Plan::resolve(&names, async |name: &&str| Ok(*name), |name| name.to_ascii_uppercase())
             .await?;
-    plan.run(async |name| {
-        let value = pairs.iter().find(|(n, _)| n == name).map_or("", |(_, v)| v.as_str());
-        set(name, value).await
+    let mut done: Vec<&str> = Vec::with_capacity(pairs.len());
+    let ended = plan
+        .run(async |name| {
+            let value = pairs.iter().find(|(n, _)| n == name).map_or("", |(_, v)| v.as_str());
+            set(name, value).await?;
+            done.push(name);
+            Ok(())
+        })
+        .await;
+    let Err(e) = ended else { return Ok(()) };
+    if pairs.len() == 1 || forgejo_core::dry_run::withheld(&e) {
+        return Err(e);
+    }
+    if !done.is_empty() {
+        support::warn(&format!("set: {}", done.join(", ")));
+    }
+    Err(match e.kind() {
+        ErrorKind::TargetsFailed { phase, failed, total, .. } => {
+            let (phase, failed, total) = (*phase, failed.clone(), *total);
+            Error::new(ErrorKind::TargetsFailed { phase, failed, total, retry: Some(again) })
+        }
+        _ => e.with_hint(format!(
+            "`{again}` sets the rest; those already set are set to the same value again"
+        )),
     })
-    .await
 }
 
 async fn delete(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &DeleteArgs) -> Result<()> {
