@@ -729,3 +729,41 @@ fn compare_names_the_missing_side() {
     assert!(err.to_string().contains("gone"), "{err}");
     assert!(!err.to_string().contains("main...gone"), "{err}");
 }
+
+/// Bug this prevents: green checks taken for those of a commit made here and not pushed.
+#[test]
+fn an_unpushed_commit_here_is_said_not_to_be_the_one_shown() {
+    fn at(sha: &str) -> FakeGit {
+        let head = forgejo_core::context::git::GitOutput::success();
+        FakeGit::repo()
+            .with_branch("feature")
+            .with_remote("origin", "https://forge.test/o/r.git")
+            .with_response(head.with_stdout(format!("{sha}\n")))
+    }
+    let said = |git: fn() -> FakeGit| {
+        let (result, said) = t::run_said(&["commit", "status"], fake(&green()), git);
+        result.unwrap();
+        said
+    };
+    let note = said(|| at(PARENT));
+    assert!(note.contains("local HEAD 0123456"), "{note}");
+    assert!(note.contains("not what the server has for feature (f36d1a7)"), "{note}");
+    assert!(!said(|| at(SHA)).contains("local HEAD"), "the same commit");
+}
+
+/// Bug this prevents: a short SHA expanded by the checkout of another repository, which may have
+/// another commit that starts the same.
+#[test]
+fn a_short_sha_is_not_expanded_by_another_repositorys_checkout() {
+    const THEIRS: &str = "f36d1a7000000000000000000000000000000000";
+    fn wrong() -> FakeGit {
+        let found = forgejo_core::context::git::GitOutput::success();
+        elsewhere().with_response(found.with_stdout(format!("{THEIRS}\n")))
+    }
+    let fake = fake(&green());
+    let argv = ["commit", "pr", "f36d1a7", "-R", "o/r", "--json", "number"];
+    let (result, _) = t::run_captured(&argv, fake.clone(), wrong);
+    result.unwrap();
+    let pull = format!("GET /api/v1/repos/o/r/commits/{SHA}/pull");
+    assert_eq!(t::requests(&fake).last(), Some(&pull), "{:?}", t::requests(&fake));
+}
