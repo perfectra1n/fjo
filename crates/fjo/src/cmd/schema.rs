@@ -154,6 +154,7 @@ pub const SCHEMA: &[(&str, FieldTable)] = &[
     ("repo list", FieldTable::Model(f::FIELDS_REPOSITORY)),
     ("repo view", FieldTable::Model(f::FIELDS_REPOSITORY)),
     ("run artifacts", FieldTable::Model(f::FIELDS_ACTION_ARTIFACT)),
+    ("run cancel", super::run::RUN_FIELDS),
     ("run jobs", super::run::JOB_FIELDS),
     ("run list", super::run::RUN_FIELDS),
     ("run runners", FieldTable::Model(f::FIELDS_ACTION_RUNNER)),

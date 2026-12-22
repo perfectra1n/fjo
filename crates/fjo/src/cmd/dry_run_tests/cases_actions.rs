@@ -11,6 +11,9 @@ const WORKFLOWS: &[(&str, &str)] = &[(
 /// Run 6442 of `o/r`: finished, failed, and so eligible for every kind of rerun.
 const RUN: &str = r#"{"id":6442,"index_in_repo":12,"workflow_id":"ci.yml","status":"failure","event":"push","commit_sha":"f36d1a7c0ffee0000000000000000000000000aa"}"#;
 
+/// Run 6443, which has not ended and so can be cancelled.
+const RUNNING: &str = r#"{"id":6443,"index_in_repo":13,"workflow_id":"ci.yml","status":"running"}"#;
+
 /// The jobs of run 6442: two that failed, one that was cancelled for needing the first, and one
 /// that passed.
 const JOBS: &str = r#"[
@@ -61,8 +64,8 @@ pub const CASES: &[Case] = &[
         git: checkout,
     },
     Case {
-        argv: &["run", "cancel", "6442", "-R", "o/r"],
-        reads: &[("/api/v1/repos/o/r/actions/runs/6442", RUN)],
+        argv: &["run", "cancel", "6443", "-R", "o/r"],
+        reads: &[("/api/v1/repos/o/r/actions/runs/6443", RUNNING)],
         git: checkout,
     },
     Case {

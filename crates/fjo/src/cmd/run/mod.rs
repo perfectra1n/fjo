@@ -115,7 +115,7 @@ Needs Forgejo 17 or later: earlier releases have no rerun route.
   fjo run rerun 6442 --failed
   fjo run rerun '#3623' --job build")]
     Rerun(RerunArgs),
-    /// Cancel a pending or running run
+    /// Cancel a run that has not ended
     Cancel(OneArgs),
     /// Delete a finished run
     Delete(DeleteArgs),
@@ -279,7 +279,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             Cmd::List(a) => list::list(rt, emit, globals, &api, a).await,
             Cmd::View(a) => view::view(rt, emit, globals, &api, a).await,
             Cmd::Rerun(a) => rerun::rerun(rt, globals, &api, a).await,
-            Cmd::Cancel(a) => cancel::cancel(rt, globals, &api, a).await,
+            Cmd::Cancel(a) => cancel::cancel(rt, emit, globals, &api, a).await,
             Cmd::Delete(a) => delete::delete(rt, globals, &api, a).await,
             Cmd::Logs(a) => logs::logs(rt, emit, globals, &api, a).await,
             Cmd::Watch(a) => watch::watch(rt, globals, &api, a).await,
@@ -297,12 +297,12 @@ fn fields_for(cmd: &Cmd) -> FieldTable {
         // `--log` turns the command into a text pump, which no output flag can apply to: refused
         // before the logs are downloaded rather than after.
         Cmd::View(a) if a.log || a.log_failed => FieldTable::Prose(LOGS_ARE_TEXT),
-        Cmd::View(_) => RUN_FIELDS,
+        Cmd::View(_) | Cmd::Cancel(_) => RUN_FIELDS,
         Cmd::Jobs(_) => JOB_FIELDS,
         Cmd::Artifacts(_) => FieldTable::Op("ListActionRunArtifacts"),
         Cmd::Runners(_) => FieldTable::Op("getRepoRunners"),
         Cmd::Logs(_) => FieldTable::Prose(LOGS_ARE_TEXT),
-        Cmd::Rerun(_) | Cmd::Cancel(_) | Cmd::Delete(_) | Cmd::Watch(_) => {
+        Cmd::Rerun(_) | Cmd::Delete(_) | Cmd::Watch(_) => {
             FieldTable::Prose("this command reports on stderr and prints no document")
         }
     }
