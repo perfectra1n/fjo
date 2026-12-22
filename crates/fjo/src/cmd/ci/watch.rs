@@ -94,11 +94,19 @@ where
     let mut seen: Option<Vec<State>> = None;
     let mut waited = Duration::ZERO;
     let mut announced = false;
-    let mut outage = Outage::every(poll.interval);
+    let mut outage: Option<Outage> = None;
     loop {
         let read = target::runs_for_sha(api, &resolved.slug, &resolved.sha).await;
-        let Some(runs) = outage.record(read)? else {
-            let pause = poll.interval.get().max(outage.asked_to_wait().unwrap_or_default());
+        // Nothing may have been asked before the first poll, so its failure is the answer: the
+        // server may never have been there.
+        let read = match &mut outage {
+            None => Some(read?),
+            Some(outage) => outage.record(read)?,
+        };
+        let ridden_out = outage.get_or_insert_with(|| Outage::every(poll.interval).answered());
+        let Some(runs) = read else {
+            let asked = ridden_out.asked_to_wait().unwrap_or_default();
+            let pause = poll.interval.get().max(asked);
             sleep(pause).await;
             waited += pause;
             continue;

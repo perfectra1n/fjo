@@ -700,6 +700,12 @@ async fn watch_rides_out_a_restart_of_the_server() {
     let runs = follow(&testing::api(fake), &resolved(None), &poll(60), wait, |_| ()).await.unwrap();
     assert_eq!(runs[0].status, "success");
     assert_eq!(slept.get(), Duration::from_secs(22), "the server asked for 20s");
+
+    // A server that never answered is not one that restarts.
+    let down = on(testing::transport(), "GET", RUNS, Canned::json(503, "{}"));
+    let (api, never) = (testing::api(Arc::new(down)), |_| async { panic!("it waited") });
+    let e = follow(&api, &resolved(None), &poll(60), never, |_| ()).await.unwrap_err();
+    assert_eq!(e.exit_code(), 7, "{e}");
 }
 
 /// Right after a push there may be no runs yet. The loop keeps polling — sleeping each time —
