@@ -4,8 +4,6 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::sync::{Arc, Mutex};
 
-use assert_cmd::Command;
-
 type Answer = (u16, String);
 
 const REPO: &str = r#"{"id":1,"name":"r","full_name":"o/r","default_branch":"main",
@@ -59,10 +57,10 @@ impl Server {
     /// Run `fjo` on `o/r`: its exit code, stdout and stderr.
     fn fjo(&self, args: &[&str]) -> (i32, String, String) {
         let home = tempfile::tempdir().expect("a temporary directory");
-        let mut c = Command::cargo_bin("fjo").expect("the fjo binary is built for its own tests");
+        let mut c = fjo_testenv::command(env!("CARGO_BIN_EXE_fjo"));
         for (var, _) in std::env::vars_os() {
             let name = var.to_string_lossy();
-            if ["FJO_", "FJ_", "FORGEJO_", "GITHUB_", "GIT_"].iter().any(|p| name.starts_with(p)) {
+            if ["FJO_", "FJ_", "FORGEJO_", "GITHUB_"].iter().any(|p| name.starts_with(p)) {
                 c.env_remove(&var);
             }
         }

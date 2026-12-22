@@ -1,0 +1,45 @@
+---
+source: crates/fjo/src/cmd/activity.rs
+expression: "t::output_report(&[&[\"activity\"], &[\"activity\", \"--json\", \"op_type,content\"],\n&[\"activity\", \"--jq\", \".[].op_type\"], &[\"activity\", \"--json\"],\n&[\"activity\", \"ann\"], &[\"repo\", \"activity\", \"acme/core\"],\n&[\"repo\", \"activity\", \"acme/core\", \"--json\", \"id\"],], &fake,\nFakeGit::not_a_repo,)"
+---
+$ fjo activity
+	ann	opened issue	acme/core	#12 Crash on start
+	bob	pushed to	acme/core	2 commits to main: Fix x
+-> ok
+
+$ fjo activity --json op_type,content
+[{"op_type":"create_issue","content":"[\"12\",\"Crash on start\"]"},{"op_type":"commit_repo","content":"{\"Commits\":[{\"Message\":\"Fix x\"}],\"Len\":2}"}]
+-> ok
+
+$ fjo activity --jq .[].op_type
+create_issue
+commit_repo
+-> ok
+
+$ fjo activity --json
+act_user
+act_user_id
+comment
+comment_id
+content
+created
+id
+is_private
+op_type
+ref_name
+repo
+repo_id
+user_id
+-> ok
+
+$ fjo activity ann
+-> ok
+
+$ fjo repo activity acme/core
+	ann	opened issue	acme/core	#12 Crash on start
+	bob	pushed to	acme/core	2 commits to main: Fix x
+-> ok
+
+$ fjo repo activity acme/core --json id
+[{"id":2},{"id":1}]
+-> ok

@@ -1,0 +1,74 @@
+---
+source: crates/fjo/src/cmd/status.rs
+expression: report
+---
+$ fjo status
+Assigned Issues
+  o/r#1	assigned issue	
+
+Assigned Pull Requests
+  o/r#2	assigned pull	
+
+Review Requests
+  x/y#3	review me	
+
+Mentions
+  x/y#4	mentioned issue	
+  o/r#5	mentioned pull	
+
+Recent Activity
+  o/r (Issue)	Ping	
+
+Failing runs in o/r
+  12	failure	ci.yml	main	run 12	
+-> ok
+
+$ fjo status --json mentions --jq .mentions[].title
+mentioned issue
+mentioned pull
+-> ok
+
+$ fjo status --json
+assigned_issues
+assigned_pull_requests
+review_requests
+mentions
+activity
+failing_runs
+-> ok
+
+$ fjo status --no-runs
+Assigned Issues
+  o/r#1	assigned issue	
+
+Assigned Pull Requests
+  o/r#2	assigned pull	
+
+Review Requests
+  x/y#3	review me	
+
+Mentions
+  x/y#4	mentioned issue	
+  o/r#5	mentioned pull	
+
+Recent Activity
+  o/r (Issue)	Ping	
+-> ok
+
+$ fjo status
+Assigned Issues
+  o/r#1	assigned issue	
+
+Assigned Pull Requests
+  o/r#2	assigned pull	
+
+Review Requests
+  x/y#3	review me	
+
+Mentions
+  x/y#4	mentioned issue	
+  o/r#5	mentioned pull	
+
+Recent Activity
+  o/r (Issue)	Ping	
+-> ok

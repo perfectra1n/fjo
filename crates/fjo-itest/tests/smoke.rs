@@ -93,7 +93,7 @@ fn the_clone_url_the_server_hands_back_is_reachable() {
 
     // Not just string-equal: actually make git speak to it, which is what a user would do.
     let authed = clone_url.replacen("http://", &format!("http://{}:{}@", inst.user, inst.token), 1);
-    let out = Command::new("git")
+    let out = fjo_testenv::git()
         .args(["ls-remote", "--heads", &authed])
         .env("GIT_TERMINAL_PROMPT", "0")
         .output()

@@ -236,6 +236,17 @@ pub const CASES: &[Case] = &[
     // notification
     Case { argv: &["notification", "pin", "5"], reads: &[], git: no_checkout },
     Case { argv: &["notification", "unpin", "5"], reads: &[], git: no_checkout },
+    Case { argv: &["notification", "pin", "5", "6"], reads: &[], git: no_checkout },
+    Case { argv: &["notification", "unpin", "5", "6"], reads: &[], git: no_checkout },
+    // A read made a write by its flag: the viewed thread is marked read.
+    Case {
+        argv: &["notification", "view", "5", "--mark-read"],
+        reads: &[(
+            "/api/v1/notifications/threads/5",
+            r#"{"id":5,"unread":true,"pinned":false,"subject":{"title":"t","type":"Issue"}}"#,
+        )],
+        git: no_checkout,
+    },
     Case { argv: &["notification", "read", "5"], reads: &[], git: no_checkout },
     Case { argv: &["notification", "unread", "5"], reads: &[], git: no_checkout },
     // A read made a write by its flag: the threads it lists are each marked read.

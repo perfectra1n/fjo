@@ -74,11 +74,37 @@ impl Triad {
         self.fields.is_some() || self.filter.is_some() || self.template.is_some()
     }
 
+    /// Whether what is printed is a CSV table, header and all: `--csv`, with nothing after it to
+    /// turn its rows into something else.
+    pub fn is_csv(&self) -> bool {
+        self.encoding == crate::output::Encoding::Csv
+            && self.filter.is_none()
+            && self.template.is_none()
+    }
+
+    /// Whether the document asked for has `field` in it. Without a field list (`--jq` or
+    /// `--template` alone) it has them all; the human view is no document.
+    pub fn selects(&self, field: &str) -> bool {
+        self.is_explicit()
+            && self.fields.as_ref().is_none_or(|fields| fields.iter().any(|f| f == field))
+    }
+
     /// Render one document through the pipeline.
     pub fn render(&self, value: Value, term: &Term, out: &mut impl Write) -> Result<()> {
         self.pipeline().render(value, term, out)?;
         out.flush()?;
         Ok(())
+    }
+
+    /// Render one record of a stream through the pipeline (see [`Pipeline::render_record`]).
+    pub fn render_record(
+        &self,
+        value: Value,
+        term: &Term,
+        header: crate::output::csv::Header,
+        out: &mut impl Write,
+    ) -> Result<()> {
+        self.pipeline().render_record(value, term, header, out)
     }
 }
 

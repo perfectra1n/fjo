@@ -1159,6 +1159,7 @@ dependencies = [
  "clap_complete",
  "clap_mangen",
  "fjo-raw",
+ "fjo-testenv",
  "forgejo-client",
  "forgejo-core",
  "forgejo-model",
@@ -1189,6 +1190,7 @@ name = "fjo-itest"
 version = "0.1.0"
 dependencies = [
  "assert_cmd",
+ "fjo-testenv",
  "forgejo-client",
  "forgejo-core",
  "forgejo-model",
@@ -1209,6 +1211,13 @@ dependencies = [
  "forgejo-core",
  "insta",
  "serde_json",
+]
+
+[[package]]
+name = "fjo-testenv"
+version = "0.1.0"
+dependencies = [
+ "tempfile",
 ]
 
 [[package]]
@@ -1270,6 +1279,7 @@ dependencies = [
  "anstyle",
  "bytes",
  "etcetera",
+ "fjo-testenv",
  "futures",
  "getrandom 0.4.3",
  "http",

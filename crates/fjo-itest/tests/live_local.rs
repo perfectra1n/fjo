@@ -38,7 +38,6 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use fjo_itest::{Run, TestRepo, cover, instance_or_skip};
 
@@ -155,7 +154,7 @@ fn login(inst: &fjo_itest::Instance, cfg: &Config, token: &str) -> Run {
 /// these tests have to choose it themselves. `GIT_TERMINAL_PROMPT=0` is what turns a missing
 /// credential into a prompt failure rather than a hang.
 fn git_try(cwd: &Path, env: &[(&str, &str)], args: &[&str]) -> (bool, String) {
-    let mut cmd = Command::new("git");
+    let mut cmd = fjo_testenv::git();
     cmd.current_dir(cwd).args(args).env("GIT_TERMINAL_PROMPT", "0").env("GIT_CONFIG_NOSYSTEM", "1");
     for (k, v) in env {
         cmd.env(k, v);
@@ -844,6 +843,47 @@ fn status_reports_what_was_assigned_and_exclusion_removes_exactly_it() {
     bad.assert_code(2, "fjo status -e with no owner");
     bad.assert_says("owner/name");
 
+    // Mentions: somebody else opens an issue that mentions you. The search index is written from
+    // a queue, so it is polled for; then `-e` removes it like every other section.
+    // Forgejo never notifies or indexes a mention of yourself by yourself, hence the second
+    // account; the repository is made public so it may open an issue there.
+    let other = inst.scoped_user("statusmention", &["all"]).expect("a second account");
+    repo.api("PATCH", "", Some(r#"{"private":false}"#));
+    let mention_title = format!("{tag}-mention");
+    let (code, body) = inst.api_as(
+        &other.token,
+        "POST",
+        &format!("repos/{slug}/issues"),
+        Some(&format!(r#"{{"title":"{mention_title}","body":"ping @{}"}}"#, inst.user)),
+    );
+    assert!((200..300).contains(&code), "seeding the mention failed: HTTP {code}: {body}");
+    let mentions = |extra: &[&str]| -> BTreeSet<String> {
+        let mut args = vec!["status", "--json", "mentions", "--limit", "100"];
+        args.extend(extra);
+        let run = inst.fjo(&args);
+        run.assert_ok(&format!("fjo {}", args.join(" ")));
+        run.json()["mentions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|i| i["title"].as_str().map(str::to_owned))
+            .collect()
+    };
+    eventually("the mention reached the issue index", || mentions(&[]).contains(&mention_title));
+    assert!(
+        !mentions(&["-e", &slug]).contains(&mention_title),
+        "-e {slug} left its own repository's mention in the report"
+    );
+
+    // A token that may read issues and not the inbox loses that section and no other.
+    let narrow = inst.scoped_user("statusnarrow", &["read:issue"]).expect("a third account");
+    let board = inst.fjo_as(&narrow.token, ["status", "--json", "assigned_issues,activity"]);
+    board.assert_code(4, "fjo status without the notification scope");
+    let got = board.json();
+    assert!(got["assigned_issues"].is_array() && got["activity"].is_null(), "{got}");
+    board.assert_says("could not read notifications");
+    board.assert_says("read:notification");
+
     // The fourth section is notifications, and the whole board renders on the human path too.
     let human = inst.fjo(["status", "--limit", "100"]);
     human.assert_ok("fjo status (human)");
@@ -912,9 +952,91 @@ fn browse_composes_every_route_and_asks_the_server_only_when_it_must() {
         "a file path outside a checkout has to be anchored to the server's default branch"
     );
 
+    // The pages added later, and a bare commit id. Each address must answer an anonymous GET on
+    // a public repository, so a route Forgejo does not have fails here rather than in a browser.
+    let (code, body) = repo.api("PATCH", "", Some(r#"{"private":false}"#));
+    assert_eq!(code, 200, "making {slug} public: {body}");
+    let (code, branch) = repo.api("GET", "branches/main", None);
+    assert_eq!(code, 200, "reading main: {branch}");
+    let branch: serde_json::Value = serde_json::from_str(&branch).expect("a branch document");
+    let head = branch["commit"]["id"].as_str().expect("main has a head commit").to_owned();
+    // An all-digit prefix would be read as an issue number, so take one with a letter in it
+    // (the whole id has one, short of odds no test run will meet).
+    let short = (10..=head.len())
+        .map(|n| &head[..n])
+        .find(|prefix| prefix.bytes().any(|b| b.is_ascii_alphabetic()))
+        .unwrap_or(&head);
+    for (args, want) in [
+        (&[][..], root.clone()),
+        (&["--issues"], format!("{root}/issues")),
+        (&["--pulls"], format!("{root}/pulls")),
+        (&["--wiki"], format!("{root}/wiki")),
+        (&["--releases"], format!("{root}/releases")),
+        (&["--actions"], format!("{root}/actions")),
+        (&["--labels"], format!("{root}/labels")),
+        (&["--milestones"], format!("{root}/milestones")),
+        (&["--branches"], format!("{root}/branches")),
+        (&["--activity"], format!("{root}/activity")),
+        (&["--projects"], format!("{root}/projects")),
+        (&["--commits", "-b", "main"], format!("{root}/commits/branch/main")),
+        (&["--commits"], format!("{root}/commits/branch/main")),
+        // A short id is looked up, and the page is the whole one's.
+        (&[short], format!("{root}/commit/{head}")),
+    ] {
+        let got = url(args);
+        assert_eq!(got, want, "fjo browse {args:?}");
+        assert_eq!(anonymous_status(&got), 200, "{got} is not a page Forgejo serves");
+    }
+
     // Two destinations at once is a usage error rather than a silent preference for one.
     let clash = inst.fjo_in(outside.path(), ["browse", "-n", "-R", &repo.slug(), "42", "--issues"]);
     clash.assert_code(2, "fjo browse with a target and a target flag");
+    // A branch on a page that is not about one would be dropped unseen, so it is refused.
+    let ignored =
+        inst.fjo_in(outside.path(), ["browse", "-n", "-R", &repo.slug(), "--labels", "-b", "main"]);
+    ignored.assert_code(2, "fjo browse --labels -b main");
+}
+
+/// A private repository read without a token answers 404 for the branch and for the repository
+/// alike. Inside its checkout that is no "missing branch": `browse` keeps the checked-out branch
+/// and prints the address offline, as it does when the server cannot be asked at all.
+#[test]
+fn browse_in_a_private_checkout_without_a_token_keeps_the_checked_out_branch() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["browse"]);
+    let repo = TestRepo::create_initialized(inst, "browse-private");
+    let outside = Scratch::new("browse-private");
+    let checkout = outside.path().join("clone");
+    repo.clone_to(&checkout);
+    let root = format!("{}/{}", inst.base_url, repo.slug());
+
+    // The checkout names the repository without the token the harness clones with, and the one
+    // configured host has no login: every request goes out anonymous.
+    fjo_itest::git(&checkout, &["remote", "set-url", "origin", &format!("{root}.git")]);
+    let config = Config::new("browse-private");
+    let host = inst.base_url.split_once("://").map_or(inst.base_url.as_str(), |(_, h)| h);
+    std::fs::write(
+        config.dir.join("hosts.toml"),
+        format!(
+            "active = \"{host}\"\n\n[[hosts]]\nname = \"{host}\"\nurl = \"{}\"\n",
+            inst.base_url
+        ),
+    )
+    .expect("write hosts.toml");
+    let mut env = config.env();
+    env.extend([("FJO_TOKEN", ""), ("FORGEJO_TOKEN", ""), ("FJO_HOST", "")]);
+    let run = inst.fjo_env(&checkout, &env, ["browse", "-n", "--commits"]);
+    run.assert_ok("fjo browse -n --commits in a private checkout without a token");
+    assert_eq!(run.stdout.trim(), format!("{root}/commits/branch/main"));
+}
+
+/// The HTTP status an anonymous `GET` of `url` answers with, through curl rather than fjo.
+fn anonymous_status(url: &str) -> u16 {
+    let out = std::process::Command::new("curl")
+        .args(["-s", "-o", "/dev/null", "-w", "%{http_code}", "--max-time", "30", url])
+        .output()
+        .expect("curl runs");
+    String::from_utf8_lossy(&out.stdout).trim().parse().unwrap_or(0)
 }
 
 // -------------------------------------------------------------------------------- completion
@@ -1096,7 +1218,7 @@ fn upgrade_replaces_the_binary_and_keeps_the_instance_token_to_itself() {
     let download = format!("{}/dl", stub.base);
     let home = dir.join("home");
     let run = |args: &[&str]| -> Run {
-        let mut cmd = Command::new(&exe);
+        let mut cmd = fjo_testenv::command(&exe);
         cmd.args(args)
             .current_dir(&dir)
             .env_clear()

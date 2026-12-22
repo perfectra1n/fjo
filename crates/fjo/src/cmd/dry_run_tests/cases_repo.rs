@@ -22,10 +22,13 @@ const MILESTONES: &str = r#"[{"id":1,"title":"v1","state":"open"}]"#;
 pub const BOARD_TITLE: &str = "Fixture Kanban Board";
 
 /// The projects index, one open board, in the shape `templates/projects/list.tmpl` renders.
-const PROJECTS_PAGE: &str = r##"<ul class="project list"><li class="milestone-card">
+const PROJECTS_PAGE: &str = r##"<div class="milestone-list"><li class="milestone-card">
     <h3><a class="muted tw-break-anywhere" href="/o/r/projects/1">Fixture Kanban Board</a></h3>
     <a class="link-action flex-text-inline" href data-url="/o/r/projects/1/close">Close</a>
-    </li></ul>"##;
+    </li></div>"##;
+
+/// The index of the closed ones, and every page past the first.
+const NO_PROJECTS: &str = r#"<div class="milestone-list"></div>"#;
 
 /// The board itself, as a real Forgejo rendered it. See `cmd::project::parse`.
 const BOARD_PAGE: &str = include_str!("../../../tests/fixtures/projects/view-16.0.5.html");
@@ -37,9 +40,22 @@ const ISSUE_PAGE: &str = r#"<div class="issue-title-header" data-issue-id="4"></
 /// Forgejo has no API for projects.
 pub const BOARD: &[(&str, &str)] = &[
     ("/o/r/projects?state=open&page=1", PROJECTS_PAGE),
+    ("/o/r/projects", NO_PROJECTS),
     ("/o/r/projects/1", BOARD_PAGE),
     ("/o/r/issues/4", ISSUE_PAGE),
 ];
+
+/// An issue's page that names the board it is on.
+const CARD_PAGE: &str = r#"<div class="issue-title-header" data-issue-id="4"></div>
+    <div class="ui jump select-project dropdown"></div>
+    <div class="ui select-project list"><div class="selected">
+    <a class="item muted sidebar-item-link" href="/o/r/projects/1"><svg></svg>Fixture Kanban Board</a>
+    </div></div>"#;
+
+/// A board's edit form, in the shape `templates/projects/new.tmpl` renders.
+const BOARD_FORM: &str = r#"<input name="title" placeholder="Title" value="Fixture Kanban Board" autofocus required>
+    <textarea name="content" placeholder="Description">what it is for</textarea>
+    <input type="hidden" name="card_type" value="images_and_text">"#;
 
 /// A hook whose stored `Authorization` header Forgejo returns, and which an edit sends back.
 pub const HOOK: &str = r#"{"id":3,"type":"forgejo","active":true,"events":["push"],
@@ -59,6 +75,11 @@ pub const CASES: &[Case] = &[
     Case { argv: &["repo", "delete", "o/r", "--yes"], reads: &[], git: no_checkout },
     Case { argv: &["repo", "edit", "o/r", "--description", "d"], reads: &[], git: no_checkout },
     Case { argv: &["repo", "fork", "o/r"], reads: &[], git: no_checkout },
+    Case {
+        argv: &["repo", "migrate", "https://example.com/a/b.git", "o/b", "--private"],
+        reads: &[],
+        git: no_checkout,
+    },
     Case { argv: &["repo", "rename", "o/r", "n2"], reads: &[], git: no_checkout },
     Case { argv: &["repo", "set-default", "o/r"], reads: &[], git: checkout },
     Case {
@@ -147,7 +168,16 @@ pub const CASES: &[Case] = &[
         git: checkout,
     },
     // ------------------------------------------------------------------------- project
-    Case { argv: &["project", "create", "B", "-R", "o/r"], reads: &[], git: checkout },
+    Case { argv: &["project", "create", "B", "-R", "o/r"], reads: BOARD, git: checkout },
+    Case {
+        argv: &["project", "edit", BOARD_TITLE, "--title", "X", "-R", "o/r"],
+        reads: &[
+            ("/o/r/projects?state=open&page=1", PROJECTS_PAGE),
+            ("/o/r/projects", NO_PROJECTS),
+            ("/o/r/projects/1/edit", BOARD_FORM),
+        ],
+        git: checkout,
+    },
     Case { argv: &["project", "close", BOARD_TITLE, "-R", "o/r"], reads: BOARD, git: checkout },
     Case { argv: &["project", "reopen", BOARD_TITLE, "-R", "o/r"], reads: BOARD, git: checkout },
     Case {
@@ -174,6 +204,11 @@ pub const CASES: &[Case] = &[
             "o/r",
         ],
         reads: BOARD,
+        git: checkout,
+    },
+    Case {
+        argv: &["project", "card", "remove", "4", "-R", "o/r"],
+        reads: &[("/o/r/issues/4", CARD_PAGE)],
         git: checkout,
     },
     Case {

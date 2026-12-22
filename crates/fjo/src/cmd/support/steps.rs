@@ -90,19 +90,52 @@ pub struct Local<'a> {
     pub act: Box<dyn FnOnce() -> Result<()> + 'a>,
 }
 
+/// A step that failed, for a command that went on with those that do not need it.
+pub struct Undone {
+    /// `make it a template`.
+    pub doing: String,
+    pub why: Error,
+    /// The command that takes the step, and those that need it, on its own. `None` where there
+    /// is none.
+    pub by: Option<Carried>,
+}
+
 impl Steps {
     /// Take the steps of `plan` in order. The first that fails ends the command, with its own
     /// command and those of the steps after it, which need it, as one line to finish with.
     pub fn take(mut self, plan: Vec<Local<'_>>) -> Result<()> {
+        let undone = self.attempt(plan);
+        self.finish(undone.into_iter().collect())
+    }
+
+    /// [`Steps::take`] for a command with other steps besides: the first that fails ends only the
+    /// plan, and is given back for [`Steps::finish`].
+    pub fn attempt(&mut self, plan: Vec<Local<'_>>) -> Option<Undone> {
         let mut left = plan.into_iter();
         while let Some(Local { doing, done, by, act }) = left.next() {
-            if let Err(e) = act() {
+            if let Err(why) = act() {
                 let retry = std::iter::once(by).chain(left.map(|step| step.by));
-                return Err(self.failed(doing, e, [Carried::in_turn(retry)]));
+                return Some(Undone { doing, why, by: Some(Carried::in_turn(retry)) });
             }
             self.done(done);
         }
-        Ok(())
+        None
+    }
+
+    /// The command's end: what it did, unless each of `undone` was not, each with its command on
+    /// a line of its own.
+    pub fn finish(&self, undone: Vec<Undone>) -> Result<()> {
+        let retry: Vec<Carried> = undone.iter().filter_map(|u| u.by.clone()).collect();
+        let mut failed: Vec<(String, Error)> =
+            undone.into_iter().map(|u| (u.doing, u.why)).collect();
+        if failed.len() > 1 {
+            match self.several(failed, retry) {
+                Ok(report) => return Err(report),
+                // Nothing was done either: the first failure is the command's own.
+                Err(back) => return back.into_iter().next().map_or(Ok(()), |(_, e)| Err(e)),
+            }
+        }
+        failed.pop().map_or(Ok(()), |(step, e)| Err(self.failed(step, e, retry)))
     }
 }
 
@@ -115,9 +148,23 @@ pub fn git(dir: Option<&std::path::Path>, words: &[&str]) -> Carried {
     Carried::Other(format!("git {}", words.join(" ")))
 }
 
-/// `fjo api -X DELETE` of `item`, one of a repository's parts (`branches`, `tags`) that no other
-/// command deletes on its own. `None` for a name no path can hold, which no request held either.
+/// `fjo api -X PUT` of `item`, one of a repository's parts (`teams`). `None` for a name no path can
+/// hold, which no request held either.
+pub fn put_by_api(repo: &forgejo_core::types::RepoSlug, part: &str, item: &str) -> Option<Carried> {
+    by_api("api -X PUT", repo, part, item)
+}
+
+/// [`put_by_api`] with `DELETE`, for what no other command deletes: an asset by its id.
 pub fn delete_by_api(
+    repo: &forgejo_core::types::RepoSlug,
+    part: &str,
+    item: &str,
+) -> Option<Carried> {
+    by_api("api -X DELETE", repo, part, item)
+}
+
+fn by_api(
+    words: &str,
     repo: &forgejo_core::types::RepoSlug,
     part: &str,
     item: &str,
@@ -125,7 +172,13 @@ pub fn delete_by_api(
     use forgejo_core::http::encode::seg;
     let (owner, name) = (seg(&repo.owner).ok()?, seg(&repo.name).ok()?);
     let path = format!("repos/{owner}/{name}/{part}/{}", seg(item).ok()?);
-    Some(super::command("api -X DELETE").operand(&path).into())
+    Some(super::command(words).operand(&path).into())
+}
+
+/// `fjo <delete>` (`branch delete`, `tag delete`) of `item` in `repo`, which the command that failed
+/// was told to delete already, so it asks no more.
+pub fn delete(delete: &str, repo: &forgejo_core::types::RepoSlug, item: &str) -> Carried {
+    super::command(delete).operand(item).with_repo(repo).flag("--yes").into()
 }
 
 #[cfg(test)]
@@ -203,7 +256,7 @@ mod tests {
         r#"{"id":124,"html_url":"https://forge.test/o/r/pulls/5#issuecomment-124"}"#;
     const JOBS: &str = r#"[{"id":11,"name":"a","status":"failure","attempt":1},{"id":12,"name":"b","status":"failure","attempt":1}]"#;
 
-    const BOARDS: &str = r#"<li class="milestone-card"><a class="muted tw-break-anywhere" href="/o/r/projects/1">Board</a></li>"#;
+    const BOARDS: &str = r#"<div class="milestone-list"><li class="milestone-card"><a class="muted tw-break-anywhere" href="/o/r/projects/1">Board</a></li></div>"#;
     const BOARD: &str = r#"<h2 class="tw-mb-0 tw-flex-1 tw-break-anywhere">Board</h2><div class="project-column" data-id="3" data-sorting="0"><p class="project-column-title-label">To do</p></div>"#;
 
     /// Bug this prevents: a command that sends two writes answering the second one's failure
@@ -303,7 +356,7 @@ mod tests {
                 ],
                 &["#5 was closed"],
                 "delete branch fix/a",
-                &["fjo api -X DELETE repos/o/r/branches/fix%2Fa"],
+                &["fjo branch delete fix/a -R o/r --yes"],
             ),
             (
                 &[
@@ -342,11 +395,13 @@ mod tests {
                 &[
                     ("GET repos/o/r/releases/tags/v1", 200, RELEASE),
                     ("DELETE repos/o/r/releases/7", 204, ""),
+                    ("GET repos/o/r/git/refs/tags", 200, "[]"),
+                    ("GET repos/o/r/releases", 200, "[]"),
                     ("DELETE repos/o/r/tags/v1", 403, NO),
                 ],
                 &["release v1 was deleted"],
                 "delete the git tag v1",
-                &["fjo api -X DELETE repos/o/r/tags/v1"],
+                &["fjo tag delete v1 -R o/r --yes"],
             ),
             (
                 &["release", "create", "v1", "Cargo.toml"],
@@ -512,7 +567,8 @@ mod tests {
             ),
         ];
         let git = || {
-            testing::checkout().with_response(GitOutput::failure(128, "fatal: the disk is full"))
+            let checkout = testing::checkout().with_rev("HEAD");
+            checkout.with_response(GitOutput::failure(128, "fatal: the disk is full"))
         };
         for (argv, routes, done, step, retry) in cases {
             let mut argv = argv.to_vec();
@@ -719,11 +775,15 @@ mod tests {
                 &[
                     ("GET repos/o/r/releases/tags/v1", 200, RELEASE),
                     ("DELETE repos/o/r/releases/7", 204, ""),
+                    ("GET repos/o/r/git/refs/tags", 200, "[]"),
+                    ("GET repos/o/r/releases", 200, "[]"),
+                    ("GET repos/o/r", 200, REPO),
                     ("DELETE repos/o/r/tags/v1", 404, NO),
                 ],
             ),
         ];
         for (argv, routes) in cases {
+            crate::runtime::testing::probe_404();
             let fake = serving(routes);
             let (result, said) = testing::run_captured(argv, fake.clone(), testing::checkout);
             result.unwrap_or_else(|e| panic!("{argv:?}: {e:?}"));

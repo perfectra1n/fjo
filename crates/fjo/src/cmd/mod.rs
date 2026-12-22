@@ -19,15 +19,19 @@
 //! `fjo raw` command doing the same job. That is deliberate: every endpoint already works, so
 //! an unimplemented porcelain command is a missing convenience, never a missing capability.
 
+pub mod activity;
 pub mod admin;
 pub mod alias;
 pub mod auth;
 pub mod block;
+pub mod branch;
 pub mod browse;
 pub mod ci;
+pub mod commit;
 pub mod completion;
 pub mod config;
 pub mod deploy_key;
+pub mod diff_view;
 #[cfg(test)]
 mod dry_run_tests;
 pub mod git_hook;
@@ -46,6 +50,7 @@ pub mod package;
 pub mod policy;
 pub mod pr;
 pub mod project;
+pub mod protection;
 pub mod quota;
 pub mod reaction;
 pub mod release;
@@ -57,8 +62,10 @@ pub mod schema;
 pub mod search;
 pub mod secret;
 pub mod status;
+pub mod status_checks;
 pub mod stopwatch;
 pub mod support;
+pub mod tag;
 pub mod team;
 pub mod times;
 pub mod topic;
@@ -117,6 +124,15 @@ pub enum Porcelain {
     /// Releases and their assets
     #[command(name = "release")]
     Release(release::Args),
+    /// Branches on the server, and the rules that protect them
+    #[command(name = "branch")]
+    Branch(branch::Args),
+    /// Tags on the server, and the rules that say who may create them
+    #[command(name = "tag")]
+    Tag(tag::Args),
+    /// Commits: list, view, diff, compare, CI status
+    #[command(name = "commit")]
+    Commit(commit::Args),
     /// Forgejo Actions runs
     #[command(name = "run")]
     Run(run::Args),
@@ -153,6 +169,9 @@ pub enum Porcelain {
     /// Open a repository or resource in a browser
     #[command(name = "browse")]
     Browse(browse::Args),
+    /// What happened around you, a user, an organization or a team
+    #[command(name = "activity")]
+    Activity(activity::Args),
     /// Tracked time on issues
     #[command(name = "times")]
     Times(times::Args),
@@ -229,6 +248,9 @@ impl Porcelain {
             Self::Milestone(a) => milestone::run(globals, a),
             Self::Project(a) => project::run(globals, a),
             Self::Release(a) => release::run(globals, a),
+            Self::Branch(a) => branch::run(globals, a),
+            Self::Tag(a) => tag::run(globals, a),
+            Self::Commit(a) => commit::run(globals, a),
             Self::Run(a) => run::run(globals, a),
             Self::Runner(a) => runner::run(globals, a),
             Self::Ci(a) => ci::run(globals, a),
@@ -241,6 +263,7 @@ impl Porcelain {
             Self::Notification(a) => notification::run(globals, a),
             Self::Search(a) => search::run(globals, a),
             Self::Browse(a) => browse::run(globals, a),
+            Self::Activity(a) => activity::run(globals, a),
             Self::Times(a) => times::run(globals, a),
             Self::Stopwatch(a) => stopwatch::run(globals, a),
             Self::Wiki(a) => wiki::run(globals, a),

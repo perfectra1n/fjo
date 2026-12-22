@@ -11,10 +11,8 @@ Arguments:
           Board title
 
 Options:
-      --description <DESCRIPTION>
+      --description <TEXT>
           Description
-          
-          [default: ""]
 
       --from-template <TEMPLATE>
           Starter columns
@@ -31,6 +29,17 @@ Options:
           - bug-triage:   Forgejo's bug-triage layout
           
           [default: none]
+
+      --card-type <TYPE>
+          How the board shows its cards; images-and-text when omitted, as in the web UI
+
+          Possible values:
+          - text-only:       Titles only
+          - images-and-text: Titles, with the images attached to each issue
+
+      --update-existing
+          If there is a board of this title, change its description and card type to the ones given
+          here instead of failing
 
       --owner <ORG>
           An organisation or user's boards instead of the repository's

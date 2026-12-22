@@ -726,10 +726,13 @@ pub(crate) fn explain(e: Error) -> Error {
         .split_once("/quota/groups/")
         .and_then(|(_, rest)| rest.split_once('/'))
         .map(|(group, _)| forgejo_core::http::encode::path_as_routed(group));
+    // Read for the names it holds, once it is known to be one of these.
     let hint = match (&*e.kind, group) {
+        // allow(not-found-match): the names are in the variant only
         (ErrorKind::ResourceNotFound { kind, id, .. }, Some(group)) if *id != group => {
             format!("either the {kind} {id} or the quota group {group} does not exist. Or {OFF}")
         }
+        // allow(not-found-match): as above
         (ErrorKind::ResourceNotFound { kind, id, .. }, _) => {
             format!("{OFF} If they are on, there is no {kind} {id}.")
         }

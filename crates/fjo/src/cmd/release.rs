@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use clap::{Args as ClapArgs, Subcommand};
 use forgejo_client::query::RepoCompareDiffQuery;
 use forgejo_core::dry_run::withheld;
-use forgejo_core::error::{Error, Result};
+use forgejo_core::error::{Error, NotFound, Result};
 use forgejo_core::types::sha::abbreviate;
 use forgejo_core::types::{CommitSha, RepoSlug};
 use forgejo_model::Release;
@@ -20,11 +20,14 @@ use crate::cmd::support::editor::{BodyNames, BodySource};
 use crate::cmd::support::emit::{Emit, FieldTable, Prepared};
 use crate::cmd::support::interact::{self, Holds};
 use crate::cmd::support::render::Blank;
+use crate::cmd::support::resolve::same_name_ci;
 use crate::cmd::support::steps::{self, Steps};
+use crate::cmd::support::tags::{self, TagNames};
 use crate::cmd::support::targets::Plan;
 use crate::cmd::support::transfer::{self, Save};
 use crate::global::GlobalOpts;
 use crate::output::{Table, Term, escape};
+use crate::runtime::Runtime;
 
 mod assets;
 
@@ -225,7 +228,9 @@ pub struct UploadArgs {
     #[arg(value_name = "FILE", required = true)]
     pub assets: Vec<PathBuf>,
 
-    /// Replace an asset of the same name instead of failing
+    /// Replace an asset of the same name instead of failing. The new file is uploaded as
+    /// `fjo-replacing-NAME` first, and an asset already called that, which an interrupted
+    /// replacement leaves, is deleted as well
     #[arg(long)]
     pub clobber: bool,
 
@@ -317,7 +322,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             Cmd::Create(a) => create(cx, a).await,
             Cmd::View(a) => view(cx, a).await,
             Cmd::Edit(a) => edit(cx, a).await,
-            Cmd::Delete(a) => delete(cx, a).await,
+            Cmd::Delete(a) => delete(rt, cx, a).await,
             Cmd::Upload(a) => assets::upload(cx, a).await,
             Cmd::Download(a) => assets::download(cx, globals, a).await,
             Cmd::DeleteAsset(a) => assets::delete(cx, a).await,
@@ -426,6 +431,24 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
             .map_err(|e| unverified_tag(e, cx.repo().ok(), &a.tag))?;
     }
 
+    // Forgejo makes the release for the tag it already has in another case, `v1` for `V1`. Who
+    // may write releases but not read the code cannot be told beforehand.
+    let tags = tags::in_git(&cx.api, cx.repo()?).await.unwrap_or_else(|e| {
+        cx.trace(&format!("could not list the git tags: {e}"));
+        Vec::new()
+    });
+    if let Some(twin) = tags::twin(&tags, &a.tag) {
+        return Err(support::usage(format!(
+            "the repository has a tag {twin}, and Forgejo ignores case when it looks for {}: it \
+             could make the release for {twin}. Pick a tag that differs in more than case",
+            a.tag
+        )));
+    }
+
+    if a.target.is_some() && tags.contains(&a.tag) {
+        support::warn(&target_does_not_move(&a.tag));
+    }
+
     let mut notes =
         BodySource { text: a.notes.as_deref(), file: a.notes_file.as_deref(), names: NOTES }
             .read(&mut std::io::stdin())?
@@ -458,6 +481,13 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
     };
     let release = cx.api.repo().create_release(cx.owner()?, cx.name()?, &body).await?;
     interact::delivered();
+
+    if release.tag_name != a.tag && same_name_ci(&release.tag_name, &a.tag) {
+        support::warn(&format!(
+            "note: Forgejo already knew the tag {} and made the release for it, not for {}",
+            release.tag_name, a.tag
+        ));
+    }
 
     let mut steps = Steps::default();
     steps.done(format!("release {} was created ({})", release.tag_name, release.html_url));
@@ -623,11 +653,8 @@ async fn edit(cx: &mut Cx, a: &EditArgs) -> Result<()> {
             return Err(support::usage("nothing to change: the notes were saved as they were"));
         }
     }
-    if a.commitish.is_some() && !existing.draft {
-        support::warn(&format!(
-            "note: {} is published, so its tag exists already, and --target does not move it",
-            existing.tag_name
-        ));
+    if let Some(note) = unused_target(cx, a, &existing).await? {
+        support::warn(&note);
     }
     // A sparse patch matters most here: `EditReleaseOption` sends `draft: false` whether or not
     // the user asked, so a `-n notes` edit of a draft release would publish it.
@@ -636,6 +663,29 @@ async fn edit(cx: &mut Cx, a: &EditArgs) -> Result<()> {
     cx.emit.one_text(&release, |_| {
         format!("Updated {} {}\n{}\n", kind(&release), release.tag_name, release.html_url)
     })
+}
+
+/// That the `--target` of an edit does nothing, when the release ends with a git tag that exists:
+/// `--tag`'s, or the one it has. Whether it is published does not say so either way.
+async fn unused_target(cx: &Cx, a: &EditArgs, existing: &Release) -> Result<Option<String>> {
+    if a.commitish.is_none() {
+        return Ok(None);
+    }
+    let tag = a.new_tag.as_deref().unwrap_or(&existing.tag_name);
+    // Only a note: the edit does not depend on it.
+    match cx.api.repo().get_tag(cx.owner()?, cx.name()?, tag).await {
+        Ok(_) => Ok(Some(target_does_not_move(tag))),
+        Err(e) => {
+            cx.trace(&format!("no git tag {tag}: {e}"));
+            Ok(None)
+        }
+    }
+}
+
+/// `--target` is for a tag that has yet to be made: a release takes the git tag `tag` where it is
+/// (`createTag` in `services/release/release.go`).
+fn target_does_not_move(tag: &str) -> String {
+    format!("note: the git tag {tag} exists already, and --target does not move it")
 }
 
 /// Forgejo takes an empty title or empty notes in an edit for ones that were not sent, and answers
@@ -648,15 +698,24 @@ fn kept_as_is(what: &str, empty: &str) -> Error {
 
 // -------------------------------------------------------------------------------- delete
 
-async fn delete(cx: &mut Cx, a: &DeleteArgs) -> Result<()> {
+async fn delete(rt: &Runtime, cx: &mut Cx, a: &DeleteArgs) -> Result<()> {
+    let names = if a.cleanup_tag {
+        TagNames::read(&cx.api, cx.repo()?).await?
+    } else {
+        TagNames::default()
+    };
     let plan = Plan::resolve(
         &a.tags,
         async |tag: &String| {
             let release = shared::release_by_tag(cx, tag).await?;
             // Forgejo makes a draft's tag when it is published, so one that never was has none.
             // Asked now, because deleting the tag of such a draft answers as though it had one.
-            let tagged =
-                a.cleanup_tag && (!release.draft || has_tag(cx, &release.tag_name).await?);
+            let tagged = a.cleanup_tag && (!release.draft || names.git.contains(&release.tag_name));
+            // Its tag is deleted by name, which Forgejo looks up ignoring case, among releases:
+            // one of a draft, which has no git tag, stops it as well.
+            if tagged {
+                names.refuse_twin(rt, cx.repo()?, &release.tag_name)?;
+            }
             Ok((release, tagged))
         },
         |(release, _)| release.id,
@@ -684,16 +743,8 @@ async fn delete(cx: &mut Cx, a: &DeleteArgs) -> Result<()> {
             match delete_tag(cx, tag).await {
                 Err(e) if withheld(&e) => "",
                 Err(e) => {
-                    // One of several ends in a line that has no room for a command, and its
-                    // release is one of those deleted.
+                    // Its release is one of those deleted, whatever the error says of the tag.
                     if several {
-                        let by_hand = steps::delete_by_api(cx.repo()?, "tags", tag);
-                        support::warn(&match by_hand {
-                            Some(c) => {
-                                format!("the git tag {tag} is still there; `{c}` deletes it")
-                            }
-                            None => format!("the git tag {tag} is still there"),
-                        });
                         cx.emit.one_text(&release, |_| {
                             format!("Deleted release {tag}, but not its git tag\n")
                         })?;
@@ -716,28 +767,19 @@ async fn delete(cx: &mut Cx, a: &DeleteArgs) -> Result<()> {
     .await
 }
 
-/// Whether the repository has a git tag called `tag`.
-async fn has_tag(cx: &Cx, tag: &str) -> Result<bool> {
-    match cx.api.repo().get_tag(cx.owner()?, cx.name()?, tag).await {
-        Ok(_) => Ok(true),
-        Err(e) if e.answered_not_found() => Ok(false),
-        Err(e) => Err(e),
-    }
-}
-
 /// Delete the git tag `tag`, whose release was just deleted, and answer how that ends the
 /// sentence about the release.
 async fn delete_tag(cx: &Cx, tag: &str) -> Result<&'static str> {
     match cx.api.repo().delete_tag(cx.owner()?, cx.name()?, tag).await {
         Ok(()) => Ok(" and its git tag"),
-        Err(e) if e.answered_not_found() => {
+        Err(e) if e.not_found() == Some(NotFound::Object) => {
             support::note(&cx.term, &format!("there is no git tag {tag} to delete"));
             Ok("")
         }
         Err(e) => {
             let mut steps = Steps::default();
             steps.done(format!("release {tag} was deleted"));
-            let retry = steps::delete_by_api(cx.repo()?, "tags", tag);
+            let retry = [steps::delete("tag delete", cx.repo()?, tag)];
             Err(steps.failed(format!("delete the git tag {tag}"), e, retry))
         }
     }
@@ -849,7 +891,8 @@ mod tests {
                     "/api/v1/repos/perf3ct/fjo/releases/tags/v9",
                     Canned::json(404, r#"{"message":"Not Found"}"#),
                 )
-                .on(method!("GET"), "/api/v1/repos/perf3ct/fjo", Canned::json(200, "{}")),
+                .on(method!("GET"), "/api/v1/repos/perf3ct/fjo", Canned::json(200, "{}"))
+                .on(method!("GET"), "/api/v1/repos/perf3ct/fjo/releases", Canned::json(200, "[]")),
         );
         let buf = Buffer::default();
         let globals = GlobalOpts::default();
@@ -987,6 +1030,50 @@ mod tests {
         let (result, _, sent) = edited(": > \"$1\"").await;
         assert!(result.unwrap_err().to_string().contains("Forgejo keeps the notes"));
         assert!(sent.is_empty(), "{sent:?}");
+    }
+
+    /// Bug this prevents: `edit v1 --tag v2 --target REF` told that `--target` does nothing, when
+    /// it is where `v2` is made; and nothing said for a draft whose tag is there already.
+    #[tokio::test]
+    async fn an_edit_says_when_its_target_moves_no_tag() {
+        // One is there, and the others are not.
+        let tag = "/api/v1/repos/perf3ct/fjo/tags/there";
+        let fake = Arc::new(FakeTransport::new().on(
+            method!("GET"),
+            tag,
+            Canned::json(200, r#"{"name":"there"}"#),
+        ));
+        let (buf, globals) = (Buffer::default(), GlobalOpts::default());
+        let cx = cx(Arc::clone(&fake), &buf, &globals, Term::piped());
+        let said = async |has: &str, draft: bool, to: Option<&str>, target: Option<&str>| {
+            let release = serde_json::json!({"id": 3, "tag_name": has, "draft": draft});
+            let release: Release = serde_json::from_value(release).unwrap();
+            let args = EditArgs {
+                target: TagArgs { tag: has.to_owned() },
+                title: None,
+                notes: None,
+                notes_file: None,
+                editor: false,
+                commitish: target.map(str::to_owned),
+                draft: None,
+                prerelease: None,
+                new_tag: to.map(str::to_owned),
+            };
+            unused_target(&cx, &args, &release).await.unwrap()
+        };
+        let note = "note: the git tag there exists already, and --target does not move it";
+        for draft in [true, false] {
+            assert_eq!(said("there", draft, None, Some("main")).await.as_deref(), Some(note));
+            assert_eq!(
+                said("gone", draft, Some("there"), Some("main")).await.as_deref(),
+                Some(note)
+            );
+            assert_eq!(said("there", draft, Some("new"), Some("main")).await, None);
+            assert_eq!(said("gone", draft, None, Some("main")).await, None);
+        }
+        let asked = fake.call_count();
+        assert_eq!(said("there", false, None, None).await, None);
+        assert_eq!(fake.call_count(), asked, "nothing is asked without --target");
     }
 
     /// Bug this prevents: uploading a second asset with a name that is already taken, leaving a

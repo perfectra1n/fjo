@@ -65,6 +65,95 @@ impl FromStr for WorkDuration {
     }
 }
 
+/// How often a mirror syncs, as Forgejo reads it with Go's `time.ParseDuration`.
+///
+/// Typed with [`parse_nanos`]'s grammar (`8h`, `30m`, `1h30m`) and re-emitted in the canonical
+/// `8h0m0s` form, so what reaches the server never depends on which spellings Go's parser takes.
+/// `0` is `0s`: "never on a schedule, only when asked". A negative interval is refused. Forgejo
+/// itself refuses anything below its `MIN_INTERVAL` (ten minutes by default) and says so.
+///
+/// Shared by `fjo mirror add --interval` and `fjo repo migrate --mirror-interval`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MirrorInterval {
+    /// Whole seconds; `0` is "only when asked".
+    seconds: u64,
+}
+
+impl MirrorInterval {
+    /// The interval as Go writes it, for the request body: `8h0m0s`, or `0s`.
+    pub fn as_go(self) -> String {
+        if self.is_never() {
+            return "0s".to_owned();
+        }
+        let (h, m, s) = self.parts();
+        format!("{h}h{m}m{s}s")
+    }
+
+    /// Whether this is `0s`: the mirror syncs only when asked.
+    pub fn is_never(self) -> bool {
+        self.seconds == 0
+    }
+
+    /// Hours, minutes and seconds.
+    fn parts(self) -> (u64, u64, u64) {
+        (self.seconds / 3_600, self.seconds % 3_600 / 60, self.seconds % 60)
+    }
+}
+
+impl FromStr for MirrorInterval {
+    type Err = Refusal;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Refusal> {
+        // Checked before the grammar, whose own negative refusal is about tracked time.
+        if s.trim().starts_with('-') {
+            return Err(Refusal::new(format!("a mirror interval cannot be negative, not {s:?}")));
+        }
+        let nanos = parse_nanos(s)?;
+        if nanos == 0 {
+            return Ok(Self { seconds: 0 });
+        }
+        let seconds = nanos / NANOS_PER_SEC;
+        // Forgejo keeps whole seconds, and `0s` means "never on a schedule": a sub-second
+        // interval silently turning into that is the opposite of what was asked for.
+        if seconds == 0 {
+            return Err(Refusal::new(format!(
+                "a mirror interval is whole seconds, and {s:?} is less than one; write 0 for \
+                 \"only when asked\", or at least 1s"
+            )));
+        }
+        // Not negative (refused above, and the grammar has no sign). Go's `time.Duration` is
+        // `i64` nanoseconds (about 2562047h), so anything longer is one Forgejo cannot read back.
+        let seconds = u64::try_from(seconds)
+            .ok()
+            .filter(|&secs| i128::from(secs) * NANOS_PER_SEC <= i128::from(i64::MAX))
+            .ok_or_else(|| Refusal::new(format!("{s:?} is too long for a mirror interval")))?;
+        // Forgejo keeps whole seconds; a fraction would be dropped without a word.
+        if nanos % NANOS_PER_SEC != 0 {
+            return Err(Refusal::new(format!(
+                "a mirror interval is whole seconds, and {s:?} is not; write it without the \
+                 fraction"
+            )));
+        }
+        Ok(Self { seconds })
+    }
+}
+
+/// For a reader: the non-zero parts only, `30m`, `1h30m`, `8h`; `0s` for "only when asked".
+impl std::fmt::Display for MirrorInterval {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.is_never() {
+            return f.write_str("0s");
+        }
+        let (h, m, s) = self.parts();
+        for (n, unit) in [(h, "h"), (m, "m"), (s, "s")] {
+            if n > 0 {
+                write!(f, "{n}{unit}")?;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Parse a Go-style duration into whole seconds.
 ///
 /// The API records integer seconds, so the result is rounded to nearest rather than truncated:
@@ -277,6 +366,52 @@ mod tests {
     #[test]
     fn a_long_whole_number_keeps_every_digit() {
         assert_eq!(parse_seconds("9007199254740993s").unwrap(), 9_007_199_254_740_993);
+    }
+
+    /// Re-emitted in Go's own canonical form, so the server never sees a spelling its parser
+    /// might read differently; `0` means "never on a schedule".
+    #[test]
+    fn mirror_interval_canonicalises_like_go() {
+        let go = |s: &str| s.parse::<MirrorInterval>().map(MirrorInterval::as_go);
+        assert_eq!(go("8h").unwrap(), "8h0m0s");
+        assert_eq!(go("30m").unwrap(), "0h30m0s");
+        assert_eq!(go("10m0s").unwrap(), "0h10m0s");
+        assert_eq!(go("1h30m").unwrap(), "1h30m0s");
+        assert_eq!(go("0").unwrap(), "0s");
+        assert!("0".parse::<MirrorInterval>().unwrap().is_never());
+        assert!(!"8h".parse::<MirrorInterval>().unwrap().is_never());
+        assert!(go("soon").is_err());
+        assert!(go("8").is_err(), "a bare number is as ambiguous here as anywhere");
+        let e = go("-1h").unwrap_err();
+        assert!(e.to_string().contains("cannot be negative"), "{e}");
+    }
+
+    /// Only zero means never: an interval under a second would otherwise truncate to `0s` and
+    /// turn the schedule off.
+    #[test]
+    fn a_sub_second_mirror_interval_is_refused() {
+        for typed in ["500ms", "999ms", "1us"] {
+            let e = typed.parse::<MirrorInterval>().unwrap_err();
+            assert!(e.to_string().contains("less than one"), "{typed}: {e}");
+        }
+        assert!("0s".parse::<MirrorInterval>().unwrap().is_never());
+        assert!("1500ms".parse::<MirrorInterval>().is_err(), "1.5s would be sent as 1s");
+        assert!("10m0.9s".parse::<MirrorInterval>().is_err());
+        assert_eq!("2000ms".parse::<MirrorInterval>().unwrap().as_go(), "0h0m2s");
+    }
+
+    /// What a reader is shown: the non-zero parts, not Go's `0h30m0s`.
+    #[test]
+    fn a_mirror_interval_reads_compactly() {
+        let shown = |s: &str| s.parse::<MirrorInterval>().unwrap().to_string();
+        assert_eq!(shown("30m"), "30m");
+        assert_eq!(shown("1h30m"), "1h30m");
+        assert_eq!(shown("8h"), "8h");
+        assert_eq!(shown("90s"), "1m30s");
+        assert_eq!(shown("0"), "0s");
+        let e = "1000000000w".parse::<MirrorInterval>().unwrap_err();
+        assert!(e.to_string().contains("too long"), "{e}");
+        assert!("2562047h".parse::<MirrorInterval>().is_ok(), "Go's own ceiling still parses");
     }
 
     #[test]

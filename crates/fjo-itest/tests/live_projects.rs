@@ -46,7 +46,6 @@
 //! written out in `live_oauth.rs`, which found it first.
 
 use std::path::PathBuf;
-use std::process::Command;
 
 use fjo_itest::{Instance, TestRepo, cover, fjo_bin, instance_or_skip};
 
@@ -138,7 +137,7 @@ impl Session {
         use std::io::Write;
         use std::process::Stdio;
 
-        let mut cmd = Command::new(fjo_bin());
+        let mut cmd = fjo_testenv::command(fjo_bin());
         cmd.args(args)
             .env("FJO_CONFIG_DIR", &self.scratch.dir)
             // The file store, so the test can inspect and corrupt the stored credential. A
@@ -317,6 +316,168 @@ fn a_board_round_trips_through_the_porcelain() {
     );
 
     run(&["project", "delete", "Roadmap", "--yes"]);
+}
+
+/// The board verbs that change a board in place: `edit`, `create --update-existing`, `card remove`,
+/// and closing and deleting two boards in one call.
+///
+/// What it pins about the server: the edit form replaces the title, the description and the card
+/// type together, so what an edit does not name is still there after it; and an empty description
+/// is ignored, which is why `edit` refuses one.
+#[test]
+fn boards_can_be_edited_and_cards_removed() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: [
+        "project edit",
+        "project card remove",
+        "project create",
+        "project close",
+        "project delete",
+        "project view",
+        "project list"
+    ]);
+    let Some(pass) = password_or_skip(inst) else { return };
+    let repo = TestRepo::create_initialized(inst, "boardedit");
+    enable_projects(&repo);
+    let (code, body) = repo.api("POST", "/issues", Some(r#"{"title":"a card"}"#));
+    assert!((200..300).contains(&code), "seeding an issue failed ({code}): {body}");
+    let s = Session::login(inst, "boardedit", pass);
+    let slug = repo.slug();
+    let fjo = |args: &[&str]| s.run(&[args, &["-R", &slug]].concat());
+    let run = |args: &[&str]| {
+        let (code, out, err) = fjo(args);
+        assert_eq!(code, Some(0), "`fjo {}` failed\nstdout: {out}\nstderr: {err}", args.join(" "));
+        out
+    };
+    let refused = |args: &[&str]| {
+        let (code, _, err) = fjo(args);
+        assert_eq!(code, Some(2), "`fjo {}`: {err}", args.join(" "));
+        err
+    };
+    let id = {
+        run(&[
+            "project",
+            "create",
+            "Plan",
+            "--description",
+            "why <b> & \"how\"",
+            "--card-type",
+            "text-only",
+            "--from-template",
+            "basic-kanban",
+        ]);
+        run(&["project", "list", "--jq", ".[0].id"]).trim().to_owned()
+    };
+    // The form as Forgejo fills it in, in its own escaping.
+    let form = || run(&["web", "GET", &format!("{slug}/projects/{id}/edit")]);
+    let holds = |title: &str, description: &str, card_type: &str| {
+        let form = form();
+        for part in [
+            format!("value=\"{title}\""),
+            format!(">{description}</textarea>"),
+            format!("name=\"card_type\" value=\"{card_type}\""),
+        ] {
+            assert!(form.contains(&part), "{part:?} is not in the form:\n{form}");
+        }
+    };
+    let described = "why &lt;b&gt; &amp; &#34;how&#34;";
+    holds("Plan", described, "text_only");
+
+    refused(&["project", "create", "plan"]);
+    run(&["project", "create", "plan", "--update-existing", "--card-type", "images-and-text"]);
+    holds("Plan", described, "images_and_text");
+    run(&["project", "edit", "PLAN", "--title", "Plan B"]);
+    holds("Plan B", described, "images_and_text");
+
+    // If this ever clears it, the refusal of an empty description can go.
+    let path = format!("{slug}/projects/{id}/edit");
+    let (code, _, err) = fjo(&[
+        "web",
+        "POST",
+        &path,
+        "-f",
+        "title=Plan B",
+        "-f",
+        "content=",
+        "-f",
+        "card_type=text_only",
+    ]);
+    assert_eq!(code, Some(0), "{err}");
+    holds("Plan B", described, "text_only");
+    refused(&["project", "edit", "Plan B", "--description", ""]);
+
+    run(&["project", "create", "Other"]);
+    refused(&["project", "edit", "Other", "--title", "plan b"]);
+    run(&["project", "card", "add", "1", "--project", "Plan B"]);
+    let err = refused(&["project", "card", "remove", "1", "--project", "Other"]);
+    assert!(err.contains("Plan B"), "which board it is on: {err}");
+    run(&["project", "card", "remove", "1"]);
+    let json = run(&["project", "view", "Plan B", "--json", "columns"]);
+    assert!(!json.contains("a card"), "the card is still on the board:\n{json}");
+    refused(&["project", "card", "remove", "1"]);
+
+    refused(&["project", "close", "Plan B", "Othr"]);
+    run(&["project", "close", "Plan B", "Other"]);
+    let closed =
+        run(&["project", "list", "-s", "closed", "--jq", "map(.title) | sort | join(\",\")"]);
+    assert_eq!(closed.trim(), "Other,Plan B");
+    // A closed board of a repository stays closed when it is edited.
+    run(&["project", "edit", "Plan B", "--title", "Plan C"]);
+    assert_eq!(run(&["project", "list", "--jq", "length"]).trim(), "0");
+    run(&["project", "delete", "Plan C", "Other", "--yes"]);
+    assert_eq!(run(&["project", "list", "-s", "all", "--jq", "length"]).trim(), "0");
+}
+
+/// An organisation's boards, whose routes are not the repository's in two ways: an issue is put on
+/// one through its own repository, and an edit opens one that is closed.
+#[test]
+fn an_organisations_board_takes_an_issue_and_stays_closed_when_edited() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["project edit", "project card add", "project card move", "project card remove"]);
+    let Some(pass) = password_or_skip(inst) else { return };
+    let org = inst.unique_repo_name("boardorg");
+    let (code, body) = inst.api("POST", "orgs", Some(&format!(r#"{{"username":"{org}"}}"#)));
+    assert_eq!(code, 201, "{body}");
+    let (code, body) =
+        inst.api("POST", &format!("orgs/{org}/repos"), Some(r#"{"name":"r","auto_init":true}"#));
+    assert_eq!(code, 201, "{body}");
+    let (code, body) =
+        inst.api("POST", &format!("repos/{org}/r/issues"), Some(r#"{"title":"a card"}"#));
+    assert_eq!(code, 201, "{body}");
+
+    let s = Session::login(inst, "boardorg", pass);
+    let slug = format!("{org}/r");
+    let run = |args: &[&str]| {
+        let (code, out, err) = s.run(&[args, &["-R", &slug]].concat());
+        assert_eq!(code, Some(0), "`fjo {}` failed\nstdout: {out}\nstderr: {err}", args.join(" "));
+        out
+    };
+    let owner = ["--owner", org.as_str()];
+    let on_org = |args: &[&str]| run(&[args, &owner].concat());
+
+    on_org(&["project", "create", "Org", "--from-template", "basic-kanban"]);
+    on_org(&["project", "card", "add", "1", "--project", "org", "--column", "Done"]);
+    let done = r#".columns[] | select(.title == "Done") | .cards | length"#;
+    assert_eq!(on_org(&["project", "view", "Org", "--jq", done]).trim(), "1");
+    // Whose board it is need not be said: the issue's own page does.
+    run(&["project", "card", "remove", "1"]);
+    assert_eq!(on_org(&["project", "view", "Org", "--jq", done]).trim(), "0");
+
+    on_org(&["project", "close", "Org"]);
+    // What `edit` works around. If this ever leaves it closed, the second write can go.
+    let id = on_org(&["project", "list", "-s", "closed", "--jq", ".[0].id"]);
+    let path = format!("{org}/-/projects/{}/edit", id.trim());
+    run(&["web", "POST", &path, "-f", "title=Org", "-f", "card_type=text_only"]);
+    assert_eq!(on_org(&["project", "list", "--jq", ".[].title"]).trim(), "Org", "it was opened");
+
+    on_org(&["project", "close", "Org"]);
+    on_org(&["project", "edit", "Org", "--title", "Org 2"]);
+    let closed = on_org(&["project", "list", "-s", "closed", "--jq", ".[].title"]);
+    assert_eq!(closed.trim(), "Org 2", "the edit left it open");
+
+    on_org(&["project", "delete", "Org 2", "--yes"]);
+    inst.api("DELETE", &format!("repos/{slug}"), None);
+    inst.api("DELETE", &format!("orgs/{org}"), None);
 }
 
 /// The reliability property: a dead session is renewed from the remember token without the user

@@ -40,7 +40,7 @@ use crate::cmd::support::{FileArg, Shape, value_file};
 use crate::global::GlobalOpts;
 
 use file::{LabelColor, LabelFile, LabelSpec};
-use sync::{Fields, OnExisting, SyncReport};
+use sync::{Fields, OnExisting, SyncReport, Twins};
 
 /// The label file `label import` was given.
 struct ReadFile {
@@ -63,8 +63,9 @@ Use --org to manage organization labels. They are available to the organization'
 repositories but are only listed here with --org.
 
 A label file has one label per line, `#rrggbb name ; description ; exclusive,archived`,
-the last two optional. Forgejo's label templates and tea's files (the first two fields) import
-as they are.
+the last two optional. The second field is always the description; leave it empty to set only
+the flags: `#rrggbb name ; ; archived`. Forgejo's label templates and tea's files (the first two
+fields) import as they are.
 
   fjo label list
   fjo label list -S bug --sort name --order desc
@@ -620,7 +621,7 @@ async fn clone_from(
         let retry = scope_command(scope, "label clone").operand(&source.to_string());
         if a.update_existing { retry.flag("--update-existing") } else { retry }
     };
-    let report = sync::sync(cx, scope, &wanted, on_existing, "copy", retry).await?;
+    let report = sync::sync(cx, scope, &wanted, on_existing, Twins::One, "copy", retry).await?;
     finish(cx, report, |n| format!("Copied {n} label{} from {source} to {scope}", plural(n)))
 }
 
@@ -635,7 +636,8 @@ async fn import(cx: &mut Cx, scope: &LabelScope, read: &ReadFile, a: &ImportArgs
         let retry = scope_command(scope, "label import").operand(&file);
         if a.update_existing { retry.flag("--update-existing") } else { retry }
     };
-    let report = sync::sync(cx, scope, read.labels.specs(), on_existing, "import", retry).await?;
+    let specs = read.labels.specs();
+    let report = sync::sync(cx, scope, specs, on_existing, Twins::Both, "import", retry).await?;
     finish(cx, report, |n| format!("Imported {n} label{} into {scope}", plural(n)))
 }
 
@@ -718,7 +720,11 @@ async fn export(cx: &mut Cx, scope: &LabelScope) -> Result<()> {
     // Every field named, since a bare `--json` lists the fields rather than the labels.
     let fields: Vec<&str> = forgejo_client::fields::FIELDS_LABEL.iter().map(|f| f.name).collect();
     let whole = scope_command(scope, "label export").flag_value("--json", &fields.join(","));
-    cx.emit.text(&LabelFile::render(&labels, &whole.to_string())?)
+    let text = LabelFile::render(&labels, &whole.to_string())?;
+    if let Some(note) = file::shared_names(&labels) {
+        support::warn(&note);
+    }
+    cx.emit.text(&text)
 }
 
 // ------------------------------------------------------------------------------- helpers

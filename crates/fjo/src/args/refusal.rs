@@ -127,6 +127,25 @@ pub fn repo_path(s: &str) -> Result<String, Refusal> {
     Ok(s.to_owned())
 }
 
+/// [`repo_path`] for a path that filters: one that names nothing, as an unset variable leaves it,
+/// would filter nothing.
+pub fn filter_path(s: &str) -> Result<String, Refusal> {
+    if s.trim_matches(|c: char| c == '/' || c.is_whitespace()).is_empty() {
+        return Err(Refusal::new(format!(
+            "{s:?} names no file or directory; leave it out for the whole repository"
+        )));
+    }
+    repo_path(s)
+}
+
+/// The value parser for a text to look for, which empty would find everything.
+pub fn search_text(s: &str) -> Result<String, Refusal> {
+    if s.trim().is_empty() {
+        return Err(Refusal::new("the text to look for is empty; leave it out to list everything"));
+    }
+    Ok(s.to_owned())
+}
+
 fn context_str(e: &clap::Error, kind: ContextKind) -> Option<&str> {
     match e.get(kind)? {
         ContextValue::String(s) => Some(s),
@@ -238,6 +257,26 @@ impl From<Error> for Refusal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: `commit list --path "$FILE"` with `FILE` unset listing every commit as
+    /// though each had changed the file.
+    #[test]
+    fn a_filter_that_filters_nothing_is_refused() {
+        for empty in ["", " ", "/", "//"] {
+            assert!(filter_path(empty).is_err(), "{empty:?}");
+        }
+        assert_eq!(filter_path("/src/a b/").ok().as_deref(), Some("/src/a b/"));
+        assert!(search_text("").is_err() && search_text(" ").is_err());
+        assert_eq!(search_text(" rel").ok().as_deref(), Some(" rel"));
+        for argv in [
+            &["fjo", "commit", "list", "--path", ""][..],
+            &["fjo", "commit", "list", "--not", ""],
+            &["fjo", "branch", "list", "-S", ""],
+        ] {
+            let argv: Vec<std::ffi::OsString> = argv.iter().map(Into::into).collect();
+            assert!(crate::cli::Parsed::from_argv(&argv).is_err(), "{argv:?}");
+        }
+    }
 
     fn refuse(_: &str) -> Result<String, Refusal> {
         Err(Refusal::new("write it as YYYY-MM-DD"))

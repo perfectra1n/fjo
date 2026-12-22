@@ -25,6 +25,7 @@ use crate::cli::{Cmd, Parsed};
 use crate::runtime::testing::{self, Seam};
 
 mod cases_actions;
+mod cases_git_objects;
 mod cases_issue_pr;
 mod cases_misc;
 mod cases_repo;
@@ -56,6 +57,7 @@ fn all_cases() -> Vec<&'static Case> {
     cases_issue_pr::CASES
         .iter()
         .chain(cases_repo::CASES)
+        .chain(cases_git_objects::CASES)
         .chain(cases_actions::CASES)
         .chain(cases_misc::CASES)
         .collect()
@@ -204,9 +206,11 @@ fn a_write_without_a_document_refuses_the_output_flags_and_keeps_its_dry_run_rep
 /// a row in `fjo schema` for a command that then answers `--jq` with nothing at all.
 #[test]
 fn a_write_with_fields_prints_its_document() {
-    // What a canned server cannot give them: a password, a timer that has started running, and a
-    // key that is verified (whose document `user/keys.rs` tests).
-    const NOT_HERE: &[&str] = &["user token create", "stopwatch start", "user gpg-key verify"];
+    // What a canned server cannot give them: a password, a timer that has started running, a
+    // key that is verified (whose document `user/keys.rs` tests), and a rule with the settings it
+    // was sent (`branch/tests.rs`).
+    const NOT_HERE: &[&str] =
+        &["user token create", "stopwatch start", "user gpg-key verify", "branch protect"];
     // Their file is not there, which only a dry run never finds out; each of their commands has a
     // case without one.
     const SECRET_FILES: &[&str] =
@@ -255,7 +259,7 @@ fn every_web_session_write_is_withheld_and_is_really_sent_without_the_flag() {
         .collect();
     let leaves: std::collections::BTreeSet<String> =
         web.iter().map(|c| parse(c.argv).leaf_path()).collect();
-    assert_eq!(leaves.len(), 13, "ten project writes and three others: {leaves:?}");
+    assert_eq!(leaves.len(), 15, "twelve project writes and three others: {leaves:?}");
     for case in web {
         let line = case.argv.join(" ");
         let dry = run(case);
@@ -302,15 +306,18 @@ fn a_web_write_is_done_only_when_the_route_says_so() {
     let mut wrong = Vec::new();
     for case in web {
         let line = case.argv.join(" ");
-        let creates = case.argv.starts_with(&["project", "create"]);
+        // The two that post a form, which sends the browser on to the boards when it is taken.
+        let form = [["project", "create"], ["project", "edit"]]
+            .iter()
+            .any(|words| case.argv.starts_with(words));
         let sent = run_with(case, &[]).sent;
         let to_web = sent.iter().find(|s| !s.contains("/api/v1/")).expect("a web write");
         let (method, path) = to_web.split_once(' ').expect("METHOD PATH");
         let away = |status: u16, to: &str| Canned::new(status).with_header("location", to);
         let answers = [
             // (the answer, the exit code or 0, what the error says)
-            (Canned::json(200, r#"{"ok":true}"#), if creates { 1 } else { 0 }, "HTTP 200"),
-            (away(303, "/o/r/projects"), if creates { 0 } else { 1 }, "/o/r/projects"),
+            (Canned::json(200, r#"{"ok":true}"#), if form { 1 } else { 0 }, "HTTP 200"),
+            (away(303, "/o/r/projects"), if form { 0 } else { 1 }, "/o/r/projects"),
             (away(301, &path.replace("/o/r/", "/new/name/")), 1, "o/r has moved to new/name"),
             (away(303, "/user/settings/change_password"), 1, "/user/settings/change_password"),
             (away(303, "/user/login?redirect_to=x"), 1, "has expired"),
@@ -395,6 +402,25 @@ fn a_projects_page_that_is_not_there_is_not_an_empty_one() {
         let e = run_on(&list, &[], Arc::new(fake)).result.expect_err("no page");
         assert_eq!(e.exit_code(), code, "{e}");
         assert!(e.to_string().contains(says), "{e}");
+    }
+}
+
+/// Bug this prevents: a board or a card changed with no answer to say so, reported as though it
+/// had not been: the user sends it again, and has two.
+#[test]
+fn a_web_write_with_no_answer_says_that_it_may_have_arrived() {
+    let add = Case {
+        argv: &["project", "column", "add", "Fixture Kanban Board", "New", "-R", "o/r"],
+        reads: cases_repo::BOARD,
+        git: checkout,
+    };
+    for answer in [Canned::lost(), Canned::new(502)] {
+        let fake = signs_in(transport(add.reads)).on(Method::POST, "/o/r/projects/1", answer);
+        let e = run_on(&add, &[], Arc::new(fake)).result.expect_err("no answer");
+        assert!(e.may_have_arrived(), "{e:?}");
+        use forgejo_core::error::render;
+        let said = render::render(&e, render::Color::Never);
+        assert!(said.contains("the request may have arrived: check"), "{said}");
     }
 }
 
@@ -577,6 +603,8 @@ fn a_release_preview_shows_every_write_it_can() {
             reads: &[
                 ("/api/v1/repos/o/r/releases/tags/v1", V1),
                 ("/api/v1/repos/o/r/releases/tags/v2", V2),
+                ("/api/v1/repos/o/r/git/refs/tags", "[]"),
+                ("/api/v1/repos/o/r/releases", "[]"),
             ],
             git: checkout,
         });
@@ -605,6 +633,39 @@ fn a_release_preview_shows_every_write_it_can() {
             "POST releases/5/assets?name=lib.rs",
         ]
     );
+}
+
+/// Bug this prevents: a preview of an edit that leaves out the write after it. Forgejo opens an
+/// owner's board that is edited, so a closed one is closed again.
+#[test]
+fn a_preview_of_an_owners_closed_board_shows_both_writes() {
+    const NONE: &str = r#"<div class="milestone-list"></div>"#;
+    const CLOSED: &str = r#"<div class="milestone-list"><li class="milestone-card">
+        <a class="muted tw-break-anywhere" href="/o/-/projects/3">Q1</a>
+        <a class="link-action" href data-url="/o/-/projects/3/open">Open</a></li></div>"#;
+    const FORM: &str = r#"<input name="title" value="Q1"><textarea name="content"></textarea>
+        <input type="hidden" name="card_type" value="text_only">"#;
+    let o = run(&Case {
+        argv: &["project", "edit", "Q1", "--title", "Q9", "--owner", "o"],
+        reads: &[
+            ("/o/-/projects?state=closed&page=1", CLOSED),
+            ("/o/-/projects?state=open&page=1", NONE),
+            ("/o/-/projects?state=closed&page=2", NONE),
+            ("/o/-/projects/3/edit", FORM),
+        ],
+        git: checkout,
+    });
+    assert!(o.sent.is_empty(), "{:?}", o.sent);
+    assert!(o.result.as_ref().is_err_and(forgejo_core::dry_run::withheld), "{:?}", o.result);
+    let report = crate::dry_run::to_json(&o.withheld);
+    let urls: Vec<&str> = report["requests"]
+        .as_array()
+        .expect("requests")
+        .iter()
+        .filter_map(|r| r["url"].as_str())
+        .collect();
+    let root = "https://forge.test/o/-/projects/3";
+    assert_eq!(urls, [format!("{root}/edit"), format!("{root}/close")]);
 }
 
 /// The JSON report's contract, through whole commands: under `--json` a write that has nothing
@@ -644,6 +705,33 @@ fn the_json_report_mode_through_whole_commands() {
         .collect();
     assert_eq!(patches.len(), 2, "every listed thread's PATCH: {parsed}");
     assert!(patches.iter().all(|u| u.contains("/notifications/threads/")), "{patches:?}");
+}
+
+/// `repo migrate`'s source token under a dry run: the file is never read (here it does not
+/// exist), and the withheld body shows the mask where the token would travel.
+#[test]
+fn a_migrate_dry_run_reads_no_secret_and_masks_it() {
+    let o = run(&Case {
+        argv: &[
+            "repo",
+            "migrate",
+            "https://example.com/a/b.git",
+            "o/b",
+            "--private",
+            "--service",
+            "forgejo",
+            "--auth-token-file",
+            "/nonexistent/token",
+        ],
+        reads: &[],
+        git: no_checkout,
+    });
+    assert!(o.sent.is_empty(), "{:?}", o.sent);
+    let e = o.result.expect_err("stopped at the withheld import");
+    assert!(forgejo_core::dry_run::withheld(&e), "{e:?}");
+    let report = serde_json::to_string(&crate::dry_run::to_json(&o.withheld)).unwrap();
+    assert!(report.contains(forgejo_core::http::redact::MASK), "{report}");
+    assert!(report.contains("auth_token"), "{report}");
 }
 
 /// Every leaf a user can type is a write with a case, a read, or refused under `--dry-run`.

@@ -170,7 +170,7 @@ fn a_browser_login_stores_a_session_that_authenticates_the_api() {
     let client_id = register_public_app(inst, &inst.unique_repo_name("fjo-web-login"));
 
     let run = |args: &[&str]| -> (Option<i32>, String, String) {
-        let out = Command::new(fjo_bin())
+        let out = fjo_testenv::command(fjo_bin())
             .args(args)
             // The environment is built from scratch rather than through `Instance::fjo_env`,
             // which supplies FJO_TOKEN. An environment token would satisfy every command below

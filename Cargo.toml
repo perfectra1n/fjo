@@ -7,6 +7,7 @@ members = [
     "crates/fjo-raw",
     "crates/fjo",
     "crates/fjo-itest",
+    "crates/fjo-testenv",
     "crates/xtask",
 ]
 
@@ -23,6 +24,7 @@ forgejo-core = { version = "0.1.0", path = "crates/forgejo-core" }
 forgejo-model = { version = "0.1.0", path = "crates/forgejo-model" }
 forgejo-client = { version = "0.1.0", path = "crates/forgejo-client" }
 fjo-raw = { version = "0.1.0", path = "crates/fjo-raw" }
+fjo-testenv = { version = "0.1.0", path = "crates/fjo-testenv" }
 
 # --- serde / data ---
 serde = { version = "1", features = ["derive"] }

@@ -27,6 +27,7 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use fjo_itest::{TestRepo, cover, instance_or_skip};
 
@@ -1504,6 +1505,62 @@ fn empty_notes_and_a_drafts_missing_tag_are_not_taken_for_done() {
     assert_eq!(code, 404, "the draft's tag survived --cleanup-tag");
 }
 
+/// Forgejo looks a release up by its tag ignoring case, so asking for `V1` answers with `v1`, whose
+/// tag deleting `V1` would then take. No command goes by such an answer.
+#[test]
+fn a_release_whose_tag_differs_in_case_is_not_the_one_asked_for() {
+    let inst = instance_or_skip!();
+    cover!(
+        porcelain: ["release view", "release create", "release delete"],
+        hits: ["repoGetReleaseByTag", "repoListReleases", "repoListAllGitRefs"]
+    );
+    let repo = TestRepo::create_initialized(inst, "release-case");
+    let slug = repo.slug();
+    inst.fjo(["release", "create", "v1-rc", "-R", &slug]).assert_ok("fjo release create");
+    let (code, body) = repo.api("GET", "releases/tags/V1-RC", None);
+    assert_eq!(code, 200, "Forgejo now tells the two apart: {body}");
+
+    for (verb, extra, exit) in
+        [("view", None, 5), ("delete", Some("--yes"), 5), ("create", None, 2)]
+    {
+        let args = ["release", verb, "V1-RC", "-R", &slug].into_iter().chain(extra);
+        let refused = inst.fjo(args);
+        assert_eq!(refused.code, Some(exit), "release {verb}: {}", refused.stderr);
+        assert!(refused.stderr.contains("v1-rc"), "release {verb}: {}", refused.stderr);
+    }
+    inst.fjo(["release", "view", "v1-rc", "-R", &slug]).assert_ok("fjo release view");
+}
+
+/// A release and its twin in another case: while both are there, the tag of the one cannot be
+/// deleted by name, though the other is a draft without one. Once `v1` is deleted, its tag is what
+/// Forgejo finds for `V1`, and it answers 404 for a release that is there.
+#[test]
+fn a_release_behind_a_tag_of_another_case_is_still_found() {
+    let inst = instance_or_skip!();
+    cover!(
+        porcelain: ["release view", "release edit", "release delete"],
+        hits: ["repoGetReleaseByTag", "repoListReleases", "repoListAllGitRefs"]
+    );
+    let repo = TestRepo::create_initialized(inst, "release-twin");
+    let slug = repo.slug();
+    inst.fjo(["release", "create", "v1-rc", "-R", &slug]).assert_ok("fjo release create");
+    inst.fjo(["release", "create", "other", "--draft", "-R", &slug]).assert_ok("create a draft");
+    inst.fjo(["release", "edit", "other", "--tag", "V1-RC", "-R", &slug])
+        .assert_ok("fjo release edit --tag");
+
+    let delete = ["release", "delete", "v1-rc", "--yes", "-R", &slug];
+    let refused = inst.fjo(delete.into_iter().chain(["--cleanup-tag"]));
+    assert_eq!(refused.code, Some(2), "{}", refused.stderr);
+    assert!(refused.stderr.contains("a release V1-RC"), "{}", refused.stderr);
+
+    inst.fjo(delete).assert_ok("fjo release delete");
+    let (code, body) = repo.api("GET", "releases/tags/V1-RC", None);
+    assert_eq!(code, 404, "Forgejo now looks past a tag without a release: {body}");
+    let found = inst.fjo(["release", "view", "V1-RC", "-R", &slug, "--json", "tag_name"]);
+    found.assert_ok("fjo release view");
+    assert_eq!(found.json()["tag_name"], "V1-RC", "{}", found.stdout);
+}
+
 // ----------------------------------------------------------------------------------- wiki
 
 /// `fjo wiki` end to end.
@@ -1592,6 +1649,19 @@ fn the_wiki_porcelain_creates_reads_edits_and_deletes_a_page() {
         Some(2),
         "create and edit should be two commits in the wiki repository: {body}"
     );
+
+    // `--web` prints the page's address in a pipe, and it must be a page Forgejo serves.
+    let (code, body) = repo.api("PATCH", "", Some(r#"{"private":false}"#));
+    assert_eq!(code, 200, "making the repository public: {body}");
+    let web = inst.fjo(["wiki", "view", "Getting Started", "--web", "-R", &repo.slug()]);
+    web.assert_ok("fjo wiki view --web");
+    let url = web.stdout.trim();
+    assert_eq!(url, format!("{}/{}/wiki/Getting-Started", inst.base_url, repo.slug()));
+    let status = Command::new("curl")
+        .args(["-s", "-o", "/dev/null", "-w", "%{http_code}", "--max-time", "30", url])
+        .output()
+        .expect("curl runs");
+    assert_eq!(String::from_utf8_lossy(&status.stdout).trim(), "200", "{url} is not a page");
 
     inst.fjo(["wiki", "delete", "Getting-Started", "--yes", "-R", &repo.slug()])
         .assert_ok("fjo wiki delete");
