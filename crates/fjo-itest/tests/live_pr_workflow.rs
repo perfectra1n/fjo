@@ -864,3 +864,145 @@ fn backport_picks_what_landed_onto_other_branches() {
     assert!(!worktree.exists());
     backport(&clone, &[&n_text, "--to", "main"]).assert_ok("nothing to do").assert_says("already");
 }
+
+// ------------------------------------------------------------------------------ create and edit
+
+/// `--fill-verbose` keeps each message whole. The maintainers' access is off for each pull request
+/// the API opens, also where the repository's default is on: Forgejo's web form alone reads that.
+/// So it takes a second request to turn on, and nobody but the author can.
+#[test]
+fn pr_create_fills_whole_messages_and_the_maintainers_access_is_asked_for() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["pr create", "pr edit"], hits: ["repoCreatePullRequest", "repoEditPullRequest"]);
+    let repo = TestRepo::create_initialized(inst, "pr-verbose");
+    let (code, body) = repo.api(
+        "PATCH",
+        "",
+        Some(r#"{"has_pull_requests":true,"default_allow_maintainer_edit":true}"#),
+    );
+    assert_eq!(code, 200, "{body}");
+    let dir = tempfile::tempdir().expect("a scratch directory");
+    let here = dir.path().join("clone");
+    repo.clone_to(&here);
+    commit_and_push(&here, "feature", "a.txt", "a\n", "feat: first\n\nwhy the first");
+    commit_on(&here, "feature", "b.txt", "b\n", "fix: second\n\nwhy the second");
+    let slug = repo.slug();
+    let create = |extra: &[&str]| {
+        let argv =
+            ["pr", "create", "-B", "main", "-R", &slug].into_iter().chain(extra.iter().copied());
+        inst.fjo_in(&here, argv)
+    };
+
+    create(&["--fill-verbose"]).assert_ok("the messages, and nothing about the access");
+    let pr = pull(&repo, 1);
+    assert_eq!(pr["title"], "feat: first", "{pr}");
+    let whole = "feat: first\n\nwhy the first\n\nfix: second\n\nwhy the second";
+    assert_eq!(pr["body"].as_str().map(str::trim_end), Some(whole), "{pr}");
+    assert_eq!(pr["allow_maintainer_edit"], false, "the repository's default is on: {pr}");
+
+    let edit = |flag: &str| inst.fjo(["pr", "edit", "1", flag, "-R", &slug]);
+    edit("--maintainer-edit").assert_ok("on");
+    assert_eq!(pull(&repo, 1)["allow_maintainer_edit"], true);
+    edit("--no-maintainer-edit").assert_ok("off");
+    assert_eq!(pull(&repo, 1)["allow_maintainer_edit"], false);
+    let other =
+        inst.scoped_user("pr-verbose", &["write:repository", "read:user"]).expect("an account");
+    let access = format!("collaborators/{}", other.name);
+    repo.api("PUT", &access, Some(r#"{"permission":"write"}"#));
+    inst.fjo_as(&other.token, ["pr", "edit", "1", "--maintainer-edit", "-R", &slug])
+        .assert_code(1, "somebody else's")
+        .assert_says("only the author of a pull request");
+
+    git(&here, &["checkout", "--quiet", "main"]);
+    commit_and_push(&here, "other", "c.txt", "c\n", "other");
+    create(&["--title", "other", "-b", "x", "--maintainer-edit"]).assert_ok("on from the start");
+    assert_eq!(pull(&repo, 2)["allow_maintainer_edit"], true);
+}
+/// An organization, removed with its repository when dropped.
+struct Org<'a> {
+    inst: &'a Instance,
+    name: String,
+}
+
+impl Drop for Org<'_> {
+    fn drop(&mut self) {
+        self.inst.api("DELETE", &format!("repos/{}/reviewed", self.name), None);
+        self.inst.api("DELETE", &format!("orgs/{}", self.name), None);
+    }
+}
+
+/// A team of the organization that owns the repository is asked beside the users, and withdrawn
+/// alone. On a repository a user owns, Forgejo answers a request for a team with a 201 and drops
+/// it: `fjo` refuses it first.
+#[test]
+fn pr_reviewers_are_added_to_and_include_teams() {
+    let inst = instance_or_skip!();
+    cover!(
+        porcelain: ["pr edit", "pr create", "pr view"],
+        hits: ["repoCreatePullReviewRequests", "repoDeletePullReviewRequests", "orgListTeams"]
+    );
+    let org = Org { inst, name: inst.unique_repo_name("prteams").replace('-', "") };
+    let make = |path: &str, body: &str| {
+        let (code, answer) = inst.api("POST", path, Some(body));
+        assert!((200..300).contains(&code), "POST {path}: HTTP {code}: {answer}");
+    };
+    make("orgs", &format!(r#"{{"username":"{}"}}"#, org.name));
+    make(
+        &format!("orgs/{}/teams", org.name),
+        r#"{"name":"Core","permission":"write","includes_all_repositories":true,"units":["repo.code","repo.pulls"]}"#,
+    );
+    make(
+        &format!("orgs/{}/repos", org.name),
+        r#"{"name":"reviewed","auto_init":true,"default_branch":"main"}"#,
+    );
+    let slug = format!("{}/reviewed", org.name);
+    make(
+        &format!("repos/{slug}/contents/f.txt"),
+        r#"{"content":"aGkK","branch":"main","new_branch":"feature","message":"add f"}"#,
+    );
+    let reader = inst.scoped_user("pr-teams", &["read:user"]).expect("an account");
+    let (code, _) = inst.api(
+        "PUT",
+        &format!("repos/{slug}/collaborators/{}", reader.name),
+        Some(r#"{"permission":"read"}"#),
+    );
+    assert_eq!(code, 204);
+
+    let team = format!("{}/core", org.name);
+    let run = |argv: &[&str]| inst.fjo(argv.iter().copied().chain(["-R", slug.as_str()]));
+    let create = ["pr", "create", "-B", "main", "-H", "feature", "--title", "t", "-b", "b"];
+    let with = |more: [&'static str; 1], who: &str| run(&[&create[..], &more, &[who]].concat());
+    with(["-r"], "elsewhere/core").assert_code(2, "another organization's team");
+    with(["-r"], &format!("{}/nope", org.name)).assert_code(5, "no such team");
+    let view = |field: &str, name: &str| {
+        let run = run(&["pr", "view", "1", "--json", field]);
+        let list = run.assert_ok("view").json()[field].clone();
+        let list = list.as_array().cloned().unwrap_or_default();
+        list.iter().filter_map(|t| t[name].as_str().map(str::to_owned)).collect::<Vec<_>>()
+    };
+    let teams = || view("requested_reviewers_teams", "name");
+    let users = || view("requested_reviewers", "login");
+    assert_eq!(run(&["pr", "view", "1"]).code, Some(5), "nothing was opened");
+    with(["-r"], &team).assert_ok("a team, whatever its case");
+    assert_eq!((teams(), users()), (vec!["Core".to_owned()], vec![]));
+    run(&["pr", "edit", "1", "--add-reviewer", &reader.name]).assert_ok("one more");
+    assert_eq!((teams(), users()), (vec!["Core".to_owned()], vec![reader.name.clone()]));
+    let shown = run(&["pr", "view", "1"]);
+    assert!(shown.stdout.contains(&format!("{}/Core", org.name)), "{}", shown.stdout);
+    run(&["pr", "edit", "1", "--remove-reviewer", &team]).assert_ok("the team alone");
+    assert_eq!((teams(), users()), (vec![], vec![reader.name.clone()]));
+
+    let own = TestRepo::create_initialized(inst, "prteams-user");
+    let dir = tempfile::tempdir().expect("a scratch directory");
+    let index = open_pull_request(&own, &dir.path().join("clone"), "feature", "f.txt").to_string();
+    let theirs = format!("{}/core", own.owner);
+    inst.fjo(["pr", "edit", &index, "--add-reviewer", &theirs, "-R", &own.slug()])
+        .assert_code(2, "a team on a user's repository")
+        .assert_says("which has no teams");
+    let (code, body) = own.api(
+        "POST",
+        &format!("pulls/{index}/requested_reviewers"),
+        Some(r#"{"team_reviewers":["core"]}"#),
+    );
+    assert_eq!((code, body.trim()), (201, "[]"), "what it is refused for");
+}

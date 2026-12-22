@@ -29,7 +29,8 @@ use serde_json::{Map, Value};
 
 use super::common;
 use super::head_branch::{Closed, HeadBranch};
-use crate::args::{PrSelector, UserArg, resolve_users};
+use super::reviewers::{self, Reviewers};
+use crate::args::{PrSelector, Principal, Switch, UserArg, resolve_users};
 use crate::cmd::issue::attachment::{self, AttachmentCmd};
 use crate::cmd::issue::board::{BoardEdit, Move};
 use crate::cmd::issue::comment::{self, CommentOpts, On};
@@ -417,14 +418,16 @@ pub async fn run_comment(
 
 #[derive(Debug, ClapArgs)]
 #[command(long_about = "\
-Edit a pull request: its text, base branch, labels, assignees, milestone, due date,
-dependencies or project board.
+Edit a pull request: its text, base branch, labels, assignees, reviewers, milestone,
+due date, dependencies or project board.
 
-Use --add-label/--remove-label and --add-assignee/--remove-assignee to change sets.
+Use --add-label/--remove-label, --add-assignee/--remove-assignee and
+--add-reviewer/--remove-reviewer to change sets: whoever is there already stays.
 Use --title for titles; -t is reserved for output templates.
 
   fjo pr edit --title 'Teach the parser about tabs'
   fjo pr edit 42 --add-label bug --remove-label needs-triage
+  fjo pr edit 42 --add-reviewer alice --add-reviewer acme/core
   fjo pr edit 42 -B main
   fjo pr edit 42 --deadline 2026-12-31 --add-blocked-by 41
   fjo pr edit 42 -e")]
@@ -458,6 +461,14 @@ pub struct EditArgs {
     #[arg(long, value_name = "USER")]
     pub remove_assignee: Vec<UserArg>,
 
+    /// Request a review from a user or a team of the repository's organization. Repeatable;
+    /// `@me` is you
+    #[arg(long, value_name = "USER|ORG/TEAM")]
+    pub add_reviewer: Vec<Principal>,
+    /// Withdraw the review request of a user or a team. Repeatable; `@me` is you
+    #[arg(long, value_name = "USER|ORG/TEAM")]
+    pub remove_reviewer: Vec<Principal>,
+
     /// Milestone, by title. An empty value clears it
     #[arg(short = 'm', long, value_name = "TITLE")]
     pub milestone: Option<String>,
@@ -470,15 +481,24 @@ pub struct EditArgs {
 
     #[command(flatten)]
     pub board: BoardEdit,
+
+    /// Let who may write to the base repository push to the head branch. Only the author of the
+    /// pull request can
+    #[arg(long, overrides_with = "no_maintainer_edit")]
+    pub maintainer_edit: bool,
+    /// Let them push to it no longer
+    #[arg(long, overrides_with = "maintainer_edit")]
+    pub no_maintainer_edit: bool,
 }
 
-/// `pr edit`'s label and assignee changes, each checked for a value both added and removed.
+/// `pr edit`'s changes to a set, each checked for a value both added and removed.
 ///
 /// Built by [`EditSets::check`] before the runtime exists, so the contradiction is refused with
 /// no credential lookup and no request; [`run_edit`] takes it rather than checking again.
 pub struct EditSets<'a> {
     labels: SetEdit<'a>,
     assignees: SetEdit<'a, UserArg>,
+    reviewers: SetEdit<'a, Principal>,
     links: Vec<Link>,
 }
 
@@ -488,12 +508,14 @@ impl<'a> EditSets<'a> {
     pub fn check(args: &'a EditArgs) -> Result<Self> {
         let labels = SetEdit::new(&args.add_label, &args.remove_label);
         let assignees = SetEdit::new(&args.add_assignee, &args.remove_assignee);
+        let reviewers = SetEdit::new(&args.add_reviewer, &args.remove_reviewer);
         labels.validate("label", Compare::IgnoreCase)?;
         assignees.validate("assignee", Compare::IgnoreCase)?;
+        reviewers.validate("reviewer", Compare::IgnoreCase)?;
         if args.title.as_ref().is_some_and(|t| t.trim().is_empty()) {
             return Err(usage("--title was given no text; a pull request needs a title"));
         }
-        Ok(Self { labels, assignees, links: args.links.links()? })
+        Ok(Self { labels, assignees, reviewers, links: args.links.links()? })
     }
 }
 
@@ -523,7 +545,7 @@ async fn edit(
     rt: &mut Runtime,
     globals: &GlobalOpts,
     args: &EditArgs,
-    EditSets { labels, assignees, links }: EditSets<'_>,
+    EditSets { labels, assignees, reviewers, links }: EditSets<'_>,
 ) -> Result<(PullRequest, Vec<String>)> {
     let api = support::api(rt);
     let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
@@ -573,6 +595,12 @@ async fn edit(
     let resolved = futures::join!(resolve_milestone, resolve_labels, resolve_assignees);
     let (milestone, labels, assignees) = (resolved.0?, resolved.1?, resolved.2?);
     let links = Links::find(&api, &found.slug, Some(found.pr.number), links).await?;
+    let who: Vec<&Principal> = reviewers.add.iter().chain(reviewers.remove).collect();
+    reviewers::check(&api, &found.slug, &who).await?;
+    let ask = Reviewers::resolve(&api, reviewers.add).await?;
+    let withdraw = Reviewers::resolve(&api, reviewers.remove).await?;
+    ask.apart_from(&withdraw)?;
+    let allow = Switch::from_flags(args.maintainer_edit, args.no_maintainer_edit).get();
     let board = Move::asked(rt, &found.slug, &args.board).await?;
     let issue = match &board {
         // A pull request's own id is another number, and the board takes the issue's.
@@ -629,8 +657,8 @@ async fn edit(
         body.insert("assignees".to_owned(), Value::from(names.clone()));
     }
 
-    let nothing = !relabels && body.is_empty() && milestone.is_none();
-    if nothing && links.is_empty() && board.is_none() {
+    let nothing = !relabels && body.is_empty() && milestone.is_none() && allow.is_none();
+    if nothing && ask.is_empty() && withdraw.is_empty() && links.is_empty() && board.is_none() {
         return Err(usage(
             "no changes specified; see `fjo pr edit --help` for settings".to_owned(),
         ));
@@ -695,8 +723,58 @@ async fn edit(
     if let (Some(board), Some(id)) = (&board, issue) {
         board.write(rt, slug, (number, id), &mut rest).await?;
     }
+    let mut notes = labels.notes;
+    for name in withdraw.that_are(false, &updated, slug) {
+        notes.push(format!("{name} was not asked to review; nothing to withdraw"));
+    }
+    if let Some(allow) = allow {
+        updated = allow_maintainers(rt, slug, updated, allow, &mut rest).await?;
+    }
+    let at = At { api: &api, slug, term: rt.term() };
+    let view = support::Reach::of(globals).in_repo("pr view", slug).operand(&number.to_string());
+    updated = reviewers::write(at, updated, (&ask, &withdraw), view, &mut rest).await?;
     rest.finish()?;
-    Ok((updated, labels.notes))
+    Ok((updated, notes))
+}
+
+/// Say whether who may write to the base repository may push to the head branch of `pr`, and
+/// answer the pull request as it then is. Only its author can, and only while they may write to the
+/// head repository (`SetAllowEdits` in `services/pull/edits.go`).
+pub async fn allow_maintainers(
+    rt: &Runtime,
+    slug: &RepoSlug,
+    pr: PullRequest,
+    allow: bool,
+    rest: &mut Rest,
+) -> Result<PullRequest> {
+    let number = pr.number;
+    let (flag, may) = match allow {
+        true => ("--maintainer-edit", "may push to"),
+        false => ("--no-maintainer-edit", "may no longer push to"),
+    };
+    let step = "change whether maintainers may push to the head branch".to_owned();
+    let body = serde_json::json!({ "allow_maintainer_edit": allow });
+    match patch(rt, slug, number.get(), body).await {
+        Ok(now) if now.allow_maintainer_edit == allow => {
+            rest.done(format!("maintainers {may} the head branch of #{number}"));
+            return Ok(now);
+        }
+        Ok(_) => {
+            let e = usage("Forgejo accepted it and left it as it was");
+            rest.failed_apart(&step, e, None)?;
+        }
+        Err(e) => {
+            let e = match e.ctx.status {
+                Some(403) => e.with_hint(
+                    "only the author of a pull request can change this, with write access to its \
+                     head branch",
+                ),
+                _ => e,
+            };
+            rest.failed(step, e, |cmd| cmd.flag(flag))?;
+        }
+    }
+    Ok(pr)
 }
 
 /// Forgejo leaves the base branch of a merged pull request as it is, and answers with success.

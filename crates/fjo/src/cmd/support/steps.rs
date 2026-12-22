@@ -377,9 +377,8 @@ mod tests {
                     ("POST repos/o/r/pulls/5/requested_reviewers", 403, NO),
                 ],
                 &["#5 was opened (https://forge.test/o/r/pulls/5)"],
-                "request the reviews",
-                &["fjo api -X POST repos/o/r/pulls/5/requested_reviewers -f 'reviewers[]=ann' \
-                   -f 'reviewers[]=bob'"],
+                "ask ann, bob to review",
+                &["fjo pr edit 5 -R o/r --add-reviewer ann --add-reviewer bob"],
             ),
             (
                 &["pr", "reply", "5", "--to", "123", "-b", "ok", "--resolve"],

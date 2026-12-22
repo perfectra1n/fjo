@@ -58,17 +58,17 @@ use forgejo_client::Api;
 use forgejo_core::context::RepoContext;
 use forgejo_core::context::git::{AgitPush, AgitRef, FetchSpec, GitCtx};
 use forgejo_core::dry_run::shell_word;
-use forgejo_core::error::render::Carried;
+use forgejo_core::error::render::Command;
 use forgejo_core::error::{ErrorKind, StepFailure};
-use forgejo_core::http::encode;
 use forgejo_core::types::RepoSlug;
 use forgejo_core::types::ids::{IssueIndex, LabelId};
 use forgejo_core::{Error, Result};
-use forgejo_model::{CreatePullRequestOption, PullRequest, PullReviewRequestOptions};
+use forgejo_model::{CreatePullRequestOption, PullRequest};
 use futures::StreamExt;
 
 use super::common;
-use crate::args::{DueDay, StateFilter, UserArg, resolve_users};
+use super::reviewers::{self, Reviewers};
+use crate::args::{DueDay, Principal, StateFilter, Switch, UserArg, resolve_users};
 
 use crate::cmd::issue::board::Move;
 use crate::cmd::issue::meta::{At, Links, LinksArg, Rest, Written, offset_of};
@@ -117,6 +117,10 @@ pub struct Args {
     #[arg(long)]
     pub fill_first: bool,
 
+    /// Take the title from the first commit, and the body from the whole message of each
+    #[arg(long, conflicts_with_all = ["fill", "fill_first"])]
+    pub fill_verbose: bool,
+
     /// Open as a draft. Forgejo marks drafts with a `WIP:` title prefix
     #[arg(short = 'd', long)]
     pub draft: bool,
@@ -152,9 +156,17 @@ pub struct Args {
     #[arg(short = 'p', long, value_name = "TITLE")]
     pub project: Option<String>,
 
-    /// Request a review. Repeatable; `@me` is you
-    #[arg(short = 'r', long, value_name = "USER")]
-    pub reviewer: Vec<UserArg>,
+    /// Request a review from a user or a team of the repository's organization. Repeatable;
+    /// `@me` is you
+    #[arg(short = 'r', long, value_name = "USER|ORG/TEAM")]
+    pub reviewer: Vec<Principal>,
+
+    /// Let who may write to the base repository push to the head branch
+    #[arg(long, conflicts_with_all = ["no_maintainer_edit", "agit"])]
+    pub maintainer_edit: bool,
+    /// Do not let them, which is the default
+    #[arg(long, conflicts_with = "agit")]
+    pub no_maintainer_edit: bool,
 
     /// Reuse the title and body saved by a run that failed
     #[arg(long)]
@@ -175,6 +187,12 @@ pub struct Args {
     /// Git remote to push through. Defaults to whichever remote names the base repository
     #[arg(long, value_name = "NAME")]
     pub remote: Option<String>,
+}
+
+impl Args {
+    fn fills(&self) -> bool {
+        self.fill || self.fill_first || self.fill_verbose
+    }
 }
 
 pub async fn run(
@@ -252,6 +270,7 @@ async fn open(
                 ("--editor", args.body.editor),
                 ("--fill", args.fill),
                 ("--fill-first", args.fill_first),
+                ("--fill-verbose", args.fill_verbose),
                 ("--draft", args.draft),
                 ("--assignee", !args.assignee.is_empty()),
                 ("--label", !args.label.is_empty()),
@@ -261,6 +280,8 @@ async fn open(
                 ("--blocks", !args.links.blocks.is_empty()),
                 ("--project", args.project.is_some()),
                 ("--reviewer", !args.reviewer.is_empty()),
+                ("--maintainer-edit", args.maintainer_edit),
+                ("--no-maintainer-edit", args.no_maintainer_edit),
                 ("--recover", args.recover),
                 ("--agit", args.agit),
             ],
@@ -274,7 +295,7 @@ async fn open(
     // remote-tracking ref can be any amount behind, and every commit it is missing used to
     // end up in the title and body (fjo#30). Asked for only when filling, for the same reason
     // the default branch is only asked for when `--base` is missing.
-    let server_base = if args.fill || args.fill_first {
+    let server_base = if args.fills() {
         api.repo()
             .get_branch(&slug.owner, &slug.name, &base)
             .await?
@@ -295,9 +316,8 @@ async fn open(
     if !args.body.editor {
         recovery.save(&draft);
     }
-    let opening =
-        Opening { rt, globals, api: &api, args, slug: &slug, base: &base, head: head.as_deref() };
-    let Opened { pr, reviewers, links, unread } =
+    let opening = Opening { rt, api: &api, args, slug: &slug, base: &base, head: head.as_deref() };
+    let Opened { mut pr, reviewers, links, unread } =
         match opening.open(draft, remote, &mut recovery).await {
             Ok(opened) => opened,
             Err(e) => {
@@ -308,49 +328,70 @@ async fn open(
     recovery.discard();
 
     let edit = support::Reach::of(globals).in_repo("pr edit", &slug);
-    if let Some(Unread { number }) = unread
-        && !(reviewers.is_empty() && links.is_empty() && board.is_none())
-    {
-        let number = number.map_or_else(|| "NUMBER".to_owned(), |n| n.to_string());
+    let number = unread.as_ref().map_or(Some(pr.number.get()), |unread| unread.number);
+    let number = number.map_or_else(|| "NUMBER".to_owned(), |n| n.to_string());
+    let edit = edit.operand(&number);
+    if args.agit {
+        agit_leftovers(args, edit.clone());
+    }
+    if unread.is_some() {
         let why = "the pull request could not be read back, so this was not tried";
-        let mut failed = Vec::new();
-        let mut retry: Vec<Carried> = Vec::new();
-        if !links.is_empty() || board.is_some() {
-            let again = links.flags(edit.operand(&number));
-            retry.push(board.map_or(again.clone(), |board| board.flag(again)).into());
+        let asked = [
+            (!links.is_empty(), "record its dependencies"),
+            (board.is_some(), "put it on its board"),
+            (!reviewers.is_empty(), "request the reviews"),
+        ];
+        let failed: Vec<_> = asked
+            .into_iter()
+            .filter(|(asked, _)| *asked)
+            .map(|(_, step)| (step.to_owned(), StepFailure::from(why)))
+            .collect();
+        if !failed.is_empty() {
+            let again = links.flags(edit);
+            let again = board.map_or(again.clone(), |board| board.flag(again));
+            let retry = vec![reviewers.flags(again, &slug).into()];
+            let (what, done) = ("the pull request was opened by the push".to_owned(), Vec::new());
+            return Err(Error::new(ErrorKind::PartlyDone { what, done, failed, retry }));
         }
-        if !links.is_empty() {
-            failed.push(("record its dependencies".to_owned(), StepFailure::from(why)));
-        }
-        if board.is_some() {
-            failed.push(("put it on its board".to_owned(), StepFailure::from(why)));
-        }
-        if !reviewers.is_empty() {
-            failed.push(("request the reviews".to_owned(), StepFailure::from(why)));
-            retry.extend(ask_reviewers(&reviewers, &slug, &number));
-        }
-        let what = "the pull request was opened by the push".to_owned();
-        return Err(Error::new(ErrorKind::PartlyDone { what, done: Vec::new(), failed, retry }));
     }
     let mut steps = Steps::default();
     steps.done(format!("#{} was opened ({})", pr.number, pr.html_url));
-    let number = pr.number.to_string();
-    let mut rest = Rest::after(steps, edit.operand(&number));
+    let mut rest = Rest::after(steps, edit);
     // Over AGit the push may have been to a pull request that was there before.
     let written = if args.agit { Written::Before } else { Written::Now };
     let at = At { api: &api, slug: &slug, term: rt.term() };
     links.write(at, pr.number, written, &mut rest).await?;
-    if let Err(e) = request_reviews(&api, &reviewers, &slug, &pr).await {
-        let other = ask_reviewers(&reviewers, &slug, &number);
-        rest.failed_apart("request the reviews", e, other)?;
+    // Off for each pull request the API makes, whatever the repository's setting for new ones: only
+    // the web page's form goes by that.
+    let allow = Switch::from_flags(args.maintainer_edit, args.no_maintainer_edit).get();
+    if let Some(allow) = allow.filter(|allow| *allow != pr.allow_maintainer_edit) {
+        pr = super::state::allow_maintainers(rt, &slug, pr, allow, &mut rest).await?;
     }
+    let nobody = Reviewers::default();
+    let view = support::Reach::of(globals).in_repo("pr view", &slug).operand(&number);
+    pr = reviewers::write(at, pr, (&reviewers, &nobody), view, &mut rest).await?;
     Ok(Some((pr, slug, rest)))
+}
+
+/// Say how to give the pull request that a push opened what no push option carries.
+fn agit_leftovers(args: &Args, edit: Command) {
+    let users = args.assignee.iter().map(|u| ("--add-assignee", u.to_string()));
+    let labels = args.label.iter().map(|l| ("--add-label", l.clone()));
+    let milestone = args.milestone.iter().map(|m| ("--milestone", m.clone()));
+    let due = args.deadline.iter().map(|d| ("--deadline", d.to_string()));
+    let mut left = users.chain(labels).chain(milestone).chain(due).peekable();
+    if left.peek().is_some() {
+        let edit = left.fold(edit, |cmd, (flag, value)| cmd.flag_value(flag, &value));
+        support::warn(&format!(
+            "a push carries the title and the description alone: `{edit}` sets the assignees, the \
+             labels, the milestone and the due date"
+        ));
+    }
 }
 
 /// One run of the command, with what it knows once its base branch is known.
 struct Opening<'a> {
     rt: &'a Runtime,
-    globals: &'a GlobalOpts,
     api: &'a Api,
     args: &'a Args,
     slug: &'a RepoSlug,
@@ -370,7 +411,7 @@ enum Route {
 /// The pull request [`Opening::open`] opened, and who is to review it.
 struct Opened {
     pr: PullRequest,
-    reviewers: Vec<String>,
+    reviewers: Reviewers,
     links: Links,
     unread: Option<Unread>,
 }
@@ -394,8 +435,10 @@ impl Opening<'_> {
         recovery: &mut Recovery<'_>,
     ) -> Result<Opened> {
         let args = self.args;
-        // `@me` is looked up before anything is sent too.
-        let reviewers = resolve_users(self.api, &args.reviewer).await?;
+        // A team that cannot review is refused, and `@me` looked up, before anything is sent.
+        let who: Vec<_> = args.reviewer.iter().collect();
+        reviewers::check(self.api, self.slug, &who).await?;
+        let reviewers = Reviewers::resolve(self.api, &args.reviewer).await?;
         let links = Links::find(self.api, self.slug, None, args.links.links()?).await?;
         let route = match self.head {
             None => self.agit_route(remote)?,
@@ -498,7 +541,7 @@ impl Draft {
     ) -> Result<Self> {
         let mut draft = if args.recover { load(rt, slug)? } else { Self::default() };
 
-        if args.fill || args.fill_first {
+        if args.fills() {
             let range = fill_range(rt.git(), base, remote, server_base)?;
             let filled = fill(rt.git(), args, &range.revs)?;
             // Said out loud, so a fill that swept up commits the branch never had is visible
@@ -613,9 +656,13 @@ fn load(rt: &Runtime, slug: &RepoSlug) -> Result<Draft> {
 /// `None` for one over AGit.
 fn replay(args: &Args, head: Option<&str>) -> String {
     let mut words = "pr create --recover".to_owned();
-    for (flag, set) in
-        [("--draft", args.draft), ("--agit", args.agit), ("--force-push", args.force_push)]
-    {
+    for (flag, set) in [
+        ("--draft", args.draft),
+        ("--maintainer-edit", args.maintainer_edit),
+        ("--no-maintainer-edit", args.no_maintainer_edit),
+        ("--agit", args.agit),
+        ("--force-push", args.force_push),
+    ] {
         if set {
             words.push_str(&format!(" {flag}"));
         }
@@ -635,7 +682,7 @@ fn replay(args: &Args, head: Option<&str>) -> String {
         ("--project", one(&args.project)),
         ("--label", args.label.clone()),
         ("--assignee", users(&args.assignee)),
-        ("--reviewer", users(&args.reviewer)),
+        ("--reviewer", args.reviewer.iter().map(ToString::to_string).collect()),
     ] {
         for value in values {
             let value = forgejo_core::http::redact::name(&value).into_owned();
@@ -646,11 +693,12 @@ fn replay(args: &Args, head: Option<&str>) -> String {
     words
 }
 
-/// `--fill` / `--fill-first`: a title and body from the commits on this branch.
+/// `--fill`, `--fill-first`, `--fill-verbose`: a title and body from the commits on this branch.
 ///
 /// One commit means the title is its subject and the body its message — which is what everybody
 /// means by "just use my commit". Several commits mean the subjects become a list, because gluing
-/// four commit messages together produces something no human would have written.
+/// four commit messages together produces something no human would have written; `--fill-verbose`
+/// asks for just that, oldest first.
 fn fill(git: &dyn GitCtx, args: &Args, range: &str) -> Result<Filled> {
     // Counted and chosen from the same records: the commits with a subject.
     let records = git.commit_records(range)?;
@@ -660,6 +708,14 @@ fn fill(git: &dyn GitCtx, args: &Args, range: &str) -> Result<Filled> {
     let title = first.subject.clone();
     if args.fill_first || commits == 1 {
         return Ok(Filled { draft: Draft { title, body: first.body.clone() }, commits });
+    }
+    if args.fill_verbose {
+        let whole = with_subject.iter().map(|m| match m.body.trim_end() {
+            "" => m.subject.clone(),
+            body => format!("{}\n\n{body}", m.subject),
+        });
+        let body = whole.collect::<Vec<_>>().join("\n\n") + "\n";
+        return Ok(Filled { draft: Draft { title, body }, commits });
     }
     let body =
         with_subject.iter().map(|m| format!("* {}", m.subject)).collect::<Vec<_>>().join("\n")
@@ -805,39 +861,6 @@ fn head_for(rt: &Runtime, repo: &RepoContext, args: &Args) -> Result<String> {
     support::resolve::current_branch_of(rt.git(), repo, "-H/--head")
 }
 
-/// The request [`request_reviews`] sends, as a command: no other one asks for a review. `None`
-/// for a repository no path can hold, which no request held either.
-fn ask_reviewers(reviewers: &[String], slug: &RepoSlug, number: &str) -> Option<Carried> {
-    let (owner, name) = (encode::seg(&slug.owner).ok()?, encode::seg(&slug.name).ok()?);
-    let path = format!("repos/{owner}/{name}/pulls/{number}/requested_reviewers");
-    let mut cmd = support::command("api -X POST").operand(&path);
-    for user in reviewers {
-        cmd = cmd.flag_value("-f", &format!("reviewers[]={user}"));
-    }
-    Some(cmd.into())
-}
-
-async fn request_reviews(
-    api: &Api,
-    reviewers: &[String],
-    slug: &RepoSlug,
-    pr: &PullRequest,
-) -> Result<()> {
-    if reviewers.is_empty() {
-        return Ok(());
-    }
-    // A separate endpoint: `CreatePullRequestOption` has no reviewers field, so this is the second
-    // call that makes `-r` work at all — the kind of orchestration layer 3 exists for.
-    let body = PullReviewRequestOptions {
-        reviewers: Some(reviewers.to_vec()),
-        team_reviewers: Some(Vec::new()),
-    };
-    api.repo()
-        .create_pull_review_requests(&slug.owner, &slug.name, pr.number.get(), &body)
-        .await
-        .map(|_| ())
-}
-
 // ------------------------------------------------------------------------------------------ AGit
 
 impl Opening<'_> {
@@ -862,7 +885,7 @@ impl Opening<'_> {
         to: AgitRef,
         topic: &str,
     ) -> Result<(PullRequest, Option<Unread>)> {
-        let Self { rt, globals, args, slug, base, .. } = *self;
+        let Self { rt, args, slug, base, .. } = *self;
         // The refspec, the push options and the three rules above all live in
         // `forgejo_core::context::git::agit`, so the shape of an AGit push is described in one place
         // and a test can assert on the argv rather than on a real server's answer.
@@ -870,23 +893,6 @@ impl Opening<'_> {
             .with_title(&draft.title)
             .with_body(&draft.body)
             .forced(args.force_push);
-
-        if !args.assignee.is_empty()
-            || !args.label.is_empty()
-            || args.milestone.is_some()
-            || args.deadline.is_some()
-        {
-            // Said once, plainly, rather than silently dropping the flags: AGit carries only the title
-            // and description, and the rest have to be applied afterwards.
-            support::note(
-                rt.term(),
-                &format!(
-                    "AGit push options carry only the title and description; apply assignees, labels, \
-                 the milestone and the due date with `{}` once the pull request exists",
-                    support::Reach::of(globals).in_repo("pr edit", slug).operand("NUMBER")
-                ),
-            );
-        }
 
         // Under `--dry-run` the push below is withheld by `rt.git()` and reported with the rest.
         let argv = render_argv(&push.to_push_spec().argv());
@@ -1185,8 +1191,8 @@ mod tests {
             assert_eq!(e.exit_code(), 1, "{e:?}");
             let said =
                 forgejo_core::error::render::render(&e, forgejo_core::error::render::Color::Never);
-            let command = format!("repos/o/r/pulls/{number}/requested_reviewers");
-            assert!(said.contains(&command) && said.contains("reviewers[]=bob"), "{said}");
+            let command = format!("fjo pr edit {number} --host forge.test -R o/r");
+            assert!(said.contains(&format!("{command} --add-reviewer bob")), "{said}");
         }
     }
 
@@ -1198,7 +1204,7 @@ mod tests {
         use forgejo_core::http::transport::Canned;
         let pr = r#"{"id":60,"number":6,"title":"T","html_url":"https://forge.test/o/r/pulls/6"}"#;
         for (flags, step) in [
-            (["-r", "bob"], "request the reviews"),
+            (["-r", "bob"], "ask bob to review"),
             (["--blocked-by", "7"], "record that #6 is blocked by #7"),
         ] {
             let no = || Canned::json(403, r#"{"message":"no"}"#);

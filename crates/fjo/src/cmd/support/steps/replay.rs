@@ -47,7 +47,7 @@ impl Forge {
             "pull": {"id": 60, "number": 6, "title": "T", "state": "open",
                 "html_url": "https://forge.test/o/r/pulls/6",
                 "milestone": {"id": 4, "title": "1.0"},
-                "head": side("fix/a"), "base": side("main")},
+                "head": side("fix/a"), "base": side("main"), "requested_reviewers": []},
             "branches": ["main", "fix/a"],
             "reviewers": [],
             "resolved": [],
@@ -175,6 +175,9 @@ impl Forge {
             }
             ("POST", ["repos", "o", "r", "pulls", "6", "requested_reviewers"]) => {
                 push(&mut s["reviewers"], sent["reviewers"].clone());
+                for login in sent["reviewers"].as_array().into_iter().flatten() {
+                    push(&mut s["pull"]["requested_reviewers"], json!({"login": login}));
+                }
                 (201, json!([]))
             }
             ("GET", ["repos", "o", "r", "pulls", "6", "reviews"]) => {

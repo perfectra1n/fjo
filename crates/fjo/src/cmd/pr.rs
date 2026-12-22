@@ -44,6 +44,7 @@ pub mod merge;
 pub mod pin;
 pub mod record;
 pub mod review;
+mod reviewers;
 pub mod state;
 pub mod threads;
 pub mod update;
@@ -98,7 +99,7 @@ pub enum Cmd {
     #[command(about = "Add a comment to a pull request, or edit or delete one")]
     Comment(state::CommentArgs),
     #[command(about = "Change a pull request's title, body, base or metadata")]
-    Edit(state::EditArgs),
+    Edit(Box<state::EditArgs>),
     #[command(about = "State, mergeability and checks, at a glance")]
     Status(checks::StatusArgs),
     #[command(about = "CI checks (exit code 8 while pending)")]

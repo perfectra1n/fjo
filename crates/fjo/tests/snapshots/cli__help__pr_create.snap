@@ -45,6 +45,9 @@ Options:
       --fill-first
           Take the title and body from the first commit only
 
+      --fill-verbose
+          Take the title from the first commit, and the body from the whole message of each
+
   -d, --draft
           Open as a draft. Forgejo marks drafts with a `WIP:` title prefix
 
@@ -75,8 +78,15 @@ Options:
   -p, --project <TITLE>
           Put it on this project board, by title: the repository's, or else its owner's
 
-  -r, --reviewer <USER>
-          Request a review. Repeatable; `@me` is you
+  -r, --reviewer <USER|ORG/TEAM>
+          Request a review from a user or a team of the repository's organization. Repeatable; `@me`
+          is you
+
+      --maintainer-edit
+          Let who may write to the base repository push to the head branch
+
+      --no-maintainer-edit
+          Do not let them, which is the default
 
       --recover
           Reuse the title and body saved by a run that failed

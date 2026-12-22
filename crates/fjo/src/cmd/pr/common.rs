@@ -454,11 +454,9 @@ pub fn detail(pr: &PullRequest, term: &Term, body: bool) -> String {
             pr.assignees.iter().map(|u| u.login.clone()).collect::<Vec<_>>().join(", "),
         ));
     }
-    if !pr.requested_reviewers.is_empty() {
-        facts.push((
-            "reviewers",
-            pr.requested_reviewers.iter().map(|u| u.login.clone()).collect::<Vec<_>>().join(", "),
-        ));
+    let reviewers = super::reviewers::requested(pr);
+    if !reviewers.is_empty() {
+        facts.push(("reviewers", reviewers.join(", ")));
     }
     if let Some(m) = &pr.milestone {
         facts.push(("milestone", m.title.clone()));

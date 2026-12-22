@@ -196,6 +196,8 @@ mod tests {
             ("fjo admin user create username", "names an account that does not exist yet"),
         ];
         let user_arg = std::any::TypeId::of::<super::UserArg>();
+        // A user in the same type, or a team.
+        let principal = std::any::TypeId::of::<super::Principal>();
         let mut offenders = Vec::new();
         for (path, arg) in built_arguments() {
             if path.starts_with("fjo raw")
@@ -211,7 +213,8 @@ mod tests {
                     .into_iter()
                     .flatten()
                     .any(|v| USER_VALUES.contains(&v.as_str()));
-            if !user_valued || arg.get_value_parser().type_id() == user_arg {
+            let parsed = arg.get_value_parser().type_id();
+            if !user_valued || parsed == user_arg || parsed == principal {
                 continue;
             }
             let at = format!("{path} {id}");
