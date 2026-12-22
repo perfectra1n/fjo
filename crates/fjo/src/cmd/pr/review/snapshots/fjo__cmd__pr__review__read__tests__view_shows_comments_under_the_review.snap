@@ -1,0 +1,25 @@
+---
+source: crates/fjo/src/cmd/pr/review/read.rs
+expression: "testing::output_report(runs, &fake(), testing::checkout)"
+---
+$ fjo pr review view 42 -R o/r --review 11
+Review	11
+Reviewer	carol
+State	COMMENT
+Submitted	-
+Commit	abc
+Flags	-
+URL	https://forge.test/o/r/pulls/42#pullrequestreview-11
+
+see **inline**
+
+src/a.rs:3  carol
+rename this
+-> ok
+
+$ fjo pr review view 42 -R o/r --review 11 --json id,body
+{"id":11,"body":"see **inline**"}
+-> ok
+
+$ fjo pr review view 42 -R o/r --review 99
+-> exit 5: there is no review 99

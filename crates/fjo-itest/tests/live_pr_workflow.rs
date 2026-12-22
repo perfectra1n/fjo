@@ -416,3 +416,164 @@ fn pr_list_local_matches_branches() {
         .assert_ok("the human view")
         .assert_says("feature");
 }
+
+/// The reviews of a pull request, as `(id, state, comments, text)`.
+fn reviews(repo: &TestRepo<'_>, index: i64) -> Vec<(i64, String, i64, String)> {
+    let (code, body) = repo.api("GET", &format!("pulls/{index}/reviews"), None);
+    assert_eq!(code, 200, "{body}");
+    let all: serde_json::Value = serde_json::from_str(&body).expect("reviews");
+    let text = |v: &serde_json::Value| v.as_str().unwrap_or_default().to_owned();
+    all.as_array()
+        .expect("a list")
+        .iter()
+        .map(|r| {
+            let n = |k: &str| r[k].as_i64().unwrap_or_default();
+            (n("id"), text(&r["state"]), n("comments_count"), text(&r["body"]))
+        })
+        .collect()
+}
+
+/// A draft keeps its text and its comments until it is submitted, and nothing else publishes it:
+/// Forgejo itself would make an unrelated review part of it.
+#[test]
+fn a_pending_review_is_added_to_submitted_and_never_published_by_another() {
+    let inst = instance_or_skip!();
+    cover!(
+        porcelain: ["pr review", "pr review submit", "pr review list", "pr review view",
+                    "pr review delete"],
+        hits: ["repoCreatePullReview", "repoSubmitPullReview", "repoListPullReviews",
+               "repoGetPullReview", "repoGetPullReviewComments", "repoDeletePullReview"]
+    );
+    let repo = TestRepo::create_initialized(inst, "pr-review-draft");
+    let dir = tempfile::tempdir().expect("a scratch directory");
+    let index = open_pull_request(&repo, &dir.path().join("clone"), "feature", "f.txt");
+    let (n, slug) = (index.to_string(), repo.slug());
+    let review = |words: &[&str]| inst.fjo([&["pr", "review"], words, &["-R", &slug]].concat());
+
+    // Refused here: Forgejo answers `review event PENDING requires a body`, comments or not.
+    let bare = review(&[&n, "--pending", "--line", "f.txt:1=one", "--no-input"]);
+    bare.assert_code(2, "a pending review without a text");
+    review(&[&n, "--pending", "-b", "my notes", "--line", "f.txt:1=one"]).assert_ok("a draft");
+    review(&[&n, "--pending", "--line", "f.txt:1=two"]).assert_ok("one more comment in it");
+    let made = reviews(&repo, index);
+    assert_eq!(made.len(), 1, "one draft: {made:?}");
+    let id = made[0].0;
+    assert_eq!(made[0], (id, "PENDING".to_owned(), 2, "my notes".to_owned()));
+
+    let refused = review(&[&n, "-c", "-b", "unrelated"]);
+    refused.assert_code(1, "a review next to a draft");
+    assert!(refused.stderr.contains("pr review submit"), "{}", refused.stderr);
+    assert_eq!(reviews(&repo, index), made, "and the draft is as it was");
+
+    let id = id.to_string();
+    review(&["view", &n, "--review", &id]).assert_ok("view").assert_says("f.txt:1");
+    review(&["submit", &n, "--comment"]).assert_ok("submit").assert_says("Submitted review");
+    assert_eq!(reviews(&repo, index)[0].1, "COMMENT");
+    assert_eq!(reviews(&repo, index)[0].3, "my notes", "with the text it had");
+    review(&["list", &n]).assert_ok("list").assert_says("COMMENT");
+    review(&["submit", &n, "--comment"]).assert_code(5, "nothing left to submit");
+    review(&["delete", &n, "--review", &id, "--yes"]).assert_ok("delete");
+    assert!(reviews(&repo, index).is_empty());
+}
+
+/// Where Forgejo files an inline comment, or fails to: a renamed file has another name in each
+/// version, and a line the old version does not have is a 500 that leaves the comments before it.
+#[test]
+fn inline_comments_land_on_the_line_and_the_version_they_name() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["pr review", "pr review delete"], hits: ["repoCreatePullReview"]);
+    let repo = TestRepo::create_initialized(inst, "pr-review-lines");
+    let dir = tempfile::tempdir().expect("a scratch directory");
+    let clone = dir.path().join("clone");
+    repo.clone_to(&clone);
+    let lines: String = (1..=20).map(|n| format!("line {n}\n")).collect();
+    commit_and_push(&clone, "main", "old.txt", &lines, "a file");
+    git(&clone, &["checkout", "--quiet", "-b", "feature"]);
+    git(&clone, &["mv", "old.txt", "new.txt"]);
+    commit_and_push(&clone, "renamed", "new.txt", &lines.replace("line 2\n", "2\n"), "rename");
+    let index = open_from(&repo, "renamed", "a rename");
+    let (n, slug) = (index.to_string(), repo.slug());
+    let first = git(&clone, &["rev-parse", "HEAD"]).trim().to_owned();
+
+    let sent = inst.fjo([
+        "pr",
+        "review",
+        &n,
+        "-R",
+        &slug,
+        "--line",
+        "new.txt:2=now",
+        "--old-line",
+        "new.txt:2=was",
+        "--json",
+        "id,comments_count",
+    ]);
+    sent.assert_ok("a comment on each side of a renamed file");
+    assert_eq!(sent.json()["comments_count"], 2);
+    let id = sent.json()["id"].to_string();
+    let (_, body) = repo.api("GET", &format!("pulls/{n}/reviews/{id}/comments"), None);
+    let comments: serde_json::Value = serde_json::from_str(&body).expect("comments");
+    let find = |text: &str| {
+        let all = comments.as_array().expect("a list");
+        all.iter().find(|c| c["body"] == text).unwrap_or_else(|| panic!("{text}: {body}")).clone()
+    };
+    assert_eq!((&find("now")["path"], &find("now")["position"]), (&"new.txt".into(), &2.into()));
+    let was = find("was");
+    assert_eq!((&was["path"], &was["original_position"]), (&"old.txt".into(), &2.into()));
+
+    for (flag, spec) in [("--line", "new.txt:19=x"), ("--line", "nope.txt:1=x")] {
+        inst.fjo(["pr", "review", &n, "-R", &slug, flag, spec]).assert_code(2, spec);
+    }
+
+    // A commit's own line numbers are not checked, and this one the old version does not have.
+    let failed = inst.fjo([
+        "pr",
+        "review",
+        &n,
+        "-R",
+        &slug,
+        "--commit",
+        &first[..10],
+        "--line",
+        "new.txt:1=kept",
+        "--old-line",
+        "old.txt:999=not there",
+    ]);
+    failed.assert_code(7, "Forgejo fails on the second comment");
+    assert!(failed.stderr.contains("one inline comment"), "{}", failed.stderr);
+    let left = reviews(&repo, index).into_iter().find(|r| r.1 == "PENDING").expect("a draft");
+    assert!(failed.stderr.contains(&format!("--review {}`", left.0)), "{}", failed.stderr);
+}
+
+/// A dismissal needs somebody else's verdict: nobody approves their own pull request.
+#[test]
+fn an_approval_is_dismissed_once_and_restored() {
+    let inst = instance_or_skip!();
+    cover!(
+        porcelain: ["pr review dismiss", "pr review undismiss"],
+        hits: ["repoDismissPullReview", "repoUnDismissPullReview"]
+    );
+    let repo = TestRepo::create_initialized(inst, "pr-review-dismiss");
+    let dir = tempfile::tempdir().expect("a scratch directory");
+    let index = open_pull_request(&repo, &dir.path().join("clone"), "feature", "f.txt");
+    let (n, slug) = (index.to_string(), repo.slug());
+    let scopes = ["write:repository", "write:issue", "read:user"];
+    let reviewer = inst.scoped_user("dismissed", &scopes).expect("a second account");
+    let role = Some(r#"{"permission":"write"}"#);
+    let (code, body) = repo.api("PUT", &format!("collaborators/{}", reviewer.name), role);
+    assert_eq!(code, 204, "{body}");
+    let argv = ["pr", "review", &n, "-R", &slug, "-a", "--json", "id"];
+    let approved = inst.fjo_as(&reviewer.token, argv);
+    approved.assert_ok("somebody approves");
+    let id = approved.json()["id"].to_string();
+    let act = |words: &[&str]| {
+        let run =
+            inst.fjo([&["pr", "review"], words, &["-R", &slug, "--json", "dismissed"]].concat());
+        run.assert_ok(&words.join(" "));
+        run
+    };
+    let dismiss = ["dismiss", &n, "--review", &id, "-b", "stale"];
+    assert_eq!(act(&dismiss).json()["dismissed"], true);
+    assert!(act(&dismiss).stderr.contains("dismissed already"));
+    assert_eq!(act(&["undismiss", &n, "--review", &id]).json()["dismissed"], false);
+}

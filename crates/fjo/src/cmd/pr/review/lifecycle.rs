@@ -1,0 +1,628 @@
+//! `fjo pr review submit|delete|dismiss|undismiss`: what becomes of a review after it is written.
+//!
+//! * **submit** finishes a pending review (`fjo pr review --pending`) with a verdict. Forgejo
+//!   submits *the caller's* pending review, whatever id the route names (`SubmitPullReview` passes
+//!   on the doer, not the review), so a review of somebody else's is refused here. It also
+//!   replaces the review's text with the one sent, so the text it has is sent when no other is
+//!   given; and it needs one for a comment even when there are inline comments.
+//! * **delete** removes reviews, several at once (each looked up first, confirmed once). The server
+//!   lets only their author and the site's administrators do it.
+//! * **dismiss** marks an approval or a change request as no longer counting, with a reason.
+//!   **undismiss** restores it. Forgejo records a dismissal each time it is asked for one, so a
+//!   review that is as wanted already is left alone.
+
+use clap::Args as ClapArgs;
+use forgejo_client::Api;
+use forgejo_core::Result;
+use forgejo_core::error::Resource;
+use forgejo_core::types::ids::ReviewId;
+use forgejo_model::{
+    DismissPullReviewOptions, PullReview, ReviewStateType, SubmitPullReviewOptions,
+};
+
+use super::super::common::{self, Found};
+use super::read::{get, missing_review};
+use super::{Verdict, conflict};
+use crate::args::{PrSelector, PrState, YesArg};
+use crate::cmd::support::targets::Plan;
+use crate::cmd::support::{self, BodyOpts, Emit, Ext, interact, usage};
+use crate::global::GlobalOpts;
+use crate::runtime::Runtime;
+
+#[derive(Debug, ClapArgs)]
+#[command(long_about = "\
+Submit your pending review with a verdict.
+
+Without --review, submits your own pending review on the pull request; start one with
+`fjo pr review --pending`. It goes out with the text it has, unless you give another; a
+comment or a change request has to have one.
+
+  fjo pr review submit --approve
+  fjo pr review submit 42 --comment -b 'a few nits inline'
+  fjo pr review submit 42 --review 9 -r -F notes.md")]
+// No title here: the editor buffer is the body whole, so `-e` says so.
+#[command(mut_arg("editor", |a| a.help(support::WHOLE_BUFFER_HELP)))]
+pub struct SubmitArgs {
+    /// Pull request number, URL, or branch. Defaults to the branch you are on
+    #[arg(value_name = "PR")]
+    pub pr: Option<PrSelector>,
+
+    /// The pending review to submit (default: yours)
+    #[arg(long, value_name = "ID", value_parser = crate::args::refusing::<ReviewId>)]
+    pub review: Option<ReviewId>,
+
+    #[command(flatten)]
+    pub verdict: Verdict,
+
+    #[command(flatten)]
+    pub body: BodyOpts,
+}
+
+#[derive(Debug, ClapArgs)]
+#[command(long_about = "\
+Delete reviews of your own, pending or not, with their inline comments. Every id is
+checked before any is deleted.
+
+  fjo pr review delete --review 9
+  fjo pr review delete 42 --review 9 --review 10 --yes")]
+pub struct DeleteArgs {
+    /// Pull request number, URL, or branch. Defaults to the branch you are on
+    #[arg(value_name = "PR")]
+    pub pr: Option<PrSelector>,
+
+    /// A review to delete, from `fjo pr review list`. Repeatable
+    #[arg(
+        long,
+        value_name = "ID",
+        value_parser = crate::args::refusing::<ReviewId>,
+        required = true,
+        action = clap::ArgAction::Append
+    )]
+    pub review: Vec<ReviewId>,
+
+    #[command(flatten)]
+    pub yes: YesArg,
+}
+
+#[derive(Debug, ClapArgs)]
+#[command(long_about = "\
+Dismiss an approval or a change request, so that it no longer counts. The reason is
+required; the pull request shows it. Needs admin access to the repository.
+
+  fjo pr review dismiss --review 9 -b 'superseded by the rewrite'
+  fjo pr review dismiss 42 --review 9 -F reason.md")]
+// No title here: the editor buffer is the reason whole, so `-e` says so.
+#[command(mut_arg("editor", |a| a.help(support::WHOLE_BUFFER_HELP)))]
+pub struct DismissArgs {
+    /// Pull request number, URL, or branch. Defaults to the branch you are on
+    #[arg(value_name = "PR")]
+    pub pr: Option<PrSelector>,
+
+    /// The review to dismiss, from `fjo pr review list`
+    #[arg(long, value_name = "ID", value_parser = crate::args::refusing::<ReviewId>)]
+    pub review: ReviewId,
+
+    #[command(flatten)]
+    pub reason: BodyOpts,
+}
+
+#[derive(Debug, ClapArgs)]
+#[command(long_about = "\
+Restore a dismissed review, so that it counts again.
+
+  fjo pr review undismiss --review 9")]
+pub struct UndismissArgs {
+    /// Pull request number, URL, or branch. Defaults to the branch you are on
+    #[arg(value_name = "PR")]
+    pub pr: Option<PrSelector>,
+
+    /// The dismissed review, from `fjo pr review list`
+    #[arg(long, value_name = "ID", value_parser = crate::args::refusing::<ReviewId>)]
+    pub review: ReviewId,
+}
+
+pub async fn run_submit(
+    rt: &Runtime,
+    globals: &GlobalOpts,
+    args: &SubmitArgs,
+    event: ReviewStateType,
+    emit: &mut Emit,
+) -> Result<()> {
+    let api = support::api(rt);
+    let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
+    let review = to_submit(&api, &found, args.review).await?;
+    let (id, n) = (review.id, found.pr.number);
+
+    let body = match args.body.given() {
+        false if !review.body.trim().is_empty() => review.body.clone(),
+        _ if event == ReviewStateType::Approved => {
+            args.body.read(rt, "", Ext::Markdown)?.unwrap_or_default()
+        }
+        _ => {
+            let why = format!("Forgejo requires a body for a {} review", event.as_str());
+            super::words(rt, &args.body, "Review body", &why)?
+        }
+    };
+    let options = SubmitPullReviewOptions { body: Some(body), event: Some(event.clone()) };
+    let (owner, name) = (&found.slug.owner, &found.slug.name);
+    let sent = api
+        .repo()
+        .submit_pull_review(owner, name, found.index(), id.get(), &options)
+        .await
+        .map_err(|e| missing_review(e, &found, id))?;
+    interact::delivered();
+
+    if sent.id != id || sent.state != event {
+        support::warn(&format!(
+            "Forgejo answered with review {} as {}, not {id} as {}",
+            sent.id,
+            sent.state.as_str(),
+            event.as_str()
+        ));
+    }
+    let head = found.pr.head.as_ref().map_or("", |h| h.sha.as_str());
+    if !review.commit_id.is_empty() && !head.is_empty() && review.commit_id != head {
+        support::warn(&format!(
+            "the head of #{n} has moved since you started the review; the verdict is on the head \
+             as it is now"
+        ));
+    }
+    emit.one_text(&sent, |_| {
+        format!("Submitted review {} on #{n} as {}\n", sent.id, event.as_str())
+    })
+}
+
+/// The pending review to submit: the one named, or the only one there is. Of the caller's.
+async fn to_submit(api: &Api, found: &Found, named: Option<ReviewId>) -> Result<PullReview> {
+    let n = found.pr.number;
+    let mut mine = super::mine(api, found).await?;
+    if let Some(id) = named {
+        if let Some(at) = mine.iter().position(|r| r.id == id) {
+            return Ok(mine.swap_remove(at));
+        }
+        let review = get(api, found, id).await?;
+        let resource = format!("review {id} on #{n}");
+        return Err(if review.state == ReviewStateType::Pending {
+            let whose = review.user.as_ref().map_or("somebody else", |u| u.login.as_str());
+            let why = format!(
+                "it is {whose}'s, and Forgejo submits a pending review of the account that asks"
+            );
+            conflict(resource, "pending", why)
+        } else {
+            let why = "only a pending review can be submitted".to_owned();
+            conflict(resource, review.state.as_str(), why)
+        });
+    }
+    match mine.len() {
+        1 => Ok(mine.remove(0)),
+        0 => {
+            let start = found.command("pr review").operand(&n.to_string()).flag("--pending");
+            Err(support::not_found(Resource::Review, "pending", &found.slug).with_hint(format!(
+                "you have no pending review on #{n}; `{start}` starts one, and `{}` sends one at \
+                 once",
+                found.command("pr review").operand(&n.to_string())
+            )))
+        }
+        several => {
+            let ids: Vec<String> = mine.iter().map(|r| r.id.to_string()).collect();
+            Err(usage(format!(
+                "you have {several} pending reviews on #{n} ({}); choose one with --review",
+                ids.join(", ")
+            )))
+        }
+    }
+}
+
+pub async fn run_delete(
+    rt: &Runtime,
+    globals: &GlobalOpts,
+    args: &DeleteArgs,
+    emit: &mut Emit,
+) -> Result<()> {
+    let api = support::api(rt);
+    let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
+    let n = found.pr.number;
+    let plan = Plan::resolve(
+        &args.review,
+        async |id: &ReviewId| {
+            let review = get(&api, &found, *id).await?;
+            // A request for a review is in the same list, and Forgejo answers 500 to deleting one.
+            if review.state == ReviewStateType::RequestReview {
+                let edit = found.command("pr edit").operand(&n.to_string());
+                return Err(conflict(
+                    format!("review {id} on #{n}"),
+                    "requested",
+                    "it has not been written yet".to_owned(),
+                )
+                .with_hint(format!("take the request back with `{edit}` and --remove-reviewer")));
+            }
+            Ok(review)
+        },
+        |review| review.id,
+    )
+    .await?;
+    plan.confirm(args.yes, |r| format!("delete review {} on #{n}", r.id))?;
+    let (owner, name) = (&found.slug.owner, &found.slug.name);
+    plan.run(async |review| {
+        let id = review.id;
+        api.repo()
+            .delete_pull_review(owner, name, found.index(), id.get())
+            .await
+            .map_err(|e| missing_review(e, &found, id))?;
+        emit.one_text(&review, |_| format!("Deleted review {id} on #{n}\n"))
+    })
+    .await
+}
+
+/// The review `dismiss` or `undismiss` names, once it is one that can be dismissed.
+///
+/// Forgejo refuses the rest with a 403 that has no word about why, or not the right one.
+async fn dismissible(api: &Api, found: &Found, id: ReviewId) -> Result<PullReview> {
+    let review = get(api, found, id).await?;
+    let n = found.pr.number;
+    let state = PrState::from(&found.pr);
+    if !matches!(review.state, ReviewStateType::Approved | ReviewStateType::RequestChanges) {
+        return Err(conflict(
+            format!("review {id} on #{n}"),
+            review.state.as_str(),
+            "only an approval or a change request can be dismissed".to_owned(),
+        ));
+    }
+    if !state.is_open() {
+        return Err(conflict(
+            format!("pull request #{n}"),
+            state.as_str(),
+            "Forgejo dismisses reviews of open pull requests only".to_owned(),
+        ));
+    }
+    Ok(review)
+}
+
+pub async fn run_dismiss(
+    rt: &Runtime,
+    globals: &GlobalOpts,
+    args: &DismissArgs,
+    emit: &mut Emit,
+) -> Result<()> {
+    let api = support::api(rt);
+    let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
+    let (id, n) = (args.review, found.pr.number);
+    let review = dismissible(&api, &found, id).await?;
+    if review.dismissed {
+        support::warn(&format!("nothing to do: review {id} on #{n} is dismissed already"));
+        return emit.one_text(&review, |_| String::new());
+    }
+    let why = "a dismissal needs a reason";
+    let message = super::words(rt, &args.reason, "Reason for dismissing", why)?;
+    let options = DismissPullReviewOptions { message: Some(message), priors: None };
+    let review = api
+        .repo()
+        .dismiss_pull_review(&found.slug.owner, &found.slug.name, found.index(), id.get(), &options)
+        .await
+        .map_err(|e| missing_review(e, &found, id))?;
+    interact::delivered();
+    settled(&review, true);
+    emit.one_text(&review, |_| format!("Dismissed review {id} on #{n}\n"))
+}
+
+pub async fn run_undismiss(
+    rt: &Runtime,
+    globals: &GlobalOpts,
+    args: &UndismissArgs,
+    emit: &mut Emit,
+) -> Result<()> {
+    let api = support::api(rt);
+    let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
+    let (id, n) = (args.review, found.pr.number);
+    let review = dismissible(&api, &found, id).await?;
+    if !review.dismissed {
+        support::warn(&format!("nothing to do: review {id} on #{n} is not dismissed"));
+        return emit.one_text(&review, |_| String::new());
+    }
+    let review = api
+        .repo()
+        .un_dismiss_pull_review(&found.slug.owner, &found.slug.name, found.index(), id.get())
+        .await
+        .map_err(|e| missing_review(e, &found, id))?;
+    settled(&review, false);
+    emit.one_text(&review, |_| format!("Restored review {id} on #{n}\n"))
+}
+
+/// Say when the answer to a dismissal, or to taking one back, is not what was asked for.
+fn settled(review: &PullReview, dismissed: bool) {
+    if review.dismissed != dismissed {
+        let now = if review.dismissed { "dismissed" } else { "not dismissed" };
+        support::warn(&format!("Forgejo answered that review {} is {now}", review.id));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use forgejo_core::http::FakeTransport;
+    use forgejo_core::http::transport::Canned;
+
+    use crate::cmd::support::testing;
+
+    /// Bug this prevents: `--review` taking any number of values, so `delete --review 9 42`
+    /// read 42 as a second review and the pull request from the current branch. One value per
+    /// `--review`, repeated for more; the positional stays the pull request.
+    #[test]
+    fn review_takes_one_value_and_leaves_the_pull_request_positional() {
+        #[derive(clap::Parser)]
+        struct Harness {
+            #[command(flatten)]
+            args: super::DeleteArgs,
+        }
+        let parse = |argv: &[&str]| {
+            <Harness as clap::Parser>::try_parse_from(argv).unwrap_or_else(|e| panic!("{e}")).args
+        };
+        let a = parse(&["x", "--review", "9", "42"]);
+        assert_eq!(a.review.iter().map(|r| r.get()).collect::<Vec<_>>(), [9]);
+        assert_eq!(a.pr.map(|p| p.to_string()).as_deref(), Some("42"));
+        let a = parse(&["x", "--review", "9", "--review", "10"]);
+        assert_eq!(a.review.iter().map(|r| r.get()).collect::<Vec<_>>(), [9, 10]);
+        assert!(a.pr.is_none());
+    }
+
+    const PR: &str = r#"{"number":42,"title":"t","state":"open","html_url":"https://forge.test/o/r/pulls/42","head":{"ref":"feature","label":"feature","sha":"abc"},"base":{"ref":"main","label":"main","sha":"def"}}"#;
+    const BASE: &str = "/api/v1/repos/o/r/pulls/42/reviews";
+
+    fn fake(reviews: &str) -> Arc<FakeTransport> {
+        let f = testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/pulls/42",
+            Canned::json(200, PR),
+        );
+        let f = testing::on(f, "GET", "/api/v1/user", Canned::json(200, r#"{"login":"me"}"#));
+        let f = testing::on(f, "GET", BASE, testing::one_page(reviews));
+        let done = r#"{"id":9,"state":"COMMENT"}"#;
+        let f =
+            testing::on(f, "POST", "/api/v1/repos/o/r/pulls/42/reviews/9", Canned::json(200, done));
+        let f = testing::on(
+            f,
+            "GET",
+            "/api/v1/repos/o/r/pulls/42/reviews/9",
+            Canned::json(200, r#"{"id":9,"state":"PENDING"}"#),
+        );
+        let f = testing::on(
+            f,
+            "GET",
+            "/api/v1/repos/o/r/pulls/42/reviews/10",
+            Canned::json(200, r#"{"id":10,"state":"COMMENT"}"#),
+        );
+        let f = testing::on(
+            f,
+            "GET",
+            "/api/v1/repos/o/r/pulls/42/reviews/77",
+            Canned::json(404, r#"{"message":"no"}"#),
+        );
+        let f = testing::on(f, "DELETE", "/api/v1/repos/o/r/pulls/42/reviews/9", testing::empty());
+        let f = testing::on(f, "DELETE", "/api/v1/repos/o/r/pulls/42/reviews/10", testing::empty());
+        let f = testing::on(
+            f,
+            "POST",
+            "/api/v1/repos/o/r/pulls/42/reviews/9/dismissals",
+            Canned::json(200, done),
+        );
+        let f = testing::on(
+            f,
+            "POST",
+            "/api/v1/repos/o/r/pulls/42/reviews/9/undismissals",
+            Canned::json(200, done),
+        );
+        Arc::new(f)
+    }
+
+    const MINE: &str = r#"[{"id":8,"state":"PENDING","user":{"login":"someone"}},{"id":9,"state":"PENDING","user":{"login":"Me"},"comments_count":1}]"#;
+
+    const PULL: &str = "/api/v1/repos/o/r/pulls/42";
+
+    /// [`run`], with what it printed.
+    fn say(argv: &[&str], fake: &Arc<FakeTransport>) -> testing::Said {
+        let mut full = argv.to_vec();
+        full.extend(["-R", "o/r"]);
+        testing::run_both(&full, fake, testing::checkout)
+    }
+
+    fn shown(e: &forgejo_core::Error) -> String {
+        use forgejo_core::error::render::{Color, render};
+        render(e, Color::Never)
+    }
+
+    fn run(argv: &[&str], fake: &Arc<FakeTransport>) -> forgejo_core::Result<()> {
+        let mut full = argv.to_vec();
+        full.extend(["-R", "o/r"]);
+        testing::run_argv(&full, fake.clone(), testing::checkout)
+    }
+
+    /// An empty `-b` on a submit that needs words is a usage error, not a cancel; so is one on a
+    /// dismissal, which always needs a reason.
+    #[test]
+    fn an_empty_body_flag_on_submit_or_dismiss_is_a_usage_error() {
+        let bare = r#"[{"id":9,"state":"PENDING","user":{"login":"Me"}}]"#;
+        let f = fake(bare);
+        let e = run(&["pr", "review", "submit", "42", "-c", "-b", ""], &f).unwrap_err();
+        assert_eq!(e.exit_code(), 2, "{e:?}");
+        assert!(e.to_string().contains("-b/--body"), "{e}");
+        let f = with_review(APPROVED);
+        let e =
+            run(&["pr", "review", "dismiss", "42", "--review", "9", "-b", " "], &f).unwrap_err();
+        assert_eq!(e.exit_code(), 2, "{e:?}");
+        assert!(e.to_string().contains("-b/--body"), "{e}");
+    }
+
+    #[test]
+    fn submit_with_two_pending_lists_both_ids() {
+        let two = r#"[{"id":8,"state":"PENDING","user":{"login":"me"}},{"id":9,"state":"PENDING","user":{"login":"me"}}]"#;
+        let f = fake(two);
+        let e = run(&["pr", "review", "submit", "42", "-a"], &f).unwrap_err();
+        assert_eq!(e.exit_code(), 2);
+        assert!(e.to_string().contains("8, 9"), "{e}");
+        assert!(testing::calls(&f, "POST", "/api/v1/repos/o/r/pulls/42/reviews/9").is_empty());
+    }
+
+    #[test]
+    fn submit_needs_a_verdict() {
+        let f = fake(MINE);
+        let e = run(&["pr", "review", "submit", "42"], &f).unwrap_err();
+        assert_eq!(e.exit_code(), 2);
+        assert!(e.to_string().contains("--approve"), "{e}");
+        assert_eq!(f.call_count(), 0, "refused before any request");
+    }
+
+    #[test]
+    fn delete_two_with_one_missing_deletes_nothing() {
+        let f = fake(MINE);
+        let e =
+            run(&["pr", "review", "delete", "42", "--review", "9", "--review", "77", "--yes"], &f)
+                .unwrap_err();
+        // The one failure's own exit code: a missing review is a not-found.
+        assert_eq!(e.exit_code(), 5, "{e}");
+        assert!(format!("{e:?}").contains("77"), "{e:?}");
+        assert!(testing::calls(&f, "DELETE", "/api/v1/repos/o/r/pulls/42/reviews/9").is_empty());
+        run(&["pr", "review", "delete", "42", "--review", "9", "--review", "10", "--yes"], &f)
+            .unwrap();
+        assert_eq!(testing::calls(&f, "DELETE", "/api/v1/repos/o/r/pulls/42/reviews/10").len(), 1);
+    }
+
+    /// [`fake`] with one more review.
+    fn with_review(json: &str) -> Arc<FakeTransport> {
+        let f = testing::on(testing::transport(), "GET", PULL, Canned::json(200, PR));
+        let f = testing::on(f, "GET", "/api/v1/user", Canned::json(200, r#"{"login":"me"}"#));
+        let f = testing::on(f, "GET", BASE, testing::one_page(&format!("[{json}]")));
+        let f = testing::on(f, "GET", &format!("{BASE}/9"), Canned::json(200, json.to_owned()));
+        let answer = |dismissed: bool| {
+            Canned::json(200, format!(r#"{{"id":9,"state":"APPROVED","dismissed":{dismissed}}}"#))
+        };
+        let f = testing::on(f, "POST", &format!("{BASE}/9"), answer(false));
+        let f = testing::on(f, "POST", &format!("{BASE}/9/dismissals"), answer(true));
+        Arc::new(testing::on(f, "POST", &format!("{BASE}/9/undismissals"), answer(false)))
+    }
+
+    /// The body of what was sent to review 9's `action`, `null` for a request without one.
+    fn sent(fake: &Arc<FakeTransport>, action: &str) -> Option<serde_json::Value> {
+        let call = testing::calls(fake, "POST", &format!("{BASE}/9{action}")).into_iter().next()?;
+        Some(serde_json::from_str(&call.body_str()).unwrap_or_default())
+    }
+
+    const NOTED: &str = r#"{"id":9,"state":"PENDING","body":"my notes","commit_id":"abc","comments_count":1,"user":{"login":"Me"}}"#;
+
+    /// Bug this prevents: the text of a draft lost when it is submitted without another. Forgejo
+    /// replaces it with the one sent, an empty one included.
+    #[test]
+    fn a_draft_is_submitted_with_the_text_it_has() {
+        let f = with_review(NOTED);
+        let said = say(&["pr", "review", "submit", "42", "-a"], &f);
+        said.result.unwrap();
+        assert_eq!(
+            (said.out.as_str(), said.err.as_str()),
+            ("Submitted review 9 on #42 as APPROVED\n", "")
+        );
+        let text = |f| sent(f, "").unwrap();
+        assert_eq!(text(&f), serde_json::json!({"body": "my notes", "event": "APPROVED"}));
+        let f = with_review(NOTED);
+        say(&["pr", "review", "submit", "42", "-a", "-b", "better"], &f).result.unwrap();
+        assert_eq!(text(&f)["body"], "better");
+        // With no text at all, an approval may have none and a comment may not, inline or no.
+        let bare = NOTED.replace("my notes", "");
+        let f = with_review(&bare);
+        say(&["pr", "review", "submit", "42", "-a"], &f).result.unwrap();
+        assert_eq!(text(&f)["body"], "");
+        let f = with_review(&bare);
+        let e = run(&["pr", "review", "submit", "42", "-c", "--no-input"], &f).unwrap_err();
+        assert_eq!(e.exit_code(), 2, "{e}");
+        assert!(e.to_string().contains("requires a body for a COMMENT review"), "{e}");
+        assert_eq!(sent(&f, ""), None);
+    }
+
+    /// Bug this prevents: a verdict on commits the reviewer has not seen, without a word.
+    #[test]
+    fn a_draft_started_on_another_head_says_so() {
+        let f = with_review(&NOTED.replace(r#""abc""#, r#""0ld""#));
+        let said = say(&["pr", "review", "submit", "42", "-a"], &f);
+        said.result.unwrap();
+        assert!(said.err.contains("the head of #42 has moved"), "{}", said.err);
+    }
+
+    /// Bug this prevents: `--review` naming somebody else's draft and submitting one's own, which is
+    /// what Forgejo does with it.
+    #[test]
+    fn only_a_pending_review_of_yours_is_submitted() {
+        for (review, why) in [
+            (NOTED.replace("Me", "alice"), "it is alice's"),
+            (NOTED.replace("PENDING", "COMMENT"), "only a pending review can be submitted"),
+        ] {
+            let f = with_review(&review);
+            let e = run(&["pr", "review", "submit", "42", "--review", "9", "-a"], &f).unwrap_err();
+            assert_eq!(e.exit_code(), 1, "{e}");
+            assert!(shown(&e).contains(why), "{}", shown(&e));
+            assert_eq!(sent(&f, ""), None);
+        }
+        let f = with_review(&NOTED.replace("Me", "alice"));
+        let e = run(&["pr", "review", "submit", "42", "-a"], &f).unwrap_err();
+        assert_eq!(e.exit_code(), 5, "{e}");
+        assert!(
+            shown(&e).contains("fjo pr review 42 --host forge.test -R o/r --pending"),
+            "{}",
+            shown(&e)
+        );
+    }
+
+    const APPROVED: &str = r#"{"id":9,"state":"APPROVED","user":{"login":"bob"}}"#;
+
+    #[test]
+    fn a_dismissal_needs_a_reason_and_sends_it() {
+        let f = with_review(APPROVED);
+        let dismiss = ["pr", "review", "dismiss", "42", "--review", "9"];
+        let e = run(&[&dismiss[..], &["--no-input"]].concat(), &f).unwrap_err();
+        assert_eq!(e.exit_code(), 2);
+        assert!(e.to_string().contains("--body"), "{e}");
+        assert_eq!(sent(&f, "/dismissals"), None);
+        let said = say(&[&dismiss[..], &["-b", "stale"]].concat(), &f);
+        said.result.unwrap();
+        assert_eq!(said.out, "Dismissed review 9 on #42\n");
+        assert_eq!(sent(&f, "/dismissals"), Some(serde_json::json!({"message": "stale"})));
+    }
+
+    /// Bug this prevents: a second dismissal recorded for a review that has one, or a restored one
+    /// restored again; and a refusal by Forgejo that does not say why.
+    #[test]
+    fn a_review_is_dismissed_or_restored_only_when_it_can_be() {
+        let gone = APPROVED.replace("}}", r#"},"dismissed":true}"#);
+        let dismiss = ["pr", "review", "dismiss", "42", "--review", "9", "-b", "x"];
+        let undismiss = ["pr", "review", "undismiss", "42", "--review", "9"];
+        for (argv, review, action) in [
+            (&dismiss[..], gone.as_str(), "/dismissals"),
+            (&undismiss[..], APPROVED, "/undismissals"),
+        ] {
+            let f = with_review(review);
+            let said = say(argv, &f);
+            said.result.unwrap();
+            assert_eq!(said.out, "");
+            assert!(said.err.contains("nothing to do"), "{}", said.err);
+            assert_eq!(sent(&f, action), None);
+        }
+        let f = with_review(&gone);
+        let said = say(&undismiss, &f);
+        said.result.unwrap();
+        assert_eq!(said.out, "Restored review 9 on #42\n");
+        assert!(sent(&f, "/undismissals").is_some());
+
+        let f = with_review(&APPROVED.replace("APPROVED", "COMMENT"));
+        let e = run(&dismiss, &f).unwrap_err();
+        assert!(shown(&e).contains("only an approval or a change request"), "{}", shown(&e));
+        assert_eq!(sent(&f, "/dismissals"), None);
+    }
+
+    /// A request for a review is listed as one, and Forgejo answers 500 to deleting it.
+    #[test]
+    fn a_request_for_a_review_is_not_deleted_as_one() {
+        let f = with_review(&APPROVED.replace("APPROVED", "REQUEST_REVIEW"));
+        let e = run(&["pr", "review", "delete", "42", "--review", "9", "--yes"], &f).unwrap_err();
+        assert!(shown(&e).contains("--remove-reviewer"), "{}", shown(&e));
+        assert!(testing::calls(&f, "DELETE", &format!("{BASE}/9")).is_empty());
+    }
+}

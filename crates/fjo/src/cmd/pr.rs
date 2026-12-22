@@ -77,8 +77,9 @@ pub enum Cmd {
     Reopen(state::ReopenArgs),
     /// Take a pull request out of draft
     Ready(state::ReadyArgs),
-    /// Approve, comment on, or request changes to a pull request
-    Review(review::Args),
+    /// Review a pull request, or list, submit, dismiss or delete its reviews
+    #[command(long_about = review::LONG_ABOUT)]
+    Review(Box<review::Args>),
     /// Comment on a pull request
     Comment(state::CommentArgs),
     /// Change a pull request's title, body, base or metadata
@@ -123,7 +124,7 @@ impl Cmd {
             | Self::Unpin(_)
             | Self::Delete(_) => FieldTable::Model(fields::FIELDS_PULL_REQUEST),
             Self::Comment(_) => FieldTable::Model(fields::FIELDS_COMMENT),
-            Self::Review(_) => FieldTable::Model(fields::FIELDS_PULL_REVIEW),
+            Self::Review(_) => review::fields(),
             Self::Checks(_) => FieldTable::Model(fields::FIELDS_COMBINED_STATUS),
             Self::Files(_) => FieldTable::Model(fields::FIELDS_CHANGED_FILE),
             Self::Threads(_) | Self::Reply(_) => {
@@ -177,9 +178,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         Cmd::Ready(a) => {
             in_runtime(globals, emit, async |rt, _| state::run_ready(rt, globals, a).await)
         }
-        Cmd::Review(a) => {
-            in_runtime(globals, emit, async |rt, out| review::run(rt, globals, a, out).await)
-        }
+        Cmd::Review(a) => review::run(globals, a, emit),
         Cmd::Comment(a) => {
             in_runtime(globals, emit, async |rt, out| state::run_comment(rt, globals, a, out).await)
         }
@@ -332,7 +331,27 @@ mod output_contract {
         let fake = t::on(fake, "POST", "/api/v1/repos/o/r/pulls/5/update", t::empty());
         let fake = t::on(fake, "GET", "/api/v1/repos/o/r/issues/5", Canned::json(200, PINNED));
         let fake = t::on(fake, "DELETE", "/api/v1/repos/o/r/issues/5", t::empty());
-        Arc::new(fake)
+        reviewed(fake)
+    }
+
+    /// The reviews of #5, one for each thing that can be done to one, and a pending one on #7.
+    fn reviewed(fake: forgejo_core::http::FakeTransport) -> Arc<forgejo_core::http::FakeTransport> {
+        const OF_5: &str = "/api/v1/repos/o/r/pulls/5/reviews";
+        const OF_7: &str = "/api/v1/repos/o/r/pulls/7/reviews";
+        let dismissed = REVIEW.replace(r#""body":"","#, r#""dismissed":true,"#).replace("10", "11");
+        let draft = r#"{"id":12,"state":"PENDING","body":"nits","user":{"login":"alice"}}"#;
+        let sent = draft.replace("PENDING", "COMMENT");
+        let ok = |json: &str| Canned::json(200, json.to_owned());
+        let fake = t::on(fake, "GET", "/api/v1/user", ok(r#"{"login":"alice"}"#));
+        let fake = t::on(fake, "GET", "/api/v1/repos/o/r/pulls/7", ok(&PR.replace(":5,", ":7,")));
+        let fake = t::on(fake, "GET", OF_7, t::one_page(&format!("[{draft}]")));
+        let fake = t::on(fake, "POST", &format!("{OF_7}/12"), ok(&sent));
+        let fake = t::on(fake, "GET", &format!("{OF_5}/9"), ok(r#"{"id":9,"state":"COMMENT"}"#));
+        let fake = t::on(fake, "DELETE", &format!("{OF_5}/9"), t::empty());
+        let fake = t::on(fake, "GET", &format!("{OF_5}/10"), ok(REVIEW));
+        let fake = t::on(fake, "POST", &format!("{OF_5}/10/dismissals"), ok(&dismissed));
+        let fake = t::on(fake, "GET", &format!("{OF_5}/11"), ok(&dismissed));
+        Arc::new(t::on(fake, "POST", &format!("{OF_5}/11/undismissals"), ok(REVIEW)))
     }
 
     /// Human (piped), `--json <fields>`, `--jq`, bare `--json`, and the empty list, per leaf
@@ -389,6 +408,19 @@ mod output_contract {
             &["pr", "review", "5", "--approve", "--json", "id,state"],
             &["pr", "review", "5", "--approve", "--jq", ".state"],
             &["pr", "review", "5", "--json"],
+            &["pr", "review", "list", "5"],
+            &["pr", "review", "list", "5", "--json", "id,state"],
+            &["pr", "review", "list", "6"],
+            &["pr", "review", "view", "5", "--review", "9"],
+            &["pr", "review", "view", "5", "--review", "9", "--jq", ".state"],
+            &["pr", "review", "submit", "7", "-c"],
+            &["pr", "review", "submit", "7", "-c", "--json", "id"],
+            &["pr", "review", "dismiss", "5", "--review", "10", "-b", "stale"],
+            &["pr", "review", "dismiss", "5", "--review", "10", "-b", "stale", "--json", "id"],
+            &["pr", "review", "undismiss", "5", "--review", "11"],
+            &["pr", "review", "undismiss", "5", "--review", "11", "--json", "id"],
+            &["pr", "review", "delete", "5", "--review", "9", "--yes"],
+            &["pr", "review", "delete", "5", "--review", "9", "--yes", "--json", "id"],
             &["pr", "reply", "5", "--to", "123", "-b", "done"],
             &["pr", "reply", "5", "--to", "123", "-b", "done", "--json", "id"],
             &["pr", "reply", "5", "--to", "123", "-b", "done", "--jq", ".body"],

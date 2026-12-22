@@ -545,6 +545,10 @@ pub enum Ext {
     Page,
     /// A git hook's script: `.sh`, sent byte for byte as saved.
     Shell,
+    /// A diff to write comments on: `.diff`, read exactly as saved.
+    Diff,
+    /// What was read out of an editor, kept for a flag that takes JSON.
+    Json,
 }
 
 impl Ext {
@@ -552,6 +556,8 @@ impl Ext {
         match self {
             Self::Markdown | Self::Page => "md",
             Self::Shell => "sh",
+            Self::Diff => "diff",
+            Self::Json => "json",
         }
     }
 }
@@ -735,7 +741,7 @@ impl Interact {
         let changed = saved != seed;
         let text = match ext {
             Ext::Markdown => super::editor::prose(&saved),
-            Ext::Page | Ext::Shell => saved,
+            Ext::Page | Ext::Shell | Ext::Diff | Ext::Json => saved,
         };
         if changed && !text.trim().is_empty() {
             let kept = Written { text: text.clone(), ext, holds };
@@ -746,7 +752,7 @@ impl Interact {
 }
 
 /// What the text of an editor session is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Holds {
     /// A body, whole: what `--body-file` reads.
     Body,
@@ -754,6 +760,10 @@ pub enum Holds {
     TitleAndBody,
     /// The name of a wiki page on the first line, an operand, then the page as it is.
     NameAndPage,
+    /// A diff with comments written on it, which no flag reads.
+    Diff,
+    /// Those comments, for `--comments-file`, with the flags that make it the same review again.
+    Comments { flags: String },
 }
 
 /// Text from an editor that has not gone out yet.
@@ -765,6 +775,16 @@ struct Written {
 
 thread_local! {
     static WRITTEN: std::cell::RefCell<Option<Written>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Keep `text` in place of the last editor session's, which it was read out of: a form that a flag
+/// takes. An empty session leaves nothing to keep.
+pub fn instead(text: String, ext: Ext, holds: Holds) {
+    WRITTEN.with(|w| {
+        if let Some(kept) = w.borrow_mut().as_mut() {
+            *kept = Written { text, ext, holds };
+        }
+    });
 }
 
 /// The text of the last editor session went out, or is saved elsewhere.
@@ -805,6 +825,14 @@ impl Written {
         use forgejo_core::error::render::flag_and_value;
         let (mut flags, mut end) = (String::new(), String::new());
         let body = match self.holds {
+            Holds::Diff => {
+                let path = shell_word(&save_body(&self.text, self.ext)?);
+                return Some(format!("--in-editor, and copy your comments from {path}"));
+            }
+            Holds::Comments { flags } => {
+                let path = shell_word(&save_body(&self.text, self.ext)?);
+                return Some(format!("`--comments-file {path}{flags}` in place of --in-editor"));
+            }
             Holds::Body => self.text,
             Holds::TitleAndBody => {
                 let split = super::split_editor_text(&self.text);

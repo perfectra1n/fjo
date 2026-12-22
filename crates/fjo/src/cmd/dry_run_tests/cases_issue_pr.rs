@@ -151,7 +151,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         argv: &["pr", "review", "5", "-R", "o/r", "--approve"],
-        reads: &[("/api/v1/repos/o/r/pulls/5", PR)],
+        reads: &[("/api/v1/repos/o/r/pulls/5", PR), ("/api/v1/repos/o/r/pulls/5/reviews", "[]")],
         git: checkout,
     },
     Case {

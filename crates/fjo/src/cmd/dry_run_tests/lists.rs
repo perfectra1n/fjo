@@ -59,6 +59,7 @@ const NOT_LISTS: &[(&str, &str)] = &[
     ("package view", "one package"),
     ("pr checks", "every check of one commit; a cut list would hide a failure"),
     ("pr diff", "one diff"),
+    ("pr review view", "one review"),
     ("pr status", "a summary for one person"),
     ("pr threads", "every thread of one pull request"),
     ("pr view", "one pull request"),
@@ -254,6 +255,12 @@ const LISTS: &[List] = &[
         .key(".filename")
         .reads(PULL),
     list(&["pr", "list"], "/api/v1/repos/o/r/pulls", ISSUE),
+    list(
+        &["pr", "review", "list", "4"],
+        "/api/v1/repos/o/r/pulls/4/reviews",
+        r#"{"id":#,"state":"COMMENT"}"#,
+    )
+    .reads(PULL),
     list(&["project", "list"], "/o/r/projects", "").serves(Serves::Cards),
     list(&["quota", "groups", "list", "--all"], "/api/v1/admin/quota/groups", r#"{"name":"g#"}"#)
         .key(".name")

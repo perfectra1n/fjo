@@ -9,6 +9,10 @@ pub const ROOM_TO_PIN: &str = r#"{"issues":true,"pull_requests":true}"#;
 const UNPINNED: &str = r#"{"number":5,"title":"t","pin_order":0}"#;
 const PINNED_PR: &str = r#"{"number":5,"title":"t","state":"open","pin_order":2,"html_url":"https://forge.test/o/r/pulls/5","head":{"ref":"feature","label":"feature","sha":"abc"},"base":{"ref":"main","label":"main","sha":"def"}}"#;
 
+const APPROVED: &str = r#"{"id":9,"state":"APPROVED","user":{"login":"bob"}}"#;
+const DISMISSED: &str = r#"{"id":9,"state":"APPROVED","dismissed":true,"user":{"login":"bob"}}"#;
+const DRAFTS: &str = r#"[{"id":9,"state":"PENDING","body":"nits","user":{"login":"me"}}]"#;
+
 pub const CASES: &[Case] = &[
     Case {
         argv: &["pr", "delete", "5", "-R", "o/r", "--yes"],
@@ -21,6 +25,39 @@ pub const CASES: &[Case] = &[
             ("/api/v1/repos/o/r/pulls/5", PR),
             ("/api/v1/repos/o/r/issues/5", UNPINNED),
             ("/api/v1/repos/o/r/new_pin_allowed", ROOM_TO_PIN),
+        ],
+        git: checkout,
+    },
+    Case {
+        argv: &["pr", "review", "delete", "5", "-R", "o/r", "--review", "9", "--yes"],
+        reads: &[
+            ("/api/v1/repos/o/r/pulls/5", PR),
+            ("/api/v1/repos/o/r/pulls/5/reviews/9", APPROVED),
+        ],
+        git: checkout,
+    },
+    Case {
+        argv: &["pr", "review", "dismiss", "5", "-R", "o/r", "--review", "9", "-b", "stale"],
+        reads: &[
+            ("/api/v1/repos/o/r/pulls/5", PR),
+            ("/api/v1/repos/o/r/pulls/5/reviews/9", APPROVED),
+        ],
+        git: checkout,
+    },
+    Case {
+        argv: &["pr", "review", "submit", "5", "-R", "o/r", "--comment"],
+        reads: &[
+            ("/api/v1/repos/o/r/pulls/5", PR),
+            ("/api/v1/repos/o/r/pulls/5/reviews", DRAFTS),
+            ("/api/v1/user", r#"{"login":"me"}"#),
+        ],
+        git: checkout,
+    },
+    Case {
+        argv: &["pr", "review", "undismiss", "5", "-R", "o/r", "--review", "9"],
+        reads: &[
+            ("/api/v1/repos/o/r/pulls/5", PR),
+            ("/api/v1/repos/o/r/pulls/5/reviews/9", DISMISSED),
         ],
         git: checkout,
     },

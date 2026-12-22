@@ -1,0 +1,14 @@
+---
+source: crates/fjo/src/cmd/pr/review/read.rs
+expression: "testing::output_report(runs, &fake(), testing::checkout)"
+---
+$ fjo pr review list 42 -R o/r
+9	bob	APPROVED	0	-	official
+10	o/core	REQUEST_REVIEW	0	-	-
+12	o/docs	REQUEST_REVIEW	0	-	-
+11	carol	COMMENT	1	-	stale,dismissed
+-> ok
+
+$ fjo pr review list 42 -R o/r --json id,state
+[{"id":9,"state":"APPROVED"},{"id":10,"state":"REQUEST_REVIEW"},{"id":12,"state":"REQUEST_REVIEW"},{"id":11,"state":"COMMENT"}]
+-> ok
