@@ -423,6 +423,13 @@ async fn git_tags(cx: &Cx) -> Result<Vec<String>> {
     }
 }
 
+/// The tag of every release there is, drafts among them for who may write releases.
+async fn release_tags(cx: &Cx) -> Result<Vec<String>> {
+    let query = forgejo_client::query::RepoListReleasesQuery::default();
+    let all = cx.api.repo().list_releases(cx.owner()?, cx.name()?, &query);
+    all.map_ok(|release| release.tag_name).try_collect().await
+}
+
 /// The tag of `tags` that Forgejo may take for `tag`: it looks a release or a tag up by the lower
 /// case of the name (`GetRelease` in `models/repo/release.go`).
 fn twin<'a>(tags: &'a [String], tag: &str) -> Option<&'a str> {
@@ -714,7 +721,11 @@ fn kept_as_is(what: &str, empty: &str) -> Error {
 // -------------------------------------------------------------------------------- delete
 
 async fn delete(cx: &mut Cx, a: &DeleteArgs) -> Result<()> {
-    let tags = if a.cleanup_tag { git_tags(cx).await? } else { Vec::new() };
+    let (tags, releases) = if a.cleanup_tag {
+        (git_tags(cx).await?, release_tags(cx).await?)
+    } else {
+        (Vec::new(), Vec::new())
+    };
     let plan = Plan::resolve(
         &a.tags,
         async |tag: &String| {
@@ -722,10 +733,14 @@ async fn delete(cx: &mut Cx, a: &DeleteArgs) -> Result<()> {
             // Forgejo makes a draft's tag when it is published, so one that never was has none.
             // Asked now, because deleting the tag of such a draft answers as though it had one.
             let tagged = a.cleanup_tag && (!release.draft || tags.contains(&release.tag_name));
-            // Its tag is deleted by name, which Forgejo looks up ignoring case.
-            if let Some(twin) = twin(&tags, &release.tag_name).filter(|_| tagged) {
+            // Its tag is deleted by name, which Forgejo looks up ignoring case, among releases:
+            // one of a draft, which has no git tag, stops it as well.
+            let other = twin(&tags, &release.tag_name).map(|t| ("git tag", t));
+            let other =
+                other.or_else(|| twin(&releases, &release.tag_name).map(|t| ("release", t)));
+            if let Some((what, twin)) = other.filter(|_| tagged) {
                 return Err(support::usage(format!(
-                    "the repository also has a git tag {twin}, and Forgejo ignores case when it \
+                    "the repository also has a {what} {twin}, and Forgejo ignores case when it \
                      looks for the tag to delete; leave out --cleanup-tag, and delete {} with git",
                     release.tag_name
                 )));

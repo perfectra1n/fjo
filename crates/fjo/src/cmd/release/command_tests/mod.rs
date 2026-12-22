@@ -80,6 +80,7 @@ fn a_tag_left_behind_beside_another_release_is_said() {
     let fake = t::on(forge(), "DELETE", "/api/v1/repos/o/r/releases/3", t::empty());
     let fake = t::on(fake, "DELETE", "/api/v1/repos/o/r/releases/4", t::empty());
     let fake = t::on(fake, "GET", REFS, refs(&["v1", "v2"]));
+    let fake = t::on(fake, "GET", RELEASES, t::one_page(&format!("[{V1},{V2}]")));
     let fake = t::on(fake, "DELETE", "/api/v1/repos/o/r/tags/v1", Canned::json(403, NO));
     let fake = t::on(fake, "DELETE", "/api/v1/repos/o/r/tags/v2", t::empty());
     let (result, printed, _) = run(&["delete", "v1", "v2", "--cleanup-tag", "--yes"], fake);
@@ -99,6 +100,7 @@ fn a_tag_left_behind_beside_another_release_is_said() {
     );
 }
 
+const RELEASES: &str = "/api/v1/repos/o/r/releases";
 const REFS: &str = "/api/v1/repos/o/r/git/refs/tags";
 
 fn refs(tags: &[&str]) -> Canned {
@@ -168,7 +170,13 @@ fn a_release_behind_a_tag_of_another_case_is_found() {
 #[test]
 fn a_tag_that_differs_in_case_alone_stops_what_goes_by_name() {
     let fake = t::on(forge(), "GET", REFS, refs(&["V1", "v1"]));
+    let fake = t::on(fake, "GET", RELEASES, t::one_page(&format!("[{V1}]")));
     refused(&["delete", "v1", "--cleanup-tag", "--yes"], fake, 2, "also has a git tag V1");
+    // A draft has no git tag, and is found by its tag all the same.
+    let draft = format!(r#"[{V1},{{"id":9,"tag_name":"V1","draft":true}}]"#);
+    let fake = t::on(forge(), "GET", REFS, refs(&["v1"]));
+    let fake = t::on(fake, "GET", RELEASES, t::one_page(&draft));
+    refused(&["delete", "v1", "--cleanup-tag", "--yes"], fake, 2, "also has a release V1");
     let fake = t::on(t::transport(), "GET", REFS, refs(&["v1"]));
     refused(&["create", "V1"], fake, 2, "the repository has a tag v1");
 }
@@ -186,6 +194,7 @@ fn the_tag_of_a_draft_is_asked_for_before_it_is_deleted() {
         let tagged = tags.status == 200;
         let fake = t::on(t::transport(), "GET", &format!("{TAGS}/v3"), Canned::json(200, draft));
         let fake = t::on(fake, "GET", REFS, tags);
+        let fake = t::on(fake, "GET", RELEASES, t::one_page(&format!("[{draft}]")));
         let fake = t::on(fake, "GET", "/api/v1/repos/o/r", Canned::json(200, "{}"));
         let fake = t::on(fake, "DELETE", "/api/v1/repos/o/r/releases/3", t::empty());
         let fake = t::on(fake, "DELETE", "/api/v1/repos/o/r/tags/v3", t::empty());

@@ -600,6 +600,7 @@ fn a_release_preview_shows_every_write_it_can() {
                 ("/api/v1/repos/o/r/releases/tags/v1", V1),
                 ("/api/v1/repos/o/r/releases/tags/v2", V2),
                 ("/api/v1/repos/o/r/git/refs/tags", "[]"),
+                ("/api/v1/repos/o/r/releases", "[]"),
             ],
             git: checkout,
         });
