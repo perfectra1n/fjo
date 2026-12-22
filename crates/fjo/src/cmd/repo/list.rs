@@ -17,8 +17,9 @@ use forgejo_core::error::NotFound;
 use forgejo_model::Repository;
 use futures::TryStreamExt;
 
-use crate::args::UserArg;
+use crate::args::{RepoKindArgs, UserArg, Visibility, VisibilityArgs};
 use crate::cmd::support::render::Blank;
+use crate::cmd::support::resolve::OwnerKind;
 use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
 use crate::output::Term;
@@ -30,24 +31,22 @@ use crate::runtime::Runtime;
 List repositories.
 
 Without an owner, lists your repositories, including private ones. With a user
-or organization, lists their repositories that you can access.
+or organization, lists their repositories that you can access. --starred and
+--watched list the repositories the owner (or you) starred or watch instead.
 Columns: name, description, visibility, and last update. Piped output is TSV.
 
   fjo repo list
   fjo repo list forgejo --source -L 100
+  fjo repo list --mirror --language go
+  fjo repo list --starred
   fjo repo list | cut -f1")]
 pub struct Args {
     /// User or organization. Defaults to you
     #[arg(value_name = "OWNER")]
     pub owner: Option<UserArg>,
 
-    /// Only forks
-    #[arg(long, conflicts_with = "source")]
-    pub fork: bool,
-
-    /// Only repositories that are not forks
-    #[arg(long)]
-    pub source: bool,
+    #[command(flatten)]
+    pub kind: RepoKindArgs,
 
     /// Only archived repositories
     #[arg(long, conflicts_with = "no_archived")]
@@ -57,21 +56,60 @@ pub struct Args {
     #[arg(long)]
     pub no_archived: bool,
 
-    /// Only private repositories
-    #[arg(long, conflicts_with = "public")]
-    pub private: bool,
-
-    /// Only public repositories
-    #[arg(long)]
-    pub public: bool,
+    #[command(flatten)]
+    pub visibility: VisibilityArgs,
 
     /// Only repositories carrying this topic
     #[arg(long, value_name = "TOPIC", value_parser = crate::args::topic_name)]
     pub topic: Option<String>,
 
+    /// Only repositories whose main language is this (case-insensitive)
+    #[arg(long, value_name = "LANGUAGE")]
+    pub language: Option<String>,
+
+    /// Repositories OWNER (or you) starred, instead of the ones they own
+    #[arg(long, conflicts_with = "watched")]
+    pub starred: bool,
+
+    /// Repositories OWNER (or you) watch, instead of the ones they own
+    #[arg(long)]
+    pub watched: bool,
+
     /// Open the owner's repository list in a browser
     #[arg(short = 'w', long)]
     pub web: bool,
+}
+
+/// Which of an account's collections is walked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Source {
+    /// The repositories the account owns.
+    Owned,
+    /// The repositories it starred.
+    Starred,
+    /// The repositories it watches.
+    Watched,
+}
+
+impl Source {
+    /// The tab of a user's page that lists it.
+    fn tab(self) -> &'static str {
+        match self {
+            Self::Owned => "repositories",
+            Self::Starred => "stars",
+            Self::Watched => "watching",
+        }
+    }
+}
+
+impl Args {
+    fn source(&self) -> Source {
+        match (self.starred, self.watched) {
+            (true, _) => Source::Starred,
+            (_, true) => Source::Watched,
+            (false, false) => Source::Owned,
+        }
+    }
 }
 
 pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emit) -> Result<()> {
@@ -83,9 +121,17 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
             Some(o) => o.clone(),
             None => crate::args::user::me(&api).await?,
         };
-        // Asked only when it matters. An owner that cannot be read is taken for a user.
-        let org = args.topic.is_some() && owner.is_some() && api.org().get(&who).await.is_ok();
+        // Asked only when it matters, and never about you, who are a user.
+        let matters = args.topic.is_some() || args.source() != Source::Owned;
+        let named = args.owner.as_ref().and_then(UserArg::login).is_some();
+        let org = matters && named && is_org(&api, args, &who).await?;
         support::left_behind("page of an organization's repositories", &[("--topic", org)]);
+        if args.language.is_some() {
+            support::note(
+                rt.term(),
+                "the page takes --language in its exact case, as in Go or JavaScript",
+            );
+        }
         let url = support::WebUrl::root(rt).segment(&who)?.query(&page_query(args, org));
         return support::Interact::of(rt).open(&url);
     }
@@ -107,14 +153,40 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
     emit.text(&table(&repos, &drawn))
 }
 
-/// The filters as the owner's repository page takes them. A user's page searches topics only with
-/// `topic`; an organization's (`org`) does not know it, and searches names and topics for `q`.
+/// Whether `who`'s page is an organization's. That page has no tabs: it answers `?tab=stars` with
+/// the organization's own repositories, which look like the stars and are not, so `--starred` and
+/// `--watched` are refused for one. An owner that cannot be read is taken for a user otherwise.
+async fn is_org(api: &Api, args: &Args, who: &str) -> Result<bool> {
+    let flag = match args.source() {
+        Source::Owned => return Ok(api.org().get(who).await.is_ok()),
+        Source::Starred => "--starred",
+        Source::Watched => "--watched",
+    };
+    match support::resolve::owner_kind(api, who).await? {
+        OwnerKind::User => Ok(false),
+        OwnerKind::Org(org) => Err(support::usage(format!(
+            "{org} is an organization, whose page has no list for {flag}; drop --web, or {flag}"
+        ))),
+        OwnerKind::Unknown(e) => Err(e.with_hint(format!(
+            "could not tell whether {who} is a user or an organization, whose page has no list \
+             for {flag}: use a token that may read organizations (read:organization), or drop \
+             --web to list them here"
+        ))),
+    }
+}
+
+/// The filters as the owner's page takes them, on each of its tabs. A user's page searches topics
+/// only with `topic`; an organization's (`org`) does not know it, and searches names and topics
+/// for `q`.
 fn page_query(args: &Args, org: bool) -> Vec<(&'static str, &str)> {
-    let mut query = vec![("tab", "repositories")];
+    let mut query = vec![("tab", args.source().tab())];
+    let kind = args.kind;
+    let private = args.visibility.is_private();
     for (name, yes, no) in [
-        ("fork", args.fork, args.source),
+        ("fork", kind.fork, kind.source),
+        ("mirror", kind.mirror, kind.no_mirrors),
         ("archived", args.archived, args.no_archived),
-        ("private", args.private, args.public),
+        ("private", private == Some(true), private == Some(false)),
     ] {
         if yes || no {
             query.push((name, if yes { "true" } else { "false" }));
@@ -125,6 +197,9 @@ fn page_query(args: &Args, org: bool) -> Vec<(&'static str, &str)> {
             query.push(("topic", "true"));
         }
         query.push(("q", topic.as_str()));
+    }
+    if let Some(language) = &args.language {
+        query.push(("language", language.as_str()));
     }
     query
 }
@@ -139,9 +214,28 @@ async fn fetch(
     let wanted = |repos: forgejo_core::http::ItemStream<Repository>| {
         window.drain(repos.try_filter(|repo| std::future::ready(keep(repo, args))))
     };
-    let Some(owner) = owner else {
-        let query = forgejo_client::query::UserCurrentListReposQuery::default();
-        return wanted(api.user().current_list_repos(&query)).await;
+    let owner = match (args.source(), owner) {
+        (Source::Owned, Some(owner)) => owner,
+        (Source::Owned, None) => {
+            let query = forgejo_client::query::UserCurrentListReposQuery::default();
+            return wanted(api.user().current_list_repos(&query)).await;
+        }
+        (Source::Starred, None) => {
+            let query = forgejo_client::query::UserCurrentListStarredQuery::default();
+            return wanted(api.user().current_list_starred(&query)).await;
+        }
+        (Source::Starred, Some(owner)) => {
+            let query = forgejo_client::query::UserListStarredQuery::default();
+            return wanted(api.user().list_starred(owner, &query)).await;
+        }
+        (Source::Watched, None) => {
+            let query = forgejo_client::query::UserCurrentListSubscriptionsQuery::default();
+            return wanted(api.user().current_list_subscriptions(&query)).await;
+        }
+        (Source::Watched, Some(owner)) => {
+            let query = forgejo_client::query::UserListSubscriptionsQuery::default();
+            return wanted(api.user().list_subscriptions(owner, &query)).await;
+        }
     };
     // `/users/{name}/repos` answers for organizations too on most instances, because an
     // organization *is* a user row. Where it does not, the fallback is the org endpoint —
@@ -163,10 +257,7 @@ async fn fetch(
 
 /// The filter predicate, pure so the flag combinations can be tested without a server.
 pub(crate) fn keep(repo: &Repository, args: &Args) -> bool {
-    if args.fork && !repo.fork {
-        return false;
-    }
-    if args.source && repo.fork {
+    if !args.kind.matches(repo) || !args.visibility.matches(repo) {
         return false;
     }
     if args.archived && !repo.archived {
@@ -175,14 +266,13 @@ pub(crate) fn keep(repo: &Repository, args: &Args) -> bool {
     if args.no_archived && repo.archived {
         return false;
     }
-    if args.private && !repo.private {
-        return false;
-    }
-    if args.public && repo.private {
-        return false;
-    }
     if let Some(topic) = &args.topic
         && !repo.topics.iter().any(|t| crate::cmd::support::resolve::same_name_ci(t, topic))
+    {
+        return false;
+    }
+    if let Some(language) = &args.language
+        && !repo.language.eq_ignore_ascii_case(language)
     {
         return false;
     }
@@ -204,20 +294,23 @@ pub(crate) fn table(repos: &[Repository], term: &Term) -> String {
     t.render_to_string()
 }
 
-fn visibility(repo: &Repository) -> &'static str {
+/// The VISIBILITY cell, shared with `search repos` so both rank the facts the same way.
+pub(crate) fn visibility(repo: &Repository) -> &'static str {
     if repo.archived {
         // Archived is the more important fact: it is why a push will be refused, and it outranks
         // "public" in every list a human scans.
-        "archived"
-    } else if repo.private {
-        "private"
-    } else {
-        "public"
+        return "archived";
+    }
+    match Visibility::of(repo) {
+        Visibility::Private => "private",
+        Visibility::Public => "public",
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
 
     fn args(words: &[&str]) -> Args {
@@ -297,6 +390,113 @@ mod tests {
         assert_eq!(visibility(&repo("a", false, true, true)), "archived");
         assert_eq!(visibility(&repo("a", false, true, false)), "private");
         assert_eq!(visibility(&repo("a", false, false, false)), "public");
+    }
+
+    #[test]
+    fn keep_filters_mirror_visibility_and_language() {
+        let mirror = Repository { mirror: true, language: "Go".into(), ..Repository::default() };
+        let hidden = Repository { private: true, ..Repository::default() };
+        let public = Repository { language: "rust".into(), ..Repository::default() };
+        let table: &[(&[&str], &Repository, bool)] = &[
+            (&["fjo", "--mirror"], &mirror, true),
+            (&["fjo", "--mirror"], &public, false),
+            (&["fjo", "--source"], &mirror, true),
+            (&["fjo", "--source", "--no-mirrors"], &mirror, false),
+            (&["fjo", "--visibility", "private"], &hidden, true),
+            (&["fjo", "--visibility", "public"], &hidden, false),
+            (&["fjo", "--visibility", "public"], &public, true),
+            (&["fjo", "--language", "RUST"], &public, true),
+            (&["fjo", "--language", "go"], &public, false),
+            (&["fjo", "--mirror", "--language", "go"], &mirror, true),
+        ];
+        for (words, repo, kept) in table {
+            assert_eq!(keep(repo, &args(words)), *kept, "{words:?}");
+        }
+    }
+
+    /// The collection each of `--starred` and `--watched` walks, for you and for another owner.
+    #[test]
+    fn starred_and_watched_walk_their_own_collections() {
+        use crate::cmd::support::testing as t;
+        let repos = r#"[{"full_name":"x/starred","language":"Go"}]"#;
+        let fake = Arc::new(
+            [
+                "/api/v1/user/starred",
+                "/api/v1/users/ann/starred",
+                "/api/v1/user/subscriptions",
+                "/api/v1/users/ann/subscriptions",
+            ]
+            .into_iter()
+            .fold(t::transport(), |fake, path| t::on(fake, "GET", path, t::one_page(repos))),
+        );
+        for (argv, path) in [
+            (&["repo", "list", "--starred"][..], "/api/v1/user/starred"),
+            (&["repo", "list", "ann", "--starred"], "/api/v1/users/ann/starred"),
+            (&["repo", "list", "--watched"], "/api/v1/user/subscriptions"),
+            (&["repo", "list", "ann", "--watched"], "/api/v1/users/ann/subscriptions"),
+        ] {
+            let before = t::calls(&fake, "GET", path).len();
+            let (r, out) = t::run_captured(argv, Arc::clone(&fake), t::checkout);
+            r.unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+            assert!(out.contains("x/starred"), "{argv:?}: {out}");
+            assert_eq!(t::calls(&fake, "GET", path).len(), before + 1, "{argv:?}");
+        }
+    }
+
+    /// Forgejo's stars and watching tabs are on a user's page and take the filters its
+    /// repositories tab takes. An organization's page has no tabs and would answer with its own
+    /// repositories.
+    #[test]
+    fn web_opens_the_tab_asked_for_and_refuses_an_organization() {
+        use crate::cmd::support::testing as t;
+        use forgejo_core::http::transport::Canned;
+        let fake = [
+            ("orgs/ann", 404, "{}"),
+            ("orgs/acme", 200, r#"{"id":3,"name":"acme"}"#),
+            ("orgs/hidden", 403, r#"{"message":"forbidden"}"#),
+            ("user", 200, r#"{"login":"me"}"#),
+        ]
+        .into_iter()
+        .fold(t::transport(), |fake, (path, status, body)| {
+            t::on(fake, "GET", &format!("/api/v1/{path}"), Canned::json(status, body))
+        });
+        let fake = Arc::new(fake);
+        let run = |argv: &[&str]| {
+            let argv = [&["repo", "list", "-w"], argv].concat();
+            t::run_captured(&argv, Arc::clone(&fake), t::checkout)
+        };
+        for (argv, page) in [
+            (&["ann", "--starred"][..], "ann?tab=stars"),
+            (&["ann", "--watched"], "ann?tab=watching"),
+            (&["--watched"], "me?tab=watching"),
+            // You are a user: a token that may not read organizations still opens your stars.
+            (&["@me", "--starred"], "me?tab=stars"),
+            (
+                &["ann", "--starred", "--source", "--no-mirrors", "--language", "Go"],
+                "ann?tab=stars&fork=false&mirror=false&language=Go",
+            ),
+            (
+                &["acme", "--mirror", "--visibility", "private"],
+                "acme?tab=repositories&mirror=true&private=true",
+            ),
+        ] {
+            let (r, out) = run(argv);
+            r.unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+            assert_eq!(out.trim(), format!("https://forge.test/{page}"), "{argv:?}");
+        }
+        for (argv, why) in [
+            (&["acme", "--starred"][..], "acme is an organization"),
+            (&["acme", "--watched"], "acme is an organization"),
+            // Cannot tell: refused, not guessed.
+            (&["hidden", "--starred"], "could not tell whether hidden"),
+        ] {
+            let (r, out) = run(argv);
+            let e = r.expect_err("no such page");
+            let color = forgejo_core::error::render::Color::Never;
+            let said = forgejo_core::error::render::render(&e, color);
+            assert!(said.contains(why), "{argv:?}: {said}");
+            assert_eq!(out, "", "{argv:?}");
+        }
     }
 
     #[test]

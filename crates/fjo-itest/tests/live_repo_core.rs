@@ -400,6 +400,63 @@ fn a_repository_is_reachable_by_its_numeric_id_and_by_a_search_for_its_name() {
     assert!(names.contains(&repo.slug()), "search for {:?} did not find it: {names:?}", repo.name);
 }
 
+/// `repo list --starred/--watched` walk the account's other collections, and the kind and
+/// language filters narrow them on the client; `search repos` takes the same kind flags.
+#[test]
+fn repo_list_finds_what_you_starred_and_watch_and_filters_by_language() {
+    let inst = instance_or_skip!();
+    let repo = TestRepo::create(inst, "rc-starred");
+    cover!(
+        porcelain: ["repo list", "search repos"],
+        hits: ["userCurrentListStarred", "userCurrentListSubscriptions", "repoSearch"]
+    );
+    let slug = repo.slug();
+    let (code, body) = inst.api("PUT", &format!("user/starred/{slug}"), None);
+    assert!((200..300).contains(&code), "starring {slug}: {code} {body}");
+
+    inst.fjo(["repo", "list", "--starred", "-L", "1000"])
+        .assert_ok("fjo repo list --starred")
+        .assert_says(&slug);
+    // Whoever creates a repository watches it.
+    inst.fjo(["repo", "list", "--watched", "-L", "1000"])
+        .assert_ok("fjo repo list --watched")
+        .assert_says(&slug);
+    let mirrors = inst.fjo(["repo", "list", "--mirror", "-L", "1000"]);
+    mirrors.assert_ok("fjo repo list --mirror");
+    assert!(!mirrors.stdout.contains(&slug), "{slug} is not a mirror:\n{}", mirrors.stdout);
+    // A new, empty repository has no language, so no language filter keeps it.
+    let rusty = inst.fjo(["repo", "list", "--starred", "--language", "rust"]);
+    rusty.assert_ok("fjo repo list --starred --language rust");
+    assert!(!rusty.stdout.contains(&slug), "{slug} has no language:\n{}", rusty.stdout);
+
+    inst.fjo(["search", "repos", &repo.name, "--source", "--owner", &repo.owner])
+        .assert_ok("fjo search repos --source")
+        .assert_says(&slug);
+    // `--source` is gh's "not a fork"; with --no-mirrors it is the route's own mode=source.
+    inst.fjo(["search", "repos", &repo.name, "--source", "--no-mirrors", "--owner", &repo.owner])
+        .assert_ok("fjo search repos --source --no-mirrors")
+        .assert_says(&slug);
+    inst.fjo(["repo", "list", "--starred", "--source", "--no-mirrors", "-L", "1000"])
+        .assert_ok("fjo repo list --source --no-mirrors")
+        .assert_says(&slug);
+    // The new repository is private, which the route filters by.
+    for (flags, found) in [
+        (&["--private"][..], true),
+        (&["--visibility", "private"], true),
+        (&["--public"], false),
+        (&["--no-mirrors"], true),
+        (&["--mirror"], false),
+    ] {
+        let argv = [&["search", "repos", &repo.name, "--owner", &repo.owner], flags].concat();
+        let run = inst.fjo(&argv);
+        run.assert_ok(&format!("{argv:?}"));
+        assert_eq!(run.stdout.contains(&slug), found, "{argv:?}:\n{}", run.stdout);
+    }
+    let forks = inst.fjo(["search", "repos", &repo.name, "--fork", "--owner", &repo.owner]);
+    forks.assert_ok("fjo search repos --fork");
+    assert!(!forks.stdout.contains(&slug), "{slug} is not a fork:\n{}", forks.stdout);
+}
+
 // ------------------------------------------------------------------------ collaborators
 
 /// The whole collaborator lifecycle, including the four read endpoints that only become

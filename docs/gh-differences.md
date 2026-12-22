@@ -121,6 +121,7 @@ Three short flags are reserved by globals for the same reason:
 - **no `-t` for `--title`** anywhere. `-t` is `--template`. `fjo pr create --title x`, `fjo issue create --title x`.
 - **`-L/--limit` is global**: `fjo pr list -L 50` and `fjo -L 50 pr list` are the same command, and every list takes it.
 - **`-f` has no long form** on `repo sync`. `fjo repo sync -f` resets a diverged local branch; the global `--force` means "allow binary output to a terminal", which is a different thing.
+- **`repo list` and `search repos` take filters `gh` lacks**, beside `gh`'s own, with the same meanings on both: `--no-mirrors` leaves pull mirrors out (`--source --no-mirrors` is "neither a fork nor a mirror"), and `--mirror` keeps only them. `--source` means "not a fork", as in `gh`. `--visibility` takes `public` and `private` only: a Forgejo repository has no `internal` of its own.
 
 `fjo upgrade --force` is the global `--force`, read by that one command as "reinstall even if this version is already installed". `upgrade` writes no response body, so the flag's usual meaning has nothing to apply to there, and `--force` is the word every self-updating tool uses for it. `fjo upgrade --help` says so, because the global's own help line still describes binary output.
 
