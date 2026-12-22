@@ -45,7 +45,7 @@ use std::fmt;
 use std::str::FromStr;
 use std::time::Duration;
 
-use forgejo_core::error::{Error, ErrorKind, Result, usage};
+use forgejo_core::error::{Error, ErrorKind, NotFound, Result, usage};
 use tokio::time::Instant;
 
 use crate::args::Refusal;
@@ -325,13 +325,13 @@ impl Outage {
 
     /// Whether waiting may cure `e` (see the type's docs).
     fn may_pass(&self, e: &Error) -> bool {
-        let unanswerable = || match e.kind() {
-            ErrorKind::Decode { .. } => true,
+        let unanswerable = || match e.not_found() {
             // What a router says, Forgejo's or a proxy's, and no handler of Forgejo does.
-            ErrorKind::ResourceNotFound { server_message, .. } => {
-                server_message.as_deref().is_some_and(|said| said.trim() == NO_ROUTE)
+            Some(NotFound::Object) => {
+                e.kind().server_message().is_some_and(|said| said.trim() == NO_ROUTE)
             }
-            _ => e.not_found().is_some(),
+            Some(_) => true,
+            None => matches!(e.kind(), ErrorKind::Decode { .. }),
         };
         e.kind().is_transient() || (self.answered && unanswerable())
     }
