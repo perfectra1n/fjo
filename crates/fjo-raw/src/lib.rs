@@ -221,6 +221,7 @@ pub(crate) mod fixtures {
             pagination: Pagination::None,
             produces: Produces::Json,
             scope: None,
+            answers_secret: false,
             deprecated: None,
         }
     }

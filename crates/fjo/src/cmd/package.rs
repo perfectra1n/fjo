@@ -51,9 +51,10 @@ use forgejo_core::error::{
 };
 use forgejo_core::http::redact;
 use forgejo_core::http::{Body, Method, RootPath, Source};
+use forgejo_core::types::RepoSlug;
 use forgejo_model::Package;
 
-use crate::args::{PackageType, UserArg, YesArg, open_enum};
+use crate::args::{DefaultOwner, PackageType, RepoArg, UserArg, YesArg, open_enum};
 use crate::cmd::support::resolve::same_name_ci;
 use crate::cmd::support::{self, Emit, FieldTable, Prepared, Shown, Window, usage};
 use crate::global::GlobalOpts;
@@ -205,7 +206,7 @@ pub struct LinkArgs {
 
     /// The repository: NAME (under the package's owner) or OWNER/NAME
     #[arg(value_name = "REPO")]
-    pub repo: String,
+    pub repo: RepoArg,
 
     /// User or organization; inferred as for `list`
     #[arg(long, value_name = "OWNER")]
@@ -587,8 +588,10 @@ pub(crate) fn fill_versions(t: &mut Table, versions: &[Package]) {
 }
 
 async fn link(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &LinkArgs) -> Result<()> {
+    let host = rt.host_of(&args.repo)?;
     let owner = owner_for(rt, api, globals, args.owner.as_ref(), Purpose::Write).await?;
-    let repo = link_target(&owner, &args.repo)?;
+    let slug = args.repo.complete(host, api, DefaultOwner::Owner(&owner)).await?;
+    let repo = &of_the_same_owner(&owner, slug)?.name;
     let reach = &support::Reach::of(globals);
     let package = whole(
         api,
@@ -597,7 +600,7 @@ async fn link(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &LinkArgs) ->
         args.r#type.as_ref(),
         &Again {
             reach,
-            cmd: reach.command("package link").operand(&args.name).operand(&args.repo),
+            cmd: reach.command("package link").operand(&args.name).operand(&args.repo.to_string()),
             purpose: Purpose::Write,
         },
     )
@@ -701,29 +704,20 @@ fn refused_as_unlinked(e: &Error) -> bool {
         && e.kind().server_message().is_some_and(|said| said.contains("invalid argument"))
 }
 
-/// The repository name `link` sends: `NAME`, or `OWNER/NAME` whose owner is the package's.
+/// `given`, the repository `link` was asked for, if it is the package owner's.
 ///
 /// Forgejo links a package only to a repository of the same owner, and the route carries only the
 /// repository's name, so a different owner would silently be read as the package owner's
 /// repository of that name. Refused before any request instead.
-fn link_target<'a>(owner: &str, given: &'a str) -> Result<&'a str> {
-    let name = match given.split_once('/') {
-        Some((repo_owner, name)) if repo_owner.is_empty() || name.is_empty() => {
-            return Err(usage(format!("{given:?} is not a repository; pass NAME or OWNER/NAME")));
-        }
-        None => given,
-        Some((repo_owner, name)) if repo_owner.eq_ignore_ascii_case(owner) => name,
-        Some((repo_owner, _)) => {
-            return Err(usage(format!(
-                "a package can only be linked to a repository of its own owner ({owner}), not \
-                 {repo_owner}'s; pass the repository as NAME or {owner}/NAME"
-            )));
-        }
-    };
-    if name.is_empty() || name.contains('/') {
-        return Err(usage(format!("{given:?} is not a repository; pass NAME or OWNER/NAME")));
+fn of_the_same_owner(owner: &str, given: RepoSlug) -> Result<RepoSlug> {
+    if same_name_ci(&given.owner, owner) {
+        return Ok(given);
     }
-    Ok(name)
+    Err(usage(format!(
+        "a package can only be linked to a repository of its own owner ({owner}), not {}'s; pass \
+         the repository as NAME or {owner}/NAME",
+        given.owner
+    )))
 }
 
 // ------------------------------------------------------------------------------------ delete
@@ -864,7 +858,7 @@ async fn delete_all(
                     .map(|(step, e)| (step, StepFailure::from(&e)))
                     .collect(),
                 total: versions.len(),
-                retry: Some(retry),
+                retry: vec![retry],
             }),
         }
     }))
@@ -1121,6 +1115,8 @@ async fn upload(
     files: &[Upload],
     emit: &mut Emit,
 ) -> Result<()> {
+    // Before the version is looked at, as for --sudo above.
+    rt.client().registry_takes_login()?;
     let owner = owner_for(rt, api, globals, args.owner.as_ref(), Purpose::Write).await?;
     let target = Target { owner: &owner, name: args.name.as_str(), version: args.version.as_str() };
     let reach = &support::Reach::of(globals);
@@ -2343,13 +2339,7 @@ mod whole_package {
     #[test]
     fn link_refuses_an_empty_owner_or_name() {
         for repo in ["/thing", "acme/", "/"] {
-            let (result, fake) = run(
-                &["package", "link", "tool", repo, "--owner", "acme", "--type", "generic"],
-                t::transport(),
-            );
-            let err = result.unwrap_err();
-            assert!(err.to_string().contains("is not a repository"), "{repo}: {err}");
-            assert!(t::requests(&fake).is_empty());
+            assert!(repo.parse::<super::RepoArg>().is_err(), "{repo}");
         }
     }
 
@@ -2538,7 +2528,7 @@ mod whole_package {
         };
         let names: Vec<&str> = failed.iter().map(|(step, _)| step.as_str()).collect();
         assert_eq!(names, ["delete tool 1.2", "delete tool 1.1", "delete tool 1.0"]);
-        assert_eq!((*total, retry.as_ref().map(ToString::to_string).as_deref()), (3, Some(AGAIN)));
+        assert_eq!((*total, retry.first().map(ToString::to_string).as_deref()), (3, Some(AGAIN)));
     }
 
     /// Bug this prevents: a listed version someone else deleted meanwhile failing the command

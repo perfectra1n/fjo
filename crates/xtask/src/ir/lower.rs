@@ -70,12 +70,13 @@ pub fn lower(loaded: &Loaded, overrides: &Overrides) -> Result<Ir> {
     l.request_models = l.find_request_models();
 
     let models = l.lower_models()?;
-    let operations = l.lower_operations()?;
+    let mut operations = l.lower_operations()?;
     let groups = l.groups(&operations);
 
     let mut all_models = models;
     all_models.extend(std::mem::take(&mut l.synth_models).into_values());
     all_models.sort_by(|a, b| a.wire.cmp(&b.wire));
+    mark_secret_answers(&mut operations, &all_models, &overrides.secret_fields)?;
 
     let mut open_enums: Vec<OpenEnum> = std::mem::take(&mut l.open_enums).into_values().collect();
     open_enums.sort_by(|a, b| a.name.cmp(&b.name));
@@ -89,6 +90,57 @@ pub fn lower(loaded: &Loaded, overrides: &Overrides) -> Result<Ir> {
         groups,
         cyclic_models: l.cyclic,
     })
+}
+
+/// Sets [`Operation::answers_secret`] on every operation whose answer can contain one of the
+/// `Model.field`s in `secret_fields`, at any depth.
+fn mark_secret_answers(
+    operations: &mut [Operation],
+    models: &[Model],
+    secret_fields: &[String],
+) -> Result<()> {
+    let by_wire: BTreeMap<&str, &Model> = models.iter().map(|m| (m.wire.as_str(), m)).collect();
+    let mut holders = BTreeSet::new();
+    for entry in secret_fields {
+        let known = entry.split_once('.').filter(|(model, field)| {
+            by_wire.get(model).is_some_and(|m| {
+                matches!(&m.kind, ModelKind::Struct(fields) if fields.iter().any(|f| f.wire == *field))
+            })
+        });
+        let Some((model, _)) = known else {
+            bail!(
+                "overrides.toml secret_fields names {entry:?}, which is not a field of a \
+                 definition in the vendored spec. If the field was renamed, name the new one: \
+                 its answers would be quoted in errors otherwise."
+            );
+        };
+        holders.insert(model);
+    }
+    for op in operations {
+        op.answers_secret =
+            reachable(&op.success.ty, &by_wire).iter().any(|m| holders.contains(m.as_str()));
+    }
+    Ok(())
+}
+
+/// The definitions a value of type `ty` can contain, itself included.
+fn reachable(ty: &RustType, by_wire: &BTreeMap<&str, &Model>) -> BTreeSet<String> {
+    let mut seen = BTreeSet::new();
+    let mut todo = vec![ty];
+    while let Some(ty) = todo.pop() {
+        match ty {
+            RustType::Vec(inner) | RustType::Map(inner) => todo.push(inner),
+            RustType::Model(name) if seen.insert(name.clone()) => {
+                match by_wire.get(name.as_str()).map(|m| &m.kind) {
+                    Some(ModelKind::Struct(fields)) => todo.extend(fields.iter().map(|f| &f.ty)),
+                    Some(ModelKind::Alias(inner) | ModelKind::OneOrMany(inner)) => todo.push(inner),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    seen
 }
 
 struct Lowerer<'a> {
@@ -708,6 +760,8 @@ impl<'a> Lowerer<'a> {
             success,
             pagination,
             scope: self.scope(op, method),
+            // Known once every model is: `mark_secret_answers`.
+            answers_secret: false,
             doc: Doc::from_parts(op.summary.as_deref(), op.description.as_deref()),
             deprecated: op.deprecated.then(|| {
                 "deprecated by the Forgejo API; see the endpoint's documentation for the \
@@ -1241,6 +1295,54 @@ mod vendored {
             }
         }
         assert_eq!(structs, 90, "the 90 request-body structs");
+    }
+
+    /// Bug this prevents: a response model gaining a credential (a new token route, a new field)
+    /// whose answer an error then quotes. Every field named like one is in `secret_fields` or on
+    /// this list of those that hold none.
+    #[test]
+    fn every_credential_in_an_answer_is_known() {
+        const HOLD_NONE: &[&str] = &["AccessToken.token_last_eight", "PackageFile.sha1"];
+        const NAMED_LIKE_ONE: &[&str] =
+            &["token", "secret", "password", "authorization", "sha1", "credential", "private_key"];
+        let ir = ir();
+        let by_wire: BTreeMap<&str, &Model> =
+            ir.models.iter().map(|m| (m.wire.as_str(), m)).collect();
+        let known = &Overrides::load().unwrap().secret_fields;
+        let answered: BTreeSet<String> =
+            ir.operations.iter().flat_map(|op| reachable(&op.success.ty, &by_wire)).collect();
+        let mut found = Vec::new();
+        for name in &answered {
+            let Some(ModelKind::Struct(fields)) = by_wire.get(name.as_str()).map(|m| &m.kind)
+            else {
+                continue;
+            };
+            for f in fields.iter().filter(|f| !matches!(f.ty, RustType::Bool)) {
+                let field = format!("{name}.{}", f.wire);
+                if NAMED_LIKE_ONE.iter().any(|w| f.wire.contains(w))
+                    && !HOLD_NONE.contains(&field.as_str())
+                {
+                    found.push(field);
+                }
+            }
+        }
+        assert_eq!(&found, known, "secret_fields, sorted, against what the answers contain");
+        let marked =
+            |id: &str| ir.operations.iter().find(|o| o.op_id == id).unwrap().answers_secret;
+        for id in ["userCreateToken", "userGetTokens", "repoCreateHook", "orgListHooks"] {
+            assert!(marked(id), "{id}");
+        }
+        assert!(!marked("userGetCurrent") && !marked("repoListPushMirrors"));
+    }
+
+    /// An entry whose field is gone would leave the renamed one quoted.
+    #[test]
+    fn a_secret_field_the_spec_does_not_have_is_refused() {
+        let loaded = crate::spec::load(&crate::workspace_root()).unwrap();
+        let mut ov = Overrides::load().unwrap();
+        ov.secret_fields.push("AccessToken.sha2".to_owned());
+        let err = lower(&loaded, &ov).unwrap_err().to_string();
+        assert!(err.contains("AccessToken.sha2"), "{err}");
     }
 
     /// The other half: the response policy is unchanged, because weakening it would put an

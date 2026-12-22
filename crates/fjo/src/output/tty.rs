@@ -118,7 +118,7 @@ impl Term {
         // `gh`'s exact expression, including the precedence: a forced color wins over a
         // disabled one. Someone who sets both CLICOLOR_FORCE and NO_COLOR asked the more
         // specific question last.
-        let color = color_forced(env) || (!color_disabled(env) && tty);
+        let color = color_from(env).map_or(tty, |(on, _)| on);
 
         Self { tty, width: width.max(1), color, hyperlinks: tty && hyperlink_capable(env) }
     }
@@ -176,15 +176,20 @@ fn percent_of(width: usize, pct: u32) -> usize {
     ((scaled + 50) / 100).max(1)
 }
 
-/// `NO_COLOR` (any non-empty value, per no-color.org) or `CLICOLOR=0`.
-fn color_disabled(env: &dyn Env) -> bool {
-    env.get("NO_COLOR").is_some_and(|v| !v.is_empty())
-        || env.get("CLICOLOR").as_deref() == Some("0")
-}
-
-/// `CLICOLOR_FORCE` set to anything other than `0`.
-fn color_forced(env: &dyn Env) -> bool {
-    env.get("CLICOLOR_FORCE").is_some_and(|v| !v.is_empty() && v != "0")
+/// Whether the environment turns color on or off, and the variable that does: `CLICOLOR_FORCE`
+/// set to anything other than `0`, then `NO_COLOR` (any non-empty value, per no-color.org), then
+/// `CLICOLOR=0`.
+pub fn color_from(env: &dyn Env) -> Option<(bool, &'static str)> {
+    let set = |name: &str| env.get(name).filter(|v| !v.is_empty());
+    if set("CLICOLOR_FORCE").is_some_and(|v| v != "0") {
+        Some((true, "CLICOLOR_FORCE"))
+    } else if set("NO_COLOR").is_some() {
+        Some((false, "NO_COLOR"))
+    } else if set("CLICOLOR").as_deref() == Some("0") {
+        Some((false, "CLICOLOR"))
+    } else {
+        None
+    }
 }
 
 /// Terminals known to implement OSC 8. This is an allowlist rather than a feature probe

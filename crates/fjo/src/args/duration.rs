@@ -4,39 +4,21 @@
 //! seconds: the web UI, `tea`, and every issue tracker anyone has used take `1h25m`. So the
 //! command line takes `1h25m` and this module is the only place that knows how.
 //!
-//! # Why this is hand-written rather than delegated
+//! # Where the grammar lives
 //!
-//! `jiff` can parse ISO-8601 (`PT1H25M`) and its own friendly format, but not Go's
-//! `time.ParseDuration` syntax, and Go's is what Forgejo's own documentation, its web UI hints,
-//! and `tea` all use. A user who types `1h25m` must not be told to write `PT1H25M`.
-//!
-//! # The rules, and why each one
-//!
-//! * **Units**: `h`, `m`, `s` — plus `ms`, `us`/`µs`, `ns` for compatibility with Go, and `d`
-//!   (24 h) and `w` (7 d) as documented extensions. Go has no `d`, because a calendar day is
-//!   not a fixed duration; that objection does not apply to *tracked work time*, where "2d"
-//!   means two working entries of 24 h and nobody is crossing a DST boundary in an issue
-//!   comment. Refusing `2d` would send people to a calculator.
-//! * **A bare number is refused.** Go accepts only `0`. `fjo times add 42 90` could plausibly
-//!   mean 90 seconds (the API's unit) or 90 minutes (what a human means), and guessing either
-//!   way silently records the wrong number. The error names both spellings.
-//! * **Fractions are allowed** (`1.5h`), like Go.
-//! * **A negative duration is refused.** Go accepts `-1h`; the API would take it and reduce the
-//!   issue's total, which is a way to falsify a timesheet by typo rather than a feature.
-//! * **Whitespace between components is allowed**, so [`format()`]'s output (`1h 25m`) parses
-//!   back. A formatter whose output its own parser rejects is a trap for anyone scripting
-//!   `fjo times list --json time` into `fjo times add`.
+//! The Go-duration grammar itself is [`forgejo_core::types::duration`]'s, shared with settings such
+//! as `http_timeout` that the library validates. This module adds what is particular to tracked
+//! time: whole seconds, rounding, refusing zero and negatives with advice, and formatting.
 
 use std::str::FromStr;
 
 use forgejo_core::error::usage;
 use forgejo_core::error::{Error, Result};
+use forgejo_core::types::duration::{DurationError, parse_go_nanos};
 
 use super::Refusal;
-use super::decimal::{self, DecimalError};
 
-/// One second, in nanoseconds — the unit everything below is accumulated in, so that `1.5h` and
-/// `500ms` are both exact before the final rounding.
+/// One second, in nanoseconds.
 const NANOS_PER_SEC: i128 = 1_000_000_000;
 
 /// Why a duration too long for any arithmetic is refused.
@@ -176,100 +158,18 @@ pub fn parse_seconds(input: &str) -> Result<i64> {
 
 /// Parse a Go-style duration into nanoseconds.
 ///
-/// Separate from [`parse_seconds`] so the unit tests can pin sub-second behaviour, and so a
-/// future caller that wants sub-second precision does not have to re-derive the grammar.
+/// The grammar is [`forgejo_core::types::duration`]'s; this adds tracked time's own refusal of a
+/// negative duration, which names the commands that do what a negative one would.
 pub fn parse_nanos(input: &str) -> Result<i128> {
-    let text = input.trim();
-    if text.is_empty() {
-        return Err(bad(input, "it is empty"));
-    }
-    if text.starts_with('-') {
-        return Err(bad(
+    parse_go_nanos(input).map_err(|e| match e {
+        DurationError::Negative => bad(
             input,
             "tracked time cannot be negative; to remove an entry use `fjo times delete`, or \
              `fjo times reset` to clear an issue",
-        ));
-    }
-    // `0` alone is legal in Go and means zero; keep that so a script that computes a duration
-    // and gets nothing does not fail on the *syntax* before reaching the clearer zero error.
-    if text.trim_start_matches('+') == "0" {
-        return Ok(0);
-    }
-
-    let mut total: i128 = 0;
-    let mut rest = text.trim_start_matches('+');
-    let mut components = 0usize;
-
-    while !rest.is_empty() {
-        rest = rest.trim_start();
-        if rest.is_empty() {
-            break;
-        }
-        let digits = rest.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(rest.len());
-        if digits == 0 {
-            return Err(bad(input, &format!("{:?} is not a number", first_word(rest))));
-        }
-        let number_text = &rest[..digits];
-        rest = &rest[digits..];
-
-        let (unit_len, nanos_per_unit) = unit(rest).ok_or_else(|| {
-            if rest.is_empty() {
-                bad(
-                    input,
-                    &format!(
-                        "{number_text} has no unit; write {number_text}m for minutes or \
-                         {number_text}s for seconds"
-                    ),
-                )
-            } else {
-                bad(
-                    input,
-                    &format!(
-                        "{:?} is not a unit; use w, d, h, m, s, ms, us or ns",
-                        first_word(rest)
-                    ),
-                )
-            }
-        })?;
-        rest = &rest[unit_len..];
-
-        // Exact, and the sum is checked, so a run of nines is refused rather than a panic.
-        let nanos = decimal::times(number_text, nanos_per_unit).map_err(|e| match e {
-            DecimalError::Malformed => bad(input, &format!("{number_text:?} is not a number")),
-            DecimalError::TooLarge => bad(input, TOO_LONG),
-        })?;
-        total = total.checked_add(nanos).ok_or_else(|| bad(input, TOO_LONG))?;
-        components += 1;
-    }
-
-    if components == 0 {
-        return Err(bad(input, "it names no duration"));
-    }
-    Ok(total)
-}
-
-/// The nanoseconds one unit is worth, and how many bytes its name took.
-///
-/// Two-character units are tested before one-character ones: `ms` must not be read as `m`
-/// followed by a stray `s`, which would turn 500 milliseconds into 500 minutes and 0 seconds.
-fn unit(rest: &str) -> Option<(usize, i128)> {
-    const MS: i128 = 1_000_000;
-    const SEC: i128 = NANOS_PER_SEC;
-    const MIN: i128 = 60 * SEC;
-    const HOUR: i128 = 60 * MIN;
-    const DAY: i128 = 24 * HOUR;
-    const WEEK: i128 = 7 * DAY;
-    for (name, nanos) in [("ms", MS), ("us", 1_000), ("µs", 1_000), ("μs", 1_000), ("ns", 1)] {
-        if rest.starts_with(name) {
-            return Some((name.len(), nanos));
-        }
-    }
-    for (name, nanos) in [("w", WEEK), ("d", DAY), ("h", HOUR), ("m", MIN), ("s", SEC)] {
-        if rest.starts_with(name) {
-            return Some((name.len(), nanos));
-        }
-    }
-    None
+        ),
+        DurationError::TooLong => bad(input, TOO_LONG),
+        e => bad(input, &e.to_string()),
+    })
 }
 
 /// Render seconds the way [`parse_seconds`] accepts them: `1h 25m`, `3d 4h`, `45s`, `0s`.
@@ -299,15 +199,6 @@ pub fn format(seconds: i64) -> String {
 /// The compact form, for a table column where every character costs width: `1h25m`.
 pub fn format_compact(seconds: i64) -> String {
     format(seconds).replace(' ', "")
-}
-
-/// The text up to the next digit or space, or the one character there is before it.
-fn first_word(s: &str) -> &str {
-    let word = s.split(|c: char| c.is_ascii_digit() || c.is_whitespace()).next().unwrap_or(s);
-    if !word.is_empty() {
-        return word;
-    }
-    s.split_inclusive(|_| true).next().unwrap_or(s)
 }
 
 fn bad(input: &str, why: &str) -> Error {

@@ -32,5 +32,6 @@ pub(super) const OP_ADD_EMAIL: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("write:user"),
+    answers_secret: false,
     deprecated: None,
 };

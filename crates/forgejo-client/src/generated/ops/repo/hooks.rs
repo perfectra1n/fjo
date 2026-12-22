@@ -20,6 +20,7 @@ impl super::Repo<'_> {
         let req =
             Request::post(format!("/repos/{}/{}/hooks", encode::seg(owner)?, encode::seg(repo)?))
                 .scope("write:repository")
+                .answers_secret()
                 .json_body(body)?;
         self.client.json(req).await
     }
@@ -86,6 +87,7 @@ impl super::Repo<'_> {
             id
         ))
         .scope("write:repository")
+        .answers_secret()
         .json_body(body)?;
         self.client.json(req).await
     }
@@ -117,7 +119,8 @@ impl super::Repo<'_> {
             encode::seg(repo)?,
             id
         ))
-        .scope("read:repository");
+        .scope("read:repository")
+        .answers_secret();
         self.client.json(req).await
     }
     /// List the Git hooks in a repository
@@ -160,7 +163,8 @@ impl super::Repo<'_> {
                     encode::seg(owner)?,
                     encode::seg(repo)?
                 ))
-                .scope("read:repository"),
+                .scope("read:repository")
+                .answers_secret(),
             ))
         })
     }
@@ -185,7 +189,8 @@ impl super::Repo<'_> {
                     encode::seg(owner)?,
                     encode::seg(repo)?
                 ))
-                .scope("read:repository"),
+                .scope("read:repository")
+                .answers_secret(),
             ),
             paging,
         );

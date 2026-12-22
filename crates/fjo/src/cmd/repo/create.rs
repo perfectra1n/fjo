@@ -18,14 +18,17 @@ use forgejo_client::Api;
 use forgejo_core::context::RemoteOn;
 use forgejo_core::context::git::{CloneSpec, GitCtx, PushSpec};
 use forgejo_core::http::redact;
-use forgejo_core::types::{RepoRef, RepoSlug};
+use forgejo_core::types::RepoSlug;
 use forgejo_core::{ErrorKind, Result};
 use forgejo_model::{
     CreateRepoOption, CreateRepoOptionTrustModel, EditRepoOption, GenerateRepoOption,
     MigrateRepoOptionsService, ObjectFormatName, Repository, Team,
 };
 
-use super::migrate;
+use super::{
+    migrate,
+    protocol::{ProtocolArgs, warn_unfindable},
+};
 use crate::args::{CloneUrl, DefaultOwner, Refusal, RepoArg, known_enum};
 use crate::cmd::support::resolve::same_name_ci;
 use crate::cmd::support::steps::{self, Local, Steps, Undone};
@@ -83,6 +86,9 @@ pub struct Args {
     #[arg(short = 'r', long, value_name = "NAME", default_value = "origin")]
     pub remote: String,
 
+    #[command(flatten)]
+    pub protocol: ProtocolArgs,
+
     /// Add a README, so the repository is not empty
     #[arg(long, conflicts_with_all = ["source", "mirror_from", "from_template"])]
     pub add_readme: bool,
@@ -97,8 +103,13 @@ pub struct Args {
 
     /// Create from a template repository. Spelled `--from-template` because `--template` is the
     /// global Go-template flag
-    #[arg(long = "from-template", value_name = "OWNER/NAME", conflicts_with = "mirror_from")]
-    pub from_template: Option<RepoRef>,
+    #[arg(
+        long = "from-template",
+        value_name = "OWNER/NAME",
+        value_parser = crate::args::with_owner,
+        conflicts_with = "mirror_from"
+    )]
+    pub from_template: Option<RepoArg>,
 
     /// Create as a pull mirror of this URL. Only possible at creation time — Forgejo cannot
     /// convert an existing repository into a pull mirror
@@ -357,7 +368,7 @@ async fn create(rt: &Runtime, api: &Api, args: &Args) -> Result<Made> {
     }
     let template = match &args.from_template {
         Some(template) => {
-            Some(rt.host().slug_of(&format!("--from-template {template}"), template)?)
+            Some(template.complete(rt.host_of(template)?, api, DefaultOwner::Me).await?)
         }
         None => None,
     };
@@ -454,7 +465,7 @@ async fn can_be_pushed(
     let (there, advice) = match (&args.from_template, &args.object_format) {
         // A generated repository takes its template's format, which only the server knows.
         (Some(template), _) => {
-            let slug = rt.host().slug_of(&format!("--from-template {template}"), template)?;
+            let slug = template.complete(rt.host_of(template)?, api, DefaultOwner::Me).await?;
             let format = api.repo().get(&slug.owner, &slug.name).await?.object_format_name;
             (format, format!("use a {local} template"))
         }
@@ -537,6 +548,7 @@ async fn name_for(rt: &Runtime, api: &Api, args: &Args) -> Result<(RepoSlug, Opt
     // `--source .` is the common shape, and `.` has no useful basename, so the *canonical* path
     // is what gets read. Without this the repository would be called ".".
     if let Some(source) = &args.source {
+        rt.repository_host()?;
         // Relative to `--cwd`, like every path that names a checkout.
         let source = crate::session::checkout_path(Some(source))
             .map_or_else(|| source.clone(), crate::session::ResolvedPath::into_path_buf);
@@ -558,7 +570,7 @@ async fn name_for(rt: &Runtime, api: &Api, args: &Args) -> Result<(RepoSlug, Opt
 
 /// What `arg` names, on this instance: yours, unless it says whose.
 async fn named(rt: &Runtime, api: &Api, arg: &RepoArg) -> Result<(RepoSlug, Option<String>)> {
-    let slug = arg.complete(rt.host(), api, DefaultOwner::Me).await?;
+    let slug = arg.complete(rt.host_of(arg)?, api, DefaultOwner::Me).await?;
     Ok((slug, arg.owner().map(str::to_owned)))
 }
 
@@ -615,7 +627,8 @@ async fn after(
             }),
         }
     }
-    undone.extend(steps.attempt(local_steps(rt, args, &repo)));
+    let url = args.protocol.url_of(rt, &repo);
+    undone.extend(steps.attempt(local_steps(rt, args, &repo, &url)));
     let done = steps.finish(undone);
     (repo, done)
 }
@@ -638,22 +651,29 @@ async fn give_access(api: &Api, slug: &RepoSlug, team: &Team) -> Result<()> {
     Err(refused)
 }
 
-/// `--source`, `--push` and `--clone`, each of which needs the one before.
-fn local_steps<'a>(rt: &'a Runtime, args: &'a Args, repo: &'a Repository) -> Vec<Local<'a>> {
+/// `--source`, `--push` and `--clone`, each of which needs the one before. `url` is what the
+/// remote gets.
+fn local_steps<'a>(
+    rt: &'a Runtime,
+    args: &'a Args,
+    repo: &'a Repository,
+    url: &'a str,
+) -> Vec<Local<'a>> {
     let remote = args.remote.as_str();
     let mut plan: Vec<Local<'_>> = Vec::new();
     if let Some(source) = args.source.as_deref() {
         plan.push(Local {
             doing: format!("add remote {remote}"),
             done: format!("remote {remote} is there"),
-            by: steps::git(Some(source), &["remote", "add", remote, &repo.clone_url]),
+            by: steps::git(Some(source), &["remote", "add", remote, url]),
             act: Box::new(move || {
                 let git = rt.git_in(source);
                 let said = if git.remote_exists(remote)? {
                     format!("remote {remote} already exists; leaving it alone")
                 } else {
-                    git.remote_add(remote, &repo.clone_url)?;
-                    format!("added remote {remote} -> {}", repo.clone_url)
+                    git.remote_add(remote, url)?;
+                    warn_unfindable(rt, url);
+                    format!("added remote {remote} -> {url}")
                 };
                 support::note(rt.term(), &said);
                 Ok(())
@@ -678,9 +698,13 @@ fn local_steps<'a>(rt: &'a Runtime, args: &'a Args, repo: &'a Repository) -> Vec
         plan.push(Local {
             doing: "clone it".to_owned(),
             done: "it was cloned".to_owned(),
-            by: support::command("repo clone").operand(&repo.full_name).into(),
+            by: support::command("repo clone")
+                .flags(args.protocol.as_given())
+                .operand(&repo.full_name)
+                .into(),
             act: Box::new(move || {
-                rt.git().clone_repo(&CloneSpec::new(&repo.clone_url).into_dir(&repo.name))?;
+                rt.git().clone_repo(&CloneSpec::new(url).into_dir(&repo.name))?;
+                warn_unfindable(rt, url);
                 Ok(())
             }),
         });

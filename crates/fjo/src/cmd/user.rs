@@ -676,7 +676,7 @@ async fn token_create(
         // repository`, which is how this command failed on every server until now.
         repositories: None,
     };
-    let created = basic.user().create_token(&username, &body).await?;
+    let created = support::token::create(basic.client(), &username, &body).await?;
 
     // The value, once. On stderr so that `--jq .sha1` (stdout) stays clean.
     support::note(rt.term(), "save this token now; Forgejo will not show it again");
@@ -737,13 +737,18 @@ async fn token_delete(
 /// Narrower than [`needs_basic_auth`]: a token without the `write:user` scope is a 403, and naming
 /// the missing scope serves its owner better than asking for a password.
 fn token_refused(e: &Error) -> bool {
-    matches!(e.kind(), ErrorKind::TokenRejected { .. } | ErrorKind::NotAuthenticated { .. })
+    matches!(
+        e.kind(),
+        ErrorKind::PasswordRequired { .. }
+            | ErrorKind::TokenRejected { .. }
+            | ErrorKind::NotAuthenticated { .. }
+    )
 }
 
 /// Whether the server refused because it wants HTTP Basic rather than a token.
 ///
-/// Forgejo's `reqBasicAuth()` answers 403 (and 401 when no credential was sent at all), so both
-/// are treated as "try a password". A 404 is *not*: that means the user or the token is gone, and
+/// `ReqBasicOrRevProxyAuth` answers 401 `auth method not allowed`, whatever the token; a scope it
+/// lacks is a 403 before that. Both are treated as "try a password". A 404 is *not*: that means the user or the token is gone, and
 /// prompting for a password would be a confusing way to say so.
 fn needs_basic_auth(e: &Error) -> bool {
     matches!(
@@ -751,6 +756,7 @@ fn needs_basic_auth(e: &Error) -> bool {
         ErrorKind::Forbidden { .. }
             | ErrorKind::TokenRejected { .. }
             | ErrorKind::NotAuthenticated { .. }
+            | ErrorKind::PasswordRequired { .. }
             | ErrorKind::InsufficientScope { .. }
     )
 }
@@ -913,7 +919,7 @@ async fn target_repo(
     args: &RepoArgs,
 ) -> Result<RepoSlug> {
     match &args.repo {
-        Some(r) => r.complete(rt.host(), api, DefaultOwner::Me).await,
+        Some(r) => r.complete(rt.host_of(r)?, api, DefaultOwner::Me).await,
         None => Ok(rt.repo(globals)?.slug.clone()),
     }
 }
@@ -1003,6 +1009,9 @@ mod tests {
         assert!(needs_basic_auth(&Error::new(ErrorKind::NotAuthenticated {
             host: "git.example.org".to_owned(),
         })));
+        assert!(needs_basic_auth(&Error::new(ErrorKind::PasswordRequired {
+            host: "git.example.org".to_owned(),
+        })));
         // A missing user, or a rate limit, is not something a password fixes.
         assert!(!needs_basic_auth(&Error::new(ErrorKind::ResourceNotFound {
             kind: forgejo_core::error::Resource::Token,
@@ -1027,6 +1036,8 @@ mod tests {
             login: None,
             settings_url: "https://git.example.org/user/settings/applications".to_owned(),
         })));
+        let host = "git.example.org".to_owned();
+        assert!(token_refused(&Error::new(ErrorKind::PasswordRequired { host })));
         assert!(!token_refused(&Error::new(ErrorKind::Forbidden {
             server_message: "token does not have at least one of required scope(s)".to_owned(),
         })));

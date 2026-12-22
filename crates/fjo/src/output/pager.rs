@@ -27,14 +27,9 @@ pub fn resolve(env: &dyn Env, term: &Term, config: Option<&str>) -> Option<Vec<S
         // inject terminal control sequences into machine-read output.
         return None;
     }
-    // Set-but-empty is an answer here, not an absence: `PAGER=` (or `FJO_PAGER=`) turns paging
-    // off rather than falling through to the next source.
-    let raw = match (env.presence("FJO_PAGER"), env.presence("PAGER")) {
-        (Presence::Value(v), _) | (Presence::Unset, Presence::Value(v)) => v,
-        // A pager command is split into words and run; one that is not text cannot be.
-        (Presence::NotUnicode(_), _) | (Presence::Unset, Presence::NotUnicode(_)) => return None,
-        (Presence::Empty, _) | (Presence::Unset, Presence::Empty) => return None,
-        (Presence::Unset, Presence::Unset) => config?.to_owned(),
+    let raw = match from_env(env) {
+        Some((_, named)) => named?,
+        None => config?.to_owned(),
     };
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed == "cat" {
@@ -42,6 +37,20 @@ pub fn resolve(env: &dyn Env, term: &Term, config: Option<&str>) -> Option<Vec<S
     }
     let argv = split_command(trimmed);
     argv.first().is_some_and(|p| !p.is_empty()).then_some(argv)
+}
+
+/// The pager the environment names and the variable that does, `FJO_PAGER` before `PAGER`; `None`
+/// inside for one that turns paging off.
+///
+/// Set-but-empty is an answer here, not an absence: `PAGER=` (or `FJO_PAGER=`) turns paging off
+/// rather than falling through to the next source. A pager command is split into words and run;
+/// one that is not text cannot be.
+pub fn from_env(env: &dyn Env) -> Option<(&'static str, Option<String>)> {
+    ["FJO_PAGER", "PAGER"].into_iter().find_map(|name| match env.presence(name) {
+        Presence::Value(v) => Some((name, Some(v))),
+        Presence::Empty | Presence::NotUnicode(_) => Some((name, None)),
+        Presence::Unset => None,
+    })
 }
 
 /// The pager options fjo sets for the child, each only where the user has not set its variable.

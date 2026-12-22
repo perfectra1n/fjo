@@ -5,7 +5,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use super::trust::TrustedRoots;
+use super::trust::{RedirectsOff, TrustedRoots};
 use crate::error::{Error, ErrorKind, Result, usage};
 
 use super::spec::{GitIo, GitOutput};
@@ -166,8 +166,8 @@ impl GitCli {
 }
 
 impl GitCtx for GitCli {
-    fn unverified(&self) -> bool {
-        !self.trusted.is_empty()
+    fn redirects_off(&self) -> Option<RedirectsOff> {
+        self.trusted.redirects_off()
     }
 
     /// Asked of the `git` on `PATH` once per process, and remembered: it is the same program
@@ -255,7 +255,7 @@ impl GitCtx for GitCli {
     fn config_set_local(&self, key: &str, value: &str) -> Result<()> {
         let out = self.try_run(&["config", "--local", key, value])?;
         if !out.ok {
-            return Err(super::failed(&["config", "--local", key, value], &out, false));
+            return Err(super::failed(&["config", "--local", key, value], &out, None));
         }
         Ok(())
     }
@@ -266,7 +266,7 @@ impl GitCtx for GitCli {
         // Matching on the exit code rather than on empty stderr, because a *real* failure with
         // a quiet git would otherwise be swallowed.
         if !out.ok && out.code != Some(5) {
-            return Err(super::failed(&["config", "--local", "--unset-all", key], &out, false));
+            return Err(super::failed(&["config", "--local", "--unset-all", key], &out, None));
         }
         Ok(())
     }
@@ -332,7 +332,9 @@ pub(super) fn parse_remote_v(out: &str) -> Vec<Remote> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::trust::GitTls;
     use super::*;
+    use crate::config::Insecure;
     use crate::context::git::name::testing::{branch, rev};
     use crate::context::git::{Checkout, in_the_way};
 
@@ -343,13 +345,18 @@ mod tests {
             .collect()
     }
 
+    fn insecure() -> GitTls {
+        GitTls { insecure: Insecure::SkipVerification, ..GitTls::default() }
+    }
+
     /// Bug this prevents: `--insecure-skip-tls-verify` reaching the API client but not the
     /// `git clone`/`fetch`/`push` the same command runs. The roots precede the subcommand, or
     /// git reads them as the subcommand's own options; with none, nothing is added.
     #[test]
     fn trusted_roots_reach_every_git_invocation_before_the_subcommand() {
         assert_eq!(args_of(&GitCli::new()), ["fetch", "origin"]);
-        let roots = TrustedRoots::for_instance("https://git.example.org/forgejo/api/v1");
+        let roots =
+            TrustedRoots::for_instance("https://git.example.org/forgejo/api/v1", insecure());
         assert_eq!(
             args_of(&GitCli::in_dir("/tmp").with_trusted_roots(roots)),
             [
@@ -373,9 +380,10 @@ mod tests {
         for var in listed.lines().filter(|var| !settings.contains(var)) {
             assert!(REPOSITORY_VARS.contains(&var), "git lists {var}");
         }
-        // The tests' own `git` removes them already, so the program's is looked at.
+        // The tests' own `git` removes them already, so what the program removes is looked at, on a
+        // command that is not run.
         let removed = |git: GitCli, sub: &str| {
-            let mut cmd = Command::new("git");
+            let mut cmd = Command::new("not-run");
             git.leave_the_callers_repository(&mut cmd, &[sub.into()]);
             let gone = cmd.get_envs().filter(|(_, value)| value.is_none());
             gone.map(|(name, _)| name.to_string_lossy().into_owned()).collect::<Vec<_>>()
@@ -675,16 +683,15 @@ mod tests {
     #[test]
     fn a_failed_remote_command_records_that_checks_were_off() {
         let dir = tempfile::tempdir().expect("a temporary directory");
-        let unverified =
-            |git: &GitCli, args: &[&str]| match git.run(args).expect_err("fails").kind() {
-                ErrorKind::GitFailed { unverified, .. } => *unverified,
-                other => panic!("expected GitFailed, got {other:?}"),
-            };
+        let why = |git: &GitCli, args: &[&str]| match git.run(args).expect_err("fails").kind() {
+            ErrorKind::GitFailed { redirects_off, .. } => *redirects_off,
+            other => panic!("expected GitFailed, got {other:?}"),
+        };
         let on = GitCli::in_dir(dir.path())
-            .with_trusted_roots(TrustedRoots::for_instance("https://git.example.org"));
-        assert!(unverified(&on, &["ls-remote", "./missing"]));
-        assert!(!unverified(&on, &["rev-parse", "missing"]), "no remote involved");
-        assert!(!unverified(&GitCli::in_dir(dir.path()), &["ls-remote", "./missing"]));
+            .with_trusted_roots(TrustedRoots::for_instance("https://git.example.org", insecure()));
+        assert_eq!(why(&on, &["ls-remote", "./missing"]), Some(RedirectsOff::Unverified));
+        assert_eq!(why(&on, &["rev-parse", "missing"]), None, "no remote involved");
+        assert_eq!(why(&GitCli::in_dir(dir.path()), &["ls-remote", "./missing"]), None);
     }
 
     /// What a git child process would see: `alias.x='!env'` prints the environment git itself was

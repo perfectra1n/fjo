@@ -1,0 +1,146 @@
+---
+source: crates/forgejo-core/src/error/render.rs
+expression: "out.join(\"\\n\")"
+---
+error: ssh-agent is not running or cannot be reached
+
+  host: git.example.org
+  key:  /home/me/my keys/id
+
+what to do:
+  start ssh-agent and add the key, then retry:
+  1. eval "$(ssh-agent)"
+  2. ssh-add
+error: ssh-agent signing is not available on this system
+
+  host: git.example.org
+  key:  /home/me/my keys/id
+
+what to do:
+  sign with an ed25519 key file instead:
+  1. fjo auth login --host git.example.org --ssh-key ~/.ssh/id_ed25519
+error: ssh-agent did not sign the request
+
+  host: git.example.org
+  key:  /home/me/my keys/id
+
+what to do:
+  check that the agent is unlocked and still holds the key:
+  1. ssh-add -l
+error: ssh-agent did not answer in time
+
+  host: git.example.org
+  key:  /home/me/my keys/id
+
+what to do:
+  a key added with ssh-add -c waits for you to confirm each signature; confirm
+  it when asked, or check the agent answers at all:
+  1. ssh-add -l
+error: each signature took too long to be made
+
+  host: git.example.org
+  key:  /home/me/my keys/id
+
+what to do:
+  a signature is good for a few seconds. A key added with ssh-add -c waits for
+  you to confirm each one; confirm it at once, or add the key without -c:
+  1. ssh-add -l
+error: ssh-agent signed with SHA-1, which Forgejo does not accept
+
+  host: git.example.org
+  key:  /home/me/my keys/id
+
+what to do:
+  the agent cannot sign RSA with SHA-512; upgrade it (OpenSSH 7.2 or later), or
+  use an ed25519 key:
+  1. fjo auth login --host git.example.org --ssh-key ~/.ssh/id_ed25519
+error: ssh-agent does not hold that key
+
+  host: git.example.org
+  key:  /home/me/my keys/id
+
+what to do:
+  add the key to the agent, or log in with one it holds:
+  1. ssh-add -l  (the keys it holds)
+  2. ssh-add FILE
+error: ssh-agent holds several keys; name one
+
+  host:       git.example.org
+  key:        /home/me/my keys/id
+  agent keys: SHA256:first
+              SHA256:second
+
+what to do:
+  name the key to sign with, for example:
+  1. fjo auth login --host git.example.org --ssh-agent-key SHA256:first
+error: the SSH key is encrypted and no passphrase can be asked for
+
+  host: git.example.org
+  key:  /home/me/my keys/id
+
+what to do:
+  let ssh-agent hold the key, and sign through it:
+  1. ssh-add '/home/me/my keys/id'
+  2. fjo auth login --host git.example.org --ssh-agent-key
+error: Forgejo cannot verify the signatures of an SSH key of type ecdsa-sha2-nistp256
+
+  host: git.example.org
+  key:  /home/me/my keys/id
+
+what to do:
+  Forgejo verifies only ed25519 and RSA signatures; log in with an ed25519 key,
+  or with an RSA key through ssh-agent.
+error: an RSA key signs requests only through ssh-agent
+
+  host: git.example.org
+  key:  /home/me/my keys/id
+
+what to do:
+  let ssh-agent hold the key, and sign through it:
+  1. ssh-add '/home/me/my keys/id'
+  2. fjo auth login --host git.example.org --ssh-agent-key
+error: the SSH key cannot be used
+
+  host:   git.example.org
+  key:    /home/me/my keys/id
+  reason: the passphrase is wrong
+
+what to do:
+  check the file, or log in again with another key:
+  1. fjo auth login --host git.example.org --ssh-key ~/.ssh/id_ed25519
+error: the clock of git.example.org is 45s behind this machine's
+
+  host: git.example.org
+
+what to do:
+  Forgejo takes a request signed with an SSH key for about twenty seconds, and
+  answers any other as if there were no login, so its answer was not used. Set
+  the clock that is wrong, this machine's or the server's, then retry:
+  1. date -u  (what this machine thinks)
+  2. fjo auth status --host git.example.org
+  3. fjo auth login --host git.example.org --with-token  (a token does not depend on the clock)
+error: git.example.org did not accept the signature of your SSH key (HTTP 401)
+
+  host:  git.example.org
+  login: me
+
+what to do:
+  the key is not on an account there, this machine's clock is more than a few
+  seconds off, or a proxy in front of the server changes the Host header or the
+  path.
+  1. check that the public key is listed at https://git.example.org/user/settings/keys
+  2. fjo auth login --host git.example.org --with-token  (use a token instead)
+error: could not find the repository o/r on git.example.org (HTTP 404)
+
+  repository:   o/r
+  host:         git.example.org
+  logged in as: me
+
+what to do:
+  check these possible causes:
+  1. check the owner and repository name; the repository may have been
+     renamed, transferred, or deleted
+  2. for a private repository, check account access, and that your SSH key
+     is still accepted: fjo auth status
+  3. check the configured server: fjo auth status
+  check repository access: fjo api repos/o/r --host git.example.org

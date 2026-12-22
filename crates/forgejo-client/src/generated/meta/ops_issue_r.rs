@@ -87,6 +87,7 @@ pub(super) const OP_REMOVE_ISSUE_BLOCKING: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("write:issue"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_REMOVE_ISSUE_DEPENDENCIES: OpMeta = OpMeta {
@@ -170,6 +171,7 @@ pub(super) const OP_REMOVE_ISSUE_DEPENDENCIES: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("write:issue"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_REMOVE_LABEL: OpMeta = OpMeta {
@@ -247,6 +249,7 @@ pub(super) const OP_REMOVE_LABEL: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:issue"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_REPLACE_LABELS: OpMeta = OpMeta {
@@ -322,6 +325,7 @@ pub(super) const OP_REPLACE_LABELS: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("write:issue"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_RESET_TIME: OpMeta = OpMeta {
@@ -374,5 +378,6 @@ pub(super) const OP_RESET_TIME: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:issue"),
+    answers_secret: false,
     deprecated: None,
 };

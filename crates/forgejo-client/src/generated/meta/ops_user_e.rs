@@ -77,5 +77,6 @@ pub(super) const OP_EDIT_HOOK: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("write:user"),
+    answers_secret: true,
     deprecated: None,
 };

@@ -12,7 +12,6 @@
 pub mod actions;
 pub mod bytes;
 pub mod color;
-mod decimal;
 pub mod dotenv;
 pub mod duration;
 pub mod glob;
@@ -52,7 +51,7 @@ pub use refname::RefName;
 pub use refusal::{
     Refusal, account_name, filter_path, ref_name, refusing, repo_path, search_text, topic_name,
 };
-pub use repo::{DefaultOwner, RepoArg};
+pub use repo::{DefaultOwner, RepoArg, with_owner};
 pub use repo_kind::{RepoKind, RepoKindArgs, Visibility, VisibilityArgs};
 pub use rev::RevArg;
 pub use scope::OwnerScope;

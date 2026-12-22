@@ -1,12 +1,11 @@
 //! What the Actions commands say on stderr, which only the binary shows: warnings and notes that
 //! have to reach a script's log too, so with nothing here a terminal.
 
-use common::kept_in;
-
-mod common;
-
 use std::io::{BufRead, BufReader, Read, Write};
 use std::sync::{Arc, Mutex};
+
+mod common;
+use common::kept_in;
 
 type Answer = (u16, String);
 
@@ -47,9 +46,11 @@ impl Server {
                     asked => answer(asked),
                 };
                 log.lock().expect("the log").push(asked);
+                let to =
+                    if status == 302 { format!("location: {body}\r\n") } else { String::new() };
                 let _ = write!(
                     reader.get_mut(),
-                    "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\n\
+                    "HTTP/1.1 {status} X\r\n{to}content-type: application/json\r\n\
                      content-length: {}\r\nconnection: close\r\n\r\n{body}",
                     body.len()
                 );
@@ -196,6 +197,26 @@ fn a_followed_job_whose_log_is_gone_is_warned_about() {
     let (exit, out, err) = forge.fjo(&["run", "logs", "7", "--follow", "-i", "1"]);
     assert_eq!((exit, out.as_str()), (0, "test\ttwo\n"), "{err}");
     assert!(err.contains("build: ended (success), but has no log to read"), "{err}");
+}
+
+/// Bug this prevents: a log that the instance keeps on another server printed by `run logs` and
+/// refused by `run logs --follow`.
+#[test]
+fn a_log_kept_on_another_server_is_printed_and_followed() {
+    let store = Server::start(|_| ok("one\n"));
+    let log = format!("{}/log", store.url);
+    let forge = Server::start(move |asked| match asked {
+        "GET /runs/7" => ok(r#"{"id":7,"status":"success"}"#),
+        "GET /runs/7/jobs" => ok(format!("[{}]", ended(11, "build"))),
+        "GET /jobs/11" => ok(ended(11, "build")),
+        "GET /jobs/11/logs" => (302, log.clone()),
+        _ => not_found(),
+    });
+    for more in [&[][..], &["--follow", "-i", "1"]] {
+        let (exit, out, err) = forge.fjo(&[&["run", "logs", "7"][..], more].concat());
+        assert_eq!((exit, out.as_str()), (0, "one\n"), "{more:?}: {err}");
+    }
+    assert_eq!(store.sent("GET").len(), 2);
 }
 
 /// A job that a runner took and that passed.

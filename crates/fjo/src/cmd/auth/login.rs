@@ -1,14 +1,22 @@
 //! `fjo auth login` — the command every authentication error tells the user to run.
 
 use std::io::Write;
+use std::path::{Path, PathBuf};
 
 use clap::Args as ClapArgs;
-use forgejo_core::config::{EnvSecrets, Grant, HostEntry, HostKey};
-use forgejo_core::error::{ErrorKind, Result, TokenSource, WarningFix};
+use forgejo_core::config::{EnvSecrets, Grant, HeaderSpec, HostEntry, HostKey, InstanceKey};
+use forgejo_core::error::render::Command;
+use forgejo_core::error::{ErrorKind, Proof, Result, TokenSource, WarningFix};
+use forgejo_core::http::{Connection, Credentials as HttpCredentials, redact};
 use forgejo_core::types::Scope;
+use secrecy::{ExposeSecret, SecretString};
 
 use super::common::{self, Setup};
+use super::mint::{self, TokenName};
+use super::ssh_login::{self, AgentChoice};
 use super::{web_login, web_password};
+use crate::args::Refusal;
+use crate::cmd::config::{say_ca_file_for_git, say_cleared, say_stored_header};
 use crate::cmd::support;
 use crate::cmd::support::Emit;
 use crate::global::GlobalOpts;
@@ -40,8 +48,10 @@ pub struct Args {
     pub insecure_storage: bool,
 
     /// Scopes the token was created with, recorded so a 403 can say what it has
-    #[arg(long, value_name = "SCOPES", value_delimiter = ',')]
-    pub scopes: Vec<String>,
+    ///
+    /// With --create-token, the scopes the token gets.
+    #[arg(long, visible_alias = "scope", value_name = "SCOPES", value_delimiter = ',')]
+    pub scopes: Vec<Scope>,
 
     // Long-only on purpose, and not a doc comment because this is a note to the next person
     // editing this file rather than to a user reading --help. Every other `-w` in fjo means
@@ -58,6 +68,33 @@ pub struct Args {
     #[arg(long, conflicts_with_all = ["with_token", "token", "web"])]
     pub with_password: bool,
 
+    /// With --with-password, make an API token and store it instead of a web session
+    #[arg(long, requires = "with_password")]
+    pub create_token: bool,
+
+    /// The name --create-token gives the token (default: fjo, this machine's name and the time)
+    #[arg(long, value_name = "NAME", requires = "create_token")]
+    pub token_name: Option<TokenName>,
+
+    /// Sign API requests with this ed25519 private key instead of sending a token
+    #[arg(
+        long,
+        value_name = "FILE",
+        conflicts_with_all = ["with_token", "token", "web", "with_password", "ssh_agent_key"]
+    )]
+    pub ssh_key: Option<PathBuf>,
+
+    /// Sign API requests with an ed25519 or RSA key held by ssh-agent. FINGERPRINT (SHA256:…,
+    /// as `ssh-add -l` prints it) picks one when the agent holds several
+    #[arg(
+        long,
+        value_name = "FINGERPRINT",
+        num_args = 0..=1,
+        default_missing_value = "",
+        conflicts_with_all = ["with_token", "token", "web", "with_password"]
+    )]
+    pub ssh_agent_key: Option<AgentChoice>,
+
     /// Print the authorization URL instead of opening a browser, and paste the reply back
     #[arg(long, requires = "web")]
     pub no_browser: bool,
@@ -69,6 +106,29 @@ pub struct Args {
     /// Seconds to wait for the browser to come back
     #[arg(long, value_name = "SECONDS", requires = "web", default_value_t = 120)]
     pub timeout: u64,
+
+    /// PEM CA certificate(s) to trust for this instance beside the system's, kept for later
+    /// commands (git trusts it alone, so for git it must hold every CA needed)
+    #[arg(long, value_name = "FILE")]
+    pub ca_file: Option<PathBuf>,
+
+    /// PEM client certificate for an instance that requires one, kept for later commands
+    #[arg(long, value_name = "FILE")]
+    pub client_cert: Option<PathBuf>,
+
+    /// Unencrypted PEM key for --client-cert (default: the key inside --client-cert)
+    #[arg(long, value_name = "FILE", requires = "client_cert")]
+    pub client_key: Option<PathBuf>,
+
+    /// "Name: value" to send with every request to this instance; a value of $NAME is read from
+    /// the environment each time (repeatable)
+    #[arg(long = "header", value_name = "NAME: VALUE", value_parser = header_spec)]
+    pub headers: Vec<HeaderSpec>,
+}
+
+/// `--header`'s value parser: [`HeaderSpec`]'s refusal, reported as fjo's usage error.
+fn header_spec(s: &str) -> std::result::Result<HeaderSpec, Refusal> {
+    s.parse().map_err(|e: forgejo_core::Error| Refusal::new(e.to_string()))
 }
 
 const LONG_HELP: &str = "\
@@ -87,12 +147,41 @@ not expire, which is what CI should use.
   fjo auth login --host codeberg.org --web
   fjo auth login --host git.example.org --web --no-browser
   fjo auth login --host git.example.org --with-token < token.txt
-  echo $TOKEN | fjo auth login --host git.example.org --with-token";
+  echo $TOKEN | fjo auth login --host git.example.org --with-token
+
+With --with-password --create-token, fjo signs in with your password (and --otp
+code), makes an API token and stores it like a pasted one. --scopes chooses what
+it may do; without it, write on every area but admin.
+
+  printf '%s' \"$PASS\" | fjo auth login --host git.example.org --login bot \\
+      --with-password --create-token --scopes write:repository
+
+With --ssh-key or --ssh-agent-key there is no token: fjo signs every API request
+with an SSH key that is on your account (ed25519; RSA through ssh-agent only).
+Such a login has the account's full rights. It works on the API alone: git over
+HTTPS, the package registries and private release attachments need a token.
+Use a key that is only on this instance: a server you log in to this way can use
+a signature on any other instance that has the key, as you, or as anyone where
+you are a site administrator.
+
+  fjo auth login --host git.example.org --ssh-key ~/.ssh/id_ed25519
+  fjo auth login --host git.example.org --ssh-agent-key
+
+An instance behind a private CA, one that asks for a client certificate, or one
+behind an access proxy that wants headers: the settings are kept for the host
+and used by every later command (change them with `fjo config set --host`).
+
+  fjo auth login --host git.internal --ca-file ca.pem --with-token < token.txt
+  fjo auth login --host git.internal --client-cert me.pem --client-key me.key
+  fjo auth login --host git.example.org --header 'CF-Access-Client-Id: $CF_ID' \\
+      --header 'CF-Access-Client-Secret: $CF_SECRET'";
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     // Everything decidable locally is decided before the network is touched, so a missing token
     // or an unusable host is a usage error rather than a confusing 401.
     let mut setup = Setup::load()?;
+    // Before a token is made that could not be kept.
+    setup.hosts.may_save()?;
     let term = Term::detect();
     // `FJO_PROMPT_DISABLED` alone does not refuse it: that switches off fjo's questions, and here
     // the browser asks, within `--timeout`. `--no-input` promises that nobody is needed.
@@ -116,6 +205,101 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     };
     common::same_host(globals, &setup.hosts, &key)?;
     crate::runtime::settle_on(&setup.hosts, &key);
+    // The connection flags apply to the verifying request too, so they are on the entry before
+    // any client is built; like everything else here, they reach disk only on success.
+    let cleared = apply_settings(&mut setup, &key, args)?;
+    let connection = crate::runtime::connection(globals, &setup.config, setup.hosts.get(&key))?;
+    let target = Target { key: key.clone(), url, settings_url, interactive, connection };
+    login_with(globals, args, setup, term, target)
+        .map_err(forgejo_core::Error::while_logging_in)?;
+
+    // Said once the settings are saved, as `config set` says it.
+    if args.ca_file.is_some() {
+        say_ca_file_for_git(&key);
+    }
+    say_cleared(&key, InstanceKey::ClientCert, &cleared);
+    args.headers.iter().for_each(say_stored_header);
+    if globals.insecure_skip_tls_verify && args.ca_file.is_none() {
+        // Never stored by the flag: a one-off relaxation must not become a permanent one.
+        support::warn(&format!(
+            "note: certificate checks were skipped for this login only; later commands check the \
+             certificate. Trust the instance's CA for them with `{}`",
+            Command::new("config set ca_file /path/to/ca.pem").with_host(key.as_str())
+        ));
+    }
+    Ok(())
+}
+
+/// The host a login is for, as [`run`] settled it.
+pub(super) struct Target {
+    pub(super) key: HostKey,
+    pub(super) url: String,
+    /// Where a token is created, for the paste prompt's hint.
+    pub(super) settings_url: String,
+    pub(super) interactive: bool,
+    pub(super) connection: Connection,
+}
+
+impl Target {
+    /// The secret `ask` gives, with the address it is going to settled: before it is asked for
+    /// where somebody can still stop, and otherwise only once there is one to send. `exposed` is
+    /// what others can read on the way if that address is plain http.
+    pub(super) fn before_sending<T>(
+        &mut self,
+        setup: &mut Setup,
+        exposed: &str,
+        ask: impl FnOnce(&Self) -> Result<T>,
+    ) -> Result<T> {
+        if self.interactive {
+            self.settle_address(setup, exposed)?;
+            return ask(self);
+        }
+        let secret = ask(self)?;
+        self.settle_address(setup, exposed)?;
+        Ok(secret)
+    }
+
+    /// An instance that redirects `http://` to `https://` is logged in to there, and saved so:
+    /// every request would go out unencrypted first, with the credential, to be sent on.
+    fn settle_address(&mut self, setup: &mut Setup, exposed: &str) -> Result<()> {
+        if !self.url.starts_with("http://") {
+            return Ok(());
+        }
+        let nobody = HttpCredentials::default();
+        let client =
+            crate::runtime::client_builder(&setup.hosts, &self.url, nobody, &self.connection)
+                .build()?;
+        let ask = async move { Ok::<_, forgejo_core::Error>(client.https_address().await) };
+        if let Some(https) = crate::runtime::block_on_value(ask)? {
+            support::warn(&format!(
+                "note: {} redirects to {https}; fjo logs in there and keeps that address",
+                redact::url(&self.url)
+            ));
+            let entry = setup.hosts.add_host(&https)?;
+            self.url.clone_from(&entry.url);
+            self.settings_url = entry.token_settings_url();
+        } else if setup.hosts.get(&self.key).is_some_and(HostEntry::is_clear_text) {
+            support::warn(&format!(
+                "warning: {} is plain http, so anyone on the network path can read {exposed}; use \
+                 https",
+                redact::url(&self.url)
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// The login proper, by method, once the host and its connection are settled.
+fn login_with(
+    globals: &GlobalOpts,
+    args: &Args,
+    mut setup: Setup,
+    term: Term,
+    mut target: Target,
+) -> Result<()> {
+    if args.create_token {
+        return mint::run(globals, args, setup, target);
+    }
 
     if args.with_password {
         if !args.scopes.is_empty() {
@@ -124,18 +308,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 "note: --scopes is ignored for --with-password; a web session is not scoped",
             );
         }
-        return web_password::run(
-            globals,
-            setup,
-            web_password::Ctx {
-                key,
-                url,
-                interactive,
-                otp: globals.otp.as_deref(),
-                login: globals.login.as_deref(),
-                tls: crate::runtime::tls_policy(globals),
-            },
-        );
+        return web_password::run(globals, setup, target);
     }
 
     if args.web {
@@ -148,6 +321,8 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                  OAuth token",
             );
         }
+        target.before_sending(&mut setup, "the tokens of the session", |_| Ok(()))?;
+        let Target { key, url, interactive, connection, .. } = target;
         return web_login::run(
             setup,
             web_login::Ctx {
@@ -160,12 +335,68 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 no_browser: args.no_browser,
                 timeout: std::time::Duration::from_secs(args.timeout),
                 insecure_storage: args.insecure_storage,
+                connection,
             },
         );
     }
 
-    let token = read_token(args, &settings_url, interactive, &term)?;
-    store_token(globals, args, setup, &key, &url, &token)
+    if let Some(key) = ssh_login::KeyChoice::from_args(args) {
+        if !args.scopes.is_empty() {
+            support::note(
+                &term,
+                "note: --scopes is ignored for an SSH key; what it signs has the account's full \
+                 rights",
+            );
+        }
+        return ssh_login::run(globals, args, setup, target, key);
+    }
+
+    let token =
+        target.before_sending(&mut setup, "the token, now and with every command", |t| {
+            read_token(args, &t.settings_url, t.interactive, &term)
+        })?;
+    let scopes = args.scopes.clone();
+    store_token(globals, args, setup, &target, &token.into(), scopes, globals.login.as_deref())
+}
+
+/// `--ca-file`, `--client-cert`, `--client-key` and `--header` onto `key`'s entry, validated the
+/// way `fjo config set` validates them. A login without them keeps what the host has; a new
+/// `--client-cert` drops a stored `client_key`, which belonged to the old certificate; with
+/// `--client-key` the two are checked and set as a pair. Returns the settings dropped, to be
+/// said.
+fn apply_settings(setup: &mut Setup, key: &HostKey, args: &Args) -> Result<Vec<InstanceKey>> {
+    let cwd = std::env::current_dir()?;
+    let text = |flag: &str, p: &Path| {
+        p.to_str().map(str::to_owned).ok_or_else(|| {
+            support::usage(format!("{flag} {}: the path is not valid UTF-8", p.display()))
+        })
+    };
+    let mut cleared = Vec::new();
+    if let Some(ca) = &args.ca_file {
+        setup.hosts.instance_set(key, InstanceKey::CaFile, &text("--ca-file", ca)?, &cwd)?;
+    }
+    if let Some(cert) = &args.client_cert {
+        let cert = text("--client-cert", cert)?;
+        match &args.client_key {
+            // Checked and set as a pair, whatever key was stored: a certificate renewed in
+            // place with its new key is one step.
+            Some(k) => {
+                let k = text("--client-key", k)?;
+                setup.hosts.instance_set_identity(key, &cert, &k, &cwd)?;
+            }
+            // A new certificate clears a stored key, which belonged to the old one; the
+            // certificate alone may lack the key, and the pair is checked when the key is set.
+            None => {
+                cleared = setup.hosts.instance_set(key, InstanceKey::ClientCert, &cert, &cwd)?;
+            }
+        }
+    }
+    if let Some(entry) = setup.hosts.get_mut(key) {
+        for header in &args.headers {
+            entry.settings.headers.set(header.clone());
+        }
+    }
+    Ok(cleared)
 }
 
 /// `--host`, or the question when one may be asked.
@@ -180,40 +411,36 @@ fn host_input(globals: &GlobalOpts, interactive: bool) -> Result<String> {
     }
 }
 
-/// Verify `token` against the server, then file it under the account it authenticates as.
-fn store_token(
+/// Verify `token` against the server, then file it, with its `scopes`, under the account it
+/// authenticates as; `asked` is the account it was meant to be for, if one was named.
+pub(super) fn store_token(
     globals: &GlobalOpts,
     args: &Args,
     mut setup: Setup,
-    key: &HostKey,
-    url: &str,
-    token: &str,
+    target: &Target,
+    token: &SecretString,
+    scopes: Vec<Scope>,
+    asked: Option<&str>,
 ) -> Result<()> {
-    let scopes: Vec<Scope> = args.scopes.iter().map(|s| Scope::from(s.trim())).collect();
+    let key = &target.key;
     crate::runtime::block_on(async move {
-        let entry = HostEntry::from_input(url)?;
+        let entry = HostEntry::from_input(&target.url)?;
         let client = common::client_for(
             &setup.hosts,
             &entry,
-            token,
+            token.expose_secret(),
             TokenSource::Flag,
-            crate::runtime::tls_policy(globals),
+            &target.connection,
         )?;
         // The one call that makes this command trustworthy.
         let me = common::whoami(&client).await?;
 
-        if let Some(asked) = globals.login.as_deref()
-            && asked != me.login
-        {
-            // Not fatal: the token is valid and we know whose it is. Silence would be worse —
-            // the user would later wonder why `--login` names an account that is not there.
-            common::warn(&forgejo_core::Error::new(login_ignored(asked, &me.login, key)));
-        }
+        say_whose(asked, &me.login, key, Proof::Token);
 
         let mut creds =
             setup.credentials(key, EnvSecrets::default()).insecure_storage(args.insecure_storage);
-        let source =
-            creds.store(&mut setup.hosts, key, &me.login, &token.into(), Grant::pat(scopes))?;
+        setup.hosts.logged_in(key, &me.login);
+        let source = creds.store(&mut setup.hosts, key, &me.login, token, Grant::pat(scopes))?;
 
         setup.hosts.set_active(key)?;
         setup.hosts.select_login(key, &me.login)?;
@@ -221,9 +448,7 @@ fn store_token(
 
         // Printed after the store attempt, so a keyring that could not be reached is reported
         // together with the fallback that was used instead of it.
-        for kind in creds.take_warnings() {
-            common::warn(&forgejo_core::Error::new(kind));
-        }
+        common::warn_of(&mut creds, key);
 
         let mut out = Emit::plain(globals);
         out.line(&format!("Logged in to {key} as {}", me.login))?;
@@ -307,15 +532,28 @@ fn read_stdin_token() -> Result<String> {
     }
 }
 
-/// The warning for `--login asked` given a token that authenticates as `actual`: the token is
-/// filed under `actual`, and one filed under `asked` is a token `asked` created.
-pub(crate) fn login_ignored(asked: &str, actual: &str, host: &HostKey) -> ErrorKind {
+/// Say it when a verified credential is not for the account `--login` named, or is saved under
+/// another spelling of it. Not fatal: the credential is good and we know whose it is. Silence
+/// would be worse: the user would later wonder why `--login` names an account that is not there.
+pub(super) fn say_whose(asked: Option<&str>, actual: &str, host: &HostKey, with: Proof) {
+    let Some(asked) = asked.filter(|asked| *asked != actual) else { return };
+    if forgejo_core::types::same_name_ci(asked, actual) {
+        support::warn(&format!("note: this login is saved as {actual}, as the server spells it"));
+    } else {
+        common::warn(&forgejo_core::Error::new(login_ignored(asked, actual, host, with)));
+    }
+}
+
+/// The warning for `--login asked` given a credential that authenticates as `actual`: it is filed
+/// under `actual`, and a login filed under `asked` needs a credential of `asked`'s.
+pub(crate) fn login_ignored(asked: &str, actual: &str, host: &HostKey, with: Proof) -> ErrorKind {
+    let what = with.noun();
     ErrorKind::Warning {
         problem: format!(
-            "--login {asked} was ignored: this token belongs to {actual}, and a token is always \
+            "--login {asked} was ignored: this {what} belongs to {actual}, and a login is always \
              filed under the account it actually authenticates as"
         ),
-        fix: WarningFix::LogInAs { asked: asked.to_owned(), host: host.to_string() },
+        fix: WarningFix::LogInAs { asked: asked.to_owned(), host: host.to_string(), with },
     }
 }
 
@@ -348,9 +586,17 @@ mod tests {
             scopes: Vec::new(),
             web: false,
             with_password: false,
+            create_token: false,
+            token_name: None,
+            ssh_key: None,
+            ssh_agent_key: None,
             no_browser: false,
             client_id: None,
             timeout: 120,
+            ca_file: None,
+            client_cert: None,
+            client_key: None,
+            headers: Vec::new(),
         };
         let e = read_token(&args, "https://h/user/settings/applications", false, &Term::piped())
             .unwrap_err();

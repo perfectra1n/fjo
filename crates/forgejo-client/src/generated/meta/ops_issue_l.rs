@@ -80,6 +80,7 @@ pub(super) const OP_LIST_BLOCKS: OpMeta = OpMeta {
     pagination: Pagination::Paged,
     produces: Produces::Json,
     scope: Some("read:issue"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_LIST_ISSUE_ATTACHMENTS: OpMeta = OpMeta {
@@ -132,6 +133,7 @@ pub(super) const OP_LIST_ISSUE_ATTACHMENTS: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:issue"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_LIST_ISSUE_COMMENT_ATTACHMENTS: OpMeta = OpMeta {
@@ -184,6 +186,7 @@ pub(super) const OP_LIST_ISSUE_COMMENT_ATTACHMENTS: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:issue"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_LIST_ISSUE_DEPENDENCIES: OpMeta = OpMeta {
@@ -260,6 +263,7 @@ pub(super) const OP_LIST_ISSUE_DEPENDENCIES: OpMeta = OpMeta {
     pagination: Pagination::Paged,
     produces: Produces::Json,
     scope: Some("read:issue"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_LIST_ISSUES: OpMeta = OpMeta {
@@ -466,6 +470,7 @@ pub(super) const OP_LIST_ISSUES: OpMeta = OpMeta {
     pagination: Pagination::Paged,
     produces: Produces::Json,
     scope: Some("read:issue"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_LIST_LABELS: OpMeta = OpMeta {
@@ -542,6 +547,7 @@ pub(super) const OP_LIST_LABELS: OpMeta = OpMeta {
     pagination: Pagination::Paged,
     produces: Produces::Json,
     scope: Some("read:issue"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_LOCK_ISSUE: OpMeta = OpMeta {
@@ -607,5 +613,6 @@ pub(super) const OP_LOCK_ISSUE: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:issue"),
+    answers_secret: false,
     deprecated: None,
 };

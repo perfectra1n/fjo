@@ -56,6 +56,7 @@ pub(super) const OP_UNLOCK_ISSUE: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:issue"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_UNPIN_ISSUE: OpMeta = OpMeta {
@@ -108,5 +109,6 @@ pub(super) const OP_UNPIN_ISSUE: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:issue"),
+    answers_secret: false,
     deprecated: None,
 };

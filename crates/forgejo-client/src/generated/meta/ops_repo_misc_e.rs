@@ -299,6 +299,7 @@ pub(super) const OP_EDIT: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("write:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_EDIT_TAG_PROTECTION: OpMeta = OpMeta {
@@ -382,5 +383,6 @@ pub(super) const OP_EDIT_TAG_PROTECTION: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("write:repository"),
+    answers_secret: false,
     deprecated: None,
 };

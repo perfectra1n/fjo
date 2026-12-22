@@ -339,7 +339,7 @@ fn pick_with(tree: &dyn GitCtx, argv: &[&str]) -> Result<(), Stopped> {
             command: format!("git {}", argv.join(" ")),
             stderr: stderr.trim().to_owned(),
             status,
-            unverified: tree.unverified(),
+            redirects_off: tree.redirects_off(),
         })
     };
     let stopped_at = || -> Result<Option<String>> {

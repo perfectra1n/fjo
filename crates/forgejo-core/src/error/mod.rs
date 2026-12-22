@@ -18,6 +18,7 @@ use std::borrow::Cow;
 use std::fmt;
 use std::path::PathBuf;
 
+use crate::context::git::RedirectsOff;
 use crate::types::{CommitSha, RepoRef, RepoSlug};
 use std::time::Duration;
 
@@ -53,6 +54,8 @@ impl Error {
         let withheld_body = ctx.withheld_body.or_else(|| self.ctx.withheld_body.take());
         let batch = ctx.batch.or_else(|| self.ctx.batch.take());
         let unsent = ctx.unsent || self.ctx.unsent;
+        let logging_in = ctx.logging_in || self.ctx.logging_in;
+        let says_arrival = ctx.says_arrival || self.ctx.says_arrival;
         let retry_after = ctx.retry_after.or(self.ctx.retry_after);
         self.ctx = Box::new(RequestCtx {
             hint,
@@ -60,9 +63,18 @@ impl Error {
             withheld_body,
             batch,
             unsent,
+            logging_in,
+            says_arrival,
             retry_after,
             ..ctx
         });
+        self
+    }
+
+    /// Record that this failure ended an `auth login`. The instance may not be saved yet, so a
+    /// remedy that changes how it is reached is a flag on the login, not a stored setting.
+    pub fn while_logging_in(mut self) -> Self {
+        self.ctx.logging_in = true;
         self
     }
 
@@ -92,8 +104,10 @@ impl Error {
             && match &*self.kind {
                 ErrorKind::Connect { .. }
                 | ErrorKind::Timeout { .. }
+                | ErrorKind::SignatureClock { .. }
                 | ErrorKind::BodyCut { .. }
-                | ErrorKind::Decode { .. } => true,
+                | ErrorKind::Decode { .. }
+                | ErrorKind::RedirectNotFollowed { .. } => true,
                 ErrorKind::ServerError { status, .. }
                 | ErrorKind::UnexpectedStatus { status, .. }
                 | ErrorKind::WebRefused { status, .. } => *status >= 500,
@@ -118,6 +132,14 @@ impl Error {
     pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
         self.ctx.hint = Some(crate::http::redact::urls_in_text(&hint.into()).into_owned());
         self
+    }
+
+    /// [`Error::with_hint`] for a write that may have been carried out though it failed
+    /// ([`Error::may_have_arrived`]): `hint` says so, and what to look for and where, and stands in
+    /// for the general advice to check.
+    pub fn with_arrival(mut self, hint: impl Into<String>) -> Self {
+        self.ctx.says_arrival = true;
+        self.with_hint(hint)
     }
 
     /// Record the saved name of the instance the command ran against, unless one is already
@@ -237,6 +259,7 @@ impl std::error::Error for Error {
             Dns { .. }
             | Connect { .. }
             | Tls { .. }
+            | TlsElsewhere { .. }
             | Timeout { .. }
             | BodyCut { .. }
             | Proxy { .. }
@@ -252,12 +275,19 @@ impl std::error::Error for Error {
             | TokenRejected { .. }
             | InsufficientScope { .. }
             | TwoFactorRequired { .. }
+            | SignatureNotAccepted { .. }
+            | SshSigning { .. }
+            | SignatureClock { .. }
+            | BasicAuthRefused { .. }
+            | PasswordRequired { .. }
             | KeyringUnavailable { .. }
+            | ConfigNotSaved { .. }
             | CredFilePermissions { .. }
             | Warning { .. }
-            | TlsVerificationDisabled
+            | TlsVerificationDisabled { .. }
+            | ConnectionSetting { .. }
             | InsecureRedirectRefused { .. }
-            | RedirectedBodyRefused { .. }
+            | RedirectNotFollowed { .. }
             | RedirectRefused { .. }
             | OauthNotSupported { .. }
             | OauthAuthorizationDenied { .. }
@@ -269,6 +299,7 @@ impl std::error::Error for Error {
             | NotAGitRepo
             | RepoNotResolved { .. }
             | AmbiguousRemote { .. }
+            | RemoteOnSeveralHosts(_)
             | RemoteHostUnknown { .. }
             | RepoNotFound { .. }
             | ResourceNotFound { .. }
@@ -375,6 +406,21 @@ impl CheckSubject {
             Self::Commit { rev, .. } => ("commit status", rev),
         }
     }
+}
+
+/// What [`ErrorKind::RemoteOnSeveralHosts`] is about. Kept by a command that went on without a
+/// repository, for when it turns out to need the host after all.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SharedName {
+    pub remote: String,
+    /// The name in the remote's URL.
+    pub name: String,
+    /// The hosts that go by it.
+    pub hosts: Vec<String>,
+    /// By an `ssh_host` setting, rather than by having it as their hostname.
+    pub aliased: bool,
+    /// The commands any one of which tells them apart.
+    pub settle: Vec<render::Command>,
 }
 
 /// When a [`ErrorKind::TargetsFailed`] failed: before anything was changed, or after.
@@ -516,6 +562,11 @@ pub struct RequestCtx {
     pub batch: Option<Box<Batch>>,
     /// Whether the connection never opened, from [`Error::unsent`]. See [`Error::never_sent`].
     pub unsent: bool,
+    /// Whether the command was `auth login`, from [`Error::while_logging_in`].
+    pub logging_in: bool,
+    /// Whether the hint says that the write may have been carried out and how to find out, from
+    /// [`Error::with_arrival`], so that it is not said again in general words.
+    pub says_arrival: bool,
     /// How long the server asked to be left alone (`Retry-After`), on any status. Read by
     /// [`Error::retry_after`].
     pub retry_after: Option<Duration>,
@@ -558,6 +609,72 @@ pub enum CredentialKind {
     Pat,
     /// An OAuth2 access token. A JWT, and expires within the hour.
     Oauth2,
+    /// No token at all: each API request is signed with an SSH key.
+    SshSignature,
+}
+
+/// Why Forgejo did not accept a login and password (`services/auth/method/basic.go`). A code
+/// refused when none was sent is one being asked for: [`ErrorKind::TwoFactorRequired`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BasicRefusal {
+    /// The account has a security key, and then no password signs in to the API.
+    SecurityKeyEnrolled,
+    /// The two-factor code.
+    InvalidOtp,
+    /// The instance takes no password on its API (`ENABLE_BASIC_AUTHENTICATION = false`).
+    Disabled,
+    /// The login, the password, or an account that may not sign in: Forgejo's message says which.
+    NotAccepted,
+}
+
+/// Why a request could not be signed with an SSH key: a local problem, found before or while
+/// signing, each with its own way out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SignFailure {
+    /// `$SSH_AUTH_SOCK` is unset, or nothing answers on it.
+    AgentUnavailable,
+    /// ssh-agent signing needs a Unix socket, which this platform has not.
+    AgentUnsupported,
+    /// The agent answered, but not with what was asked.
+    AgentRefused,
+    /// The agent took the request and gave no answer in time: a key added with `ssh-add -c`
+    /// whose confirmation nobody gave, or an agent that is wedged.
+    AgentNoAnswer,
+    /// Every signature came so long after it was asked for that Forgejo might not take it any more:
+    /// a key whose use somebody confirms slowly each time.
+    AgentTooSlow,
+    /// The agent signed an RSA key with SHA-1 (`ssh-rsa`) rather than `rsa-sha2-512`: an
+    /// OpenSSH older than 7.2, or an agent that ignores the flag asking for SHA-512.
+    AgentNoRsaSha512,
+    /// The agent holds no usable key, or not the one named.
+    KeyNotInAgent,
+    /// The agent holds several usable keys and none was named; their fingerprints.
+    AgentKeyAmbiguous(Vec<String>),
+    /// The key file is encrypted and nobody can be asked for its passphrase.
+    EncryptedKeyNoPrompt,
+    /// A key type Forgejo does not verify (ECDSA, DSA, a security key); its name.
+    UnsupportedKeyType(String),
+    /// An RSA key file: fjo signs RSA only through ssh-agent.
+    RsaFile,
+    /// The key file cannot be read or parsed, or its passphrase is wrong; why.
+    Unreadable(String),
+}
+
+/// What a login authenticates with: a token, or an SSH key that signs its requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Proof {
+    Token,
+    SshKey,
+}
+
+impl Proof {
+    /// The credential, named in a sentence.
+    pub const fn noun(self) -> &'static str {
+        match self {
+            Self::Token => "token",
+            Self::SshKey => "SSH key",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -605,9 +722,9 @@ pub enum TlsProblem {
     UntrustedIssuer,
     /// Any other certificate failure: expired, or for another host name.
     Certificate,
-    /// The server wants a client certificate (mutual TLS), which fjo does not present: its
-    /// `CertificateRequired` or `BadCertificate` alert. The remedy is this end's certificate,
-    /// not the server's.
+    /// The server wants a client certificate (mutual TLS): its `CertificateRequired` or
+    /// `BadCertificate` alert. The remedy is this end's certificate, the host's `client_cert`
+    /// setting, not the server's.
     ClientCertificate,
     /// The server answered the handshake in plain HTTP: the port is right, and `https://` is
     /// what is wrong.
@@ -617,14 +734,30 @@ pub enum TlsProblem {
     Handshake,
 }
 
+/// Why a file of the configuration was not saved ([`ErrorKind::ConfigNotSaved`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotSaved {
+    /// Another fjo, process `by`, was saving it for all of `waited`.
+    Locked { by: Option<u32>, waited: Duration },
+    /// It is a link to `target`, which fjo may not change: a secrets or dotfiles manager keeps it.
+    Managed { target: PathBuf },
+}
+
 /// Why a redirect chain was not followed ([`ErrorKind::RedirectRefused`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RedirectRefusal {
     /// More than `limit` redirects in a row: a loop, most often.
     TooMany { limit: usize },
+    /// A signed request that the instance, reached over `http`, sent on to its `https` address
+    /// `root`, for which it would have to be signed again.
+    SignedUpgrade { root: String },
     /// A redirect to a `scheme:` URL. fjo follows only `http` and `https`: another scheme could
     /// read a local file or hand the request to another program.
     NotHttp { scheme: String },
+    /// A signed request sent somewhere the server chose. A signature is good on any instance that
+    /// has the key, so only what fjo asked for itself is signed. `renamed` is the repository's new
+    /// name, when that is all that differs.
+    Signed { renamed: Option<RepoSlug> },
 }
 
 /// Which phase of a request timed out. Distinguishing these matters: a connect timeout is
@@ -632,6 +765,8 @@ pub enum RedirectRefusal {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
     Connect,
+    /// Sending the request's body.
+    Send,
     Headers,
     Body,
 }
@@ -673,9 +808,10 @@ pub enum WarningFix {
     ReplaceAlias { file: String },
     /// An imported alias was refused: correct `name` in `file`, then import it again.
     CorrectAlias { name: String, file: String },
-    /// `fjo auth login --login asked` was given a token that authenticates as someone else:
-    /// a token filed under `asked` is one `asked` created, logged in with on `host`.
-    LogInAs { asked: String, host: String },
+    /// `fjo auth login --login asked` was given a credential (`with`) that authenticates as
+    /// someone else: a login filed under `asked` is by a token `asked` created, or a key on
+    /// `asked`'s account, logged in with on `host`.
+    LogInAs { asked: String, host: String, with: Proof },
     /// Environment variables fjo reads that only the shell that set them can clear.
     Unset(Vec<String>),
     /// The environment variable `var` holds a value fjo does not read: set it to one of
@@ -687,6 +823,22 @@ pub enum WarningFix {
     /// The section of `config.toml` at `path` named `section` is about an address fjo does not
     /// use: the `fjo config set` commands that make its settings for the saved host it names.
     SetForHost { section: String, commands: Vec<String>, path: PathBuf },
+    /// A configured header's value is `$var`, unset in this environment, so the header was not
+    /// sent to `host`: export `var`, or drop `header` from the host's settings.
+    SetOrDropHeader { var: String, header: String, host: String },
+    /// An instance setting `hosts.toml` holds in a form fjo cannot use, left out: set
+    /// `key` again for `host` if it is wanted.
+    SetAgain { key: crate::config::InstanceKey, host: String },
+    /// A preference `config.toml` holds in a form fjo cannot use: set `key` again, for `host` when
+    /// it is a host's own, or unset it. `edit` is the file to correct where no command reaches the
+    /// setting: a host's section whose name `--host` does not take.
+    SetPref { key: crate::config::PrefKey, host: Option<String>, edit: Option<PathBuf> },
+    /// A `client_key` with no `client_cert`, left out: a key is set after its
+    /// certificate, so the way back is `client_cert` first, then `client_key`, for `host`.
+    SetCertFirst { host: String },
+    /// A header of `host`'s settings no request can carry, left out: remove it, or set it `again`
+    /// when it is the value that is wrong rather than the name.
+    RemoveHeader { header: String, host: String, again: bool },
 }
 
 /// A single field-level complaint from a 422 response.
@@ -1018,10 +1170,24 @@ pub enum ErrorKind {
         /// Which TLS failure, for its remedy.
         problem: TlsProblem,
     },
+    /// A TLS failure on a host that is not the instance: one it redirected to (object storage, a
+    /// CDN), or one a command was given the URL of. fjo reaches such a host with the system's CAs
+    /// alone and no client certificate, so the instance's `ca_file` and `client_cert` are no
+    /// remedy: that host's own certificate, or the system's trust store, is.
+    TlsElsewhere {
+        /// `host[:port]` of that host.
+        host: String,
+        cause: String,
+        problem: TlsProblem,
+    },
     Timeout {
         host: String,
+        /// How long it was; zero when only the transport knows.
         after: Duration,
         phase: Phase,
+        /// The limit was the user's `http_timeout`, which is then `after`: nothing had moved for
+        /// that long.
+        stalled: bool,
     },
     /// The connection was lost while the body of an answer was arriving. The server had carried
     /// the request out by then; what is missing is the rest of what it said.
@@ -1102,6 +1268,44 @@ pub enum ErrorKind {
     TwoFactorRequired {
         host: String,
     },
+    /// A login and password were not accepted for a request that takes nothing else.
+    BasicAuthRefused {
+        host: String,
+        reason: BasicRefusal,
+        server_message: Option<String>,
+    },
+    /// A request that takes a login and password was sent with a token or a signature, which may
+    /// be as good as ever.
+    PasswordRequired {
+        host: String,
+    },
+    /// A request signed with the login's SSH key was answered as nobody's: Forgejo did not take
+    /// the signature, which it says in no other way.
+    SignatureNotAccepted {
+        host: String,
+        login: Option<String>,
+    },
+    /// A request could not be signed with the login's SSH key (`key` is its path, its
+    /// fingerprint or `ssh-agent`), so it was not sent.
+    SshSigning {
+        host: String,
+        key: String,
+        failure: SignFailure,
+    },
+    /// The answer to a signed request shows that the server's clock and this machine's are too far
+    /// apart for its signature to count: Forgejo takes one for about twenty seconds, and answers
+    /// anything else as if there were no login. So the answer is not used.
+    SignatureClock {
+        host: String,
+        /// How far the server's clock is ahead of this machine's; negative when it is behind.
+        ahead_secs: i64,
+    },
+    /// A file of the configuration was not saved, for a reason that is not the disk's.
+    ConfigNotSaved {
+        /// As the user knows it: the link, not what it leads to.
+        path: PathBuf,
+        why: NotSaved,
+    },
     KeyringUnavailable {
         cause: KeyringCause,
     },
@@ -1116,20 +1320,35 @@ pub enum ErrorKind {
         problem: String,
         fix: WarningFix,
     },
-    /// A warning, never a failure: `--insecure-skip-tls-verify` turned certificate verification
-    /// off for this invocation, so the token travels over a connection nothing authenticates.
-    TlsVerificationDisabled,
+    /// A warning, never a failure: `--insecure-skip-tls-verify` or the host's `insecure` setting
+    /// turned certificate verification off, so the token travels over a connection nothing
+    /// authenticates. `source` says which, so the advice names what to undo.
+    TlsVerificationDisabled {
+        source: crate::http::InsecureSource,
+    },
+    /// An instance setting in `hosts.toml` cannot be used: a PEM file that will not read or
+    /// parse, or a header the configuration may not carry. Raised before any request.
+    ConnectionSetting {
+        host: String,
+        key: crate::config::InstanceKey,
+        /// The header at fault, when `key` is `headers`.
+        header: Option<String>,
+        path: Option<PathBuf>,
+        reason: String,
+    },
     /// With certificate verification off, the server redirected to a different origin, and the
     /// redirect was not followed: the relaxation covers the instance, not wherever it points.
     InsecureRedirectRefused {
         from: String,
         to: String,
     },
-    /// The server redirected a request that carries a body to somewhere outside the instance, and
-    /// asked for the body to be sent again: what the user wrote is for their instance only.
-    RedirectedBodyRefused {
+    /// The server redirected a request somewhere fjo does not follow: outside the instance, unless
+    /// it is one that may leave ([`crate::http::transport::Redirects`]), since an answer from
+    /// elsewhere is not the instance's; or, for a write, to anything but the same request.
+    RedirectNotFollowed {
         from: String,
         to: String,
+        write: bool,
     },
     /// A redirect chain fjo would not follow to its end: it ran past the redirect limit, or
     /// pointed at a URL that is neither `http` nor `https`. The server answers the same way
@@ -1192,9 +1411,14 @@ pub enum ErrorKind {
     AmbiguousRemote {
         candidates: Vec<RemoteCandidate>,
     },
+    /// An SSH remote on a name that several saved hosts go by. Not a guess to make: a pick would
+    /// send a write to the wrong instance.
+    RemoteOnSeveralHosts(SharedName),
     RemoteHostUnknown {
         remote: String,
         host: String,
+        /// The configured host an SSH remote's `host` is most likely an alias of, for the advice.
+        ssh_alias_for: Option<String>,
     },
 
     // ------------------------------------------------------------ API semantics
@@ -1498,9 +1722,9 @@ pub enum ErrorKind {
         stderr: String,
         /// The exit status, or `None` when the process was signalled rather than exiting.
         status: Option<i32>,
-        /// The command contacts a remote and ran with certificate checks off, so git also refused
-        /// every redirect and still verified any host but the instance's.
-        unverified: bool,
+        /// The command contacts a remote and git was told to follow no redirect, for this reason;
+        /// any host but the instance's was still verified, by git's own configuration.
+        redirects_off: Option<RedirectsOff>,
     },
     /// The server refused an AGit push — `git push <remote> HEAD:refs/for/<base>/<topic>`.
     ///
@@ -1540,10 +1764,10 @@ pub enum ErrorKind {
     /// [`TargetsPhase::Check`] nothing was changed and the whole command is run again, while a
     /// failure while acting ([`TargetsPhase::Act`]) leaves the other targets done and only the
     /// failed ones are run again. `failed` holds each target that failed, as the user named it,
-    /// with why ([`StepFailure`]); `total` is how many distinct targets there were. `retry` is the
-    /// command that runs it again (the whole command after a failed check; after a failed act,
+    /// with why ([`StepFailure`]); `total` is how many distinct targets there were. `retry` is what
+    /// runs it again, in order (the whole command after a failed check; after a failed act,
     /// the failed targets, or a command that redoes only what is still undone, as `fjo ci rerun`
-    /// for the same commit does), when the caller can build one; without it the advice says
+    /// for the same commit does), when the caller can build it; without any the advice says
     /// which in words. With a single target the command returns that target's own error instead, so
     /// its exit code (5 for a not-found, 2 for a refusal) is what a script already branches on;
     /// with several, the exit code is the one their failures share (every target missing is still
@@ -1552,7 +1776,7 @@ pub enum ErrorKind {
         phase: TargetsPhase,
         failed: Vec<(String, StepFailure)>,
         total: usize,
-        retry: Option<render::Command>,
+        retry: Vec<render::Command>,
     },
     /// The command's main write happened (`what`, e.g. `acme/x was created`), and some of the
     /// steps after it did not. `done` names the steps that ran, `failed` each one that failed
@@ -1659,13 +1883,22 @@ impl ErrorKind {
     pub fn exit_code(&self) -> i32 {
         use ErrorKind::*;
         match self {
-            Usage(_) | UnknownJsonField { .. } | JqCompile { .. } | Template { .. } => 2,
+            Usage(_)
+            | UnknownJsonField { .. }
+            | JqCompile { .. }
+            | Template { .. }
+            | ConnectionSetting { .. } => 2,
 
             NotAuthenticated { .. }
             | JobTokenElsewhere { .. }
             | TokenRejected { .. }
             | InsufficientScope { .. }
             | TwoFactorRequired { .. }
+            | SignatureNotAccepted { .. }
+            | SshSigning { .. }
+            | SignatureClock { .. }
+            | BasicAuthRefused { .. }
+            | PasswordRequired { .. }
             | NoHostConfigured
             | UnknownHost { .. }
             | OauthNotSupported { .. }
@@ -1681,6 +1914,7 @@ impl ErrorKind {
             Dns { .. }
             | Connect { .. }
             | Tls { .. }
+            | TlsElsewhere { .. }
             | Timeout { .. }
             | BodyCut { .. }
             | Proxy { .. } => 6,
@@ -1758,17 +1992,19 @@ impl ErrorKind {
             | WebLoginFailed { .. }
             | WebAuthnRequired { .. }
             | KeyringUnavailable { .. }
+            | ConfigNotSaved { .. }
             | CredFilePermissions { .. }
             | Warning { .. } => 1,
             // Certificate verification turned off: a warning about it, or a redirect it would
             // not follow to another origin.
-            TlsVerificationDisabled | InsecureRedirectRefused { .. } => 1,
+            TlsVerificationDisabled { .. } | InsecureRedirectRefused { .. } => 1,
             // A redirect fjo will not follow: the server's answer, not the network's.
-            RedirectRefused { .. } | RedirectedBodyRefused { .. } => 1,
+            RedirectRefused { .. } | RedirectNotFollowed { .. } => 1,
             // The repository context could not be settled from the checkout.
             NotAGitRepo
             | RepoNotResolved { .. }
             | AmbiguousRemote { .. }
+            | RemoteOnSeveralHosts(_)
             | RemoteHostUnknown { .. } => 1,
             // Something local went wrong: a reply that would not decode, the filesystem.
             Decode { .. } | Io(_) => 1,
@@ -1851,6 +2087,11 @@ impl ErrorKind {
             | TokenRejected { .. }
             | InsufficientScope { .. }
             | TwoFactorRequired { .. }
+            | SignatureNotAccepted { .. }
+            | SshSigning { .. }
+            | SignatureClock { .. }
+            | BasicAuthRefused { .. }
+            | PasswordRequired { .. }
             | NoHostConfigured
             | UnknownHost { .. }
             | JobTokenElsewhere { .. }
@@ -1866,17 +2107,21 @@ impl ErrorKind {
             | WebLoginFailed { .. }
             | WebAuthnRequired { .. }
             | KeyringUnavailable { .. }
+            | ConfigNotSaved { .. }
             | CredFilePermissions { .. } => true,
             // The instance not reached, or reached in a way fjo refuses.
             Dns { .. }
             | Connect { .. }
             | Tls { .. }
+            | TlsElsewhere { .. }
             | Timeout { .. }
             | BodyCut { .. }
             | Proxy { .. }
-            | TlsVerificationDisabled
+            | TlsVerificationDisabled { .. }
+            // A setting of the instance's that cannot be used fails every request to it.
+            | ConnectionSetting { .. }
             | InsecureRedirectRefused { .. }
-            | RedirectedBodyRefused { .. }
+            | RedirectNotFollowed { .. }
             | RedirectRefused { .. }
             | RateLimited { .. } => true,
             // A gateway before the instance failing, or the instance down behind it: the next
@@ -1912,6 +2157,7 @@ impl ErrorKind {
             | NotAGitRepo
             | RepoNotResolved { .. }
             | AmbiguousRemote { .. }
+            | RemoteOnSeveralHosts(_)
             | RemoteHostUnknown { .. }
             | Usage(_)
             | UnknownJsonField { .. }
@@ -2187,7 +2433,7 @@ mod tests {
                 command: "git push".into(),
                 stderr: "permission denied".into(),
                 status: Some(128),
-                unverified: false,
+                redirects_off: None,
             },
         ] {
             assert_eq!(kind.exit_code(), 1, "{kind:?}");
@@ -2328,7 +2574,7 @@ mod tests {
                     ("t".to_owned(), why)
                 })
                 .collect();
-            Error::new(ErrorKind::TargetsFailed { phase, failed, total: 3, retry: None })
+            Error::new(ErrorKind::TargetsFailed { phase, failed, total: 3, retry: vec![] })
                 .exit_code()
         };
         for phase in [TargetsPhase::Check, TargetsPhase::Act] {
@@ -2369,7 +2615,7 @@ mod tests {
             command: "git branch -D x".into(),
             stderr: "hint: x\nerror: branch 'x' is checked out\n\n".into(),
             status: Some(1),
-            unverified: false,
+            redirects_off: None,
         });
         assert!(StepFailure::from(&git).reason.ends_with(": error: branch 'x' is checked out"));
         let scope = Error::new(ErrorKind::InsufficientScope {

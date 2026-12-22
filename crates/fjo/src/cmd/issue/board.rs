@@ -90,8 +90,11 @@ impl Move {
         };
         match project::assign_cards(rt, slug, board, &[id]).await {
             Ok(()) => {
-                // Which one, since the title may be that of several, or differ in case.
-                support::note(rt.term(), &done);
+                match self {
+                    // Which one, to a script too: the title may be that of several, or differ in case.
+                    Self::On { .. } => support::warn(&done),
+                    Self::Off => support::note(rt.term(), &done),
+                }
                 rest.done(done);
             }
             Err(e) => rest.failed(step, e, |cmd| self.flag(cmd))?,
@@ -204,6 +207,15 @@ mod tests {
         let (ran, wrote) = run(&["issue", "edit", "5", "--remove-project"], server());
         ran.unwrap();
         assert_eq!(wrote, ["id=0 issue_ids=50"]);
+    }
+
+    /// Bug this prevents: a script not told which board of that name, up to its case, was taken.
+    #[test]
+    fn the_board_is_named_to_a_script_too() {
+        let argv = ["issue", "edit", "5", "-p", "Ours", "-R", "o/r"];
+        let said = t::run_both(&argv, &Arc::new(server()), t::checkout);
+        said.result.expect("put there");
+        assert_eq!(said.err, "#5 was put on board \"Ours\" of o (id 9)\n");
     }
 
     /// Bug this prevents: an issue created, and then no board to put it on.

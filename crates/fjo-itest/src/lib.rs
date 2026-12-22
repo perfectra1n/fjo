@@ -90,6 +90,10 @@ const PID_LABEL: &str = "fjo-itest.pid";
 const KEEP_LABEL: &str = "fjo-itest.keep";
 
 const ADMIN_USER: &str = "fjotest";
+/// The request header the harness's instance accepts as proof of identity, standing in for an
+/// authenticating proxy; see [`Instance::proxy_auth_header`].
+const PROXY_AUTH_HEADER: &str = "X-Fjo-Itest-User";
+
 const ADMIN_PASS: &str = "fjo-test-password-1";
 const ADMIN_MAIL: &str = "fjotest@example.invalid";
 
@@ -316,7 +320,19 @@ impl Instance {
             // for a migration ("unencrypted transfer protocols are disabled", a 500) and for a
             // push mirror (a bare 422 "Unknown error") alike. Real deployments should leave it
             // off; a throwaway container talking to itself has no remote to authenticate.
-            .with_env_var("FORGEJO__migrations__ALLOW_UNENCRYPTED", "true");
+            .with_env_var("FORGEJO__migrations__ALLOW_UNENCRYPTED", "true")
+            // A request header that authenticates by itself, so a test can prove that a header
+            // configured for the instance (`fjo config set headers`) really travels: a token-less
+            // request carrying it comes back as that user. Off by default for the API, and
+            // believed only from a trusted address, which Forgejo takes to be loopback: requests
+            // from the host arrive from Docker's bridge. No other test, and no client, sends a
+            // header of this name.
+            .with_env_var("FORGEJO__service__ENABLE_REVERSE_PROXY_AUTHENTICATION_API", "true")
+            .with_env_var("FORGEJO__security__REVERSE_PROXY_TRUSTED_PROXIES", "*")
+            .with_env_var(
+                "FORGEJO__security__REVERSE_PROXY_AUTHENTICATION_USER",
+                PROXY_AUTH_HEADER,
+            );
 
         // Settings only one caller wants, folded in last so they can also override the above.
         for (key, value) in extra_env {
@@ -549,6 +565,13 @@ impl Instance {
     /// [`Instance::token`], and should keep doing so — a password is not a better token.
     pub fn web_password(&self) -> Option<&'static str> {
         self.container.as_ref().map(|_| ADMIN_PASS)
+    }
+
+    /// The header that authenticates a request by itself on this instance, when this harness
+    /// started it: [`PROXY_AUTH_HEADER`]. `None` on an instance attached through `FJO_TEST_HOST`,
+    /// which was not started with reverse-proxy authentication on.
+    pub fn proxy_auth_header(&self) -> Option<&'static str> {
+        self.container.as_ref().map(|_| PROXY_AUTH_HEADER)
     }
 
     /// Sign the admin in, with `dir` as fjo's configuration directory, to the API and to the web,

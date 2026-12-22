@@ -479,7 +479,8 @@ impl Merging<'_> {
         }
         let head = HeadBranch::of(self.api, slug, pr, Closed::Before).await?;
         let stays = matches!(head, HeadBranch::Kept(_));
-        head.carry_out(term, self.api, slug, &Steps::default()).await?;
+        let again = self.command("pr merge").flag("-d");
+        head.carry_out(term, self.api, (slug, again), &Steps::default()).await?;
         if stays {
             return Ok(());
         }

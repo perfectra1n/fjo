@@ -73,7 +73,18 @@ impl Head {
         if !from.is_empty() {
             return kept(format!("{} comes from it too", from.join(", ")));
         }
-        let stacked = head_branch::open_into(api, &repo_name, &branch).await?;
+        let stacked = match head_branch::open_into(api, &repo_name, &branch).await {
+            Ok(stacked) => stacked,
+            // A fork often has no pull requests, and the caller may be let in for its code alone.
+            Err(e) if !own && head_branch::is_closed_to_us(&e) => {
+                support::warn(&format!(
+                    "open pull requests of {repo_name} into {branch} could not be looked for; \
+                     Forgejo closes them with the branch"
+                ));
+                Vec::new()
+            }
+            Err(e) => return Err(e),
+        };
         // Forgejo has them go into the base only where that is in the same repository.
         if !own && !stacked.is_empty() {
             let them: Vec<_> = stacked.iter().map(|n| format!("{repo_name}#{n}")).collect();

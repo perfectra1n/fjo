@@ -74,14 +74,17 @@ impl Steps {
         retry: Vec<Carried>,
     ) -> Error {
         // What each says to do names the instance, as it would have on its own.
-        let named = |e: Error| match crate::session::instance() {
-            Some(instance) => e.on_instance(instance),
-            None => e,
-        };
-        let failed =
-            failed.into_iter().map(|(step, e)| (step, StepFailure::with_remedy(&named(e))));
-        Error::new(ErrorKind::PartlyDone { what, done, failed: failed.collect(), retry })
+        Error::new(ErrorKind::PartlyDone { what, done, failed: failures(failed), retry })
     }
+}
+
+/// Steps that failed, as a report lists them.
+pub fn failures(failed: Vec<(String, Error)>) -> Vec<(String, StepFailure)> {
+    let named = |e: Error| match crate::session::instance() {
+        Some(instance) => e.on_instance(instance),
+        None => e,
+    };
+    failed.into_iter().map(|(step, e)| (step, StepFailure::with_remedy(&named(e)))).collect()
 }
 
 /// A step taken on this machine: a `git` command, or a command that comes to one.
@@ -213,20 +216,25 @@ mod tests {
     /// A status for [`serving`]: the request arrives and its answer does not.
     const LOST: u16 = 0;
 
+    /// A server with `routes`. One given twice answers the first request with the first reply and
+    /// those after it with the second.
     fn serving(routes: Routes) -> Arc<FakeTransport> {
-        let fake = routes.iter().fold(testing::transport(), |fake, (route, status, body)| {
-            let (method, path) = route.split_once(' ').expect("METHOD path");
-            let path = match path.strip_prefix('~') {
-                Some(web) => format!("/o/r{web}"),
-                None => format!("/api/v1/{path}"),
-            };
+        let reply = |(_, status, body): &(&str, u16, &'static str)| {
             let reply = match (status, body.starts_with('<')) {
                 (&LOST, _) => Canned::lost(),
                 (_, true) => Canned::html(*status, *body),
                 (_, false) => Canned::json(*status, *body),
             };
-            let reply = reply.with_header("link", "<https://forge.test/x?page=1>; rel=\"first\"");
-            testing::on(fake, method, &path, reply)
+            reply.with_header("link", "<https://forge.test/x?page=1>; rel=\"first\"")
+        };
+        let fake = routes.iter().fold(testing::transport(), |fake, (route, ..)| {
+            let (method, path) = route.split_once(' ').expect("METHOD path");
+            let path = match path.strip_prefix('~') {
+                Some(web) => format!("/o/r{web}"),
+                None => format!("/api/v1/{path}"),
+            };
+            let replies = routes.iter().filter(|(other, ..)| other == route).map(reply).collect();
+            fake.on_sequence(method.parse().expect("a method"), &path, replies)
         });
         Arc::new(fake)
     }
@@ -250,6 +258,9 @@ mod tests {
 
     const NO: &str = r#"{"message":"not allowed"}"#;
     const ISSUE: &str = r#"{"id":50,"number":5,"title":"T","state":"open","labels":[{"id":1,"name":"bug"},{"id":2,"name":"to do"}]}"#;
+    /// [`ISSUE`] once its label `bug` was taken off.
+    const NO_BUG: &str =
+        r#"{"id":50,"number":5,"title":"T","state":"open","labels":[{"id":2,"name":"to do"}]}"#;
     const LABELS: &str = r#"[{"id":1,"name":"bug","color":"ff0000"},{"id":2,"name":"to do","color":"00ff00"},{"id":3,"name":"new","color":"00ff00"}]"#;
     const PR: &str = r#"{"id":50,"number":5,"title":"T","state":"open","html_url":"https://forge.test/o/r/pulls/5","head":{"ref":"fix/a","sha":"abc","repo":{"full_name":"o/r","name":"r","owner":{"login":"o"}}},"base":{"ref":"main","sha":"def","repo":{"full_name":"o/r","name":"r","owner":{"login":"o"}}}}"#;
     const RELEASE: &str = r#"{"id":7,"tag_name":"v1","html_url":"https://forge.test/o/r/releases/tag/v1","assets":[{"id":1,"name":"Cargo.toml"}]}"#;
@@ -298,9 +309,10 @@ mod tests {
                 ],
                 &[
                     ("GET repos/o/r/issues/5", 200, ISSUE),
+                    ("GET repos/o/r/issues/5", 200, NO_BUG),
                     ("GET repos/o/r/labels", 200, LABELS),
                     ("GET orgs/o/labels", 404, NO),
-                    ("POST repos/o/r/issues/5/labels", 200, "[]"),
+                    ("POST repos/o/r/issues/5/labels", 200, LABELS),
                     ("DELETE repos/o/r/issues/5/labels/bug", 204, ""),
                     ("DELETE repos/o/r/issues/5/labels/to%20do", 403, NO),
                 ],
@@ -322,6 +334,7 @@ mod tests {
                 ],
                 &[
                     ("GET repos/o/r/issues/5", 200, ISSUE),
+                    ("GET repos/o/r/issues/5", 200, NO_BUG),
                     ("GET repos/o/r/labels", 200, LABELS),
                     ("GET orgs/o/labels", 404, NO),
                     ("DELETE repos/o/r/issues/5/labels/bug", 204, ""),
@@ -361,11 +374,25 @@ mod tests {
                     ("GET repos/o/r/pulls/5", 200, PR),
                     ("GET repos/o/r/pulls", 200, "[]"),
                     ("PATCH repos/o/r/pulls/5", 201, PR),
-                    ("DELETE repos/o/r/branches/fix%2Fa", 403, NO),
+                    ("GET repos/o/r/branches/fix%2Fa", 200, r#"{"name":"fix/a"}"#),
+                    ("DELETE repos/o/r/branches/fix%2Fa", 500, NO),
                 ],
                 &["#5 was closed"],
                 "delete branch fix/a",
                 &["fjo branch delete fix/a -R o/r --yes"],
+            ),
+            // Not known to be free, so it is looked at again.
+            (
+                &["pr", "close", "5", "-d"],
+                &[
+                    ("GET repos/o/r/pulls/5", 200, PR),
+                    ("GET repos/o/r/pulls", 200, "[]"),
+                    ("PATCH repos/o/r/pulls/5", 201, PR),
+                    ("GET repos/o/r/branches/fix%2Fa", 500, NO),
+                ],
+                &["#5 was closed"],
+                "delete branch fix/a",
+                &["fjo pr close 5 -R o/r --delete-branch"],
             ),
             (
                 &[

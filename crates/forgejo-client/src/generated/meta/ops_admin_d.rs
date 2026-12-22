@@ -30,6 +30,7 @@ pub(super) const OP_DELETE_ADMIN_RUNNER: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:admin"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_DELETE_HOOK: OpMeta = OpMeta {
@@ -56,6 +57,7 @@ pub(super) const OP_DELETE_HOOK: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:admin"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_DELETE_QUOTA_GROUP: OpMeta = OpMeta {
@@ -82,6 +84,7 @@ pub(super) const OP_DELETE_QUOTA_GROUP: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:admin"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_DELETE_QUOTA_RULE: OpMeta = OpMeta {
@@ -108,6 +111,7 @@ pub(super) const OP_DELETE_QUOTA_RULE: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:admin"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_DELETE_UNADOPTED_REPOSITORY: OpMeta = OpMeta {
@@ -148,6 +152,7 @@ pub(super) const OP_DELETE_UNADOPTED_REPOSITORY: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:admin"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_DELETE_USER: OpMeta = OpMeta {
@@ -188,6 +193,7 @@ pub(super) const OP_DELETE_USER: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:admin"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_DELETE_USER_ACCESS_TOKEN: OpMeta = OpMeta {
@@ -228,6 +234,7 @@ pub(super) const OP_DELETE_USER_ACCESS_TOKEN: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:admin"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_DELETE_USER_EMAILS: OpMeta = OpMeta {
@@ -267,6 +274,7 @@ pub(super) const OP_DELETE_USER_EMAILS: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:admin"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_DELETE_USER_PUBLIC_KEY: OpMeta = OpMeta {
@@ -307,5 +315,6 @@ pub(super) const OP_DELETE_USER_PUBLIC_KEY: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:admin"),
+    answers_secret: false,
     deprecated: None,
 };

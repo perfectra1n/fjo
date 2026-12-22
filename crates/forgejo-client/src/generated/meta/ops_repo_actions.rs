@@ -69,6 +69,7 @@ pub(super) const OP_CREATE_REPO_VARIABLE: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_DELETE_REPO_RUNNER: OpMeta = OpMeta {
@@ -121,6 +122,7 @@ pub(super) const OP_DELETE_REPO_RUNNER: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_DELETE_REPO_SECRET: OpMeta = OpMeta {
@@ -173,6 +175,7 @@ pub(super) const OP_DELETE_REPO_SECRET: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_DELETE_REPO_VARIABLE: OpMeta = OpMeta {
@@ -225,6 +228,7 @@ pub(super) const OP_DELETE_REPO_VARIABLE: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_GET_ACTION_JOB: OpMeta = OpMeta {
@@ -277,6 +281,7 @@ pub(super) const OP_GET_ACTION_JOB: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_GET_ACTION_JOB_LOGS: OpMeta = OpMeta {
@@ -389,6 +394,7 @@ pub(super) const OP_GET_ACTION_JOB_LOGS: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Text,
     scope: Some("read:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_GET_ACTION_RUN_LOGS: OpMeta = OpMeta {
@@ -441,6 +447,7 @@ pub(super) const OP_GET_ACTION_RUN_LOGS: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Bytes,
     scope: Some("read:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_GET_REPO_RUNNER: OpMeta = OpMeta {
@@ -493,6 +500,7 @@ pub(super) const OP_GET_REPO_RUNNER: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_GET_REPO_RUNNERS: OpMeta = OpMeta {
@@ -569,6 +577,7 @@ pub(super) const OP_GET_REPO_RUNNERS: OpMeta = OpMeta {
     pagination: Pagination::Paged,
     produces: Produces::Json,
     scope: Some("read:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_GET_REPO_VARIABLE: OpMeta = OpMeta {
@@ -621,6 +630,7 @@ pub(super) const OP_GET_REPO_VARIABLE: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_GET_REPO_VARIABLES_LIST: OpMeta = OpMeta {
@@ -685,6 +695,7 @@ pub(super) const OP_GET_REPO_VARIABLES_LIST: OpMeta = OpMeta {
     pagination: Pagination::Paged,
     produces: Produces::Json,
     scope: Some("read:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_GET_RUNNER_REGISTRATION_TOKEN: OpMeta = OpMeta {
@@ -725,6 +736,7 @@ pub(super) const OP_GET_RUNNER_REGISTRATION_TOKEN: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:repository"),
+    answers_secret: true,
     deprecated: Some(
         "deprecated by the Forgejo API; see the endpoint's documentation for the replacement",
     ),
@@ -791,6 +803,7 @@ pub(super) const OP_LIST_ACTIONS_SECRETS: OpMeta = OpMeta {
     pagination: Pagination::Paged,
     produces: Produces::Json,
     scope: Some("read:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_REGISTER_REPO_RUNNER: OpMeta = OpMeta {
@@ -862,6 +875,7 @@ pub(super) const OP_REGISTER_REPO_RUNNER: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("write:repository"),
+    answers_secret: true,
     deprecated: None,
 };
 pub(super) const OP_RERUN_ACTION_JOB: OpMeta = OpMeta {
@@ -914,6 +928,7 @@ pub(super) const OP_RERUN_ACTION_JOB: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_SEARCH_RUN_JOBS: OpMeta = OpMeta {
@@ -966,6 +981,7 @@ pub(super) const OP_SEARCH_RUN_JOBS: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_UPDATE_REPO_SECRET: OpMeta = OpMeta {
@@ -1031,6 +1047,7 @@ pub(super) const OP_UPDATE_REPO_SECRET: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_UPDATE_REPO_VARIABLE: OpMeta = OpMeta {
@@ -1106,5 +1123,6 @@ pub(super) const OP_UPDATE_REPO_VARIABLE: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:repository"),
+    answers_secret: false,
     deprecated: None,
 };

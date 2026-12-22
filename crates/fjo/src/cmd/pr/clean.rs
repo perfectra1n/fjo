@@ -281,7 +281,10 @@ impl Here<'_> {
         };
         match now.map_err(|e| steps.failed(step(), e, []))? {
             HeadBranch::Kept(why) => Err(steps.failed(step(), usage(why), [])),
-            head => head.carry_out(self.term, self.api, slug, steps).await,
+            head => {
+                let again = support::command("pr clean").operand(&found.pr.number.to_string());
+                head.carry_out(self.term, self.api, (slug, again.with_repo(slug)), steps).await
+            }
         }
     }
 }

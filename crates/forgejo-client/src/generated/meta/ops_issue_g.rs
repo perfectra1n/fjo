@@ -56,6 +56,7 @@ pub(super) const OP_GET_COMMENT: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:issue"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_GET_COMMENT_REACTIONS: OpMeta = OpMeta {
@@ -108,6 +109,7 @@ pub(super) const OP_GET_COMMENT_REACTIONS: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:issue"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_GET_COMMENTS: OpMeta = OpMeta {
@@ -184,6 +186,7 @@ pub(super) const OP_GET_COMMENTS: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:issue"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_GET_COMMENTS_AND_TIMELINE: OpMeta = OpMeta {
@@ -284,6 +287,7 @@ pub(super) const OP_GET_COMMENTS_AND_TIMELINE: OpMeta = OpMeta {
     pagination: Pagination::Paged,
     produces: Produces::Json,
     scope: Some("read:issue"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_GET_ISSUE: OpMeta = OpMeta {
@@ -336,6 +340,7 @@ pub(super) const OP_GET_ISSUE: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:issue"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_GET_ISSUE_ATTACHMENT: OpMeta = OpMeta {
@@ -400,6 +405,7 @@ pub(super) const OP_GET_ISSUE_ATTACHMENT: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:issue"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_GET_ISSUE_COMMENT_ATTACHMENT: OpMeta = OpMeta {
@@ -464,6 +470,7 @@ pub(super) const OP_GET_ISSUE_COMMENT_ATTACHMENT: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:issue"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_GET_ISSUE_REACTIONS: OpMeta = OpMeta {
@@ -540,6 +547,7 @@ pub(super) const OP_GET_ISSUE_REACTIONS: OpMeta = OpMeta {
     pagination: Pagination::Paged,
     produces: Produces::Json,
     scope: Some("read:issue"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_GET_LABEL: OpMeta = OpMeta {
@@ -592,6 +600,7 @@ pub(super) const OP_GET_LABEL: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:issue"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_GET_LABELS: OpMeta = OpMeta {
@@ -644,6 +653,7 @@ pub(super) const OP_GET_LABELS: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:issue"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_GET_MILESTONE: OpMeta = OpMeta {
@@ -696,6 +706,7 @@ pub(super) const OP_GET_MILESTONE: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:issue"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_GET_MILESTONES_LIST: OpMeta = OpMeta {
@@ -784,6 +795,7 @@ pub(super) const OP_GET_MILESTONES_LIST: OpMeta = OpMeta {
     pagination: Pagination::Paged,
     produces: Produces::Json,
     scope: Some("read:issue"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_GET_REPO_COMMENTS: OpMeta = OpMeta {
@@ -872,5 +884,6 @@ pub(super) const OP_GET_REPO_COMMENTS: OpMeta = OpMeta {
     pagination: Pagination::Paged,
     produces: Produces::Json,
     scope: Some("read:issue"),
+    answers_secret: false,
     deprecated: None,
 };

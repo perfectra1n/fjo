@@ -26,9 +26,11 @@ use std::borrow::Cow;
 use std::io::Write;
 
 use clap::{ArgMatches, Args};
-use forgejo_core::error::classify::excerpt;
+use forgejo_client::{meta, meta_types};
 use forgejo_core::error::{Error, ErrorKind, Result, usage};
-use forgejo_core::http::{Accept, Body, Client, Mime, RawResponse, Request, encode, redact};
+use forgejo_core::http::{
+    Accept, Body, Client, Mime, RawResponse, Redirects, Request, encode, redact,
+};
 use serde_json::Value;
 
 use crate::cmd::support::{self, machine::Triad};
@@ -146,8 +148,15 @@ async fn execute(
     let fields_to_query = args.input.is_some() || method == "GET" || method == "HEAD";
 
     let (path, endpoint_query) = endpoint_path(&args.endpoint, rt, globals)?;
+    // A repository written out is on the checkout's host as well as one filled in.
+    if meta_types::names_repository(meta::OPS, method, &path) {
+        rt.repository_host()?;
+    }
     let mut req = Request::get(path).accept(Accept::Json);
     set_method(&mut req, method)?;
+    // An endpoint fjo does not know may be a file, which an instance may keep somewhere else.
+    req.redirects = Redirects::Announced(warn_elsewhere);
+    req.answers_secret = meta_types::answers_secret(meta::OPS, method, &req.path);
 
     // Before the `-f`/`-F` fields, so the order on the wire matches the order the user typed.
     for (key, value) in endpoint_query {
@@ -187,6 +196,17 @@ async fn execute(
         return paginated(rt, globals, args, &req, &pipeline).await;
     }
     single(rt, globals, args, req, &pipeline).await
+}
+
+/// Said once, however many pages come from there.
+fn warn_elsewhere(to: &str) {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        crate::cmd::support::warn(&format!(
+            "warning: the instance redirected this to {to}; what is printed comes from there, not \
+             from the instance (no credential goes with it)"
+        ));
+    });
 }
 
 /// The `--json`/`--jq`/`--template`/`--csv` pipeline for an arbitrary endpoint.
@@ -229,7 +249,7 @@ async fn single(
     // body as well would double it. `-i` is the explicit request to see it regardless. Nor is the
     // body of a 404 that means the deletion was done an answer to print.
     if args.include || (failure.is_none() && !resp.gone) {
-        let written = write_response(rt, globals, args, pipeline, &resp);
+        let written = write_response(rt, globals, args, pipeline, &req, &resp);
         let answered = || serde_json::from_slice(&resp.body).ok();
         match failure {
             None => return crate::cmd::support::emit::printed(written, answered),
@@ -247,6 +267,7 @@ fn write_response(
     globals: &GlobalOpts,
     args: &ApiArgs,
     pipeline: &Pipeline<'_>,
+    req: &Request,
     resp: &RawResponse,
 ) -> Result<()> {
     let dest = output::dest_for(globals.output.as_deref());
@@ -276,7 +297,7 @@ fn write_response(
             Error::new(ErrorKind::Decode {
                 pointer: "/".to_owned(),
                 expected: e.to_string(),
-                body_excerpt: excerpt(&String::from_utf8_lossy(body)),
+                body_excerpt: req.quote(body),
             })
         })?;
         pipeline.render(value, &dest.drawn_for(rt.term()), &mut text)?;
@@ -660,6 +681,31 @@ mod tests {
             assert!(e.to_string().contains("request path"), "{repo}: {e}");
             assert!(fake.calls().is_empty(), "{repo}: {:?}", fake.calls());
         }
+    }
+
+    /// Bug this prevents: a new token quoted by the error about an answer to `fjo api` that could
+    /// not be read, which the commands and `fjo raw` never do.
+    #[test]
+    fn an_answer_with_a_new_token_is_not_quoted() {
+        use crate::cmd::support::testing;
+        use forgejo_core::http::transport::{Canned, FakeTransport};
+        use std::sync::Arc;
+
+        for (status, body) in [(201, r#"{"sha1":"s3cret""#), (418, "made s3cret")] {
+            for path in ["users/ada/tokens", "/api/v1//users/ada/%74okens/", "users/ada/tokens?a=b"]
+            {
+                let answer = Canned::json(status, body);
+                let fake = Arc::new(FakeTransport::new().fallback(answer));
+                let argv = ["api", "-X", "POST", path, "-f", "name=ci"];
+                let e = testing::run_argv(&argv, fake, testing::checkout).expect_err("unreadable");
+                let said = format!("{e:?}");
+                assert!(!said.contains("s3cret"), "{path}: {said}");
+                assert!(said.contains("can hold a credential"), "{path}: {said}");
+            }
+        }
+        let fake = FakeTransport::new().fallback(Canned::json(418, "no such thing"));
+        let e = testing::run_argv(&["api", "version"], Arc::new(fake), testing::checkout);
+        assert!(format!("{e:?}").contains("no such thing"), "{e:?}");
     }
 
     #[test]

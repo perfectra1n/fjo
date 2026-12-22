@@ -56,5 +56,6 @@ pub(super) const OP_UNADOPTED_LIST: OpMeta = OpMeta {
     pagination: Pagination::Paged,
     produces: Produces::Json,
     scope: Some("read:admin"),
+    answers_secret: false,
     deprecated: None,
 };

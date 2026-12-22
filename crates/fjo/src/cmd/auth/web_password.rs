@@ -9,91 +9,81 @@
 //!
 //! # Secrecy
 //!
-//! `secrecy` is deliberately not a dependency of the `fjo` crate — see `auth/common.rs` — so a
-//! plaintext credential must never be bound to a named `String` here. The password travels from
-//! the prompt (or stdin) straight into [`forgejo_core::web::password`] and is dropped. Nothing
-//! in this file should ever read `let password = ...`.
+//! A plaintext credential is never bound to a named `String` here. The password is a
+//! [`SecretString`] from the prompt (or stdin) on, exposed only to what sends it, and is dropped.
 
 use forgejo_core::config::{EnvSecrets, Grant, HostKey, Slot};
 use forgejo_core::error::render::Command;
 use forgejo_core::error::{Error, ErrorKind, Result};
-use forgejo_core::http::TlsPolicy;
+use secrecy::{ExposeSecret, SecretString};
+
 use forgejo_core::web::{LoginStep, WebClient, WebCredential, login, session};
 
-use crate::cmd::auth::common::{Setup, warn};
+use super::login::Target;
+use crate::cmd::auth::common::{Setup, warn_of};
 use crate::cmd::support::usage;
 use crate::global::GlobalOpts;
 
-pub struct Ctx<'a> {
-    pub key: HostKey,
-    pub url: String,
-    pub interactive: bool,
-    /// The global `--otp`, when the user supplied one up front.
-    pub otp: Option<&'a str>,
-    /// The global `--login`. Non-interactively this is the only way to name the account, which
-    /// is the shape CI needs: `--login bot < password-file`.
-    pub login: Option<&'a str>,
-    /// From `--insecure-skip-tls-verify`; see [`crate::runtime::tls_policy`].
-    pub tls: TlsPolicy,
-}
-
-pub fn run(globals: &GlobalOpts, mut setup: Setup, ctx: Ctx<'_>) -> Result<()> {
-    let client = crate::runtime::web_client(&setup.hosts, &ctx.url, ctx.tls)?;
-    let user = ask_user(&ctx)?;
-
-    let cred = crate::runtime::block_on_value(sign_in(&client, &user, &ctx));
-    let cred = cred?;
+pub(super) fn run(globals: &GlobalOpts, mut setup: Setup, mut target: Target) -> Result<()> {
+    let export = Command::new("auth export --web").with_host(&target.key.to_string());
+    let in_ci =
+        format!(" In CI, prefer setting FJO_WEB_SESSION from a session exported with `{export}`.");
+    // Without a terminal, `--login` is the only way to name the account: `--login bot < password`.
+    let user = ask_user(globals.login.as_deref(), target.interactive, &in_ci)?;
+    let password = target.before_sending(&mut setup, "the password", |t| {
+        read_password(
+            t.interactive,
+            "Password:",
+            "no password: pipe one in, or run this on a terminal",
+        )
+    })?;
+    let client = crate::runtime::web_client(&setup.hosts, &target.url, &target.connection)?;
+    let otp = globals.otp.as_deref();
+    let cred = crate::runtime::block_on_value(sign_in(&client, &user, &password, otp, &target))?;
 
     // Verify before storing, the same contract `auth login` has for a token: a credential that
     // cannot actually mint a session is one that would fail later, somewhere else, with less
     // context than here.
     let cred = crate::runtime::block_on_value(session::renew(&client, cred))?;
 
-    store(&mut setup, &ctx.key, &cred)?;
+    store(&mut setup, &target.key, &cred)?;
 
     let when = cred.remember_expires_at.strftime("%Y-%m-%d");
     let mut emit = crate::cmd::support::Emit::plain(globals);
     emit.line(&format!(
         "✓ web session for {} on {} stored; it lapses on {when}",
-        cred.user, ctx.key
+        cred.user, target.key
     ))?;
     let renew = Command::new("auth login --with-password")
-        .with_host(&ctx.key.to_string())
+        .with_host(&target.key.to_string())
         .with_login(&cred.user);
     emit.line(&format!("  renew it with `{renew}`"))
 }
 
 /// The two legs of a sign-in, with the second only when Forgejo asks for it.
-async fn sign_in(client: &WebClient, user: &str, ctx: &Ctx<'_>) -> Result<WebCredential> {
+async fn sign_in(
+    client: &WebClient,
+    user: &str,
+    password: &SecretString,
+    otp: Option<&str>,
+    target: &Target,
+) -> Result<WebCredential> {
     let now = jiff::Timestamp::now();
-    // The password is read inline and moved straight in; see the module comment on secrecy.
-    // Passed as an unnamed temporary: the module comment's rule is that no plaintext
-    // credential is ever bound to a named `String` in this crate.
-    let step = login::password(client, user, read_password(ctx)?.as_str(), now).await?;
+    let step = login::password(client, user, password.expose_secret(), now).await?;
 
     match step {
         LoginStep::Done(cred) => Ok(*cred),
         LoginStep::TotpRequired { state } => {
-            let code = match ctx.otp {
+            let code = match otp {
                 Some(c) => c.to_owned(),
-                None if ctx.interactive => crate::cmd::support::interact::ask(
-                    crate::cmd::support::interact::Needed::Flag("--otp"),
-                    "Two-factor code:",
-                    None,
-                )?,
-                None => {
-                    return Err(usage(
-                        "this account needs a two-factor code: pass it with --otp <CODE>"
-                            .to_owned(),
-                    ));
-                }
+                None => ask_code(target.interactive)?,
             };
             match login::totp(client, user, code.trim(), &state, now).await? {
                 LoginStep::Done(cred) => Ok(*cred),
                 // `totp` already turns a second prompt into a failure; this arm cannot be
                 // reached, and an error beats an `unreachable!`.
                 LoginStep::TotpRequired { .. } => Err(Error::new(ErrorKind::WebLoginFailed {
-                    host: ctx.key.to_string(),
+                    host: target.key.to_string(),
                     reason: Some("the two-factor code was not accepted".to_owned()),
                 })),
             }
@@ -101,16 +91,28 @@ async fn sign_in(client: &WebClient, user: &str, ctx: &Ctx<'_>) -> Result<WebCre
     }
 }
 
-fn ask_user(ctx: &Ctx<'_>) -> Result<String> {
-    if let Some(named) = ctx.login {
+/// The account's two-factor code, which `--otp` did not give.
+pub(super) fn ask_code(interactive: bool) -> Result<String> {
+    if !interactive {
+        return Err(usage("this account needs a two-factor code: pass it with --otp <CODE>"));
+    }
+    crate::cmd::support::interact::ask(
+        crate::cmd::support::interact::Needed::Flag("--otp"),
+        "Two-factor code:",
+        None,
+    )
+    .map(|code| code.trim().to_owned())
+}
+
+/// The account to sign in as: `login`, or the question. `otherwise` is said after the refusal
+/// when it may not be asked.
+pub(super) fn ask_user(login: Option<&str>, interactive: bool, otherwise: &str) -> Result<String> {
+    if let Some(named) = login {
         return Ok(named.to_owned());
     }
-    if !ctx.interactive {
+    if !interactive {
         return Err(usage(format!(
-            "no username to sign in as: pass --login USER, or run this on a terminal. In CI, \
-             prefer setting FJO_WEB_SESSION from a session exported with \
-             `{}`.",
-            Command::new("auth export --web").with_host(&ctx.key.to_string())
+            "no username to sign in as: pass --login USER, or run this on a terminal.{otherwise}"
         )));
     }
     crate::cmd::support::interact::ask(
@@ -126,28 +128,32 @@ fn ask_user(ctx: &Ctx<'_>) -> Result<String> {
 /// Signing in sends the password for real (the leaves that do it refuse a dry run as a whole), so
 /// it is read even in a dry run ([`InDryRun::Read`](crate::cmd::support::interact::InDryRun::Read))
 /// rather than masked.
-fn read_password(ctx: &Ctx<'_>) -> Result<String> {
+pub(super) fn read_password(
+    interactive: bool,
+    prompt: &str,
+    missing: &str,
+) -> Result<SecretString> {
     use crate::cmd::support::interact::{Ask, InDryRun, Needed, SecretAsk, read_secret};
     read_secret(
         None,
         &SecretAsk {
-            may_prompt: ctx.interactive,
+            may_prompt: interactive,
             needed: Needed::Value("the password"),
-            prompt: "Password:",
-            missing: "no password: pipe one in, or run this on a terminal",
+            prompt,
+            missing,
             piped: crate::cmd::support::Shape::FirstLine,
             ask: Ask::Once,
             in_dry_run: InDryRun::Read,
         },
     )
+    .map(SecretString::from)
 }
 
 pub(crate) fn store(setup: &mut Setup, key: &HostKey, cred: &WebCredential) -> Result<()> {
     let mut creds = setup.credentials(key, EnvSecrets::default());
     let doc = cred.to_json()?;
+    setup.hosts.logged_in(key, &cred.user);
     creds.store_in(&mut setup.hosts, key, &cred.user, Slot::Web, &doc, Grant::default())?;
-    for kind in creds.take_warnings() {
-        warn(&forgejo_core::Error::new(kind));
-    }
+    warn_of(&mut creds, key);
     setup.hosts.save_if_dirty()
 }

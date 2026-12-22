@@ -68,8 +68,8 @@ fn several_are_deleted_and_print_one_document() {
 
     let fake = t::on(forge(), "DELETE", &format!("{ASSETS}/11"), t::empty());
     let fake = t::on(fake, "DELETE", &format!("{ASSETS}/12"), t::empty());
-    let (result, printed, _) = run(&["delete-asset", "v1", "A.TGZ", "b.tgz", "--yes"], fake);
-    result.expect("both are deleted, whatever the case typed");
+    let (result, printed, _) = run(&["delete-asset", "v1", "a.tgz", "b.tgz", "--yes"], fake);
+    result.expect("both are deleted");
     assert_eq!(printed, "Deleted asset \"a.tgz\" from v1\nDeleted asset \"b.tgz\" from v1\n");
 }
 
@@ -404,8 +404,8 @@ fn an_old_asset_that_is_gone_already_does_not_stop_a_replacement() {
 fn an_asset_is_renamed_by_its_name() {
     let renamed = Canned::json(201, r#"{"id":11,"name":"A.tgz"}"#);
     let fake = Arc::new(t::on(forge(), "PATCH", &format!("{ASSETS}/11"), renamed));
-    // By a name in another case, to one that differs from its own in case alone.
-    let argv = ["release", "edit-asset", "v1", "A.TGZ", "--name", "A.tgz"];
+    // To a name that differs from its own in case alone.
+    let argv = ["release", "edit-asset", "v1", "a.tgz", "--name", "A.tgz"];
     let (result, printed) = t::run_captured(&argv, Arc::clone(&fake), t::checkout);
     result.expect("it is renamed");
     assert_eq!(printed, "Renamed asset \"a.tgz\" to \"A.tgz\" on v1\n");
@@ -417,6 +417,14 @@ fn an_asset_is_renamed_by_its_name() {
     refused(&["edit-asset", "v1", "a.tgz", "--name", "a.tgz"], forge(), 2, "already called");
     let taken = "`fjo release delete-asset v1 b.tgz --host forge.test -R o/r`";
     refused(&["edit-asset", "v1", "a.tgz", "--name", "b.tgz"], forge(), 2, taken);
+}
+
+/// Bug this prevents: `delete-asset a.tgz` typed a second time deleting `A.tgz`.
+#[test]
+fn an_asset_is_changed_by_its_exact_name_only() {
+    let near = "did you mean \"a.tgz\"?";
+    refused(&["delete-asset", "v1", "A.TGZ", "--yes"], forge(), 2, near);
+    refused(&["edit-asset", "v1", "A.TGZ", "--name", "x"], forge(), 2, near);
 }
 
 /// Bug this prevents: one of two assets of one name, which Forgejo accepts, deleted or renamed as

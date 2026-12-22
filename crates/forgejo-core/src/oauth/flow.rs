@@ -5,7 +5,7 @@ use serde::Deserialize;
 use zeroize::Zeroize;
 
 use crate::error::{Error, ErrorKind, Result};
-use crate::http::{Client, encode};
+use crate::http::{Client, encode, redact};
 use crate::oauth::Endpoints;
 
 /// Forgejo's default `ACCESS_TOKEN_EXPIRATION_TIME`, used only when a response omits
@@ -160,7 +160,7 @@ async fn post_token(
         Error::new(ErrorKind::OauthTokenExchangeFailed {
             host: host.clone(),
             error: "unreadable response".to_owned(),
-            description: Some(e.to_string()),
+            description: Some(redact::without_found(&e.to_string())),
         })
     })?;
     if raw.access_token.is_empty() {
@@ -411,5 +411,12 @@ mod tests {
         .await
         .expect_err("a body with no access_token is not usable");
         assert!(matches!(e.kind(), ErrorKind::OauthTokenExchangeFailed { .. }));
+
+        // The parser quotes the value it did not expect, which can be the token.
+        let (c, _) = client(ok_body(r#""gto_s3cret""#));
+        let e = refresh(&c, &endpoints().token, "cid", &SecretString::from("rt".to_owned()))
+            .await
+            .expect_err("a bare string is no answer");
+        assert!(!format!("{e:?}").contains("s3cret"), "{e:?}");
     }
 }

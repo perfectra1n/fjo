@@ -33,6 +33,7 @@ impl super::User<'_> {
     ) -> Result<forgejo_model::OAuth2Application> {
         let req = Request::patch(format!("/user/applications/oauth2/{}", id))
             .scope("write:user")
+            .answers_secret()
             .json_body(body)?;
         self.client.json(req).await
     }

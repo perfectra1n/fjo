@@ -62,7 +62,8 @@ impl<'a> Admin<'a> {
         &self,
         body: &forgejo_model::CreateHookOption,
     ) -> Result<forgejo_model::Hook> {
-        let req = Request::post("/admin/hooks").scope("write:admin").json_body(body)?;
+        let req =
+            Request::post("/admin/hooks").scope("write:admin").answers_secret().json_body(body)?;
         self.client.json(req).await
     }
     /// Create an organization
@@ -144,6 +145,7 @@ impl<'a> Admin<'a> {
     ) -> Result<forgejo_model::AccessToken> {
         let req = Request::post(format!("/admin/users/{}/tokens", encode::seg(username)?))
             .scope("write:admin")
+            .answers_secret()
             .json_body(body)?;
         self.client.json(req).await
     }
@@ -290,8 +292,10 @@ impl<'a> Admin<'a> {
         id: i64,
         body: &forgejo_model::EditHookOption,
     ) -> Result<forgejo_model::Hook> {
-        let req =
-            Request::patch(format!("/admin/hooks/{}", id)).scope("write:admin").json_body(body)?;
+        let req = Request::patch(format!("/admin/hooks/{}", id))
+            .scope("write:admin")
+            .answers_secret()
+            .json_body(body)?;
         self.client.json(req).await
     }
     /// Change an existing quota rule
@@ -460,7 +464,7 @@ impl<'a> Admin<'a> {
     ///
     /// `GET /admin/hooks/{id}` — needs the `read:admin` token scope.
     pub async fn get_hook(&self, id: i64) -> Result<forgejo_model::Hook> {
-        let req = Request::get(format!("/admin/hooks/{}", id)).scope("read:admin");
+        let req = Request::get(format!("/admin/hooks/{}", id)).scope("read:admin").answers_secret();
         self.client.json(req).await
     }
     /// Get information about the quota group
@@ -488,7 +492,8 @@ impl<'a> Admin<'a> {
         note = "deprecated by the Forgejo API; see the endpoint's documentation for the replacement"
     )]
     pub async fn get_registration_token(&self) -> Result<forgejo_model::RegistrationToken> {
-        let req = Request::get("/admin/runners/registration-token").scope("read:admin");
+        let req =
+            Request::get("/admin/runners/registration-token").scope("read:admin").answers_secret();
         self.client.json(req).await
     }
     /// Get a runner registration token for registering global runners This operation has been
@@ -500,7 +505,9 @@ impl<'a> Admin<'a> {
         note = "deprecated by the Forgejo API; see the endpoint's documentation for the replacement"
     )]
     pub async fn get_runner_registration_token(&self) -> Result<forgejo_model::RegistrationToken> {
-        let req = Request::get("/admin/actions/runners/registration-token").scope("read:admin");
+        let req = Request::get("/admin/actions/runners/registration-token")
+            .scope("read:admin")
+            .answers_secret();
         self.client.json(req).await
     }
     /// Get the user's quota info
@@ -527,7 +534,7 @@ impl<'a> Admin<'a> {
         query: &crate::query::AdminListHooksQuery,
     ) -> ItemStream<forgejo_model::Hook> {
         crate::items(self.client, "page", || {
-            Ok(query.apply(Request::get("/admin/hooks").scope("read:admin")))
+            Ok(query.apply(Request::get("/admin/hooks").scope("read:admin").answers_secret()))
         })
     }
     /// List global (system) webhooks
@@ -543,7 +550,7 @@ impl<'a> Admin<'a> {
         paging: Paging,
     ) -> Result<(Vec<forgejo_model::Hook>, PageInfo)> {
         let req = crate::page_request(
-            query.apply(Request::get("/admin/hooks").scope("read:admin")),
+            query.apply(Request::get("/admin/hooks").scope("read:admin").answers_secret()),
             paging,
         );
         self.client.page(req).await
@@ -589,7 +596,8 @@ impl<'a> Admin<'a> {
         crate::items(self.client, "page", || {
             Ok(query.apply(
                 Request::get(format!("/admin/users/{}/tokens", encode::seg(username)?))
-                    .scope("read:admin"),
+                    .scope("read:admin")
+                    .answers_secret(),
             ))
         })
     }
@@ -609,7 +617,8 @@ impl<'a> Admin<'a> {
         let req = crate::page_request(
             query.apply(
                 Request::get(format!("/admin/users/{}/tokens", encode::seg(username)?))
-                    .scope("read:admin"),
+                    .scope("read:admin")
+                    .answers_secret(),
             ),
             paging,
         );
@@ -641,7 +650,10 @@ impl<'a> Admin<'a> {
         &self,
         body: &forgejo_model::RegisterRunnerOptions,
     ) -> Result<forgejo_model::RegisterRunnerResponse> {
-        let req = Request::post("/admin/actions/runners").scope("write:admin").json_body(body)?;
+        let req = Request::post("/admin/actions/runners")
+            .scope("write:admin")
+            .answers_secret()
+            .json_body(body)?;
         self.client.json(req).await
     }
     /// Removes a rule from a quota group

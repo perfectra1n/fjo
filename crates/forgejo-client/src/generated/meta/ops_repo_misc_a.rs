@@ -44,6 +44,7 @@ pub(super) const OP_ACCEPT_REPO_TRANSFER: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("write:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_ADD_FLAG: OpMeta = OpMeta {
@@ -96,6 +97,7 @@ pub(super) const OP_ADD_FLAG: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_ADD_PUSH_MIRROR: OpMeta = OpMeta {
@@ -199,6 +201,7 @@ pub(super) const OP_ADD_PUSH_MIRROR: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("write:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_APPLY_DIFF_PATCH: OpMeta = OpMeta {
@@ -310,5 +313,6 @@ pub(super) const OP_APPLY_DIFF_PATCH: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("write:repository"),
+    answers_secret: false,
     deprecated: None,
 };

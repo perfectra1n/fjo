@@ -74,7 +74,7 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args) -> Result<()> 
                         .to_owned(),
                 ));
             }
-            let slug = dest.complete(rt.host(), &api, DefaultOwner::Me).await?;
+            let slug = dest.complete(rt.host_of(dest)?, &api, DefaultOwner::Me).await?;
             remote_sync(rt, globals, &api, &slug, args.branch.as_deref()).await
         }
         None => local_sync(rt, globals, &api, args).await,
@@ -183,7 +183,7 @@ async fn local_sync(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &Args) 
     // is — which in a fork clone is `upstream`, thanks to remote-name scoring. That is exactly the
     // repository a `fjo pr create` here would target, so the two commands agree by construction.
     let base = match &args.source {
-        Some(s) => s.complete(rt.host(), api, DefaultOwner::Me).await?,
+        Some(s) => s.complete(rt.host_of(s)?, api, DefaultOwner::Me).await?,
         None => rt.repo(globals)?.slug.clone(),
     };
     let remote = super::remote_for(rt, &base)?.ok_or_else(|| no_remote(&base))?;

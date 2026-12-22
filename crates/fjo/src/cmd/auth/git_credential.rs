@@ -11,6 +11,8 @@
 //! * On `get`, a helper that cannot answer is expected to say **nothing** and exit 0, so git moves
 //!   on to the next helper or prompts. Exiting non-zero makes `git push` fail outright, so a host
 //!   `fjo` happens not to know about would break pushes that used to work.
+//! * git can name the account it wants (`https://bot@host/…`). It gets that one's token or nothing,
+//!   never the active login's: see `login_for`.
 //! * `store` is ignored, because git would otherwise hand us a password a *user* typed and we
 //!   would silently overwrite the token `auth login` verified.
 //! * `erase` is ignored, and this one matters most: git erases credentials after a 401. Honouring
@@ -29,7 +31,6 @@ use forgejo_core::config::hosts::split_segments;
 use forgejo_core::config::{EnvSecrets, HostEntry, HostKey, HostPart, Hosts};
 use forgejo_core::error::TlsProblem;
 use forgejo_core::error::render::Command;
-use forgejo_core::http::TlsPolicy;
 
 use super::common::{self, Setup};
 use crate::global::GlobalOpts;
@@ -61,7 +62,8 @@ fn run_with(
     if args.operation != "get" {
         return Ok(());
     }
-    let Some((login, token)) = lookup(globals, &request) else { return Ok(()) };
+    let Some((login, credential)) = lookup(globals, &request) else { return Ok(()) };
+    let Some(secret) = credential.secret() else { return Ok(()) };
 
     // Echoing protocol and host back is not required, but it lets git check that the helper
     // answered the question it was asked rather than a cached different one.
@@ -72,7 +74,7 @@ fn run_with(
         writeln!(out, "host={h}")?;
     }
     writeln!(out, "username={login}")?;
-    writeln!(out, "password={}", token.expose())?;
+    writeln!(out, "password={secret}")?;
     out.flush()?;
     Ok(())
 }
@@ -202,7 +204,7 @@ fn lookup(globals: &GlobalOpts, request: &Request) -> Option<(String, common::Cr
         return None;
     }
 
-    let login = setup.login(&key, globals.login.as_deref()).ok()?;
+    let login = login_for(&setup, globals, &key, request.get("username")).ok()?;
     let mut creds = setup.credentials(&key, env_secrets_for);
     let token =
         crate::runtime::read_token(&mut creds, &mut setup.hosts, &key, login.as_deref()).ok()??;
@@ -213,6 +215,11 @@ fn lookup(globals: &GlobalOpts, request: &Request) -> Option<(String, common::Cr
         .unwrap_or_else(|| "fjo".to_owned());
     let from_env = token.is_from_env();
     let credential = common::Credential::new(token);
+    if let common::Credential::Signed(_) = credential {
+        // git goes on to its next helper, or asks; this says why it has to.
+        crate::cmd::support::warn(&signed_line(&key));
+        return None;
+    }
 
     // Renew before answering, if it is an OAuth session that is about to lapse. A failure is a
     // one-line warning on stderr, not an error (see above): the old access token may still have
@@ -224,19 +231,48 @@ fn lookup(globals: &GlobalOpts, request: &Request) -> Option<(String, common::Cr
                 && s.can_refresh()
                 && s.is_expiring(crate::oauth_refresh::SKEW, jiff::Timestamp::now()) =>
         {
-            // Always verified: see `CERTIFICATE_LIMIT`.
-            match crate::oauth_refresh::refresh_blocking(
-                s,
-                &mut setup.hosts,
-                &key,
-                &login,
-                &mut creds,
-                &url,
-                TlsPolicy::Verify,
-            ) {
-                Ok(fresh) => common::Credential::Oauth(Box::new(fresh)),
+            // The host's own settings (its CA, client certificate, headers) apply; the global
+            // `--insecure-skip-tls-verify` cannot reach here: see `certificate_limit`.
+            let conn = crate::runtime::connection_unsaid(
+                &GlobalOpts { insecure_skip_tls_verify: false, ..globals.clone() },
+                &setup.config,
+                setup.hosts.get(&key),
+            )
+            .map(|(conn, warnings)| {
+                // One line each, like everything this helper says (see the module docs).
+                let insecure = conn.tls().accepts_invalid_certs().then(|| {
+                    ErrorKind::TlsVerificationDisabled {
+                        source: forgejo_core::http::InsecureSource::Setting { host: key.clone() },
+                    }
+                });
+                for kind in warnings.into_iter().map(ErrorKind::from).chain(insecure) {
+                    crate::cmd::support::warn(&one_line(&kind));
+                }
+                conn
+            });
+            let refreshed = conn.and_then(|conn| {
+                crate::oauth_refresh::refresh_blocking(
+                    s,
+                    &mut setup.hosts,
+                    &key,
+                    &login,
+                    &mut creds,
+                    &url,
+                    &conn,
+                )
+            });
+            match refreshed {
+                Ok((fresh, unsaved)) => {
+                    if let Some(e) = unsaved {
+                        crate::cmd::support::warn(&format!(
+                            "warning: {}",
+                            forgejo_core::error::render::error_line(&e)
+                        ));
+                    }
+                    common::Credential::Oauth(Box::new(fresh))
+                }
                 Err(e) => {
-                    warn_refresh_failed(&e);
+                    warn_refresh_failed(&e, &key);
                     credential
                 }
             }
@@ -251,29 +287,84 @@ fn lookup(globals: &GlobalOpts, request: &Request) -> Option<(String, common::Cr
     Some((login, credential))
 }
 
+/// The names a URL has where the token is what counts: `git` from an SSH address, and those that
+/// scripts, Forgejo's own migrations (`oauth2`) and the checkout action (`x-access-token`) write.
+const PLACEHOLDERS: [&str; 5] = ["oauth2", "x-access-token", "git", "token", "fjo"];
+
+/// The login to answer with when git asks for `name`'s credential on `host`: the saved one of that
+/// name. The active one is only for a name that is nobody's; for somebody else it would push as
+/// the wrong account, where git should ask. `Ok(None)` leaves the environment's token, which
+/// carries its own identity.
+fn login_for(
+    setup: &Setup,
+    globals: &GlobalOpts,
+    host: &HostKey,
+    name: Option<&str>,
+) -> Result<Option<String>> {
+    let named = name.filter(|n| !n.is_empty());
+    let is = |login: &str| named.is_some_and(|n| n.eq_ignore_ascii_case(login));
+    let anybodys = named.is_none() || PLACEHOLDERS.into_iter().any(is);
+    if let Some(asked) = &globals.login {
+        let login = setup.login(host, Some(asked))?;
+        return match anybodys || is(asked) {
+            true => Ok(login),
+            false => Err(crate::cmd::support::usage("git asks for another login")),
+        };
+    }
+    let logins = setup.hosts.get(host).map(|h| h.logins.as_slice()).unwrap_or_default();
+    match logins.iter().find(|l| is(&l.user)) {
+        Some(saved) => Ok(Some(saved.user.clone())),
+        None if anybodys => setup.login(host, None),
+        None => Ok(None),
+    }
+}
+
+/// Why the helper has no answer for a login on `host` that signs its requests: git over HTTPS
+/// takes a token or a password and nothing else.
+fn signed_line(host: &HostKey) -> String {
+    format!(
+        "warning: the login on {host} signs API requests with an SSH key, which git over HTTPS \
+         cannot use: use SSH remotes (`{}`), or {}",
+        Command::new("config set git_protocol ssh").with_host(host.as_str()),
+        common::token_instead(host)
+    )
+}
+
 /// Said when the helper's OAuth refresh fails on the instance's certificate.
 ///
-/// The helper always verifies. git runs it, not fjo, so `--insecure-skip-tls-verify` given to the
-/// fjo command that ran git never reaches it, and there is no channel for that permission that
-/// the environment cannot forge. The old token is still handed to git.
-const CERTIFICATE_LIMIT: &str = "warning: could not renew the OAuth session: the instance's TLS \
-     certificate is not trusted, and certificate verification cannot be relaxed for the git \
-     credential helper. Add the instance's CA certificate to the system trust store, or log in \
-     with a token instead of OAuth (fjo auth login --with-token).";
+/// The helper uses the host's settings from `hosts.toml` — its `ca_file`, client certificate and
+/// `insecure` — but never the global flag. git runs it, not fjo, so `--insecure-skip-tls-verify`
+/// given to the fjo command that ran git never reaches it, and there is no channel for that
+/// permission that the environment cannot forge. The old token is still handed to git.
+fn certificate_limit(host: &HostKey) -> String {
+    let to = |words: &str| Command::new(words).with_host(&host.to_string());
+    format!(
+        "warning: could not renew the OAuth session: the instance's TLS certificate is not \
+         trusted, and --insecure-skip-tls-verify cannot reach the git credential helper. Trust \
+         the instance's CA (`{}`), or log in with a token instead of OAuth (`{}`).",
+        to("config set ca_file /path/to/ca.pem"),
+        to("auth login --with-token"),
+    )
+}
 
 /// Say once per helper process, on one line, why the session was not renewed. git reads the
 /// helper's stderr straight to the user, in the middle of its own output, so a multi-line
 /// diagnosis — or the same one per request — would bury the push it interrupts.
-fn warn_refresh_failed(e: &forgejo_core::Error) {
+fn warn_refresh_failed(e: &forgejo_core::Error, host: &HostKey) {
     static SAID: std::sync::Once = std::sync::Once::new();
-    SAID.call_once(|| crate::cmd::support::warn(&refresh_failed_line(e)));
+    SAID.call_once(|| crate::cmd::support::warn(&refresh_failed_line(e, host)));
 }
 
-fn refresh_failed_line(e: &forgejo_core::Error) -> String {
+/// `kind` as the helper says a warning: its headline, on one line.
+fn one_line(kind: &ErrorKind) -> String {
+    format!("warning: {}", forgejo_core::error::render::headline(kind))
+}
+
+fn refresh_failed_line(e: &forgejo_core::Error, host: &HostKey) -> String {
     match e.kind() {
         ErrorKind::Tls {
             problem: TlsProblem::UntrustedIssuer | TlsProblem::Certificate, ..
-        } => CERTIFICATE_LIMIT.to_owned(),
+        } => certificate_limit(host),
         _ => format!(
             "warning: could not renew the OAuth session ({}); git gets the old token",
             forgejo_core::error::render::error_headline(e)
@@ -288,32 +379,56 @@ mod tests {
     /// The limit is stated with both ways out, since the flag cannot help here.
     #[test]
     fn the_certificate_limit_names_both_remedies() {
-        assert!(CERTIFICATE_LIMIT.contains("trust store"));
-        assert!(CERTIFICATE_LIMIT.contains("--with-token"));
+        let host = HostKey::parse("git.example.org").unwrap();
+        let limit = certificate_limit(&host);
+        assert!(limit.contains("config set ca_file /path/to/ca.pem --host git.example.org"));
+        assert!(limit.contains("auth login --with-token --host git.example.org"), "{limit}");
         let tls = ErrorKind::Tls {
             host: "git.example.org".into(),
             cause: "UnknownIssuer".into(),
             problem: TlsProblem::UntrustedIssuer,
         };
-        assert_eq!(refresh_failed_line(&tls.into()), CERTIFICATE_LIMIT);
+        assert_eq!(refresh_failed_line(&tls.into(), &host), limit);
         // A handshake the two ends cannot agree on is no certificate's fault.
         let handshake = ErrorKind::Tls {
             host: "git.example.org".into(),
             cause: "received fatal alert: ProtocolVersion".into(),
             problem: TlsProblem::Handshake,
         };
-        assert!(!refresh_failed_line(&handshake.into()).contains("certificate"));
-        assert!(!CERTIFICATE_LIMIT.contains('\n'), "one line");
+        assert!(!refresh_failed_line(&handshake.into(), &host).contains("certificate"));
+        assert!(!limit.contains('\n'), "one line");
+    }
+
+    /// Bug this prevents: the helper printing a connection's multi-line warning blocks (checks
+    /// off, a header's unset variable) in the middle of git's progress output.
+    #[test]
+    fn connection_warnings_are_one_line_each() {
+        let host = forgejo_core::config::HostKey::parse("git.example.org").unwrap();
+        let kinds = [
+            ErrorKind::TlsVerificationDisabled {
+                source: forgejo_core::http::InsecureSource::Setting { host: host.clone() },
+            },
+            ErrorKind::from(forgejo_core::http::ConnectionWarning::EnvHeaderUnset {
+                host: host.to_string(),
+                header: "x-proxy".into(),
+                var: "PROXY_TOKEN".into(),
+            }),
+        ];
+        for kind in &kinds {
+            let line = one_line(kind);
+            assert!(line.starts_with("warning: ") && !line.contains('\n'), "{line}");
+        }
     }
 
     /// Any other failure is one line too, naming the cause.
     #[test]
     fn a_refresh_failure_is_one_line() {
-        let line = refresh_failed_line(&forgejo_core::Error::new(ErrorKind::OauthRefreshFailed {
+        let e = forgejo_core::Error::new(ErrorKind::OauthRefreshFailed {
             host: "git.example.org".into(),
             login: "ada".into(),
             reason: Some("invalid_grant".into()),
-        }));
+        });
+        let line = refresh_failed_line(&e, &HostKey::parse("git.example.org").unwrap());
         assert!(!line.contains('\n'), "{line}");
         assert!(line.contains("old token"), "{line}");
     }

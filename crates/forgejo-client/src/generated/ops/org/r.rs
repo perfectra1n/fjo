@@ -18,6 +18,7 @@ impl super::Org<'_> {
     ) -> Result<forgejo_model::RegisterRunnerResponse> {
         let req = Request::post(format!("/orgs/{}/actions/runners", encode::seg(org)?))
             .scope("write:organization")
+            .answers_secret()
             .json_body(body)?;
         self.client.json(req).await
     }

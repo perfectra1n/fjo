@@ -50,6 +50,7 @@ pub(super) const OP_REGISTER_ADMIN_RUNNER: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("write:admin"),
+    answers_secret: true,
     deprecated: None,
 };
 pub(super) const OP_REMOVE_RULE_FROM_QUOTA_GROUP: OpMeta = OpMeta {
@@ -90,6 +91,7 @@ pub(super) const OP_REMOVE_RULE_FROM_QUOTA_GROUP: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:admin"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_REMOVE_USER_FROM_QUOTA_GROUP: OpMeta = OpMeta {
@@ -130,6 +132,7 @@ pub(super) const OP_REMOVE_USER_FROM_QUOTA_GROUP: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:admin"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_RENAME_USER: OpMeta = OpMeta {
@@ -169,5 +172,6 @@ pub(super) const OP_RENAME_USER: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:admin"),
+    answers_secret: false,
     deprecated: None,
 };

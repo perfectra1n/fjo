@@ -377,7 +377,7 @@ pub(crate) async fn set_each(
     Err(match e.kind() {
         ErrorKind::TargetsFailed { phase, failed, total, .. } => {
             let (phase, failed, total) = (*phase, failed.clone(), *total);
-            Error::new(ErrorKind::TargetsFailed { phase, failed, total, retry: Some(again) })
+            Error::new(ErrorKind::TargetsFailed { phase, failed, total, retry: vec![again] })
         }
         _ => e.with_hint(format!(
             "`{again}` sets the rest; those already set are set to the same value again"

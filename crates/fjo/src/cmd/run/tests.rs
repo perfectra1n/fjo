@@ -13,22 +13,15 @@ use crate::output::Term;
 use forgejo_client::{Api, query};
 use forgejo_core::error::{Error, ErrorKind};
 use forgejo_core::http::transport::Canned;
-use forgejo_core::http::{Auth, Client, FakeTransport, Method, RetryPolicy};
+use forgejo_core::http::{FakeTransport, Method};
 use forgejo_core::types::ids::JobId;
 use forgejo_core::types::ids::{RunId, RunNumber};
 use forgejo_model::{ActionRun, ActionRunJob, ActionRunner};
 use std::sync::Arc;
 
 fn api_for(fake: Arc<FakeTransport>) -> Api {
-    Api::new(
-        Client::builder("https://git.example.org", Auth::token("t"))
-            .transport(fake)
-            // A retry would double every recorded call and make the assertions lie.
-            .retry(RetryPolicy { max: 1, ..RetryPolicy::default() })
-            .probe_404(false)
-            .build()
-            .expect("a well-formed base URL"),
-    )
+    use crate::cmd::support::testing::{EXAMPLE, api_at};
+    api_at(EXAMPLE, fake)
 }
 
 fn here() -> RepoContext {

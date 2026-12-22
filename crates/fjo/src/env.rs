@@ -118,7 +118,7 @@ pub fn switch(key: &str) -> bool {
     switch_in(&PROCESS, key)
 }
 
-fn switch_in(env: &dyn Env, key: &str) -> bool {
+pub fn switch_in(env: &dyn Env, key: &str) -> bool {
     match env.presence(key) {
         Presence::Unset => false,
         Presence::Empty => true,

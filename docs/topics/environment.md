@@ -27,7 +27,8 @@ Every global flag works with every command, before or after the command name:
     --no-retry             send each request once
     --max-retries N        retry a retryable failure at most N times
     --insecure-skip-tls-verify
-                           do not verify the server's TLS certificate
+                           do not verify the server's TLS certificate, for this
+                           command
     --debug                print context and request details to stderr
     --force                allow binary output on a terminal
 
@@ -105,13 +106,112 @@ github.com say, makes the two differ as well, so give such a step no other host,
 git-credential`, which git asks about every remote it meets, gives the environment's
 token only to the host the environment names: steps 1, 3 and 6, and never a host taken
 from hosts.toml. When several instances share an address, it answers only if git says
-which path it is asking about; `fjo auth setup-git` sets that up.
+which path it is asking about; `fjo auth setup-git` sets that up. A remote that names an
+account (`https://bot@HOST/...`) gets the token of that login, or none and git asks; the
+active login's is for remotes with no name, or one that is nobody's (`git`, `oauth2`,
+`token`, `x-access-token`, `fjo`).
 
 A token goes to the instance's own address and path prefix only. An instance at the root
 of an address owns every path there except those of the other instances in hosts.toml;
 with only the root configured it owns the whole address, so add each of several
-instances that share one. A redirect that leaves them is followed without the token and
-any `-H` header, and not at all when it would send the contents of your request again.
+instances that share one. A redirect that leaves the instance is followed only for a
+download (a release file, an archive, a log, which it may keep in object storage) and for
+a read with `fjo api`, which warns: without the token and any `-H` header. For anything
+else it is an error, since another server's answer is not the instance's. If the
+instance has moved, log in to its new address.
+
+An instance that redirects `http://` to `https://`, on the same port or from 80 to 443,
+is still the same one. `fjo auth login` asks for that before it sends anything, logs in
+there and saves the `https://` address. A host saved with `http://` before sends each
+request, token included, over the open network first; fjo warns, with the login that ends
+it. Where there is only `http://`, every way of logging in warns, except on this machine.
+
+## Instance settings
+
+How to reach an instance is kept on its entry in hosts.toml and used by every command
+that talks to it: the API, the web session, and git's clone, fetch and push of its
+repositories. Set one with `fjo config set KEY VALUE --host HOST`:
+
+    ca_file        PEM CA certificate(s) to trust, on top of the system's (git: alone)
+    client_cert    PEM client certificate, for an instance that requires one
+    client_key     its unencrypted PEM key, when not inside client_cert
+    headers        "Name: value" sent with every API and web request (never to git)
+    insecure       true: skip certificate checks for this instance (prefer ca_file)
+
+`fjo auth login` takes `--ca-file`, `--client-cert`, `--client-key` and `--header` for
+the first login, which already needs them, and stores them when it succeeds. A `$NAME` in
+a header is read from the environment by each command and is never written to disk.
+
+They are the instance's alone, by the rule for its token above: another instance on the
+same address gets none of them, and a download redirected off the instance is fetched
+without the headers and the client certificate, trusting the system's CAs only. git
+follows no redirect at all for an instance with a certificate setting, since it would
+take the setting along; update a remote that still uses a renamed repository's old
+address.
+
+A proxy (`HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, or the system's) with an `https://`
+address is reached over TLS too, and fjo has one TLS configuration for a request. A host
+with `ca_file`, `client_cert` or `insecure` set is therefore refused through one, rather
+than have the proxy vouched for or handed the client certificate: give the proxy an
+`http://` address, or list the host in `NO_PROXY`. `--insecure-skip-tls-verify` covers
+the proxy as well. git keeps a proxy's TLS settings apart (`http.proxySSLCAInfo` and the
+rest).
+
+git takes `ca_file` differently from fjo: as its whole CA bundle for the instance
+(`http.<root>.sslCAInfo`), in place of the system's CAs rather than beside them. A file
+holding only a private CA is enough for fjo's own requests, but for git it must hold
+every CA the instance's certificate chains to. `fjo config set ca_file` says so.
+
+`ssh_host`, set the same way, is the name the instance goes by in SSH remotes, such as a
+`Host` alias in `~/.ssh/config`, which fjo does not read. A remote on that name then
+belongs to the instance, and the SSH remotes fjo adds use it. Two hosts cannot have the
+same one, port included; a remote on a name that two go by in an edited hosts.toml is
+refused, naming both, until `--host` says which. `git_protocol` in
+config.toml (`https` or `ssh`, for every host or one) chooses which kind those are.
+
+Two instances on one hostname, on two ports or under two path prefixes, look the same in an SSH
+remote. In such a checkout a command about a repository stops and names both hosts, rather than
+taking the active one. `--host`, `FJO_HOST` or `-R HOST/OWNER/NAME` say which for one command, and
+`ssh_host` for good. Any `-R`, a repository given as an argument, and a repository's path in
+`fjo api`, `fjo raw` or `fjo web` count as one. A command about no repository, such as
+`fjo api user` or `fjo api repos/search`, uses the active host.
+
+A header value written `$NAME` (or `${NAME}`) is read from the environment variable NAME
+each time fjo runs, and is never written to disk; put it in single quotes, or the shell
+fills it in first. An unset variable drops the header with a warning. Any other value is
+stored in hosts.toml. `fjo config get headers` shows `$NAME`, or `<set>`, never a value.
+
+`http_timeout` in config.toml (globally or per host) is how long a request may go with
+nothing moving in either direction before it fails: `30s`, `2m`, or `0` for no limit, the
+default. It is not a limit on an upload or download as a whole. A few seconds can still be too
+short for one on a very slow line, where the system holds what it has taken for as long before
+it takes more, and for slow work on the server, since the wait for the answer counts. A read that ran into it is tried again as after
+any lost connection, and fjo says so each time.
+
+### Several fjo at once
+
+A save reads the file again and applies only what the command changed, so commands that
+run at the same time keep each other's changes. They take turns with a lock file beside
+the one they save (`.hosts.toml.lock`, `.config.toml.lock`); one that waits longer than
+five seconds fails, names the process it waited for and saves nothing. A host or login
+that was logged out meanwhile stays logged out.
+
+config.toml and hosts.toml may be links: a save changes the file a link leads to, and the
+lock is beside that. If that file or its directory is read-only, as a secrets manager
+leaves it, fjo reads it and never writes: a command whose purpose is to change it fails,
+and one that would only have kept a renewed session warns and goes on.
+
+### Beside an older fjo
+
+fjo 0.3.5 and older keep only the keys they know when they save hosts.toml, which a login,
+a logout or a switch does. The settings above are then gone, and this fjo reaches the
+instance as though they had never been set. Upgrade every copy that shares the
+configuration, or set them again. config.toml keeps what an older fjo does not know, and
+from this version on so does hosts.toml.
+
+An older fjo does not know a login that signs with an SSH key either. It sends what is
+stored for it, the key file's path and the key's fingerprint, to that instance as if it
+were a token, or hands it to git as the password, and is refused. Neither is a secret.
 
 ## Environment variables
 
@@ -159,6 +259,7 @@ Two kinds of variable are the exception, because for them empty is an answer:
                              the editor, in git's order; see "The editor" below
     PAGER                    the pager, when FJO_PAGER is unset; empty: no pager
     BROWSER                  the browser for --web, when config.toml names none
+    SSH_AUTH_SOCK            the ssh-agent that a login made with --ssh-agent-key signs with
 
 ## The editor
 

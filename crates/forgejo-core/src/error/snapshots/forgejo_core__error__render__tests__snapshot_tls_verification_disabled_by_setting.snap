@@ -1,0 +1,13 @@
+---
+source: crates/forgejo-core/src/error/render.rs
+expression: "snap(ErrorKind::TlsVerificationDisabled\n{ source: InsecureSource::Setting { host } }, RequestCtx::default())"
+---
+error: TLS certificate verification is off for git.example.org (its insecure setting)
+
+  host: git.example.org
+  risk: anything on the network path can read your token
+
+what to do:
+  trust the instance's CA certificate instead, then turn the setting off:
+  1. fjo config set ca_file /path/to/ca.pem --host git.example.org
+  2. fjo config unset insecure --host git.example.org

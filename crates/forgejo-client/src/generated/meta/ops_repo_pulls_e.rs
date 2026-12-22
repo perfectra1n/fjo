@@ -151,5 +151,6 @@ pub(super) const OP_EDIT_PULL_REQUEST: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("write:repository"),
+    answers_secret: false,
     deprecated: None,
 };

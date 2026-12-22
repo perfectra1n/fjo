@@ -68,5 +68,6 @@ pub(super) const OP_MOVE_ISSUE_PIN: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:issue"),
+    answers_secret: false,
     deprecated: None,
 };

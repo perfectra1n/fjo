@@ -483,12 +483,17 @@ set -eu
 #     honest additions (raise the budget, and record the measurement here).
 VERSION_BUDGET_MS=25
 HELP_BUDGET_MS=40
-# Raised from 16 MiB, measured 14904304 (2026-12-22): the Actions, issue and pull
-# request commands took the binary to 17447280. By `cargo bloat` .text is 13.2 MiB:
-# fjo 6.2, forgejo_client 1.6, std 0.8, forgejo_core 0.6, zbus 0.5, aws_lc 0.4. No
-# function is over 153 KiB (`<Porcelain>::group`), the run functions of the commands
-# are at most 58 KiB each, and no large dependency is new: many small additions.
-SIZE_BUDGET=18874368   # 18 MiB; measured 17447280 (2026-12-22), ~1.4 MiB of headroom
+# Raised from 14 MiB, measured 12652544 (2026-10-10): `fjo branch`, `fjo tag` and
+# `fjo commit` added 660 KB in 22 commands to a binary of 14244392, and by
+# `cargo bloat` no function of theirs is over 25 KB and no dependency is new.
+#
+# Raised from 16 MiB, measured 17567712 (2026-12-22): the Actions commands, the issue, attachment
+# and milestone ones, and the login, connection and configuration ones each fit in it, but not
+# together. By `cargo bloat` that is many small additions, not a step change. .text is 13.2 MiB:
+# fjo 5.9, forgejo_client 1.6, std 0.8, forgejo_core 0.7, zbus 0.5, aws_lc 0.4. No function is over
+# 154 KiB (<Porcelain>::group, then the clap glue), a group's `run` is 20-60 KiB, and the one new
+# family of dependencies, for signing with an SSH key (ssh-key and its ciphers), is about 110 KiB.
+SIZE_BUDGET=18874368   # 18 MiB; measured 17567712 (2026-12-22), ~1.25 MiB of headroom
 
 BIN=target/release/fjo
 CSV=$(mktemp)

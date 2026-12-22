@@ -145,7 +145,7 @@ impl<T> Plan<T> {
             // `run` counts them.
             let total = targets.len() + failed.len();
             let phase = TargetsPhase::Check;
-            Err(Error::new(ErrorKind::TargetsFailed { phase, failed, total, retry: None }))
+            Err(Error::new(ErrorKind::TargetsFailed { phase, failed, total, retry: vec![] }))
         }
     }
 
@@ -233,7 +233,7 @@ impl<T> Plan<T> {
         } else {
             settle(holding, withheld.is_some(), report);
             let phase = TargetsPhase::Act;
-            Err(Error::new(ErrorKind::TargetsFailed { phase, failed, total, retry: None }))
+            Err(Error::new(ErrorKind::TargetsFailed { phase, failed, total, retry: vec![] }))
         }
     }
 }

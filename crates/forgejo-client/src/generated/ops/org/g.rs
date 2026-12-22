@@ -57,7 +57,8 @@ impl super::Org<'_> {
     /// `GET /orgs/{org}/hooks/{id}` — needs the `read:organization` token scope.
     pub async fn get_hook(&self, org: &str, id: i64) -> Result<forgejo_model::Hook> {
         let req = Request::get(format!("/orgs/{}/hooks/{}", encode::seg(org)?, id))
-            .scope("read:organization");
+            .scope("read:organization")
+            .answers_secret();
         self.client.json(req).await
     }
     /// Get a single label
@@ -212,7 +213,8 @@ impl super::Org<'_> {
     ) -> Result<forgejo_model::RegistrationToken> {
         let req =
             Request::get(format!("/orgs/{}/actions/runners/registration-token", encode::seg(org)?))
-                .scope("read:organization");
+                .scope("read:organization")
+                .answers_secret();
         self.client.json(req).await
     }
     /// Get a team

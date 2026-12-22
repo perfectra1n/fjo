@@ -155,6 +155,8 @@ pub struct Operation {
     /// `InsufficientScope` error message, which has to name a scope the user can actually
     /// create — Forgejo scopes are fixed at token creation time.
     pub scope: Option<String>,
+    /// Whether the answer holds a credential, by `overrides.toml` `secret_fields`.
+    pub answers_secret: bool,
     pub doc: Doc,
     /// `Some(note)` when the spec marks the operation deprecated.
     pub deprecated: Option<String>,

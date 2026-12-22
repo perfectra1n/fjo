@@ -44,7 +44,13 @@ fn cmd(dir: &Path) -> Command {
         .env_remove("FORGEJO_USER")
         .env_remove("XDG_CONFIG_HOME")
         .env_remove("FJO_FORCE_TTY")
-        .env_remove("CLICOLOR_FORCE");
+        .env_remove("CLICOLOR_FORCE")
+        // What `config list` reports as deciding a setting: nothing of whoever runs the tests.
+        .env("GIT_CONFIG_GLOBAL", dir.join("no-gitconfig"))
+        .env("GIT_CONFIG_NOSYSTEM", "1");
+    for var in ["BROWSER", "EDITOR", "FJO_EDITOR", "FJO_PAGER", "GIT_EDITOR", "PAGER", "VISUAL"] {
+        c.env_remove(var);
+    }
     c.timeout(Duration::from_secs(30));
     c
 }
@@ -579,6 +585,28 @@ fn auth_logout_removes_the_whole_oauth_session() {
     assert!(!left.contains(PLANTED_TOKEN), "{left}");
 }
 
+/// Bug this prevents: a logout on a machine without a keyring saying so once for each kind of
+/// credential, with a login command for no host, and nothing of what the keyring still has.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_logout_without_a_keyring_says_once_what_may_be_left() {
+    let dir = tmp();
+    with_file_token(dir.path());
+    let out = cmd(dir.path())
+        .args(["auth", "logout", "--host", "localhost:1", "--yes"])
+        .env_remove("FJO_CREDENTIAL_STORE")
+        .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent")
+        .assert()
+        .success();
+    let said = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
+    let said = said.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert_eq!(said.matches("OS keyring is unavailable").count(), 1, "{said}");
+    let settings = "http://localhost:1/user/settings/applications";
+    for words in ["--host localhost:1", "delete the entry fjo:perf3ct@localhost:1", settings] {
+        assert!(said.contains(words), "{words}: {said}");
+    }
+}
+
 /// Bug this prevents: `auth logout` proceeding without confirmation in a script.
 #[test]
 fn logout_demands_yes_when_there_is_no_terminal() {
@@ -694,6 +722,256 @@ fn setup_git_dry_run_writes_its_report_to_output() {
     assert!(out.stdout.is_empty(), "{}", String::from_utf8_lossy(&out.stdout));
     let written = std::fs::read_to_string(&file).unwrap();
     assert!(written.contains("credential.http://localhost:1.helper"), "{written}");
+}
+
+/// `fjo auth setup-git` with `extra`, whose global git configuration is `dir`'s `gitconfig` and
+/// never that of whoever runs the tests.
+fn setup_git(dir: &Path, extra: &[&str]) -> Command {
+    let mut c = cmd(dir);
+    c.args(["auth", "setup-git"]).args(extra);
+    c.env("GIT_CONFIG_GLOBAL", dir.join("gitconfig")).env("GIT_CONFIG_NOSYSTEM", "1");
+    c
+}
+
+/// Real git, on that same configuration: whether it succeeded, and the lines it printed.
+fn git_config(dir: &Path, args: &[&str]) -> (bool, Vec<String>) {
+    let out = fjo_testenv::git()
+        .arg("config")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", dir.join("gitconfig"))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove("GIT_DIR")
+        .output()
+        .expect("git runs");
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    (out.status.success(), stdout.lines().map(str::to_owned).collect())
+}
+
+const HELPER: &str = "credential.http://localhost:1.helper";
+
+/// Bug this prevents: `--keep-helpers` wiping a password manager's helper, losing the entry that
+/// `(` or `.` in a path makes a pattern of, or asking an earlier fjo, since moved, first.
+#[test]
+fn keep_helpers_replaces_only_fjos_own() {
+    let dir = tmp();
+    with_file_token(dir.path());
+    let add = |v: &str| assert!(git_config(dir.path(), &["--global", "--add", HELPER, v]).0, "{v}");
+    let helpers = || git_config(dir.path(), &["--global", "--get-all", HELPER]).1;
+    let gh = "!/usr/bin/gh auth git-credential";
+    for old in [gh, "!'/old (x86)/[1]/fjo' auth git-credential", "!/o/fjo auth git-credential"] {
+        add(old);
+    }
+    add("store --file=/x+y");
+    let said = setup_git(dir.path(), &["--keep-helpers"]).assert().success().get_output().clone();
+    // git gives every helper what one of them answered.
+    assert!(String::from_utf8_lossy(&said.stderr).contains("keeps a copy"), "{said:?}");
+    let now = helpers();
+    assert_eq!(now[..2], [gh, "store --file=/x+y"], "{now:?}");
+    assert!(now.len() == 3 && now[2].ends_with("fjo auth git-credential"), "{now:?}");
+    setup_git(dir.path(), &["--keep-helpers"]).assert().success();
+    assert_eq!(helpers(), now, "a second run changes nothing");
+
+    // The default replaces them all; keeping after it drops the entry that empties git's list.
+    setup_git(dir.path(), &[]).assert().success();
+    assert_eq!(helpers(), ["", &now[2]]);
+    setup_git(dir.path(), &["--keep-helpers"]).assert().success();
+    assert_eq!(helpers(), now[2..]);
+}
+
+/// Bug this prevents: `--local` writing the global configuration, or that of the directory fjo
+/// was started in rather than the one `--cwd` names; or a repository looked for and not found
+/// failing with git's own words.
+#[test]
+fn setup_git_local_writes_the_checkouts_configuration_alone() {
+    let dir = tmp();
+    with_file_token(dir.path());
+    let work = tmp();
+    setup_git(dir.path(), &["--local", "--cwd"])
+        .arg(work.path())
+        .env("GIT_CEILING_DIRECTORIES", work.path().parent().unwrap())
+        .assert()
+        .code(2)
+        .stderr(contains("--cwd"));
+
+    let init = fjo_testenv::git()
+        .args(["init", "--quiet"])
+        .current_dir(work.path())
+        .env_remove("GIT_DIR")
+        .status();
+    assert!(init.unwrap().success());
+    let dry = setup_git(dir.path(), &["--local", "--dry-run", "--cwd"]).arg(work.path()).output();
+    let dry = String::from_utf8(dry.unwrap().stdout).unwrap();
+    assert!(dry.contains(&format!("git -C {}", work.path().display())), "{dry}");
+    assert!(dry.contains("config --local --add"), "{dry}");
+    assert!(git_config(work.path(), &["--local", "--get-all", HELPER]).1.is_empty(), "dry");
+
+    setup_git(dir.path(), &["--local", "--cwd"]).arg(work.path()).assert().success();
+    assert_eq!(git_config(work.path(), &["--local", "--get-all", HELPER]).1.len(), 2);
+    assert!(!dir.path().join("gitconfig").exists());
+}
+
+/// Bug this prevents: `--all` configuring a host whose login has nothing for git, or stopping at
+/// one; or saying "log in" to somebody logged in everywhere.
+#[test]
+fn setup_git_all_covers_every_host_git_can_use() {
+    let dir = tmp();
+    setup_git(dir.path(), &["--all"]).assert().code(4);
+    setup_git(dir.path(), &["--all", "--host", "a.test"])
+        .assert()
+        .code(2)
+        .stderr(contains("--host"));
+
+    let host = |name: &str, kind: &str| {
+        format!(
+            "[[hosts]]\nname = \"{name}\"\nurl = \"https://{name}\"\nactive_login = \"ada\"\n\
+             [[hosts.logins]]\nuser = \"ada\"\nkind = \"{kind}\"\n"
+        )
+    };
+    let write = |hosts: &[String]| {
+        std::fs::write(dir.path().join("hosts.toml"), hosts.concat()).unwrap();
+    };
+    let signs = host("signs.test", "ssh-signature");
+    write(std::slice::from_ref(&signs));
+    setup_git(dir.path(), &["--all"])
+        .assert()
+        .code(2)
+        .stderr(contains("fjo config set git_protocol ssh"));
+    assert!(!dir.path().join("gitconfig").exists());
+
+    let no_login = "[[hosts]]\nname = \"none.test\"\nurl = \"https://none.test\"\n".to_owned();
+    write(&[host("a.test", "pat"), signs, no_login, host("b.test/forge", "pat")]);
+    setup_git(dir.path(), &["--all"])
+        .assert()
+        .success()
+        .stdout(contains("authenticate to a.test").and(contains("authenticate to b.test/forge")))
+        .stderr(contains("signs.test is left out"));
+    let text = std::fs::read_to_string(dir.path().join("gitconfig")).unwrap();
+    assert!(text.contains("https://a.test\"") && text.contains("https://b.test/forge\""), "{text}");
+    assert!(!text.contains("signs.test") && !text.contains("none.test"), "{text}");
+}
+
+/// Bug this prevents: a host's CA reaching fjo and not git, or its `insecure` reaching the git of
+/// every program; a CA since removed from the host left for git to fail on; or a setting the user
+/// wrote for git themselves removed as if it were fjo's.
+#[test]
+fn setup_git_gives_git_the_hosts_ca_and_never_turns_checks_off() {
+    let dir = tmp();
+    with_file_token(dir.path());
+    let get = |name: &str| {
+        let key = format!("http.http://localhost:1/.{name}");
+        git_config(dir.path(), &["--global", "--get-all", &key]).1
+    };
+    let ca = dir.path().join("my ca.pem");
+    std::fs::copy(tls_fixture("ca.pem"), &ca).unwrap();
+    let set = |key: &str, value: &str| {
+        let args = ["config", "set", key, value, "--host", "localhost:1"];
+        cmd(dir.path()).args(args).assert().success();
+    };
+    set("ca_file", ca.to_str().unwrap());
+    set("insecure", "true");
+    setup_git(dir.path(), &[]).assert().success().stderr(
+        contains("certificate checks are off")
+            .and(contains("ca_file alone"))
+            .and(contains("git remote set-url")),
+    );
+    assert_eq!(get("sslCAInfo"), [ca.to_str().unwrap()]);
+    assert_eq!(get("followRedirects"), ["false"]);
+    assert!(get("sslVerify").is_empty());
+
+    let unset = ["config", "unset", "ca_file", "--host", "localhost:1"];
+    cmd(dir.path()).args(unset).assert().success();
+    let unset_of = |name: &str| format!("--unset-all http.http://localhost:1/.{name}");
+    let both = contains(unset_of("sslCAInfo")).and(contains(unset_of("followRedirects")));
+    setup_git(dir.path(), &[]).assert().success().stderr(both);
+    assert_eq!(get("sslCAInfo").len(), 1, "the file is there, so it may be the user's own");
+    assert_eq!(get("followRedirects"), ["false"], "and git would follow one with that CA");
+    std::fs::remove_file(&ca).unwrap();
+    let verify = "http.http://localhost:1/.sslVerify";
+    assert!(git_config(dir.path(), &["--global", verify, "false"]).0);
+    setup_git(dir.path(), &[]).assert().success();
+    assert!(get("sslCAInfo").is_empty() && get("followRedirects").is_empty());
+    assert_eq!(get("sslVerify"), ["false"], "the user's own");
+    setup_git(dir.path(), &[]).assert().success().stderr(contains("git still has").not());
+
+    // Left behind by whoever removed the rest with git, or the user's own: named, not removed.
+    let follow = "http.http://localhost:1/.followRedirects";
+    assert!(git_config(dir.path(), &["--global", follow, "false"]).0);
+    setup_git(dir.path(), &[]).assert().success().stderr(contains(unset_of("followRedirects")));
+    assert_eq!(get("followRedirects"), ["false"]);
+}
+
+/// Bug this prevents: a host that could not be set up answered with "the command again naming only
+/// these", which `--all` cannot do; or `useHttpPath` written twice by hand failing the host.
+#[test]
+fn setup_git_all_gives_the_command_for_each_host_that_failed() {
+    let dir = tmp();
+    let host = |name: &str| {
+        format!(
+            "[[hosts]]\nname = \"{name}\"\nurl = \"https://{name}\"\nactive_login = \"ada\"\n\
+             [[hosts.logins]]\nuser = \"ada\"\nkind = \"pat\"\n"
+        )
+    };
+    let hosts = [host("a.test"), host("b.test/forge")].concat();
+    std::fs::write(dir.path().join("hosts.toml"), hosts).unwrap();
+    let path = "credential.https://b.test/forge.useHttpPath";
+    for _ in 0..2 {
+        assert!(git_config(dir.path(), &["--global", "--add", path, "false"]).0);
+    }
+    setup_git(dir.path(), &["--all"]).assert().success();
+    assert_eq!(git_config(dir.path(), &["--global", "--get-all", path]).1, ["true"]);
+
+    // What git leaves when it is stopped while writing, and what another one writing looks like.
+    std::fs::write(dir.path().join("gitconfig.lock"), "").unwrap();
+    let out = setup_git(dir.path(), &["--all", "--keep-helpers"]).output().unwrap();
+    assert!(!out.status.success());
+    let said = String::from_utf8_lossy(&out.stderr);
+    for again in
+        ["1. fjo auth setup-git --host a.test", "2. fjo auth setup-git --host b.test/forge"]
+    {
+        assert!(said.contains(&format!("{again} --keep-helpers")), "{said}");
+    }
+}
+
+/// Bug this prevents: a write that fails halfway leaving the host with no helper at all, not even
+/// the one it had, and the failure read as a mistake on the command line.
+#[cfg(unix)]
+#[test]
+fn a_setup_git_that_fails_halfway_puts_the_old_helpers_back() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tmp();
+    with_file_token(dir.path());
+    let old = ["", "store", "cache --timeout=60"];
+    for value in old {
+        assert!(git_config(dir.path(), &["--global", "--add", HELPER, value]).0);
+    }
+    // git, but for the step that adds fjo's helper.
+    let bin = dir.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let path = std::env::var("PATH").unwrap();
+    let script = format!(
+        "#!/bin/sh\ncase \"$*\" in *--add*git-credential*) echo 'disk full' >&2; exit 4;; esac\n\
+         PATH='{path}' exec git \"$@\"\n"
+    );
+    std::fs::write(bin.join("git"), script).unwrap();
+    std::fs::set_permissions(bin.join("git"), PermissionsExt::from_mode(0o755)).unwrap();
+    let out = setup_git(dir.path(), &["--host", "localhost:1", "--keep-helpers"])
+        .env("PATH", format!("{}:{path}", bin.display()))
+        .output()
+        .unwrap();
+    let keep = String::from_utf8_lossy(&out.stderr).into_owned();
+    let out = setup_git(dir.path(), &["--host", "localhost:1"])
+        .env("PATH", format!("{}:{path}", bin.display()))
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{said}");
+    assert_eq!(git_config(dir.path(), &["--global", "--get-all", HELPER]).1, old, "{said}");
+    for words in ["disk full", "as it was", "fjo auth setup-git --host localhost:1` again"] {
+        let said = said.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(said.contains(words), "{words}: {said}");
+    }
+    assert!(keep.contains("--keep-helpers"), "{keep}");
 }
 
 // ----------------------------------------------------------------------------------- config
@@ -978,6 +1256,140 @@ fn setup_git_reads_a_saved_hosts_subpath_as_the_host_reads() {
     }
 }
 
+/// The TLS fixtures forgejo-core's tests use: a test CA and a client certificate with its key.
+fn tls_fixture(name: &str) -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../forgejo-core/tests/fixtures/tls").join(name)
+}
+
+/// Bug this prevents: a CA path stored relative to wherever `config set` ran, so it stops
+/// resolving from any other directory, or hosts.toml left readable by other accounts.
+#[test]
+fn set_ca_file_stores_an_absolute_path_in_hosts_toml_at_0600() {
+    let dir = tmp();
+    with_file_token(dir.path());
+    let cwd = tmp();
+    std::fs::copy(tls_fixture("ca.pem"), cwd.path().join("ca.pem")).unwrap();
+    cmd(dir.path())
+        .current_dir(cwd.path())
+        .args(["config", "set", "ca_file", "ca.pem", "--host", "localhost:1"])
+        .assert()
+        .success();
+    let text = std::fs::read_to_string(dir.path().join("hosts.toml")).unwrap();
+    let want = cwd.path().join("ca.pem");
+    assert!(text.contains(&format!("ca_file = {:?}", want.display().to_string())), "{text}");
+    assert!(text.contains(PLANTED_TOKEN), "the login survives: {text}");
+    #[cfg(unix)]
+    assert_eq!(mode_of(&dir.path().join("hosts.toml")), 0o600);
+    let out = cmd(dir.path())
+        .args(["config", "get", "ca_file", "--host", "localhost:1", "--json", "value,source"])
+        .output()
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["source"], "instance");
+    assert_eq!(v["value"], want.display().to_string());
+}
+
+#[test]
+fn instance_settings_are_checked_when_set() {
+    let dir = tmp();
+    with_file_token(dir.path());
+    std::fs::write(dir.path().join("junk.pem"), "not a certificate").unwrap();
+    let junk = dir.path().join("junk.pem");
+    cmd(dir.path())
+        .args(["config", "set", "ca_file", junk.to_str().unwrap(), "--host", "localhost:1"])
+        .assert()
+        .code(2)
+        .stderr(contains("ca_file"));
+    cmd(dir.path())
+        .args(["config", "set", "ca_file", "/x.pem"])
+        .assert()
+        .code(2)
+        .stderr(contains("--host"))
+        .stderr(contains("localhost:1"));
+    let key = tls_fixture("client.key");
+    cmd(dir.path())
+        .args(["config", "set", "client_key", key.to_str().unwrap(), "--host", "localhost:1"])
+        .assert()
+        .code(2)
+        .stderr(contains("client_cert"));
+    cmd(dir.path())
+        .args(["config", "set", "headers", "Authorization: x", "--host", "localhost:1"])
+        .assert()
+        .code(2)
+        .stderr(contains("login"));
+}
+
+#[test]
+fn unsetting_client_cert_clears_client_key_and_headers_print_masked() {
+    let dir = tmp();
+    with_file_token(dir.path());
+    let set = |key: &str, value: &str| {
+        cmd(dir.path())
+            .args(["config", "set", key, value, "--host", "localhost:1"])
+            .assert()
+            .success();
+    };
+    set("client_cert", tls_fixture("client.pem").to_str().unwrap());
+    set("client_key", tls_fixture("client.key").to_str().unwrap());
+    // A value given as it is gets a note that it is stored, and what to do instead.
+    cmd(dir.path())
+        .args(["config", "set", "headers", "X-Secret: hunter2", "--host", "localhost:1"])
+        .assert()
+        .success()
+        .stderr(contains("'x-secret: $NAME'").and(contains("hunter2").not()));
+    set("headers", "X-Ref: $SOME_VAR");
+    let out = cmd(dir.path())
+        .args(["config", "get", "headers", "--host", "localhost:1"])
+        .output()
+        .unwrap();
+    let shown = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(shown, "x-ref: $SOME_VAR\nx-secret: <set>\n");
+    let out = cmd(dir.path()).args(["config", "list", "--host", "localhost:1"]).output().unwrap();
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("hunter2"));
+    cmd(dir.path())
+        .args(["config", "unset", "client_cert", "--host", "localhost:1"])
+        .assert()
+        .success();
+    let text = std::fs::read_to_string(dir.path().join("hosts.toml")).unwrap();
+    assert!(!text.contains("client_key"), "{text}");
+}
+
+/// Bug this prevents: `config set ca_file` leaving the user to find out that git, unlike fjo,
+/// trusts the file in place of the system's CAs rather than beside them.
+#[test]
+fn setting_ca_file_says_git_trusts_it_alone() {
+    let dir = tmp();
+    with_file_token(dir.path());
+    cmd(dir.path())
+        .args(["config", "set", "ca_file", tls_fixture("ca.pem").to_str().unwrap()])
+        .args(["--host", "localhost:1"])
+        .assert()
+        .success()
+        .stderr(contains("git"))
+        .stderr(contains("alone"));
+}
+
+/// Bug this prevents: `config set client_cert` refusing another certificate as a mismatch with
+/// the old one's saved key, or clearing that key without a word.
+#[test]
+fn a_new_client_cert_replaces_the_pair_and_says_the_old_key_was_cleared() {
+    let dir = tmp();
+    with_file_token(dir.path());
+    let set = |key: &str, file: &str| {
+        cmd(dir.path())
+            .args(["config", "set", key, tls_fixture(file).to_str().unwrap()])
+            .args(["--host", "localhost:1"])
+            .assert()
+            .success()
+    };
+    set("client_cert", "client.pem");
+    set("client_key", "client.key");
+    set("client_cert", "server.pem").stderr(contains("client_key cleared"));
+    set("client_key", "server.key");
+    let text = std::fs::read_to_string(dir.path().join("hosts.toml")).unwrap();
+    assert!(text.contains("server.key") && !text.contains("client.key"), "{text}");
+}
+
 // ------------------------------------------------------------------------------------ alias
 
 /// The end-to-end claim this whole feature makes: `fjo alias set X '<command>'` then `fjo X`.
@@ -1006,6 +1418,59 @@ fn an_alias_that_shadows_a_real_command_is_refused_by_name() {
         .stderr(contains("already a real fjo command"))
         .stderr(contains("fjo pr --help"));
     cmd(dir.path()).args(["alias", "set", "raw", "api version"]).assert().code(2);
+}
+
+/// Bug this prevents: `alias set` silently replacing an alias someone tuned by hand.
+#[test]
+fn alias_set_over_a_different_expansion_needs_clobber() {
+    let dir = tmp();
+    cmd(dir.path()).args(["alias", "set", "shell", "completion fish"]).assert().success();
+    cmd(dir.path()).args(["alias", "set", "shell", "completion fish"]).assert().success();
+    cmd(dir.path())
+        .args(["alias", "set", "shell", "completion bash"])
+        .assert()
+        .code(2)
+        .stderr(contains("already expands to \"completion fish\""))
+        .stderr(contains("--clobber"));
+    cmd(dir.path()).arg("shell").assert().success().stdout(contains("complete -c fjo"));
+    cmd(dir.path())
+        .args(["alias", "set", "shell", "completion bash", "--clobber"])
+        .assert()
+        .success();
+    cmd(dir.path()).arg("shell").assert().success().stdout(contains("complete -c fjo").not());
+}
+
+/// `alias delete` checks every name before deleting any, and `--all` needs `--yes` with no
+/// terminal to ask.
+#[test]
+fn alias_delete_takes_several_names_or_all() {
+    let dir = tmp();
+    for (name, expansion) in [("a", "pr list"), ("b", "issue list"), ("c", "repo view")] {
+        cmd(dir.path()).args(["alias", "set", name, expansion]).assert().success();
+    }
+    let names = || {
+        let out = cmd(dir.path()).args(["alias", "list", "--json", "name"]).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    cmd(dir.path())
+        .args(["alias", "delete", "a", "nope", "b"])
+        .assert()
+        .code(2)
+        .stderr(contains("\"nope\""))
+        .stderr(contains("nothing was deleted"));
+    assert_eq!(names(), r#"[{"name":"a"},{"name":"b"},{"name":"c"}]"#.to_owned() + "\n");
+
+    cmd(dir.path()).args(["alias", "delete", "a", "b"]).assert().success();
+    assert_eq!(names(), "[{\"name\":\"c\"}]\n");
+
+    let unasked = cmd(dir.path()).args(["alias", "delete", "--all"]).assert().code(2);
+    unasked.stderr(contains("--yes")).stderr(contains("delete the alias c"));
+    assert_eq!(names(), "[{\"name\":\"c\"}]\n", "nothing deleted unasked");
+    cmd(dir.path()).args(["alias", "delete", "--all", "--yes"]).assert().success();
+    assert_eq!(names(), "[]\n");
+    // Nothing left is not an error.
+    cmd(dir.path()).args(["alias", "delete", "--all"]).assert().success();
+    cmd(dir.path()).args(["alias", "delete"]).assert().code(2);
 }
 
 /// The worst failure this file guards against: an alias loop hanging the process before it prints
@@ -1185,7 +1650,7 @@ fn local_leaves_in_every_output_mode() {
         &["config", "list", "--jq", ".[0].key"][..],
         &["config", "list", "--json"][..],
         &["config", "get", "editor"][..],
-        &["config", "get", "editor", "--json", "x"][..],
+        &["config", "get", "editor", "--json", "value,source"][..],
         &["auth", "status", "--json"][..],
         &["auth", "status", "--jq", ".[].login"][..],
         &["auth", "token", "--jq", "."][..],

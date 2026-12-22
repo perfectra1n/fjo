@@ -41,20 +41,25 @@ use std::time::Duration;
 use forgejo_core::config::secrets::{Grant, Slot, Token, env_holds_token, env_holds_web_session};
 use forgejo_core::config::{
     ColorPref, Config, Env, EnvSecrets, HostEntry, HostKey, Hosts, Instance, NamedHost,
+    StoredSigner,
 };
 use forgejo_core::context::git::TrustedRoots;
 use forgejo_core::context::{
     GitCli, GitCtx, RepoContext, RepoSource, ResolveOptions, resolve_repo,
 };
 use forgejo_core::dry_run::DryRunGit;
-use forgejo_core::error::{Error, ErrorKind, Result, TokenSource, render, usage};
+use forgejo_core::error::{
+    Error, ErrorKind, NotSaved, Result, SharedName, TokenSource, render, usage,
+};
 use forgejo_core::http::{
-    Auth, Client, ClientBuilder, Credentials as HttpCredentials, RetryPolicy, TlsPolicy, WaitNotice,
+    Auth, Client, ClientBuilder, Connection, ConnectionSpec, ConnectionWarning,
+    Credentials as HttpCredentials, InsecureSource, RetryPolicy, TlsPolicy, WaitNotice,
 };
 use forgejo_core::oauth::StoredOauth;
 use forgejo_core::types::{InstanceUrl, RepoRef, RepoSlug};
 use forgejo_core::web::{WebClient, WebCredential};
 
+use crate::args::RepoArg;
 use crate::cmd::support;
 use crate::exit;
 use crate::global::GlobalOpts;
@@ -82,12 +87,11 @@ pub struct Runtime {
     /// `git` in `--cwd` or the current directory, behind [`DryRunGit`] during a dry run.
     git: Box<dyn GitCtx>,
     debug: bool,
-    /// Certificate verification for every client this invocation builds — the API client
-    /// above and each [`Runtime::web_client`] — so one flag governs both.
-    tls: TlsPolicy,
-    /// The instance roots git skips certificate checks for, shared by every `GitCli` this
-    /// runtime hands out; empty unless `--insecure-skip-tls-verify`. See
-    /// [`Runtime::learn_instance_root`].
+    /// How every client this invocation builds reaches the instance — the API client above and
+    /// each [`Runtime::web_client`] — so one set of host settings and flags governs both.
+    connection: Connection,
+    /// The instance roots git applies the connection's TLS settings to, shared by every `GitCli`
+    /// this runtime hands out; empty when there are none. See [`Runtime::learn_instance_root`].
     trusted: TrustedRoots,
     /// Whether git may ask for a password; see [`crate::cmd::support::interact::git_may_prompt`].
     git_prompts: bool,
@@ -105,6 +109,27 @@ pub struct Runtime {
     repo: OnceCell<RepoContext>,
     /// Whether [`Runtime::repo_of_url`] answered which repository this is about.
     named_by_url: Cell<bool>,
+    /// Several saved hosts that the checkout is on for all fjo can tell, and none of which was
+    /// named: [`Runtime::host`] is then no answer to where a repository is.
+    tied: Option<SharedName>,
+}
+
+/// The host a repository on the command line is on, once that is certain. Only
+/// [`Runtime::host_of`] and [`Runtime::repository_host`] make one, and [`RepoArg::complete`] takes
+/// nothing else, so no command gets from what was typed to a repository on the active host when
+/// the checkout may be on another.
+#[derive(Debug, Clone, Copy)]
+pub struct RepoHost<'a>(&'a Instance);
+
+impl<'a> RepoHost<'a> {
+    pub fn instance(self) -> &'a Instance {
+        self.0
+    }
+
+    #[cfg(test)]
+    pub fn certain(host: &'a Instance) -> Self {
+        Self(host)
+    }
 }
 
 impl Runtime {
@@ -112,13 +137,11 @@ impl Runtime {
     pub fn new(globals: &GlobalOpts) -> Result<Self> {
         #[cfg(test)]
         if let Some(seam) = testing::installed() {
-            return testing::runtime(seam);
+            return testing::runtime(seam, globals);
         }
         let env: &'static dyn Env = SYS_ENV;
         let color = exit::color();
         let mut warnings: Vec<Error> = Vec::new();
-
-        let tls = tls_policy(globals);
 
         let mut config = Config::load(env)?;
         let mut hosts = Hosts::load_at(&config.hosts_path())?;
@@ -128,9 +151,12 @@ impl Runtime {
         // only reads, so the plain context is enough here; the one commands get is built below,
         // once the TLS policy's trusted roots are known.
         let resolver = checkout_git(crate::session::checkout_path(None).as_ref());
-        let (Chosen { host, env_secrets_for }, resolved) =
+        let (Chosen { host, env_secrets_for, tied }, resolved) =
             locate(globals, &mut hosts, &plain(resolver.clone()), env)?;
         config.for_hosts(&hosts);
+        warnings.extend(config.unusable().into_iter().map(Error::new));
+        // Before any request, the OAuth refresh's included: it reaches the instance too.
+        let conn = connection(globals, &config, hosts.get(&host))?;
 
         // An explicitly named login that does not exist is a usage error. An *absent* default
         // is not: `fjo api version` needs no credential, and a 401 from the server carries a
@@ -144,7 +170,8 @@ impl Runtime {
             .with_preference(config.credential_store(Some(host.as_str())))
             .with_env_secrets_for(env_secrets_for.clone());
         let token = read_token(&mut creds, &mut hosts, &host, login.as_deref())?;
-        warnings.extend(creds.take_warnings().into_iter().map(Error::new));
+        let warned = |kind| Error::new(kind).on_instance(host.as_str());
+        warnings.extend(creds.take_warnings().into_iter().map(warned));
         remember_store(&mut hosts);
         let has_session =
             env_holds_web_session(env) && env_secrets_for.web_session.as_ref() == Some(&host);
@@ -174,9 +201,12 @@ impl Runtime {
                                     ) =>
                             {
                                 match oauth_refresh::refresh_blocking(
-                                    &stored, &mut hosts, &host, l, &mut creds, url, tls,
+                                    &stored, &mut hosts, &host, l, &mut creds, url, &conn,
                                 ) {
-                                    Ok(fresh) => Some(fresh),
+                                    Ok((fresh, unsaved)) => {
+                                        warnings.extend(unsaved);
+                                        Some(fresh)
+                                    }
                                     // Not fatal. The command proceeds with whatever life the
                                     // old token has left, and if it has none the server's own
                                     // 401 arrives with full request context — a better message
@@ -194,7 +224,17 @@ impl Runtime {
                         let session = fresh.unwrap_or(stored);
                         (Auth::Bearer(session.access_token.clone()), source)
                     }
-                    None => (Auth::token(t.expose()), source),
+                    None => match StoredSigner::parse(t.expose()) {
+                        Some(stored) => {
+                            let may_prompt =
+                                support::interact::may_prompt_for(&config, Some(host.as_str()));
+                            let signer = stored.signer_for_requests(host.as_str(), env, || {
+                                crate::cmd::auth::common::key_passphrase(may_prompt)
+                            })?;
+                            (Auth::Signed(signer), source)
+                        }
+                        None => (Auth::token(t.expose()), source),
+                    },
                 }
             }
             None => (Auth::None, None),
@@ -211,12 +251,17 @@ impl Runtime {
         // already, unless `--host` made the job's instance irrelevant.
         let job = job_host(&mut hosts, env).ok().flatten();
         let entry = hosts.get(&host).ok_or_else(|| Error::new(ErrorKind::NoHostConfigured))?;
-        let mut builder = client_builder(&hosts, &entry.url, http_creds, tls)
+        let mut builder = client_builder(&hosts, &entry.url, http_creds, &conn)
             .retry(retry_policy(globals))
             // A wait nobody announced reads as a hang, and the user reaches for Ctrl-C in the
             // middle of a retry that was about to succeed.
             .on_wait(|n: &WaitNotice| support::warn(&wait_line(n)))
-            .on_gone(|path: &str| support::warn(&gone_line(path)));
+            .on_gone(|path: &str| support::warn(&gone_line(path)))
+            .on_upgrade({
+                let saved = entry.url.clone();
+                let said = std::sync::Once::new();
+                move |root: &str| said.call_once(|| support::warn(&upgraded_line(&saved, root)))
+            });
         if let Some(source) = token_source.clone() {
             // So a 401 can say *which* token was rejected — the keyring entry, `hosts.toml`,
             // or `$FORGEJO_TOKEN` — which is the whole difference between an actionable auth
@@ -227,13 +272,9 @@ impl Runtime {
             builder = builder.login(l.clone());
         }
         let client = builder.build()?;
-        // Only now is the instance known, and git's TLS relaxation is scoped to its root; the
+        // Only now is the instance known, and git's TLS settings are scoped to its root; the
         // ROOT_URL root joins the same shared set once a repository from the API reveals it.
-        let trusted = if tls == TlsPolicy::AcceptInvalidCerts {
-            TrustedRoots::for_instance(client.web_base())
-        } else {
-            TrustedRoots::default()
-        };
+        let trusted = TrustedRoots::for_instance(client.web_base(), conn.git().clone());
         let git_prompts = crate::cmd::support::interact::git_may_prompt(
             config.prompt(Some(host.as_str())) == forgejo_core::config::Prompt::Disabled,
         );
@@ -253,7 +294,7 @@ impl Runtime {
             term,
             git,
             debug: globals.debug,
-            tls,
+            connection: conn,
             trusted,
             git_prompts,
             job,
@@ -261,6 +302,7 @@ impl Runtime {
             env_session: None,
             repo: seeded(resolved),
             named_by_url: Cell::new(false),
+            tied,
         };
 
         for warning in &warnings {
@@ -280,6 +322,11 @@ impl Runtime {
             if let Some(ctx) = rt.repo.get() {
                 rt.trace(&format!("repo {} via {}", ctx.slug, ctx.source));
             }
+            // Names only: the values are secrets as often as not.
+            let names: Vec<&str> = rt.connection.header_names().map(|n| n.as_str()).collect();
+            if !names.is_empty() {
+                rt.trace(&format!("headers sent to {}: {}", rt.host, names.join(", ")));
+            }
         }
         Ok(rt)
     }
@@ -288,10 +335,10 @@ impl Runtime {
         &self.client
     }
 
-    /// The TLS policy every client of this invocation is built with. A command that builds a
-    /// second client — with a different credential, say — passes this to [`client_builder`].
-    pub fn tls(&self) -> TlsPolicy {
-        self.tls
+    /// How every client of this invocation reaches the instance. A command that builds a second
+    /// client — with a different credential, say — passes this to [`client_builder`].
+    pub fn connection(&self) -> &Connection {
+        &self.connection
     }
 
     pub fn config(&self) -> &Config {
@@ -302,6 +349,25 @@ impl Runtime {
     /// what a URL or `host/owner/name` on the command line is held against.
     pub fn host(&self) -> &Instance {
         &self.host
+    }
+
+    /// The saved hosts.
+    pub fn known_hosts(&self) -> &Hosts {
+        &self.hosts
+    }
+
+    /// [`Runtime::host`] for a repository named on the command line without its host, which is on
+    /// the checkout's. An error when the checkout is on one of several hosts and nothing says which:
+    /// the active one would be a guess, and a deletion there somebody else's repository.
+    pub fn repository_host(&self) -> Result<RepoHost<'_>> {
+        settled(self.tied.as_ref())?;
+        Ok(RepoHost(&self.host))
+    }
+
+    /// The host `arg`, a repository on the command line, is looked up on: see
+    /// [`Runtime::repository_host`]. One it names itself needs no checkout.
+    pub fn host_of(&self, arg: &RepoArg) -> Result<RepoHost<'_>> {
+        if arg.host().is_some() { Ok(RepoHost(&self.host)) } else { self.repository_host() }
     }
 
     /// The repository on this instance that `remote` alone, without `--host`, makes a command here
@@ -349,17 +415,19 @@ impl Runtime {
             .without_prompts(!self.git_prompts)
     }
 
-    /// Learn the instance's `ROOT_URL` root from a repository the API returned, so that under
-    /// `--insecure-skip-tls-verify` git reaches repositories by the address the instance names
-    /// them with, which can differ from the configured one in scheme, port or path. Another host
-    /// name is never learned, and is reported on stderr; see [`TrustedRoots`]. A no-op without the flag. Call it with the
-    /// first repository a command gets from the API, before running git.
+    /// Learn the instance's `ROOT_URL` root from a repository the API returned, so that git
+    /// reaches repositories by the address the instance names them with, which can differ from
+    /// the configured one in scheme, port or path, under the same TLS settings (certificate
+    /// checks, CA, client certificate). Another host name is never learned, and is reported on
+    /// stderr; see [`TrustedRoots`]. A no-op without any such setting. Call it with the first
+    /// repository a command gets from the API, before running git.
     pub fn learn_instance_root(&self, repo: &forgejo_model::Repository) {
         let other = self.trusted.learn_from_clone_url(&repo.clone_url, &repo.full_name);
         if let Some(other) = other {
             crate::cmd::support::warn(&format!(
-                "this instance's clone URLs use {}, not {}, so git still verifies its certificate; \
-                 if that fails, add the CA certificate to the system trust store",
+                "this instance's clone URLs use {}, not {}, so git still verifies its certificate, \
+                 against the system's CAs alone; if that fails, add the CA certificate to the \
+                 system trust store",
                 other.clone_url, other.configured
             ));
         }
@@ -449,7 +517,7 @@ impl Runtime {
 
     /// A [`client_builder`] for this instance, sending `creds` in place of the token.
     pub fn client_with(&self, creds: HttpCredentials) -> ClientBuilder {
-        client_builder(&self.hosts, self.client.web_base(), creds, self.tls)
+        client_builder(&self.hosts, self.client.web_base(), creds, &self.connection)
     }
 
     /// A client for the undocumented web routes, sharing the resolved host but none of
@@ -463,7 +531,7 @@ impl Runtime {
         if let Some(seam) = testing::installed() {
             return Ok(withholding(WebClient::with_transport(&entry.url, seam.transport)));
         }
-        web_client(&self.hosts, &entry.url, self.tls)
+        web_client(&self.hosts, &entry.url, &self.connection)
     }
 
     /// The login `fjo web` stores and looks up its session under. Web credentials are
@@ -496,7 +564,7 @@ impl Runtime {
             None => creds.env_secret(&self.hosts, &self.host, Slot::Web)?,
         };
         for kind in creds.take_warnings() {
-            exit::warn(&Error::new(kind), exit::color());
+            exit::warn(&Error::new(kind).on_instance(self.host.as_str()), exit::color());
         }
         // `secret` looks but does not write; `hosts.toml` only changes here, once, regardless of
         // whether a credential was found.
@@ -540,7 +608,7 @@ impl Runtime {
         // the method that changes `hosts.toml`'s bookkeeping is the one that flushes it.
         creds.store_in(&mut self.hosts, &self.host, &login, Slot::Web, &doc, Grant::default())?;
         for kind in creds.take_warnings() {
-            exit::warn(&Error::new(kind), exit::color());
+            exit::warn(&Error::new(kind).on_instance(self.host.as_str()), exit::color());
         }
         Ok(())
     }
@@ -558,9 +626,15 @@ impl Runtime {
 pub struct Located {
     pub api_base: Option<String>,
     pub repo: Option<RepoSlug>,
+    tied: Option<SharedName>,
 }
 
 impl Located {
+    /// [`Runtime::repository_host`]'s refusal, for the dry run of a request about a repository.
+    pub fn settled(&self) -> Result<()> {
+        settled(self.tied.as_ref())
+    }
+
     /// `want_repo` is whether the operation takes the repository from here. Only then is one
     /// that cannot be used, or that contradicts the host, an error, as in the real run.
     pub fn find(globals: &GlobalOpts, want_repo: bool) -> Result<Self> {
@@ -570,11 +644,11 @@ impl Located {
         let git = plain(checkout_git(crate::session::checkout_path(None).as_ref()));
         // The same resolution `Runtime::new` runs, so this names the instance the real command
         // would contact.
-        let (Chosen { host, .. }, resolved) = match locate(globals, &mut hosts, &git, env) {
+        let (Chosen { host, tied, .. }, resolved) = match locate(globals, &mut hosts, &git, env) {
             Ok(found) => found,
             // Asking what a request would be before `auth login` is the point of a dry run.
             Err(e) if matches!(e.kind(), ErrorKind::NoHostConfigured) => {
-                return Ok(Self { api_base: None, repo: flagged });
+                return Ok(Self { api_base: None, repo: flagged, tied: None });
             }
             Err(e) => return Err(e),
         };
@@ -590,6 +664,7 @@ impl Located {
         Ok(Self {
             api_base: hosts.get(&host).map(HostEntry::api_base),
             repo: resolved.map(|c| c.slug),
+            tied,
         })
     }
 }
@@ -638,6 +713,13 @@ fn guarded(cli: GitCli, shown_dir: Option<crate::session::ResolvedPath>) -> Box<
         }
         None => Box::new(plain(cli)),
     }
+}
+
+/// Git in the work directory (`--cwd`, or the current directory), for a command without a
+/// [`Runtime`]: one that reaches no instance, so with none's TLS settings.
+pub fn work_dir_git() -> Box<dyn GitCtx> {
+    let dir = crate::session::checkout_path(None);
+    guarded(checkout_git(dir.as_ref()), dir)
 }
 
 /// `fjo/0.1.0 (forgejo-api 17.0.2)`, so an instance's logs can attribute the traffic.
@@ -703,6 +785,13 @@ pub fn locate(
         // The command named a host fjo does not know. Going on to another one is what nobody
         // asked for.
         Err(e) if repo_names_host(globals, env) => Err(e),
+        // `-R` was typed, so this is about a repository, whichever command it is and however it
+        // reads the flag.
+        Err(e)
+            if globals.repo.is_some() && matches!(*e.kind, ErrorKind::RemoteOnSeveralHosts(_)) =>
+        {
+            Err(e)
+        }
         // No repository here: not a work tree, a remote on a host `hosts.toml` does not know, or
         // two equally plausible remotes. None of those is fatal — `fjo api user` and `fjo repo
         // list` need no repository at all — so `hosts.toml` still answers the host question.
@@ -711,7 +800,31 @@ pub fn locate(
         // repository asks [`Runtime::repo`], which re-runs resolution and renders the full
         // "here is what I tried" list. Raising it here would replace that report with a
         // host complaint on commands that never asked.
-        Err(_) => Ok((resolve_host(globals.host.as_deref(), hosts, env)?, None)),
+        // Of several hosts the checkout may be on, `hosts.toml` picks one for a command about no
+        // repository. That it was a pick is kept, for one that names a repository after all.
+        Err(e) => {
+            let tied = match *e.kind {
+                ErrorKind::RemoteOnSeveralHosts(tied) => Some(tied),
+                _ => None,
+            };
+            match resolve_host(globals.host.as_deref(), hosts, env) {
+                Ok(chosen) => Ok((Chosen { tied, ..chosen }, None)),
+                // They are set up; what is missing is which.
+                Err(none) if matches!(none.kind(), ErrorKind::NoHostConfigured) => {
+                    settled(tied.as_ref())?;
+                    Err(none)
+                }
+                Err(e) => Err(e),
+            }
+        }
+    }
+}
+
+/// An error when `tied` says that the checkout is on one of several hosts.
+fn settled(tied: Option<&SharedName>) -> Result<()> {
+    match tied {
+        Some(tied) => Err(Error::new(ErrorKind::RemoteOnSeveralHosts(tied.clone()))),
+        None => Ok(()),
     }
 }
 
@@ -734,7 +847,7 @@ fn unless_unsaid<T>(found: Result<T>, globals: &GlobalOpts, env: &dyn Env) -> Re
     match found {
         Ok(repo) => Ok(Some(repo)),
         Err(e) => match e.kind() {
-            ErrorKind::Usage(_) => Err(e),
+            ErrorKind::Usage(_) | ErrorKind::RemoteOnSeveralHosts(_) => Err(e),
             _ if matches!(named_repo(globals, env), Ok(None)) => Ok(None),
             _ => Err(e),
         },
@@ -824,6 +937,8 @@ pub struct Chosen {
     /// nowhere when that instance is not known. The token the runner made for the job is for that
     /// instance whatever the user named.
     pub env_secrets_for: EnvSecrets,
+    /// Set when `host` is only the active one, in a checkout that is on one of several.
+    pub tied: Option<SharedName>,
 }
 
 impl Chosen {
@@ -847,7 +962,7 @@ impl Chosen {
                 EnvSecrets { token: by_the_user.clone(), web_session: by_the_user }
             }
         };
-        Self { host, env_secrets_for }
+        Self { host, env_secrets_for, tied: None }
     }
 }
 
@@ -1059,7 +1174,7 @@ pub fn read_token(
 
 /// Write down which credential store answered, so that the next invocation does not pay for a
 /// D-Bus round trip that will not work. Failing to is a warning, not worth failing the command
-/// over.
+/// over; for a file somebody else keeps it is not even that, or every command would say so.
 ///
 /// A dry run writes nothing, this included. (Renewing an OAuth token does save `hosts.toml` in
 /// one, through [`crate::oauth_refresh`]: the old refresh token is spent by then.)
@@ -1067,8 +1182,17 @@ pub fn remember_store(hosts: &mut Hosts) {
     if crate::session::dry_run().is_some() {
         return;
     }
-    if let Err(e) = hosts.save_if_dirty() {
-        exit::warn(&e, exit::color());
+    if hosts.save_failed() {
+        return;
+    }
+    match hosts.save_in_passing() {
+        Err(e)
+            if matches!(
+                e.kind(),
+                ErrorKind::ConfigNotSaved { why: NotSaved::Managed { .. }, .. }
+            ) => {}
+        Err(e) => exit::warn(&e, exit::color()),
+        Ok(()) => {}
     }
 }
 
@@ -1085,10 +1209,18 @@ fn seeded(ctx: Option<RepoContext>) -> OnceCell<RepoContext> {
 }
 
 fn wait_line(n: &WaitNotice) -> String {
+    use forgejo_core::http::retry::RetryReason;
     let why = match n.reason {
-        forgejo_core::http::retry::RetryReason::RateLimited => "rate limited".to_owned(),
-        forgejo_core::http::retry::RetryReason::ServerError(s) => format!("HTTP {s}"),
-        forgejo_core::http::retry::RetryReason::Transport => "connection failed".to_owned(),
+        RetryReason::RateLimited => "rate limited".to_owned(),
+        RetryReason::ServerError(s) => format!("HTTP {s}"),
+        RetryReason::Transport => "connection failed".to_owned(),
+        RetryReason::TimedOut(after) if after.is_zero() => "not answering".to_owned(),
+        RetryReason::TimedOut(after) => {
+            format!(
+                "not answering (http_timeout {})",
+                forgejo_core::types::HttpTimeout::after(after)
+            )
+        }
     };
     format!(
         "{} is {why}; waiting {:.1}s before attempt {} of {}",
@@ -1103,6 +1235,16 @@ fn gone_line(path: &str) -> String {
     format!(
         "DELETE {path} was sent twice, because the answer to the first was lost, and the second \
          found nothing: the first probably worked"
+    )
+}
+
+/// Said once for a host saved with `http://` that sends every request on to `https://`.
+fn upgraded_line(saved: &str, root: &str) -> String {
+    format!(
+        "warning: {} redirects to {root}: each request goes out unencrypted first, with your \
+         credential. Log in at that address and fjo uses it from the start: `{}`",
+        forgejo_core::http::redact::url(saved),
+        render::Command::new("auth login").with_host(root)
     )
 }
 
@@ -1192,32 +1334,73 @@ pub fn diagnostic_color() -> render::Color {
     exit::color()
 }
 
-/// `--insecure-skip-tls-verify` as a policy, warning on stderr the first time it turns
-/// verification off.
+/// How to reach `entry`'s instance: its settings in `hosts.toml` (`ca_file`, `client_cert`,
+/// `client_key`, `headers`, `insecure`), `http_timeout` from `config.toml`, and
+/// `--insecure-skip-tls-verify`, which outranks `insecure`. `None` is a host with no entry
+/// (`nodeinfo` against an unconfigured URL), which gets only the flag.
 ///
-/// The flag is the only way to turn verification off; nothing in the configuration or the
-/// environment does it implicitly. Every client fjo builds for a Forgejo instance takes its policy
-/// from here — the API and web clients and the git subprocesses, through [`Runtime::new`] and
+/// The one constructor. Every client fjo builds for a Forgejo instance takes its connection from
+/// here — the API and web clients and the git subprocesses, through [`Runtime::new`] and
 /// [`Runtime::git_in`], or directly for the commands that run before a runtime can exist (`auth
-/// login`, `auth status`, `nodeinfo` against an unconfigured host) — so the flag is never
-/// accepted and then silently ignored by one of them. The warning is printed once per process
-/// however many of them ask.
+/// login`, `auth status`, `nodeinfo` against an unconfigured host) — so a setting is never
+/// accepted and then silently ignored by one of them. Built per host: `auth status` checks every
+/// configured host in one process, and one host's certificate and headers must not reach another.
+///
+/// Turning certificate checks off warns on stderr, once per process for each place that did it
+/// (the flag, or a host's setting), however many clients ask. A header whose `$NAME` is unset is
+/// dropped with a warning.
 ///
 /// The one exception is `fjo upgrade`, which talks to GitHub rather than to an instance and
 /// always verifies; it says so when given the flag.
-pub fn tls_policy(globals: &GlobalOpts) -> TlsPolicy {
-    static WARNED: std::sync::Once = std::sync::Once::new();
-    if globals.insecure_skip_tls_verify {
-        WARNED.call_once(|| {
-            exit::warn(&Error::new(ErrorKind::TlsVerificationDisabled), exit::color())
-        });
-        TlsPolicy::AcceptInvalidCerts
-    } else {
-        TlsPolicy::Verify
+pub fn connection(
+    globals: &GlobalOpts,
+    config: &Config,
+    entry: Option<&HostEntry>,
+) -> Result<Connection> {
+    let (conn, warnings) = connection_unsaid(globals, config, entry)?;
+    for w in warnings {
+        exit::warn(&Error::new(ErrorKind::from(w)), exit::color());
+    }
+    if let TlsPolicy::AcceptInvalidCerts(source) = conn.tls() {
+        warn_insecure_once(source);
+    }
+    Ok(conn)
+}
+
+/// [`connection`], handing back what it would warn about instead of saying it: for the git
+/// credential helper, whose stderr lands in the middle of git's output and so says each thing on
+/// one line. Certificate checks being off is not among the warnings: [`Connection::tls`] says so.
+pub fn connection_unsaid(
+    globals: &GlobalOpts,
+    config: &Config,
+    entry: Option<&HostEntry>,
+) -> Result<(Connection, Vec<ConnectionWarning>)> {
+    let host = entry.map(|e| &e.name);
+    let spec = ConnectionSpec {
+        host,
+        flag_insecure: globals.insecure_skip_tls_verify,
+        settings: entry.map(|e| &e.settings),
+        timeout: config.http_timeout(host.map(HostKey::as_str)),
+    };
+    Connection::resolve(spec, SYS_ENV)
+}
+
+/// The certificate-checks-off warning, once per process per [`InsecureSource`].
+fn warn_insecure_once(source: &InsecureSource) {
+    if first_sight(source) {
+        let kind = ErrorKind::TlsVerificationDisabled { source: source.clone() };
+        exit::warn(&Error::new(kind), exit::color());
     }
 }
 
-/// An API client builder with fjo's user agent and `tls`, and during a dry run the session's
+/// Whether this process has not yet warned about `source`, recording that it now has.
+fn first_sight(source: &InsecureSource) -> bool {
+    static WARNED: std::sync::Mutex<std::collections::BTreeSet<InsecureSource>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    WARNED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(source.clone())
+}
+
+/// An API client builder with fjo's user agent and `conn`, and during a dry run the session's
 /// log, so that no client a command makes can send a write under `--dry-run`. The one place a
 /// [`Client`] for a command starts.
 ///
@@ -1227,10 +1410,10 @@ pub fn client_builder(
     hosts: &Hosts,
     url: &str,
     creds: impl Into<HttpCredentials>,
-    tls: TlsPolicy,
+    conn: &Connection,
 ) -> ClientBuilder {
     let builder =
-        upkeep_client_builder(hosts, url, creds, tls).on_write(crate::session::note_write);
+        upkeep_client_builder(hosts, url, creds, conn).on_write(crate::session::note_write);
     match crate::session::dry_run() {
         Some(dry_run) => builder.dry_run(dry_run.log()),
         None => builder,
@@ -1244,22 +1427,22 @@ pub fn upkeep_client_builder(
     hosts: &Hosts,
     url: &str,
     creds: impl Into<HttpCredentials>,
-    tls: TlsPolicy,
+    conn: &Connection,
 ) -> ClientBuilder {
     Client::builder(url, creds)
         .neighbours(hosts.urls())
         .user_agent(user_agent())
-        .danger_accept_invalid_certs(tls == TlsPolicy::AcceptInvalidCerts)
+        .connection(conn.clone())
 }
 
-/// A web-route client with fjo's user agent and `tls`, and during a dry run the session's log,
+/// A web-route client with fjo's user agent and `conn`, and during a dry run the session's log,
 /// as [`client_builder`] does for the API: a write over a web session is withheld by the client
 /// itself, whoever sends it. The one place a [`WebClient`] starts.
 ///
 /// Credential upkeep needs no exception here, unlike an OAuth token's: a lapsed session is
 /// renewed by `GET /user/login`, which a dry run sends.
-pub fn web_client(hosts: &Hosts, url: &str, tls: TlsPolicy) -> Result<WebClient> {
-    Ok(withholding(WebClient::with_tls(url, &user_agent(), tls)?.neighbours(hosts.urls())))
+pub fn web_client(hosts: &Hosts, url: &str, conn: &Connection) -> Result<WebClient> {
+    Ok(withholding(WebClient::with_connection(url, &user_agent(), conn)?.neighbours(hosts.urls())))
 }
 
 /// `client`, withholding its writes if this is a dry run, and saying when it sends one.
@@ -1310,6 +1493,7 @@ pub mod testing {
         static PROBE_404: Cell<bool> = const { Cell::new(false) };
         static TERM: RefCell<Option<Term>> = const { RefCell::new(None) };
         static SETTINGS: RefCell<Vec<(&'static str, String)>> = const { RefCell::new(Vec::new()) };
+        static TIED: Cell<bool> = const { Cell::new(false) };
         static WATCH: RefCell<Option<Watch>> = const { RefCell::new(None) };
         static WEB: RefCell<Option<Option<String>>> = const { RefCell::new(None) };
     }
@@ -1330,6 +1514,12 @@ pub mod testing {
         PROBE_404.set(true);
     }
 
+    /// Save a second host at [`BASE`]'s name, on another port, until [`clear`]: a checkout whose
+    /// remote is `git@forge.test:o/r.git` is then on either, and [`BASE`] is only the active one.
+    pub fn tie() {
+        TIED.set(true);
+    }
+
     /// Make every [`Runtime::new`] on this thread use `seam` until [`clear`].
     pub fn install(seam: Seam) {
         SEAM.with(|s| *s.borrow_mut() = Some(seam));
@@ -1338,6 +1528,7 @@ pub mod testing {
     pub fn clear() {
         SEAM.with(|s| *s.borrow_mut() = None);
         PROBE_404.set(false);
+        TIED.set(false);
         TERM.with(|t| *t.borrow_mut() = None);
         SETTINGS.with(|c| c.borrow_mut().clear());
         WEB.with(|w| *w.borrow_mut() = None);
@@ -1379,6 +1570,9 @@ pub mod testing {
         let mut hosts = Hosts::empty_at(&nowhere.join("hosts.toml"));
         let host = hosts.add_host(BASE)?.name.clone();
         hosts.set_active(&host)?;
+        if TIED.get() {
+            hosts.add_host(&format!("{BASE}:3000"))?;
+        }
         let mut config = Config::empty_at(nowhere);
         for (key, value) in SETTINGS.with(|c| c.borrow().clone()) {
             config.set(None, key, &value)?;
@@ -1457,16 +1651,26 @@ pub mod testing {
         }
     }
 
-    pub(super) fn runtime(seam: Seam) -> Result<Runtime> {
-        let (config, hosts) = config()?;
+    pub(super) fn runtime(seam: Seam, globals: &GlobalOpts) -> Result<Runtime> {
+        let (config, mut hosts) = config()?;
         let host =
             hosts.active()?.cloned().ok_or_else(|| Error::new(ErrorKind::NoHostConfigured))?;
-        let client =
-            client_builder(&hosts, BASE, Credentials::new(Auth::token("t")), TlsPolicy::Verify)
-                .transport(seam.transport)
-                .retry(RetryPolicy::none())
-                .probe_404(PROBE_404.get())
-                .build()?;
+        let tied = if TIED.get() {
+            let env = forgejo_core::config::MapEnv::new();
+            locate(globals, &mut hosts, &plain(checkout_git(None)), &env)?.0.tied
+        } else {
+            None
+        };
+        let client = client_builder(
+            &hosts,
+            BASE,
+            Credentials::new(Auth::token("t")),
+            &Connection::default(),
+        )
+        .transport(seam.transport)
+        .retry(RetryPolicy::none())
+        .probe_404(PROBE_404.get())
+        .build()?;
         crate::session::ran_against(&host);
         crate::session::adopt_host_prompt(config.prompt(Some(host.as_str())));
         Ok(Runtime {
@@ -1478,7 +1682,7 @@ pub mod testing {
             term: TERM.with(|t| *t.borrow()).unwrap_or_else(Term::piped),
             git: guarded(checkout_git(crate::session::checkout_path(None).as_ref()), None),
             debug: false,
-            tls: TlsPolicy::Verify,
+            connection: Connection::default(),
             trusted: TrustedRoots::default(),
             git_prompts: false,
             job: None,
@@ -1486,6 +1690,7 @@ pub mod testing {
             env_session: None,
             repo: OnceCell::new(),
             named_by_url: Cell::new(false),
+            tied,
         })
     }
 }
@@ -1787,11 +1992,103 @@ mod tests {
         crate::session::begin(&GlobalOpts::default());
     }
 
+    fn config() -> Config {
+        Config::empty_at(Path::new("/nonexistent/fjo-test"))
+    }
+
     #[test]
-    fn tls_verification_is_off_only_when_the_flag_is_given() {
-        assert_eq!(tls_policy(&GlobalOpts::default()), TlsPolicy::Verify);
+    fn tls_verification_is_off_only_when_the_flag_or_the_setting_says() {
+        let plain = HostEntry::from_input("git.example.org").unwrap();
+        let conn = connection(&GlobalOpts::default(), &config(), Some(&plain)).unwrap();
+        assert_eq!(conn.tls(), &TlsPolicy::Verify);
         let g = GlobalOpts { insecure_skip_tls_verify: true, ..GlobalOpts::default() };
-        assert_eq!(tls_policy(&g), TlsPolicy::AcceptInvalidCerts);
+        let conn = connection(&g, &config(), None).unwrap();
+        assert_eq!(conn.tls(), &TlsPolicy::AcceptInvalidCerts(InsecureSource::Flag));
+
+        let mut entry = HostEntry::from_input("git.example.org").unwrap();
+        entry.settings.insecure = forgejo_core::config::Insecure::SkipVerification;
+        let conn = connection(&GlobalOpts::default(), &config(), Some(&entry)).unwrap();
+        assert_eq!(
+            conn.tls(),
+            &TlsPolicy::AcceptInvalidCerts(InsecureSource::Setting { host: entry.name.clone() })
+        );
+    }
+
+    /// Bug this prevents: a client built beside the seam, which then ignores the host's CA,
+    /// client certificate, headers and stall timeout. Test modules may build their own (over a
+    /// fake transport); shipping code goes through `client_builder`, `upkeep_client_builder` or
+    /// `web_client`. `fjo upgrade` is the one exception: it talks to GitHub, not an instance.
+    #[test]
+    fn no_client_is_built_outside_the_runtime_seam() {
+        const OWNERS: &[&str] = &["runtime.rs", "cmd/support/testing.rs", "cmd/upgrade/mod.rs"];
+        const BUILDERS: &[&str] = &[
+            "Client::builder(",
+            "WebClient::with_",
+            "WebClient::new(",
+            "ReqwestTransport::",
+            "reqwest::Client::builder",
+            "danger_accept_invalid_certs",
+        ];
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut offenders = Vec::new();
+        let mut stack = vec![src.clone()];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                    continue;
+                }
+                let rel = path.strip_prefix(&src).unwrap().to_string_lossy().replace('\\', "/");
+                if !rel.ends_with(".rs") || OWNERS.contains(&rel.as_str()) {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).unwrap();
+                // Unit tests build clients over fake transports; only shipping code counts.
+                let shipping = text.split("#[cfg(test)]\nmod tests").next().unwrap_or("");
+                for (n, line) in shipping.lines().enumerate() {
+                    let code = line.split("//").next().unwrap_or("");
+                    if BUILDERS.iter().any(|b| code.contains(b)) {
+                        offenders.push(format!("{rel}:{}: {}", n + 1, line.trim()));
+                    }
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "build clients through runtime::client_builder:\n{}",
+            offenders.join("\n")
+        );
+    }
+
+    /// Bug this prevents: one connection built from the active host and reused, so host A's
+    /// client certificate and headers reach host B (`auth status` checks every host in one
+    /// process).
+    #[test]
+    fn each_host_gets_its_own_connection() {
+        let mut a = HostEntry::from_input("a.example").unwrap();
+        a.settings.headers.set("X-A: 1".parse().unwrap());
+        let mut b = HostEntry::from_input("b.example").unwrap();
+        b.settings.headers.set("X-B: 2".parse().unwrap());
+        let names = |e: &HostEntry| -> Vec<String> {
+            let conn = connection(&GlobalOpts::default(), &config(), Some(e)).unwrap();
+            conn.header_names().map(ToString::to_string).collect()
+        };
+        assert_eq!(names(&a), ["x-a"]);
+        assert_eq!(names(&b), ["x-b"]);
+    }
+
+    /// Bug this prevents: the warning repeated for every client a command builds, or a second
+    /// source (a host's setting after the flag) swallowed because something already warned.
+    #[test]
+    fn the_tls_warning_names_the_host_setting_once() {
+        let setting = InsecureSource::Setting { host: HostKey::parse("once.example").unwrap() };
+        assert!(first_sight(&setting));
+        assert!(!first_sight(&setting));
+        let other = InsecureSource::Setting { host: HostKey::parse("twice.example").unwrap() };
+        assert!(first_sight(&other));
+        let rendered = render::headline(&ErrorKind::TlsVerificationDisabled { source: setting });
+        assert!(rendered.contains("once.example"), "{rendered}");
     }
 
     #[test]
@@ -1818,6 +2115,9 @@ mod tests {
         assert!(line.contains("git.example.org"), "{line}");
         assert!(line.contains("rate limited"), "{line}");
         assert!(line.contains("attempt 2 of 3"), "{line}");
+        let reason = forgejo_core::http::retry::RetryReason::TimedOut(Duration::from_secs(30));
+        let line = wait_line(&WaitNotice { reason, ..n });
+        assert!(line.contains("is not answering (http_timeout 30s); waiting"), "{line}");
     }
 
     /// The token itself must never appear in a source description; only where it came from.

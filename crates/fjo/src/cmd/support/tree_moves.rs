@@ -107,7 +107,7 @@ pub fn fast_forward_to(git: &dyn GitCtx, branch: &str, target: &str) -> Result<F
             command: format!("git {}", argv.join(" ")),
             stderr: out.stderr.trim().to_owned(),
             status: out.code,
-            unverified: git.unverified(),
+            redirects_off: git.redirects_off(),
         })
     };
     if forgejo_core::context::git::files_in_the_way(&out.stderr).is_some()
@@ -589,7 +589,7 @@ mod tests {
                      checkout:\n\told/file\nAborting"
                 .to_owned(),
             status: Some(1),
-            unverified: false,
+            redirects_off: None,
         });
         let e = in_the_way::<()>(Err(err), "checkout").unwrap_err();
         let said = e.to_string();
@@ -613,7 +613,7 @@ mod tests {
                      switch branches.\nAborting"
                 .to_owned(),
             status: Some(1),
-            unverified: false,
+            redirects_off: None,
         });
         let said = in_the_way::<()>(Err(err), "checkout").unwrap_err().to_string();
         assert!(said.contains("would overwrite 1 untracked or ignored file"), "{said}");

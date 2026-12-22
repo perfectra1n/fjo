@@ -122,7 +122,7 @@ pub fn check_head(
 ///
 /// The pull request's base repository also tells the runtime the instance's `ROOT_URL` root, so
 /// that the git fetches that commonly follow (`pr checkout`, `pr merge -d`) reach it under
-/// `--insecure-skip-tls-verify`; see [`Runtime::learn_instance_root`].
+/// the instance's TLS settings; see [`Runtime::learn_instance_root`].
 pub async fn find(
     rt: &Runtime,
     globals: &GlobalOpts,

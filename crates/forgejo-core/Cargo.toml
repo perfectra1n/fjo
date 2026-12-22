@@ -21,12 +21,17 @@ serde_path_to_error.workspace = true
 toml.workspace = true
 bytes.workspace = true
 reqwest.workspace = true
-# `sync` for the `capabilities` single-flight gate. Named explicitly rather than relied on
-# through tokio-util's feature unification: a transitive feature is not a contract.
-tokio = { workspace = true, features = ["sync"] }
+# `sync` for the `capabilities` single-flight gate, `rt` to sign requests off the runtime's
+# threads, `time` for the stall timeout. Named explicitly rather than relied on through feature unification: a transitive
+# feature is not a contract.
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
 tokio-util.workspace = true
 futures.workspace = true
 http.workspace = true
+http-body.workspace = true
+tower-layer.workspace = true
+tower-service.workspace = true
+hyper-util.workspace = true
 url.workspace = true
 jiff.workspace = true
 secrecy.workspace = true
@@ -36,10 +41,14 @@ etcetera.workspace = true
 thiserror.workspace = true
 anstyle.workspace = true
 sha2.workspace = true
+ssh-key.workspace = true
+signature.workspace = true
 getrandom.workspace = true
 
 [dev-dependencies]
 fjo-testenv.workspace = true
 insta.workspace = true
 tempfile.workspace = true
-tokio = { workspace = true, features = ["rt", "macros", "test-util"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "test-util"] }
+# The TLS end-to-end test's server. Both features are what reqwest already builds rustls with.
+tokio-rustls = { workspace = true, features = ["aws_lc_rs", "tls12"] }

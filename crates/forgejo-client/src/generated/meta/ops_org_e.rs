@@ -93,6 +93,7 @@ pub(super) const OP_EDIT: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("write:organization"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_EDIT_HOOK: OpMeta = OpMeta {
@@ -180,6 +181,7 @@ pub(super) const OP_EDIT_HOOK: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("write:organization"),
+    answers_secret: true,
     deprecated: None,
 };
 pub(super) const OP_EDIT_LABEL: OpMeta = OpMeta {
@@ -267,6 +269,7 @@ pub(super) const OP_EDIT_LABEL: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("write:organization"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_EDIT_TEAM: OpMeta = OpMeta {
@@ -356,5 +359,6 @@ pub(super) const OP_EDIT_TEAM: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("write:organization"),
+    answers_secret: false,
     deprecated: None,
 };

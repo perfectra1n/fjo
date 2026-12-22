@@ -30,6 +30,7 @@ pub(super) const OP_UNBLOCK_USER: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:user"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_UPDATE_AVATAR: OpMeta = OpMeta {
@@ -58,6 +59,7 @@ pub(super) const OP_UPDATE_AVATAR: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:user"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_UPDATE_OAUTH2_APPLICATION: OpMeta = OpMeta {
@@ -115,6 +117,7 @@ pub(super) const OP_UPDATE_OAUTH2_APPLICATION: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("write:user"),
+    answers_secret: true,
     deprecated: None,
 };
 pub(super) const OP_UPDATE_USER_SECRET: OpMeta = OpMeta {
@@ -154,6 +157,7 @@ pub(super) const OP_UPDATE_USER_SECRET: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:user"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_UPDATE_USER_SETTINGS: OpMeta = OpMeta {
@@ -272,6 +276,7 @@ pub(super) const OP_UPDATE_USER_SETTINGS: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("write:user"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_UPDATE_USER_VARIABLE: OpMeta = OpMeta {
@@ -321,5 +326,6 @@ pub(super) const OP_UPDATE_USER_VARIABLE: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:user"),
+    answers_secret: false,
     deprecated: None,
 };

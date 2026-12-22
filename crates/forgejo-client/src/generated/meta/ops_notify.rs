@@ -104,6 +104,7 @@ pub(super) const OP_GET_LIST: OpMeta = OpMeta {
     pagination: Pagination::Paged,
     produces: Produces::Json,
     scope: Some("read:notification"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_GET_REPO_LIST: OpMeta = OpMeta {
@@ -228,6 +229,7 @@ pub(super) const OP_GET_REPO_LIST: OpMeta = OpMeta {
     pagination: Pagination::Paged,
     produces: Produces::Json,
     scope: Some("read:notification"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_GET_THREAD: OpMeta = OpMeta {
@@ -254,6 +256,7 @@ pub(super) const OP_GET_THREAD: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:notification"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_NEW_AVAILABLE: OpMeta = OpMeta {
@@ -269,6 +272,7 @@ pub(super) const OP_NEW_AVAILABLE: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("read:notification"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_READ_LIST: OpMeta = OpMeta {
@@ -333,6 +337,7 @@ pub(super) const OP_READ_LIST: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("write:notification"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_READ_REPO_LIST: OpMeta = OpMeta {
@@ -421,6 +426,7 @@ pub(super) const OP_READ_REPO_LIST: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("write:notification"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_READ_THREAD: OpMeta = OpMeta {
@@ -461,5 +467,6 @@ pub(super) const OP_READ_THREAD: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("write:notification"),
+    answers_secret: false,
     deprecated: None,
 };

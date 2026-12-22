@@ -68,6 +68,7 @@ pub(super) const OP_DELETE_PULL_REVIEW: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_DELETE_PULL_REVIEW_COMMENT: OpMeta = OpMeta {
@@ -144,6 +145,7 @@ pub(super) const OP_DELETE_PULL_REVIEW_COMMENT: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_DELETE_PULL_REVIEW_REQUESTS: OpMeta = OpMeta {
@@ -219,6 +221,7 @@ pub(super) const OP_DELETE_PULL_REVIEW_REQUESTS: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Empty,
     scope: Some("write:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_DISMISS_PULL_REVIEW: OpMeta = OpMeta {
@@ -306,6 +309,7 @@ pub(super) const OP_DISMISS_PULL_REVIEW: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Json,
     scope: Some("write:repository"),
+    answers_secret: false,
     deprecated: None,
 };
 pub(super) const OP_DOWNLOAD_PULL_DIFF_OR_PATCH: OpMeta = OpMeta {
@@ -382,5 +386,6 @@ pub(super) const OP_DOWNLOAD_PULL_DIFF_OR_PATCH: OpMeta = OpMeta {
     pagination: Pagination::None,
     produces: Produces::Text,
     scope: Some("read:repository"),
+    answers_secret: false,
     deprecated: None,
 };

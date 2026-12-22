@@ -300,6 +300,44 @@ pub async fn label_ids(api: &Api, slug: &RepoSlug, names: &[String]) -> Result<V
     ids_among(&repo, &org, slug, names).map_err(|e| or_unread(e, unread))
 }
 
+/// [`label_ids`] for what a new issue or pull request is to carry: refuses two labels that
+/// exclude each other, of which Forgejo would keep the last and say nothing.
+pub async fn labels_to_set(api: &Api, slug: &RepoSlug, names: &[String]) -> Result<Vec<LabelId>> {
+    if names.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (repo, org, unread) = usable_labels(api, slug, names, Matching::IgnoreCase).await?;
+    let named = among(&repo, &org, slug, names).map_err(|e| or_unread(e, unread))?;
+    refuse_exclusive(&named)?;
+    Ok(named.into_iter().map(|l| l.id).collect())
+}
+
+/// Refuse `labels`, which one command adds, when two are of one exclusive scope: an issue carries
+/// one of them at most.
+fn refuse_exclusive(labels: &[&Label]) -> Result<()> {
+    for (i, label) in labels.iter().enumerate() {
+        let Some(scope) = exclusive_scope(label) else { continue };
+        let other = labels[..i]
+            .iter()
+            .find(|other| other.id != label.id && exclusive_scope(other) == Some(scope));
+        if let Some(other) = other {
+            return Err(usage(format!(
+                "labels {:?} and {:?} exclude each other: Forgejo keeps one label of {scope:?} on \
+                 an issue or pull request. Name one of them",
+                other.name, label.name
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The scope that `label` is the only one of on an issue: `prio` for an exclusive `prio/high`
+/// (`ExclusiveScope` in `models/issues/label.go`).
+fn exclusive_scope(label: &Label) -> Option<&str> {
+    let (scope, name) = label.name.rsplit_once('/').filter(|_| label.exclusive)?;
+    (!scope.is_empty() && !name.is_empty()).then_some(scope)
+}
+
 /// The ids of the labels `names` name among `repo` and `org`, the labels [`usable_labels`] read:
 /// the repository's first, then the organization's.
 fn ids_among(
@@ -308,6 +346,16 @@ fn ids_among(
     slug: &RepoSlug,
     names: &[String],
 ) -> Result<Vec<LabelId>> {
+    Ok(among(repo, org, slug, names)?.into_iter().map(|l| l.id).collect())
+}
+
+/// [`ids_among`], the labels themselves.
+fn among<'a>(
+    repo: &'a [Label],
+    org: &'a [Label],
+    slug: &RepoSlug,
+    names: &[String],
+) -> Result<Vec<&'a Label>> {
     let in_repo = LabelScope::Repo(slug.clone());
     let in_org = LabelScope::Org(slug.owner.clone());
     names
@@ -324,7 +372,7 @@ fn ids_among(
                 }
                 found => found.map_err(|miss| (miss, &in_repo)),
             };
-            hit.map(|l| l.id).map_err(|(miss, scope)| {
+            hit.map_err(|(miss, scope)| {
                 miss.into_error(LABEL, name, slug, &scope.collection(), |l| l.id.to_string())
             })
         })
@@ -411,10 +459,10 @@ fn label_name(label: &Label) -> &str {
 
 /// An `--add-label`/`--remove-label` edit, worked out against the labels an issue or pull request
 /// carries now.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct LabelChange {
     /// The `--add-label` labels it does not carry yet, resolved as [`label_ids`] resolves them.
-    pub add: Vec<LabelId>,
+    pub add: Vec<Label>,
     /// The labels it carries whose name a `--remove-label` names.
     pub remove: Vec<LabelId>,
 }
@@ -451,7 +499,10 @@ pub async fn plan_label_change(
     let missing: Vec<String> = labels.add.iter().filter(|n| !attached(n)).cloned().collect();
     let kept = |id: &LabelId| current.iter().any(|l| l.id == *id) && !remove.contains(id);
     let looked_up: Vec<String> = unattached.iter().chain(&missing).cloned().collect();
+    let named = labels.add.iter().filter_map(|n| current.iter().find(|l| same_name_ci(n, &l.name)));
+    let mut asked: Vec<&Label> = named.collect();
     if looked_up.is_empty() {
+        refuse_exclusive(&asked)?;
         return Ok((LabelChange { add: Vec::new(), remove }, Vec::new()));
     }
     let (repo, org, unread) = usable_labels(api, slug, &looked_up, Matching::IgnoreCase).await?;
@@ -464,12 +515,14 @@ pub async fn plan_label_change(
         let e = no_label(&repo, &org).into_error(LABEL, name, slug, &labels, |l| l.id.to_string());
         return Err(or_unread(e, unread));
     }
-    let mut add = Vec::new();
-    for id in ids_among(&repo, &org, slug, &missing).map_err(|e| or_unread(e, unread))? {
-        if !kept(&id) && !add.contains(&id) {
-            add.push(id);
+    let mut add: Vec<Label> = Vec::new();
+    for label in among(&repo, &org, slug, &missing).map_err(|e| or_unread(e, unread))? {
+        asked.push(label);
+        if !kept(&label.id) && !add.iter().any(|l| l.id == label.id) {
+            add.push(label.clone());
         }
     }
+    refuse_exclusive(&asked)?;
     let notes = unattached
         .iter()
         .map(|name| format!("label {name:?} is not attached; nothing to remove"))
@@ -1419,6 +1472,63 @@ mod tests {
         assert!(!e.contains('<'), "a shell reads <id> as a redirect: {e}");
     }
 
+    fn added(change: &LabelChange) -> Vec<LabelId> {
+        change.add.iter().map(|l| l.id).collect()
+    }
+
+    /// Bug this prevents: `-l prio/low -l prio/high` attaching one of the two and saying nothing.
+    #[tokio::test]
+    async fn two_labels_of_one_exclusive_scope_are_refused() {
+        use crate::cmd::support::testing;
+        let label = |id: i64, name: &str, exclusive: bool| serde_json::json!({"id": id, "name": name, "exclusive": exclusive});
+        let all = serde_json::json!([
+            label(1, "prio/low", true),
+            label(2, "prio/high", true),
+            label(3, "prio/later", false),
+            label(4, "Prio/none", true),
+            label(5, "prio/a/b", true),
+            label(6, "/low", true),
+            label(7, "/high", true),
+            label(8, "area/", true),
+        ]);
+        let every: Vec<Label> = serde_json::from_value(all.clone()).unwrap();
+        let body: &'static str = Box::leak(all.to_string().into_boxed_str());
+        let fake = testing::on_fn(testing::transport(), "GET", "/api/v1/repos/o/r/labels", |c| {
+            testing::paged(c, body)
+        });
+        let api = testing::api(std::sync::Arc::new(fake));
+        let slug = RepoSlug::new("o", "r");
+        let names = |names: &[&str]| names.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+
+        for (add, on, refused) in [
+            (&["prio/low", "prio/high"][..], &[][..], true),
+            // One is there already, and asked for again.
+            (&["prio/low", "prio/high"], &[1], true),
+            (&["prio/low", "prio/high"], &[1, 2], true),
+            (&["prio/low", "prio/low"], &[], false),
+            (&["prio/high"], &[1], false),
+            (&["prio/low", "prio/later", "Prio/none", "prio/a/b"], &[], false),
+            (&["/low", "/high", "area/"], &[], false),
+        ] {
+            let on: Vec<Label> =
+                every.iter().filter(|l| on.contains(&l.id.get())).cloned().collect();
+            let add = names(add);
+            let edit = plan_label_change(&api, &slug, &on, SetEdit::new(&add, &[])).await;
+            let create = labels_to_set(&api, &slug, &add).await;
+            assert_eq!((edit.is_err(), create.is_err()), (refused, refused), "{add:?}");
+            for e in [edit.err(), create.err()].into_iter().flatten() {
+                assert_eq!(e.exit_code(), 2);
+                assert!(
+                    e.to_string().contains(r#""prio/low" and "prio/high" exclude each other"#),
+                    "{e}"
+                );
+            }
+        }
+        // Taking one off for the other names each once.
+        let (add, remove) = (names(&["prio/high"]), names(&["prio/low"]));
+        plan_label_change(&api, &slug, &every[..1], SetEdit::new(&add, &remove)).await.unwrap();
+    }
+
     /// Bug this prevents: an edit that re-resolved the labels already attached by name. An
     /// organization label (`Bug`, 10) was swapped for the repository label of the same name (1),
     /// and two attached labels sharing a name (`dup`, 2 and 3) made every edit fail as ambiguous.
@@ -1442,18 +1552,18 @@ mod tests {
         let ids = |ids: &[i64]| ids.iter().copied().map(LabelId::new).collect::<Vec<_>>();
 
         let c = change(&["org-only"], &[]).await.unwrap();
-        assert_eq!((c.add, c.remove), (ids(&[11]), ids(&[])));
+        assert_eq!((added(&c), c.remove), (ids(&[11]), ids(&[])));
 
         // Removing by name takes off every attached label called that, and reads nothing.
         let before = fake.calls().len();
         let c = change(&[], &["DUP"]).await.unwrap();
-        assert_eq!((c.add, c.remove), (ids(&[]), ids(&[2, 3])));
+        assert_eq!((added(&c), c.remove), (ids(&[]), ids(&[2, 3])));
         assert_eq!(fake.calls().len(), before, "a removal needs no lookup");
 
         // Adding a name already attached is a no-op, rather than an ambiguous `dup`; removing a
         // label that exists but is not attached removes nothing.
         let c = change(&["dup", "bug"], &["org-only"]).await.unwrap();
-        assert_eq!((c.add, c.remove), (ids(&[]), ids(&[])));
+        assert_eq!((added(&c), c.remove), (ids(&[]), ids(&[])));
 
         // Removing a name no label has is refused, naming the labels there are.
         let err = change(&[], &["nope"]).await.unwrap_err();
@@ -1490,7 +1600,7 @@ mod tests {
         let (remove, add) = (owned(&["dup", "bug"]), owned(&["org-only"]));
         let (c, notes) =
             plan_label_change(&api, &slug, &current, SetEdit::new(&add, &remove)).await.unwrap();
-        assert_eq!((c.add, c.remove), (vec![LabelId::new(11)], vec![LabelId::new(10)]));
+        assert_eq!((added(&c), c.remove), (vec![LabelId::new(11)], vec![LabelId::new(10)]));
         assert_eq!(reads(&fake), (1, 1), "{:?}", fake.calls());
         assert_eq!(notes, [r#"label "dup" is not attached; nothing to remove"#]);
 

@@ -11,8 +11,10 @@ use std::str::FromStr;
 
 use clap::Args as ClapArgs;
 use forgejo_client::Api;
+use forgejo_client::query::{IssueListIssuesQuery, RepoGetSingleCommitQuery};
 use forgejo_core::error::render::{Carried, Command};
-use forgejo_core::error::{Error, Result};
+use forgejo_core::error::{Error, ErrorKind, Result, TargetsPhase};
+use forgejo_core::http::Paging;
 use forgejo_core::types::ids::{IssueIndex, LabelId};
 use forgejo_core::types::{RepoSlug, Timestamp, same_name_ci};
 use forgejo_model::{Issue, IssueMeta, PullRequest};
@@ -22,7 +24,7 @@ use serde::ser::SerializeMap;
 use serde::{Serialize, Serializer};
 
 use crate::args::{DueDay, Refusal};
-use crate::cmd::support::steps::Steps;
+use crate::cmd::support::steps::{self, Steps};
 use crate::cmd::support::{self, Compare, SetEdit};
 use crate::output::Term;
 
@@ -95,19 +97,33 @@ impl Serialize for Due {
 }
 
 /// The UTC offset the server of `slug` writes its timestamps with: that of `known`, one it wrote, or
-/// else of one of the repository's. `None` when that cannot be read, which costs a due date half a
-/// day and nothing else.
+/// else of the repository, or of an issue of it for a token that may read those alone. `None`, which
+/// is said, when neither can be read: a due date then ends up to a day early.
 pub async fn offset_of(api: &Api, slug: &RepoSlug, known: Option<Timestamp>) -> Option<Offset> {
     if let Some(offset) = known.and_then(Timestamp::offset) {
         return Some(offset);
     }
-    let repo = api.repo().get(&slug.owner, &slug.name).await.ok()?;
-    repo.created_at?.offset()
+    let (owner, name) = (&slug.owner, &slug.name);
+    let repo = api.repo().get(owner, name).await.ok();
+    let mut offset = repo.and_then(|repo| repo.created_at?.offset());
+    if offset.is_none() {
+        let query = IssueListIssuesQuery::default().with_state("all");
+        let one = Paging { limit: Some(1), per_page: Some(1) };
+        let issues = api.issue().list_issues_page(owner, name, &query, one).await.ok();
+        offset = issues.and_then(|(issues, _)| issues.first()?.created_at?.offset());
+    }
+    if offset.is_none() {
+        support::warn(&format!(
+            "the time zone of the server could not be read from {slug}, so the due date ends up to \
+             a day early"
+        ));
+    }
+    offset
 }
 
 // ------------------------------------------------------------------------------------ ref
 
-/// The branch or tag an issue refers to. Never empty: an empty one is how the API clears it.
+/// The branch, tag or commit an issue refers to. Never empty: an empty one is how the API clears it.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(transparent)]
 pub struct IssueRef(String);
@@ -119,10 +135,20 @@ impl IssueRef {
 }
 
 impl IssueRef {
-    /// Refuse a ref that names no branch or tag of `slug`: Forgejo stores whatever it is given, and
+    /// Refuse a ref that names no branch, tag or commit of `slug`: Forgejo stores whatever it is given, and
     /// links the issue to a page that is not there. A caller who may not read the code is not told.
     pub async fn check(&self, api: &Api, slug: &RepoSlug) -> Result<()> {
         let (owner, repo, api) = (&slug.owner, &slug.name, api.repo());
+        if is_commit(&self.0) {
+            let query = RepoGetSingleCommitQuery::default().with_files(false).with_stat(false);
+            let query = query.with_verification(false);
+            return match api.get_single_commit(owner, repo, &self.0, &query).await {
+                Err(e) if e.answered_not_found() => {
+                    Err(support::usage(format!("{slug} has no commit {}", self.0)))
+                }
+                _ => Ok(()),
+            };
+        }
         let missing = |what: &str, list: &str| {
             let list = support::command(list).with_repo(slug);
             support::usage(format!("{slug} has no {what} called {:?}; see `{list}`", self.0))
@@ -148,12 +174,21 @@ impl IssueRef {
     }
 }
 
+/// Whether Forgejo links an issue's ref to a commit: 40 digits, also where commits have 64
+/// (`RefURL` in `modules/git/ref.go`). It takes a short one for a commit too, which may be a branch's
+/// name, so that is looked up as one.
+fn is_commit(name: &str) -> bool {
+    name.len() == 40 && name.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 impl FromStr for IssueRef {
     type Err = Refusal;
 
     fn from_str(text: &str) -> std::result::Result<Self, Refusal> {
         match text.trim() {
-            "" => Err(Refusal::new("a branch or tag is needed")),
+            "" => Err(Refusal::new("a branch, tag or commit is needed")),
+            // Forgejo knows it by its small letters alone.
+            sha if is_commit(sha) => Ok(Self(sha.to_ascii_lowercase())),
             name => Ok(Self(name.to_owned())),
         }
     }
@@ -162,7 +197,7 @@ impl FromStr for IssueRef {
 /// `--ref` on `issue edit`, or its removal.
 #[derive(Debug, Default, ClapArgs)]
 pub struct RefEdit {
-    /// Set the branch the issue refers to; a tag is refs/tags/NAME
+    /// Set the branch, or commit by its full SHA, the issue refers to; a tag is refs/tags/NAME
     #[arg(long = "ref", value_name = "BRANCH")]
     pub set: Option<IssueRef>,
 
@@ -496,9 +531,10 @@ impl Links {
 }
 
 /// Refuse a repository that has issue dependencies switched off. Forgejo answers a change to one
-/// there with the 404 of an issue that does not exist, and a new issue would be made by then.
+/// there with the 404 of an issue that does not exist, and a new issue would be made by then. One
+/// that cannot be read, for which a token that may write issues is not enough, is not refused.
 async fn dependencies_are_on(api: &Api, slug: &RepoSlug) -> Result<()> {
-    let repo = api.repo().get(&slug.owner, &slug.name).await?;
+    let Ok(repo) = api.repo().get(&slug.owner, &slug.name).await else { return Ok(()) };
     match repo.internal_tracker.and_then(|tracker| tracker.enable_issue_dependencies) {
         Some(false) => Err(support::usage(format!(
             "issue dependencies are switched off in {slug}; an administrator of the repository \
@@ -514,10 +550,7 @@ pub async fn explained(api: &Api, slug: &RepoSlug, e: Error) -> Error {
     if !e.answered_not_found() {
         return e;
     }
-    match dependencies_are_on(api, slug).await {
-        Err(off) if matches!(off.kind(), forgejo_core::error::ErrorKind::Usage(_)) => off,
-        _ => e,
-    }
+    dependencies_are_on(api, slug).await.err().unwrap_or(e)
 }
 
 fn ask(cmd: Command, link: Link) -> Command {
@@ -610,8 +643,8 @@ impl Rest {
 
     /// `step` failed with `e`; `flags` adds to the `edit` command what asks for it again.
     ///
-    /// The error itself, at once, when nothing at all was done: running the command again repeats
-    /// nothing. A write that a dry run withheld is no failure, and the next one is shown too.
+    /// The error itself, at once, when nothing at all was done or tried before it: running the
+    /// command again repeats nothing. A write that a dry run withheld is no failure, and the next one is shown too.
     pub fn failed(
         &mut self,
         step: String,
@@ -661,7 +694,8 @@ impl Rest {
             self.withheld.get_or_insert(e);
             return Ok(false);
         }
-        if !self.steps.reports(&e) {
+        // After another failure the rest is tried too, so that the report leaves none out.
+        if self.failed.is_empty() && !self.steps.reports(&e) {
             return Err(e);
         }
         self.failed.push((step, e));
@@ -673,11 +707,19 @@ impl Rest {
         if self.failed.is_empty() {
             return self.withheld.map_or(Ok(()), Err);
         }
-        let again = self.asked.then(|| self.again.into());
-        match self.steps.several(self.failed, again.into_iter().chain(self.others)) {
-            Ok(e) => Err(e),
-            Err(failed) => failed.into_iter().next().map_or(Ok(()), |(_, e)| Err(e)),
+        let again = self.asked.then_some(self.again);
+        let retry = again.clone().map(Carried::from).into_iter().chain(self.others);
+        let mut failed = match self.steps.several(self.failed, retry) {
+            Ok(e) => return Err(e),
+            Err(failed) => failed,
+        };
+        // Nothing was done. The commands besides `again` only show what was.
+        if failed.len() == 1 {
+            return failed.pop().map_or(Ok(()), |(_, e)| Err(e));
         }
+        let failed = steps::failures(failed);
+        let (phase, total, retry) = (TargetsPhase::Act, failed.len(), again.into_iter().collect());
+        Err(Error::new(ErrorKind::TargetsFailed { phase, failed, total, retry }))
     }
 }
 
@@ -702,6 +744,7 @@ pub struct Asked {
 pub struct Got {
     labels: Vec<LabelId>,
     milestone: i64,
+    milestone_title: String,
     assignees: Vec<String>,
     due: Option<Timestamp>,
     base: String,
@@ -712,6 +755,7 @@ impl From<&Issue> for Got {
         Self {
             labels: issue.labels.iter().map(|l| l.id).collect(),
             milestone: issue.milestone.as_ref().map_or(0, |m| m.id.get()),
+            milestone_title: issue.milestone.as_ref().map(|m| m.title.clone()).unwrap_or_default(),
             assignees: issue.assignees.iter().map(|u| u.login.clone()).collect(),
             due: issue.due_date.filter(|t| !t.is_unset()),
             base: String::new(),
@@ -724,6 +768,7 @@ impl From<&PullRequest> for Got {
         Self {
             labels: pr.labels.iter().map(|l| l.id).collect(),
             milestone: pr.milestone.as_ref().map_or(0, |m| m.id.get()),
+            milestone_title: pr.milestone.as_ref().map(|m| m.title.clone()).unwrap_or_default(),
             assignees: pr.assignees.iter().map(|u| u.login.clone()).collect(),
             due: pr.due_date.filter(|t| !t.is_unset()),
             base: pr.base.as_ref().map(|b| b.r#ref.clone()).unwrap_or_default(),
@@ -760,7 +805,8 @@ impl fmt::Display for LeftOut {
 
 impl Asked {
     /// The parts that are not `now` as asked, but as they were `before`; `None` when nothing is.
-    /// One that somebody else changed meanwhile counts as changed, where `before` is known.
+    /// One that somebody else changed meanwhile counts as changed, where `before` is known: for the
+    /// milestone see [`Asked::moved`].
     pub fn left_out(&self, before: Option<&Got>, now: &Got) -> Option<LeftOut> {
         let ids = |a: &[LabelId], b: &[LabelId]| same_set(a, b, |a, b| a == b);
         let names = |a: &[String], b: &[String]| same_set(a, b, |a, b| same_name_ci(a, b));
@@ -796,14 +842,22 @@ impl Asked {
         (!left.is_empty()).then_some(LeftOut(left))
     }
 
-    /// Whether any part was made, `left` not being so.
-    pub fn made_any(&self, left: Option<&LeftOut>) -> bool {
+    /// The error of an edit of `this` that finds it in another milestone than was asked for and than
+    /// it was in `before`: `None` when it is not.
+    pub fn moved(&self, this: IssueIndex, before: Option<&Got>, now: &Got) -> Option<Error> {
+        let (asked, before) = (self.milestone?, before?.milestone);
+        let elsewhere = now.milestone != asked && now.milestone != before;
+        elsewhere.then(|| moved(this, Some(now.milestone_title.as_str()).filter(|t| !t.is_empty())))
+    }
+
+    /// Whether any part was made, `left` and, with `moved`, the milestone not being so.
+    pub fn made_any(&self, left: Option<&LeftOut>, moved: bool) -> bool {
         let Self { labels, milestone, assignees, due, base } = self;
         [labels.is_some(), milestone.is_some(), assignees.is_some(), due.is_some(), base.is_some()]
             .into_iter()
             .filter(|asked| *asked)
             .count()
-            > left.map_or(0, |left| left.0.len())
+            > left.map_or(0, |left| left.0.len()) + usize::from(moved)
     }
 }
 
@@ -821,6 +875,14 @@ pub fn not_made_while_locked(what: &LeftOut, this: IssueIndex, unlock: &Command)
     ))
 }
 
+/// The error of a change of milestone that finds `this` in `now`, where somebody else put it.
+pub fn moved(this: IssueIndex, now: Option<&str>) -> Error {
+    let now = now.map_or("no milestone".to_owned(), |title| format!("milestone {title:?}"));
+    support::usage(format!(
+        "#{this} is now in {now}: somebody else changed its milestone at the same time"
+    ))
+}
+
 /// The error of an edit that Forgejo answered with success and left `what` out of.
 pub fn not_made(what: impl fmt::Display, slug: &RepoSlug) -> Error {
     support::usage(format!(
@@ -833,7 +895,6 @@ pub fn not_made(what: impl fmt::Display, slug: &RepoSlug) -> Error {
 mod tests {
     use std::sync::Arc;
 
-    use forgejo_core::error::ErrorKind;
     use forgejo_core::http::FakeTransport;
     use forgejo_core::http::transport::{Canned, RecordedCall};
     use serde_json::json;
@@ -843,6 +904,7 @@ mod tests {
 
     const ISSUES: &str = "/api/v1/repos/o/r/issues";
     const PULL: &str = "/api/v1/repos/o/r/pulls/6";
+    const LABELS: &str = "/api/v1/repos/o/r/labels";
 
     fn at(n: &str) -> String {
         format!("{ISSUES}/{n}")
@@ -882,9 +944,7 @@ mod tests {
         let fake = t::on(fake, "GET", PULL, Canned::json(200, pull));
         let fake = t::on_fn(fake, "PATCH", PULL, patched(serde_json::from_str(pull).unwrap()));
         let fake = t::on(fake, "PATCH", &at("6"), Canned::json(201, r#"{"id":61,"number":6}"#));
-        t::on_fn(fake, "GET", "/api/v1/repos/o/r/labels", |c| {
-            t::paged(c, r#"[{"id":2,"name":"bug"}]"#)
-        })
+        t::on_fn(fake, "GET", LABELS, |c| t::paged(c, r#"[{"id":2,"name":"bug"}]"#))
     }
 
     /// `was` with the texts and the due date a `PATCH` sends: what Forgejo leaves out for some is
@@ -992,6 +1052,10 @@ mod tests {
             ("main", ""),
             ("refs/heads/main", ""),
             ("refs/tags/v1", ""),
+            ("ABCDEF0123456789abcdef0123456789abcdef01", ""),
+            ("0000000000000000000000000000000000000000", "o/r has no commit 0000000"),
+            // Its start alone is looked for as a branch.
+            ("abcdef0", "has no branch called"),
             // Not told apart from one that is there.
             ("closed", ""),
         ] {
@@ -1000,6 +1064,9 @@ mod tests {
                 let fake = t::on(server(), "GET", &there("branches/main"), Canned::json(200, "{}"));
                 let fake = t::on(fake, "GET", &there("tags/v1"), Canned::json(200, "{}"));
                 let fake = t::on(fake, "GET", &there("branches/closed"), Canned::json(403, "{}"));
+                let sha = "abcdef0123456789abcdef0123456789abcdef01";
+                let commit = there(&format!("git/commits/{sha}"));
+                let fake = t::on(fake, "GET", &commit, Canned::json(200, "{}"));
                 let made = Canned::json(201, r#"{"id":90,"number":9,"title":"T"}"#);
                 let fake = Arc::new(t::on(fake, "POST", ISSUES, made));
                 let argv: Vec<&str> =
@@ -1103,6 +1170,30 @@ mod tests {
             assert_eq!(e.exit_code(), 2, "{argv:?}: {e:?}");
             assert!(e.to_string().contains("switched off in o/r"), "{argv:?}: {e}");
             assert_eq!(writes(&fake).len(), *sent, "{argv:?}");
+        }
+    }
+
+    /// Bug this prevents: `issue create --blocked-by` refused for a token that may write issues but
+    /// not read the repository, which only the check beforehand needs, and a due date that is half
+    /// a day early for it, with nothing said, though an issue tells the server's time zone.
+    #[test]
+    fn a_repository_that_cannot_be_read_stops_nothing() {
+        let no = r#"{"message":"token does not have at least one of required scope(s)"}"#;
+        let old = r#"[{"id":10,"number":1,"title":"T","created_at":"2026-01-02T03:04:05-05:00"}]"#;
+        for (issues, due) in
+            [(old, "2026-12-31T23:59:59-04:00"), ("[]", "2026-12-31T23:59:59+13:00")]
+        {
+            let fake = t::on(t::transport(), "GET", "/api/v1/repos/o/r", Canned::json(403, no));
+            let fake = t::on(fake, "GET", ISSUES, t::one_page(issues));
+            let fake = Arc::new(with(fake, true));
+            let argv = ["issue", "edit", "5", "--add-blocks", "7", "--deadline", "2026-12-31"];
+            let argv: Vec<&str> = argv.into_iter().chain(["-R", "o/r"]).collect();
+            let t::Said { result, err: said, .. } = t::run_both(&argv, &fake, t::checkout);
+            result.expect("both were made");
+            let wrote = writes(&fake);
+            assert_eq!(wrote[0], format!(r#"PATCH issues/5 {{"due_date":"{due}"}}"#));
+            assert!(wrote[1].starts_with("POST issues/5/blocks"), "{wrote:?}");
+            assert_eq!(said.contains("time zone of the server"), issues == "[]", "{said}");
         }
     }
 
@@ -1271,6 +1362,154 @@ mod tests {
         }
     }
 
+    /// Bug this prevents: of several steps that failed only one named, the last to be tried or the
+    /// first, where none of them had gone through.
+    #[test]
+    fn every_failure_is_listed_though_nothing_was_done() {
+        for (command, number) in [("pr", "6"), ("issue", "5")] {
+            let there = json!({"id": 60, "number": 6, "title": "T", "state": "open",
+                "labels": [{"id": 3, "name": "old"}, {"id": 4, "name": "older"}]});
+            let no = || Canned::json(403, r#"{"message":"no"}"#);
+            let labels = format!("{}/labels", at(number));
+            let own = if command == "pr" { PULL.to_owned() } else { at("5") };
+            let fake = t::on(t::transport(), "GET", &own, Canned::json(200, there.to_string()));
+            let fake = t::on(fake, "PATCH", &own, no());
+            let fake = t::on(fake, "POST", &labels, no());
+            let fake = t::on(fake, "DELETE", &format!("{labels}/old"), no());
+            let fake = t::on(fake, "DELETE", &format!("{labels}/older"), no());
+            let fake = Arc::new(with(fake, true));
+            let edit = [command, "edit", number, "-R", "o/r"];
+            let wanted = "--add-label bug --remove-label old --remove-label older";
+            let argv: Vec<&str> = edit.into_iter().chain(wanted.split(' ')).collect();
+            for (more, steps) in [(&[][..], 3), (&["--title", "N"], 4)] {
+                let argv: Vec<&str> = argv.iter().chain(more).copied().collect();
+                let e = t::run_said(&argv, fake.clone(), t::checkout).0.expect_err("refused");
+                let ErrorKind::TargetsFailed { failed, total, retry, .. } = e.kind() else {
+                    panic!("{e:?}")
+                };
+                assert_eq!((failed.len(), *total), (steps, steps), "{e:?}");
+                assert_eq!(e.exit_code(), failed[0].1.exit);
+                let asked = argv[5..].join(" ");
+                let [retry] = retry.as_slice() else { panic!("{retry:?}") };
+                assert!(retry.to_string().ends_with(&asked), "{retry}");
+            }
+        }
+    }
+
+    /// Bug this prevents: a label reported as removed, and still there, when the other request of
+    /// the edit was not answered: only the issue says so, and it was not read.
+    #[test]
+    fn a_removal_is_confirmed_without_the_answer_to_the_patch() {
+        let labels = |on: bool| {
+            let on: &[_] = if on { &[json!({"id": 3, "name": "old"})] } else { &[] };
+            json!({"id": 60, "number": 6, "title": "T", "state": "open", "labels": on}).to_string()
+        };
+        for (command, number) in [("pr", "6"), ("issue", "5")] {
+            let own = if command == "pr" { PULL.to_owned() } else { at("5") };
+            // What the reading after the failed request says, and the step that fails for it.
+            let cases = [
+                (Canned::json(200, labels(false)), None),
+                (Canned::json(200, labels(true)), Some("remove label old".to_owned())),
+                (
+                    Canned::json(500, r#"{"message":"no"}"#),
+                    Some(format!("confirm that #{number} no longer has label old")),
+                ),
+            ];
+            for (after, step) in cases {
+                let get = || "GET".parse().unwrap();
+                let first = Canned::json(200, labels(true));
+                let fake = if command == "pr" {
+                    let fake = t::on(t::transport(), "GET", PULL, first);
+                    t::on(fake, "GET", &at("6"), after)
+                } else {
+                    t::transport().on_sequence(get(), &own, vec![first, after])
+                };
+                let fake = t::on(fake, "PATCH", &own, Canned::json(500, r#"{"message":"no"}"#));
+                let gone = format!("{}/labels/old", at(number));
+                let fake = t::on(fake, "DELETE", &gone, t::empty());
+                // Another label is called by its number, so it cannot be taken off by that.
+                let named = r#"[{"id":3,"name":"old"},{"id":9,"name":"3"}]"#;
+                let fake = t::on_fn(fake, "GET", LABELS, move |c| t::paged(c, named));
+                let fake = Arc::new(with(fake, true));
+                let argv = [command, "edit", number, "--remove-label", "old", "--title", "N"];
+                let argv: Vec<&str> = argv.into_iter().chain(["-R", "o/r"]).collect();
+                let e = t::run_said(&argv, fake, t::checkout).0.expect_err("no answer");
+                let failed: Vec<&str> = match (e.kind(), &step) {
+                    (ErrorKind::PartlyDone { failed, .. }, _)
+                    | (ErrorKind::TargetsFailed { failed, .. }, Some(_)) => {
+                        failed.iter().map(|(step, _)| step.as_str()).collect()
+                    }
+                    _ => panic!("{e:?}"),
+                };
+                let patch = format!("make the other changes to #{number}");
+                let wanted: Vec<&str> =
+                    [Some(patch.as_str()), step.as_deref()].into_iter().flatten().collect();
+                assert_eq!(failed, wanted, "{e:?}");
+            }
+        }
+    }
+
+    /// Bug this prevents: an issue or a pull request made with one of two labels that exclude each
+    /// other, by a command that looks its labels up without comparing them.
+    #[test]
+    fn labels_that_exclude_each_other_are_refused_before_anything_is_written() {
+        for argv in [
+            &["issue", "create", "--title", "T", "-b", "x", "-l", "prio/low", "-l", "prio/high"][..],
+            &["issue", "edit", "5", "--add-label", "prio/low", "--add-label", "prio/high"],
+            &[
+                "pr",
+                "create",
+                "-B",
+                "main",
+                "-H",
+                "x",
+                "--title",
+                "T",
+                "-b",
+                "",
+                "-l",
+                "prio/low",
+                "-l",
+                "prio/high",
+            ],
+            &["pr", "edit", "6", "--add-label", "prio/low", "--add-label", "prio/high"],
+        ] {
+            let fake = t::on_fn(t::transport(), "GET", LABELS, |c| {
+                t::paged(
+                    c,
+                    r#"[{"id":3,"name":"prio/low","exclusive":true},{"id":4,"name":"prio/high","exclusive":true}]"#,
+                )
+            });
+            let fake = Arc::new(with(fake, true));
+            let argv: Vec<&str> = argv.iter().copied().chain(["-R", "o/r"]).collect();
+            let e = t::run_said(&argv, fake.clone(), t::checkout).0.expect_err("refused");
+            assert!(e.to_string().contains("exclude each other"), "{argv:?}: {e}");
+            assert_eq!((e.exit_code(), writes(&fake).len()), (2, 0), "{argv:?}");
+        }
+    }
+
+    /// Bug this prevents: "Updated" for a label that Forgejo left out of the ones it answers.
+    #[test]
+    fn a_label_that_forgejo_leaves_out_is_said() {
+        for (command, number) in [("pr", "6"), ("issue", "5")] {
+            let labels = r#"[{"id":2,"name":"bug"},{"id":3,"name":"prio/low","exclusive":true}]"#;
+            let fake = t::on_fn(t::transport(), "GET", LABELS, move |c| t::paged(c, labels));
+            let path = format!("{}/labels", at(number));
+            let only = Canned::json(200, r#"[{"id":2,"name":"bug"}]"#);
+            let fake = Arc::new(with(t::on(fake, "POST", &path, only), true));
+            let argv = [command, "edit", number, "--add-label", "bug", "--add-label", "prio/low"];
+            let argv: Vec<&str> = argv.into_iter().chain(["-R", "o/r"]).collect();
+            let e = t::run_said(&argv, fake, t::checkout).0.expect_err("one is not on");
+            let ErrorKind::PartlyDone { what, failed, retry, .. } = e.kind() else {
+                panic!("{e:?}")
+            };
+            assert_eq!(what, &format!("label bug was added to #{number}"));
+            assert_eq!(failed[0].0, format!("add label prio/low to #{number}"));
+            let retry = retry[0].to_string();
+            assert!(retry.ends_with("-R o/r --add-label prio/low"), "{retry}");
+        }
+    }
+
     /// Bug this prevents: an answer that could not be read back after a label was changed ending
     /// the command, with the dependencies it had not come to named nowhere.
     #[test]
@@ -1284,7 +1523,8 @@ mod tests {
                 vec![Canned::json(200, there), Canned::json(500, r#"{"message":"no"}"#)],
             );
             let fake = with(fake, true);
-            let fake = Arc::new(t::on(fake, "POST", &labels, Canned::json(200, "[]")));
+            let bug = r#"[{"id":2,"name":"bug"}]"#;
+            let fake = Arc::new(t::on(fake, "POST", &labels, Canned::json(200, bug)));
             let argv =
                 [command, "edit", number, "--add-label", "bug", "--add-blocks", "7", "-R", "o/r"];
             let e = t::run_said(&argv, fake.clone(), t::checkout).0.expect_err("not read back");
@@ -1298,6 +1538,42 @@ mod tests {
                 "{retry:?}"
             );
             assert_eq!(writes(&fake).len(), 2);
+        }
+    }
+
+    /// Bug this prevents: an account that may write told that it "cannot write", or "Updated", when
+    /// somebody else moved the issue to a third milestone at the same moment.
+    #[test]
+    fn a_milestone_somebody_else_changed_is_named() {
+        for (command, number) in [("pr", "6"), ("issue", "5")] {
+            let own = if command == "pr" { PULL.to_owned() } else { at("5") };
+            let within = |id: i64, title: &str| {
+                json!({"id": 60, "number": number.parse::<i64>().unwrap(), "title": "N",
+                    "state": "open", "milestone": {"id": id, "title": title}})
+                .to_string()
+            };
+            let stones =
+                r#"[{"id":4,"title":"1.0"},{"id":5,"title":"2.0"},{"id":6,"title":"3.0"}]"#;
+            let run = |(id, title): (i64, &str), more: &[&str]| {
+                let fake = t::on(t::transport(), "GET", &own, Canned::json(200, within(4, "1.0")));
+                let fake = t::on(fake, "PATCH", &own, Canned::json(201, within(id, title)));
+                let path = "/api/v1/repos/o/r/milestones";
+                let fake = t::on(fake, "GET", path, t::one_page(stones));
+                let argv = [command, "edit", number, "-m", "2.0", "-R", "o/r"];
+                let argv: Vec<&str> = argv.iter().chain(more).copied().collect();
+                t::run_said(&argv, Arc::new(with(fake, true)), t::checkout).0
+            };
+            run((5, "2.0"), &[]).expect("as asked");
+            let e = run((6, "3.0"), &[]).expect_err("elsewhere").to_string();
+            assert!(e.contains(&format!(r#"#{number} is now in milestone "3.0""#)), "{e}");
+            assert!(!e.contains("cannot write"), "{e}");
+            let e = run((4, "1.0"), &[]).expect_err("not changed").to_string();
+            assert!(e.contains("cannot write"), "{e}");
+
+            let e = run((6, "3.0"), &["--title", "N"]).expect_err("one part");
+            let ErrorKind::PartlyDone { failed, retry, .. } = e.kind() else { panic!("{e:?}") };
+            assert_eq!((failed.len(), &*failed[0].0), (1, "change the milestone"));
+            assert!(retry[0].to_string().ends_with("--milestone 2.0"), "{retry:?}");
         }
     }
 

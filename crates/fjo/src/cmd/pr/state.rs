@@ -124,7 +124,11 @@ pub async fn run_close(rt: &Runtime, globals: &GlobalOpts, args: &CloseArgs) -> 
             close(rt, globals, &api, &found, args, &mut steps).await?;
         }
         match head {
-            Some(head) => head.carry_out(rt.term(), &api, &found.slug, &steps).await,
+            Some(head) => {
+                let again = support::command("pr close").operand(&number.to_string());
+                let again = again.with_repo(&found.slug).flag("--delete-branch");
+                head.carry_out(rt.term(), &api, (&found.slug, again), &steps).await
+            }
             None => Ok(()),
         }
     })
@@ -639,53 +643,10 @@ async fn issue_id(
     Ok(Some(api.issue().get_issue(owner, name, found.index()).await?.id))
 }
 
-/// The pull request as it now is, or nothing when it cannot be read, which is recorded in `rest`
-/// with `view`, the command that reads it.
-async fn read_back(
-    At { api, slug, .. }: At<'_>,
-    number: IssueIndex,
-    view: Command,
-    rest: &mut Rest,
-) -> Result<Option<PullRequest>> {
-    match api.repo().get_pull_request(&slug.owner, &slug.name, number.get()).await {
-        Ok(pr) => Ok(Some(pr)),
-        Err(e) => {
-            rest.failed_apart(&format!("read #{number} back"), e, Some(view.into()))?;
-            Ok(None)
-        }
-    }
-}
-
 /// The due date `args` set or clear, in the server's zone, or nothing when they leave it.
 async fn due_after(api: &Api, slug: &RepoSlug, args: &EditArgs, pr: &PullRequest) -> Option<Due> {
     let due = args.due.change()?;
     Some(due.on_server(offset_of(api, slug, pr.created_at).await))
-}
-
-/// Send `body`, the `PATCH` of what was `asked` of `pr`. Answers the pull request as it then is and
-/// whether Forgejo answered with it; what became of each change is recorded in `rest`.
-async fn set_fields(
-    rt: &Runtime,
-    slug: &RepoSlug,
-    args: &EditArgs,
-    (asked, body): (&Asked, &Map<String, Value>),
-    pr: PullRequest,
-    rest: &mut Rest,
-) -> Result<(PullRequest, bool)> {
-    let number = pr.number;
-    let text = body.contains_key("title") || body.contains_key("body");
-    match patch(rt, slug, number.get(), Value::Object(body.clone())).await {
-        Ok(now) => {
-            support::interact::delivered();
-            came_of(slug, asked, text, (&Got::from(&pr), &now), rest)?;
-            Ok((now, true))
-        }
-        Err(e) => {
-            let step = format!("make the other changes to #{number}");
-            rest.failed(step, e, |cmd| edit_flags(cmd, args, body))?;
-            Ok((pr, false))
-        }
-    }
 }
 
 /// Take the milestone off through the issue route, and answer whether it is off. A failure is
@@ -773,21 +734,9 @@ async fn edit(
     let at = At { api: &api, slug, term: rt.term() };
     let edit = support::Reach::of(globals).in_repo("pr edit", slug).operand(&number.to_string());
     let mut rest = Rest::after(Steps::default(), edit);
-    let (mut updated, mut answered) = (found.pr, false);
     labels.write(at, number, &mut rest).await?;
-    if !body.is_empty() {
-        (updated, answered) =
-            set_fields(rt, slug, args, (&asked, &body), updated, &mut rest).await?;
-    } else if !labels.is_empty() {
-        let view = support::Reach::of(globals).in_repo("pr view", slug);
-        let view = view.operand(&number.to_string());
-        if let Some(pr) = read_back(at, number, view, &mut rest).await? {
-            (updated, answered) = (pr, true);
-        }
-    }
-    if answered {
-        updated.labels = labels.settle(at, number, updated.labels, &mut rest).await?;
-    }
+    let sent = Sent { args, body: &body, asked: &asked, labels: &labels };
+    let mut updated = sent.send(rt, globals, at, found.pr, &mut rest).await?;
     if clears && clear_milestone(rt, slug, number, &mut rest).await? {
         updated.milestone = None;
     }
@@ -849,6 +798,60 @@ pub async fn allow_maintainers(
     Ok(pr)
 }
 
+/// The part of an edit that one `PATCH` makes, and the labels that were changed before it.
+struct Sent<'a> {
+    args: &'a EditArgs,
+    body: &'a Map<String, Value>,
+    asked: &'a Asked,
+    labels: &'a LabelEdit,
+}
+
+impl Sent<'_> {
+    /// Send it, or with only labels changed read the pull request, and record in `rest` what became
+    /// of both. Answers the pull request as it then is, or `was` when nothing says so.
+    async fn send(
+        &self,
+        rt: &Runtime,
+        globals: &GlobalOpts,
+        at: At<'_>,
+        was: PullRequest,
+        rest: &mut Rest,
+    ) -> Result<PullRequest> {
+        let Self { args, body, asked, labels } = *self;
+        let (slug, number) = (at.slug, was.number);
+        let mut updated = if !body.is_empty() {
+            let text = body.contains_key("title") || body.contains_key("body");
+            match patch(rt, slug, number.get(), Value::Object(body.clone())).await {
+                Ok(pr) => {
+                    support::interact::delivered();
+                    came_of(slug, args, (asked, text), (&Got::from(&was), &pr), rest)?;
+                    pr
+                }
+                Err(e) => {
+                    let flags = |cmd| edit_flags(cmd, args, body);
+                    rest.failed(format!("make the other changes to #{number}"), e, flags)?;
+                    labels.settle_unanswered(at, number, rest).await?;
+                    return Ok(was);
+                }
+            }
+        } else if !labels.is_empty() {
+            match at.api.repo().get_pull_request(&slug.owner, &slug.name, number.get()).await {
+                Ok(pr) => pr,
+                Err(e) => {
+                    let view = support::Reach::of(globals).in_repo("pr view", slug);
+                    let view = view.operand(&number.to_string()).into();
+                    rest.failed_apart(&labels.read_back(number, rest), e, Some(view))?;
+                    return Ok(was);
+                }
+            }
+        } else {
+            return Ok(was);
+        };
+        updated.labels = labels.settle(at, number, updated.labels, rest).await?;
+        Ok(updated)
+    }
+}
+
 /// Forgejo leaves the base branch of a merged pull request as it is, and answers with success.
 fn refuse_new_base_once_merged(pr: &PullRequest, base: Option<&str>) -> Result<()> {
     let now = pr.base.as_ref().map(|b| b.r#ref.as_str());
@@ -865,14 +868,21 @@ fn refuse_new_base_once_merged(pr: &PullRequest, base: Option<&str>) -> Result<(
 /// pull request before it and in its answer.
 fn came_of(
     slug: &RepoSlug,
-    asked: &Asked,
-    text: bool,
+    args: &EditArgs,
+    (asked, text): (&Asked, bool),
     (before, now): (&Got, &PullRequest),
     rest: &mut Rest,
 ) -> Result<()> {
-    let left = asked.left_out(Some(before), &Got::from(now));
-    if text || asked.made_any(left.as_ref()) {
+    let got = Got::from(now);
+    let (left, moved) =
+        (asked.left_out(Some(before), &got), asked.moved(now.number, Some(before), &got));
+    if text || asked.made_any(left.as_ref(), moved.is_some()) {
         rest.done(format!("#{} was updated", now.number));
+    }
+    if let Some(e) = moved {
+        rest.failed("change the milestone".to_owned(), e, |cmd| {
+            args.milestone.iter().fold(cmd, |cmd, title| cmd.flag_value("--milestone", title))
+        })?;
     }
     let Some(left) = left else { return Ok(()) };
     rest.failed_apart(&format!("change the {left}"), not_made(&left, slug), None)
