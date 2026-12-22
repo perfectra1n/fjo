@@ -57,7 +57,12 @@ fn upload_generic_package(
     filename: &str,
     contents: &str,
 ) {
-    let url = format!("{}/api/packages/{owner}/generic/{name}/{version}/{filename}", inst.base_url);
+    put_package(inst, &format!("{owner}/generic/{name}/{version}/{filename}"), contents);
+}
+
+/// `PUT` a file at `path` below `/api/packages/`.
+fn put_package(inst: &Instance, path: &str, contents: &str) {
+    let url = format!("{}/api/packages/{path}", inst.base_url);
     let out = Command::new("curl")
         .args(["-sS", "-w", "\n%{http_code}", "--max-time", "30", "-X", "PUT"])
         .args(["-H", &format!("Authorization: token {}", inst.token)])
@@ -71,7 +76,7 @@ fn upload_generic_package(
     let code: i32 = lines.pop().unwrap_or("0").trim().parse().unwrap_or(0);
     assert!(
         (200..300).contains(&code),
-        "uploading {name}/{version}/{filename} to the generic registry failed: HTTP {code}: {}",
+        "uploading {path} to the package registry failed: HTTP {code}: {}",
         lines.join("\n")
     );
 }
@@ -359,6 +364,44 @@ fn a_generic_package_is_uploaded_versioned_linked_and_deleted_whole() {
         .assert_ok("fjo package delete --all");
     inst.fjo(["package", "versions", &pkg, "--owner", owner, "--type", "generic"])
         .assert_code(5, "versions of a deleted package");
+}
+
+/// Forgejo keeps two Maven packages whose names differ only in case, where every other registry
+/// has one. A name spelled as neither is refused, and one spelled as it is stored is that one.
+#[test]
+fn two_maven_packages_differing_in_case_are_told_apart() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["package delete"], hits: ["listPackages", "deletePackage"]);
+    let owner = inst.user.as_str();
+    let artifact = unique_package_name(inst, "mvnpkg");
+    let shouted = artifact.to_uppercase();
+    for name in [&artifact, &shouted] {
+        let file = format!("{owner}/maven/org/example/{name}/1.0/{name}-1.0.jar");
+        put_package(inst, &file, "not really a jar\n");
+    }
+    // As Forgejo names them, whatever joins the group and the artifact.
+    let stored = || -> Vec<String> {
+        let (_, body) = inst.api("GET", &format!("packages/{owner}?type=maven&limit=50"), None);
+        let body: serde_json::Value = serde_json::from_str(&body).expect("packages");
+        let names = body.as_array().expect("an array").iter();
+        names
+            .filter_map(|p| p["name"].as_str().map(str::to_owned))
+            .filter(|n| n.ends_with(&artifact) || n.ends_with(&shouted))
+            .collect()
+    };
+    let names = stored();
+    assert_eq!(names.len(), 2, "{names:?}");
+    let lower = names.iter().find(|n| n.ends_with(&artifact)).expect("the lower-case one");
+    let mixed = format!("Org{}", lower.strip_prefix("org").expect("the group"));
+
+    inst.fjo(["package", "delete", &mixed, "--all", "--yes", "--owner", owner])
+        .assert_code(2, "deleting by a name that is neither package's")
+        .assert_says("differ from it only in case");
+    assert_eq!(stored().len(), 2);
+    inst.fjo(["package", "delete", lower, "--all", "--yes", "--owner", owner])
+        .assert_ok("deleting one of the two");
+    let left = stored();
+    assert!(left.len() == 1 && left[0].ends_with(&shouted), "{left:?}");
 }
 
 // ---------------------------------------------------------------------------------------------

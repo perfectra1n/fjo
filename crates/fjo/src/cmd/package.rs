@@ -1607,7 +1607,8 @@ struct Again<'a> {
 ///
 /// The listing's `q` is a substring match (`mycrate` also finds `mycrate-macros`), so the name is
 /// matched here: as typed when some version is spelled exactly so, otherwise ignoring case, which
-/// is how Forgejo itself looks a package up. The whole listing is read, whatever `--limit` says:
+/// is how Forgejo itself looks a package up, and refused when that finds more than one name in a
+/// registry. The whole listing is read, whatever `--limit` says:
 /// a version left out could make an ambiguous name look unique, or be left behind by a delete of
 /// them all.
 async fn named_versions(
@@ -1618,7 +1619,24 @@ async fn named_versions(
 ) -> Result<Vec<Package>> {
     let rows =
         fetch(api, Window::ALL, owner, r#type, Some(name)).await.map_err(|e| explain(e, owner))?;
-    Ok(named(rows, name))
+    let found = named(rows, name);
+    // Most registries hold one package per name whatever its case; Maven's holds `Tool` and `tool`
+    // as two. Typed as neither, the name is not one of them.
+    let mut names: Vec<(&str, &str)> =
+        found.iter().map(|p| (p.r#type.as_str(), p.name.as_str())).collect();
+    names.sort_unstable();
+    names.dedup();
+    if names.windows(2).any(|two| two[0].0 == two[1].0) {
+        let each: Vec<String> =
+            names.iter().map(|(kind, name)| format!("{} ({kind})", redact::name(name))).collect();
+        return Err(usage(format!(
+            "{:?} is the name of no package of {owner} as it is spelled, and of several that \
+             differ from it only in case: {}; pass the one you mean",
+            redact::name(name),
+            each.join(", ")
+        )));
+    }
+    Ok(found)
 }
 
 /// The versions of `candidates` that are `version`, by the case rule Forgejo's lookup follows: in a
@@ -2418,6 +2436,44 @@ mod whole_package {
         let (result, count) = delete_three([t::empty(), gone, t::empty()]);
         result.unwrap();
         assert_eq!(count, 3);
+    }
+
+    /// Bug this prevents: `delete TOOL --all` counting the versions of two Maven packages, `Tool`
+    /// and `tool`, as one and sending each `DELETE` to the first of them.
+    #[test]
+    fn names_that_differ_only_in_case_are_not_one_package() {
+        let two = r#"[{"id":1,"name":"Tool","version":"1.0","type":"maven"},
+                      {"id":2,"name":"tool","version":"2.0","type":"maven"}]"#;
+        let forge = |rows| t::on(t::transport(), "GET", "/api/v1/packages/acme", t::one_page(rows));
+        for rest in [
+            &["delete", "TOOL", "--all", "--yes"][..],
+            &["delete", "TOOL", "1.0", "--yes"],
+            &["link", "TOOL", "thing"],
+            &["unlink", "TOOL"],
+            &["versions", "TOOL"],
+            &["view", "TOOL"],
+        ] {
+            let argv = [&["package"], rest, &["--owner", "acme"]].concat();
+            let (result, fake) = run(&argv, forge(two));
+            let err = result.unwrap_err();
+            assert_eq!(err.exit_code(), 2, "{argv:?}: {err:?}");
+            assert!(err.to_string().contains("Tool (maven), tool (maven)"), "{argv:?}: {err}");
+            assert_eq!(t::requests(&fake), ["GET /api/v1/packages/acme"], "{argv:?}");
+        }
+
+        // One of them typed as it is spelled is that one; a single match is sent as it is stored.
+        let one = r#"[{"id":2,"name":"tool","version":"2.0","type":"maven"}]"#;
+        for (typed, rows) in [("tool", two), ("TOOL", one)] {
+            for how in ["--all", "2.0"] {
+                let path = "/api/v1/packages/acme/maven/tool/2.0";
+                let fake = t::on(forge(rows), "DELETE", path, t::empty());
+                let argv = ["package", "delete", typed, how, "--owner", "acme", "--yes"];
+                let (result, fake) = run(&argv, fake);
+                result.unwrap();
+                let want = ["GET /api/v1/packages/acme".to_owned(), format!("DELETE {path}")];
+                assert_eq!(t::requests(&fake), want);
+            }
+        }
     }
 
     #[test]
