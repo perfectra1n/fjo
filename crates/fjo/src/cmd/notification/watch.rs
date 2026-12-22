@@ -64,6 +64,10 @@ its last check answered. If the latest checks were failing (an outage still unde
 with that failure's code (6 network, 7 server error, ...). If no check answered at all, it exits
 8 (still pending) and names the same watch to start over.
 
+Once a check has answered, a 404 or a page that is not JSON counts as such an outage too: a proxy
+answers so while its server restarts. An outage ends the watch after 5 minutes, or three intervals
+when those are longer; a refused token ends it at once.
+
   fjo notification watch
   fjo notification watch --type pull -R owner/repo
   fjo notification watch --type pull --json id,subject --timeout 0 | ./notify.sh";
@@ -90,7 +94,7 @@ pub(super) async fn watch(
     // stops. Every later poll asks only for what moved and is walked and printed whole, or
     // `since` would move past threads that were never printed.
     let mut first = Some(Window::new(globals).cap());
-    let mut outage = Outage::default();
+    let mut outage = Outage::every(args.interval);
     let mut seen = Seen::default();
     loop {
         let cap = first;
@@ -572,6 +576,43 @@ mod tests {
         assert!(out.starts_with("1\t"), "the first check was printed: {out}");
     }
 
+    /// Bug this prevents: one 404 or HTML page from a proxy whose server is restarting ending a
+    /// watch that had answered. As the first answer it is a wrong address, and ends the watch.
+    #[tokio::test(start_paused = true)]
+    async fn a_proxys_page_is_an_outage_once_the_inbox_has_answered() {
+        let restarting = [
+            Canned::html(404, "<html>no such route</html>"),
+            Canned::html(200, "<html>back soon</html>"),
+            Canned::json(404, r#"{"message":"not found"}"#),
+        ];
+        for (n, page) in restarting.into_iter().enumerate() {
+            for fails_at in [0, 1] {
+                let polls = Arc::new(AtomicUsize::new(0));
+                let page = page.clone();
+                let settings = Canned::json(200, r#"{"max_response_items":50}"#);
+                let fake = t::on(t::transport(), "GET", "/api/v1/settings/api", settings);
+                let fake = Arc::new(t::on_fn(fake, "GET", "/api/v1/notifications", move |c| {
+                    let first_page = c.query_param("page").is_none_or(|p| p == "1");
+                    if first_page && polls.fetch_add(1, Ordering::SeqCst) == fails_at {
+                        return page.clone();
+                    }
+                    match c.query_param("since") {
+                        None => t::paged(c, &json!([thread(1, T1)]).to_string()),
+                        Some(_) => t::paged(c, &json!([thread(2, T2)]).to_string()),
+                    }
+                }));
+                let (result, out) = run_watch(fake, &GlobalOpts::default(), &args("12")).await;
+                match fails_at {
+                    0 => assert_eq!((result.is_err(), out.as_str()), (true, ""), "{n}"),
+                    _ => {
+                        result.unwrap_or_else(|e| panic!("{n}: {e}"));
+                        assert_eq!(out.lines().count(), 2, "{n}: {out}");
+                    }
+                }
+            }
+        }
+    }
+
     /// A failure that recovered before the timeout costs nothing: the last check answered.
     #[tokio::test(start_paused = true)]
     async fn a_watch_whose_last_check_answered_succeeds() {
@@ -605,7 +646,7 @@ mod tests {
         a.filters.types = vec![crate::args::SubjectKind::Pull];
         let globals = GlobalOpts { limit: Some(5), ..GlobalOpts::default() };
         let pending = || unfinished(&globals, &a, Duration::from_secs(3));
-        let mut outage = Outage::default();
+        let mut outage = Outage::every(a.interval);
         let failed: Result<Option<()>> = outage.record(Err(Error::new(ErrorKind::ServerError {
             status: 502,
             server_message: String::new(),
@@ -620,7 +661,8 @@ mod tests {
         );
         assert_eq!(*waited, Duration::from_secs(3));
         // After a check that answered, the deadline is a clean end.
-        at_deadline(false, &mut Outage::default(), pending).expect("the last check answered");
+        at_deadline(false, &mut Outage::every(a.interval), pending)
+            .expect("the last check answered");
     }
 
     /// The values the global `id` has in `m`.

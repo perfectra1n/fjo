@@ -5,7 +5,7 @@
 //!
 //! ```text
 //! let mut ticker = Ticker::start(args.interval, args.timeout)?;
-//! let mut outage = Outage::default();
+//! let mut outage = Outage::every(args.interval);
 //! loop {
 //!     if let Some(now) = outage.record(observe(api).await)? {
 //!         // say what changed, and return once it has settled
@@ -45,7 +45,7 @@ use std::fmt;
 use std::str::FromStr;
 use std::time::Duration;
 
-use forgejo_core::error::{Error, Result, usage};
+use forgejo_core::error::{Error, ErrorKind, Result, usage};
 use tokio::time::Instant;
 
 use crate::args::Refusal;
@@ -257,33 +257,59 @@ impl Ticker {
     }
 }
 
-/// How long a watch loop rides out failures in a row before it gives up with the last one.
+/// The least time a watch loop rides out failures in a row before it gives up with the last one.
 pub const OUTAGE_GRACE: Duration = Duration::from_secs(300);
+
+/// How many intervals an outage lasts at least, for a loop that polls so rarely that
+/// [`OUTAGE_GRACE`] would be over by its second failure.
+const OUTAGE_INTERVALS: u32 = 3;
 
 /// Consecutive failures of a watch loop's polls.
 ///
 /// A watch left running for an hour will see a server restart or a dropped connection; ending
 /// it then would lose the wait for a blip. Only failures that waiting can cure count (a network
-/// error, a timeout, a 5xx, a rate limit): anything else (a 404, a refused token, a withheld
-/// dry-run write) is returned at once, because polling again would get the same answer.
-#[derive(Debug, Default)]
+/// error, a timeout, a 5xx, a rate limit): anything else (a refused token, a withheld dry-run
+/// write) is returned at once, because polling again would get the same answer.
+///
+/// A 404, or an answer that is not JSON, is both: what a wrong name or address gets from the first
+/// poll on, and what a proxy says while the server behind it restarts. So it counts once a poll
+/// has answered, and ends a loop whose first poll it is.
+#[derive(Debug)]
 pub struct Outage {
+    /// How long failures in a row may last.
+    grace: Duration,
+    /// Whether any poll has succeeded.
+    answered: bool,
     since: Option<Instant>,
     /// The latest failure of the outage under way, for a loop that ends inside it.
     last: Option<Error>,
 }
 
 impl Outage {
-    /// `Some(value)` after a success. After a transient failure, `None` (warning once on stderr,
-    /// on the first failure of an outage) until the failures have lasted [`OUTAGE_GRACE`], then
+    /// For a loop that polls every `interval`: it gives up after [`OUTAGE_GRACE`] of failures, or
+    /// three intervals of them when those are longer.
+    pub fn every(interval: Interval) -> Self {
+        let grace = interval.get().saturating_mul(OUTAGE_INTERVALS).max(OUTAGE_GRACE);
+        Self { grace, answered: false, since: None, last: None }
+    }
+
+    /// `Some(value)` after a success. After a failure that may pass, `None` (warning once on
+    /// stderr, on the first failure of an outage) until the failures have lasted the grace, then
     /// the error.
     pub fn record<T>(&mut self, result: Result<T>) -> Result<Option<T>> {
+        let grace = span(self.grace);
         self.record_with(result, |e| {
             super::warn(&format!(
-                "could not poll ({e}); still watching, for up to {} of failures",
-                span(OUTAGE_GRACE)
+                "could not poll ({e}); still watching, for up to {grace} of failures"
             ));
         })
+    }
+
+    /// Whether waiting may cure `e` (see the type's docs).
+    fn may_pass(&self, e: &Error) -> bool {
+        let unanswerable =
+            || e.not_found().is_some() || matches!(e.kind(), ErrorKind::Decode { .. });
+        e.kind().is_transient() || (self.answered && unanswerable())
     }
 
     /// [`Outage::record`], with the warning a parameter for tests.
@@ -294,18 +320,19 @@ impl Outage {
     ) -> Result<Option<T>> {
         match result {
             Ok(value) => {
+                self.answered = true;
                 self.since = None;
                 self.last = None;
                 Ok(Some(value))
             }
-            Err(e) if !e.kind().is_transient() => Err(e),
+            Err(e) if !self.may_pass(&e) => Err(e),
             Err(e) => {
                 let now = Instant::now();
                 let since = *self.since.get_or_insert_with(|| {
                     warn(&e);
                     now
                 });
-                if now.duration_since(since) >= OUTAGE_GRACE {
+                if now.duration_since(since) >= self.grace {
                     return Err(e);
                 }
                 self.last = Some(e);
@@ -349,7 +376,6 @@ pub fn changes<K: PartialEq>(before: &[Observation<K>], now: &[Observation<K>]) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use forgejo_core::error::ErrorKind;
 
     fn interval(s: &str) -> Interval {
         s.parse().unwrap()
@@ -495,7 +521,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn outage_tolerates_errors_within_the_grace_and_warns_once() {
-        let mut outage = Outage::default();
+        let mut outage = Outage::every(interval("5"));
         let mut warnings = 0;
         for _ in 0..10 {
             let r: Result<Option<()>> = outage.record_with(Err(down()), |_| warnings += 1);
@@ -511,18 +537,63 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn outage_gives_up_after_the_grace_with_the_last_error() {
-        let mut outage = Outage::default();
+        let mut outage = Outage::every(interval("5"));
         assert!(outage.record_with(Err::<(), _>(down()), |_| ()).unwrap().is_none());
         tokio::time::advance(OUTAGE_GRACE).await;
         let e = outage.record_with(Err::<(), _>(down()), |_| ()).unwrap_err();
         assert!(matches!(e.kind(), ErrorKind::ServerError { status: 502, .. }), "{e:?}");
     }
 
-    /// Waiting does not cure a 404, a refused token or a withheld write: they end the loop at
-    /// once, with no warning about an outage.
+    /// Bug this prevents: a watch every 10 minutes given up at its second failure, because the
+    /// first was already longer ago than the grace.
+    #[tokio::test(start_paused = true)]
+    async fn an_outage_lasts_at_least_three_intervals() {
+        for (every, grace) in [("5", 300), ("100", 300), ("10m", 1_800), ("1h", 10_800)] {
+            let mut outage = Outage::every(interval(every));
+            assert!(outage.record_with(Err::<(), _>(down()), |_| ()).unwrap().is_none());
+            tokio::time::advance(Duration::from_secs(grace - 1)).await;
+            assert!(outage.record_with(Err::<(), _>(down()), |_| ()).unwrap().is_none(), "{every}");
+            tokio::time::advance(Duration::from_secs(1)).await;
+            outage.record_with(Err::<(), _>(down()), |_| ()).expect_err(every);
+        }
+    }
+
+    /// Bug this prevents: a proxy's 404 or maintenance page during a restart ending a watch that
+    /// had been running for an hour. From the first poll it is a wrong name, and a refused login
+    /// never passes.
+    #[test]
+    fn a_404_or_a_page_is_an_outage_only_after_an_answer() {
+        let missing = || {
+            Error::new(ErrorKind::RouteNotFound {
+                method: "GET".into(),
+                path: "/x".into(),
+                instance: None,
+            })
+        };
+        let page = || {
+            Error::new(ErrorKind::Decode {
+                pointer: String::new(),
+                expected: "JSON".into(),
+                body_excerpt: String::new(),
+            })
+        };
+        let refused = || Error::new(ErrorKind::Forbidden { server_message: String::new() });
+        for (failure, passes) in
+            [(&missing as &dyn Fn() -> Error, true), (&page, true), (&refused, false)]
+        {
+            let mut outage = Outage::every(interval("5"));
+            outage.record_with(Err::<(), _>(failure()), |_| ()).expect_err("the first poll");
+            outage.record_with(Ok(()), |_| ()).unwrap();
+            let later = outage.record_with(Err::<(), _>(failure()), |_| ());
+            assert_eq!(matches!(later, Ok(None)), passes, "{later:?}");
+        }
+    }
+
+    /// Waiting does not cure a refused token or a withheld write: they end the loop at once, with
+    /// no warning about an outage.
     #[test]
     fn an_error_waiting_cannot_cure_ends_the_loop_at_once() {
-        let mut outage = Outage::default();
+        let mut outage = Outage::every(interval("5"));
         let missing = forgejo_core::error::usage("no such run");
         let e = outage.record_with(Err::<(), _>(missing), |_| panic!("no warning")).unwrap_err();
         assert_eq!(e.exit_code(), 2);
