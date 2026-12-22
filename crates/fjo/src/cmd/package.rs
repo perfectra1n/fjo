@@ -566,7 +566,7 @@ async fn versions(
     let owner = owner_for(rt, api, globals, args.owner.as_ref(), Purpose::Read).await?;
     let reach = support::Reach::of(globals);
     let cmd = reach.command("package versions").operand(&args.name);
-    let again = Again { reach: &reach, cmd };
+    let again = Again { reach: &reach, cmd, purpose: Purpose::Read };
     let found = whole(api, &owner, &args.name, args.r#type.as_ref(), &again).await?;
     // The name and type are matched here, so the window has to come after that.
     let fetched = Window::new(globals).of_whole(found.versions);
@@ -598,6 +598,7 @@ async fn link(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &LinkArgs) ->
         &Again {
             reach,
             cmd: reach.command("package link").operand(&args.name).operand(&args.repo),
+            purpose: Purpose::Write,
         },
     )
     .await?;
@@ -653,7 +654,11 @@ async fn unlink(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &PackageArg
         &owner,
         &args.name,
         args.r#type.as_ref(),
-        &Again { reach, cmd: reach.command("package unlink").operand(&args.name) },
+        &Again {
+            reach,
+            cmd: reach.command("package unlink").operand(&args.name),
+            purpose: Purpose::Write,
+        },
     )
     .await?;
     // Sent even when no version shows a link: Forgejo leaves the repository out of a package it
@@ -762,8 +767,11 @@ async fn delete_all(
     reach: &support::Reach<'_>,
     args: &DeleteArgs,
 ) -> Result<()> {
-    let again =
-        Again { reach, cmd: reach.command("package delete").operand(&args.name).flag("--all") };
+    let again = Again {
+        reach,
+        cmd: reach.command("package delete").operand(&args.name).flag("--all"),
+        purpose: Purpose::Write,
+    };
     let package = whole(api, owner, &args.name, args.r#type.as_ref(), &again).await?;
     let (name, kind) = (&package.name, &package.r#type);
     let versions: Vec<String> = package.versions.iter().map(|v| v.version.clone()).collect();
@@ -1542,7 +1550,7 @@ async fn resolve(
             .map_err(|e| explain_missing(e, reach, owner, name, Some(v), Some(t)));
     }
 
-    let candidates = named_versions(api, owner, r#type, name).await?;
+    let candidates = named_versions(api, owner, r#type, name, verb.purpose()).await?;
     let candidates = match version {
         None => candidates,
         Some(v) => same_version(candidates, v),
@@ -1599,7 +1607,7 @@ async fn whole(
     again: &Again<'_>,
 ) -> Result<Whole> {
     let given = given.map(PackageType::as_str);
-    let versions = named_versions(api, owner, given, name).await?;
+    let versions = named_versions(api, owner, given, name, again.purpose).await?;
     let mut kinds: Vec<&str> = versions.iter().map(|p| p.r#type.as_str()).collect();
     kinds.sort_unstable();
     kinds.dedup();
@@ -1631,6 +1639,7 @@ async fn whole(
 struct Again<'a> {
     reach: &'a support::Reach<'a>,
     cmd: Command,
+    purpose: Purpose,
 }
 
 /// Every package version of `owner` called `name`, in any registry or in `r#type`'s.
@@ -1638,14 +1647,19 @@ struct Again<'a> {
 /// The listing's `q` is a substring match (`mycrate` also finds `mycrate-macros`), so the name is
 /// matched here: as typed when some version is spelled exactly so, otherwise ignoring case, which
 /// is how Forgejo itself looks a package up, and refused when that finds more than one name in a
-/// registry. The whole listing is read, whatever `--limit` says:
-/// a version left out could make an ambiguous name look unique, or be left behind by a delete of
-/// them all.
+/// registry. The whole listing is read, whatever `--limit` says: a version left out could make an
+/// ambiguous name look unique, or be left behind by a delete of them all.
+///
+/// A name found only in another case is good enough to read, with a line saying so. A write is
+/// refused: Maven's names keep their case, and without a type Forgejo looks for the name in lower
+/// case (`ResolvePackageName`), so on a database that compares case `delete Tool` lists Maven's
+/// `tool` and not its `Tool`. In any other registry, once `--type` names it, the two are one name.
 async fn named_versions(
     api: &Api,
     owner: &str,
     r#type: Option<&str>,
     name: &str,
+    purpose: Purpose,
 ) -> Result<Vec<Package>> {
     let rows =
         fetch(api, Window::ALL, owner, r#type, Some(name)).await.map_err(|e| explain(e, owner))?;
@@ -1656,15 +1670,27 @@ async fn named_versions(
         found.iter().map(|p| (p.r#type.as_str(), p.name.as_str())).collect();
     names.sort_unstable();
     names.dedup();
+    let each: Vec<String> =
+        names.iter().map(|(kind, name)| format!("{} ({kind})", redact::name(name))).collect();
     if names.windows(2).any(|two| two[0].0 == two[1].0) {
-        let each: Vec<String> =
-            names.iter().map(|(kind, name)| format!("{} ({kind})", redact::name(name))).collect();
         return Err(usage(format!(
             "{:?} is the name of no package of {owner} as it is spelled, and of several that \
              differ from it only in case: {}; pass the one you mean",
             redact::name(name),
             each.join(", ")
         )));
+    }
+    if !names.is_empty() && names.iter().all(|(_, stored)| *stored != name) {
+        let (typed, stored) = (redact::name(name), each.join(", "));
+        let sure = r#type.is_some_and(|t| t != PackageType::Maven.as_str());
+        if purpose == Purpose::Write && !sure {
+            return Err(usage(format!(
+                "no package of {owner} is found as {typed:?}, only {stored}. A Maven package keeps \
+                 the case of its name, and one of another case may be left out of a listing \
+                 without a type. Spell the name as it is stored, or name its registry with --type"
+            )));
+        }
+        support::warn(&format!("note: {typed} is stored as {stored}"));
     }
     Ok(found)
 }
@@ -1712,7 +1738,7 @@ fn missing(
     version: Option<&str>,
     r#type: Option<&str>,
 ) -> Error {
-    explain_missing(
+    let e = explain_missing(
         Error::new(ErrorKind::ResourceNotFound {
             kind: Resource::Package,
             id: redact::name(name).into_owned(),
@@ -1726,7 +1752,14 @@ fn missing(
         name,
         version,
         r#type,
-    )
+    );
+    // Forgejo looks for a name in lower case when it is not told the type, and Maven's keep theirs.
+    if r#type.is_none() && name.chars().any(char::is_uppercase) {
+        let hint = e.ctx.hint.clone().unwrap_or_default();
+        return e
+            .with_hint(format!("{hint} A Maven package may be found only with `--type maven`."));
+    }
+    e
 }
 
 /// The verb whose candidates an ambiguous name lists, so each line is the command to run next.
@@ -1743,6 +1776,13 @@ impl Verb {
             Self::View => "view",
             Self::Files => "files",
             Self::Delete => "delete",
+        }
+    }
+
+    fn purpose(self) -> Purpose {
+        match self {
+            Self::View | Self::Files => Purpose::Read,
+            Self::Delete => Purpose::Write,
         }
     }
 }
@@ -2510,19 +2550,88 @@ mod whole_package {
             assert_eq!(t::requests(&fake), ["GET /api/v1/packages/acme"], "{argv:?}");
         }
 
-        // One of them typed as it is spelled is that one; a single match is sent as it is stored.
-        let one = r#"[{"id":2,"name":"tool","version":"2.0","type":"maven"}]"#;
-        for (typed, rows) in [("tool", two), ("TOOL", one)] {
-            for how in ["--all", "2.0"] {
-                let path = "/api/v1/packages/acme/maven/tool/2.0";
-                let fake = t::on(forge(rows), "DELETE", path, t::empty());
-                let argv = ["package", "delete", typed, how, "--owner", "acme", "--yes"];
-                let (result, fake) = run(&argv, fake);
-                result.unwrap();
-                let want = ["GET /api/v1/packages/acme".to_owned(), format!("DELETE {path}")];
-                assert_eq!(t::requests(&fake), want);
+        // Typed as it is spelled, it is that one.
+        for how in ["--all", "2.0"] {
+            let path = "/api/v1/packages/acme/maven/tool/2.0";
+            let fake = t::on(forge(two), "DELETE", path, t::empty());
+            let argv = ["package", "delete", "tool", how, "--owner", "acme", "--yes"];
+            let (result, fake) = run(&argv, fake);
+            result.unwrap();
+            let want = ["GET /api/v1/packages/acme".to_owned(), format!("DELETE {path}")];
+            assert_eq!(t::requests(&fake), want);
+        }
+    }
+
+    /// The listing as Forgejo filters it on a database that compares case: `q` against the stored
+    /// lookup name, both in lower case but for Maven's, whose `q` keeps its case only with a type.
+    fn registry(packages: &'static [(&str, &str)]) -> FakeTransport {
+        t::on_fn(t::transport(), "GET", "/api/v1/packages/acme", move |call| {
+            let asked = |key| call.query_param(key).unwrap_or_default().to_owned();
+            let (kind, q) = (asked("type"), asked("q"));
+            let resolved = |name: &str, kind: &str| match kind {
+                "maven" => name.to_owned(),
+                _ => name.to_lowercase(),
+            };
+            let rows: Vec<_> = packages
+                .iter()
+                .filter(|(of, _)| kind.is_empty() || *of == kind)
+                .filter(|(of, name)| resolved(name, of).contains(&resolved(&q, &kind)))
+                .map(|(of, name)| serde_json::json!({"name": name, "type": of, "version": "1.0"}))
+                .collect();
+            t::one_page(&serde_json::to_string(&rows).unwrap())
+        })
+    }
+
+    /// Bug this prevents: `delete Tool` deleting Maven's `tool` for good, because the listing
+    /// without a type left Maven's `Tool` out.
+    #[test]
+    fn a_write_does_not_settle_for_a_name_in_another_case() {
+        const TWO: &[(&str, &str)] = &[("maven", "Tool"), ("maven", "tool")];
+        const GENERIC: &[(&str, &str)] = &[("generic", "tool")];
+        let writes: [&[&str]; 4] = [
+            &["delete", "Tool", "--all", "--yes"],
+            &["delete", "Tool", "1.0", "--yes"],
+            &["link", "Tool", "thing"],
+            &["unlink", "Tool"],
+        ];
+        for (packages, stored) in [(TWO, "tool (maven)"), (GENERIC, "tool (generic)")] {
+            for write in writes {
+                let argv = [&["package"], write, &["--owner", "acme"]].concat();
+                let (result, fake) = run(&argv, registry(packages));
+                let err = result.unwrap_err();
+                assert_eq!(err.exit_code(), 2, "{argv:?}: {err:?}");
+                let text = err.to_string();
+                assert!(text.contains(stored) && text.contains("--type"), "{argv:?}: {text}");
+                assert_eq!(t::requests(&fake), ["GET /api/v1/packages/acme"], "{argv:?}");
+            }
+            for read in [&["versions", "Tool"][..], &["view", "Tool"], &["files", "Tool"]] {
+                let path = "/api/v1/packages/acme/generic/tool/1.0/files";
+                let fake = t::on(registry(packages), "GET", path, Canned::json(200, "[]"));
+                let path = "/api/v1/packages/acme/maven/tool/1.0/files";
+                let fake = t::on(fake, "GET", path, Canned::json(200, "[]"));
+                let argv = [&["package"], read, &["--owner", "acme"]].concat();
+                run(&argv, fake).0.unwrap();
             }
         }
+
+        // With its type, Maven's `Tool` is found, and a generic one has no other spelling.
+        for (packages, kind, path) in [
+            (TWO, "maven", "/api/v1/packages/acme/maven/Tool/1.0"),
+            (GENERIC, "generic", "/api/v1/packages/acme/generic/tool/1.0"),
+        ] {
+            let fake = t::on(registry(packages), "DELETE", path, t::empty());
+            let argv = ["package", "delete", "Tool", "--all", "--owner", "acme", "--yes", "--type"];
+            let (result, fake) = run(&[&argv[..], &[kind]].concat(), fake);
+            result.unwrap();
+            assert_eq!(t::calls(&fake, "DELETE", path).len(), 1);
+        }
+
+        // Left out altogether, the refusal says where to look.
+        let (result, _) =
+            run(&["package", "view", "Tool", "--owner", "acme"], registry(&[("maven", "Tool")]));
+        let err = result.unwrap_err();
+        assert_eq!(err.exit_code(), 5);
+        assert!(err.ctx.hint.as_deref().is_some_and(|h| h.contains("--type maven")), "{err:?}");
     }
 
     #[test]

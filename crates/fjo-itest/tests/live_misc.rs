@@ -360,6 +360,13 @@ fn a_generic_package_is_uploaded_versioned_linked_and_deleted_whole() {
     let unlinked: serde_json::Value = serde_json::from_str(&unlinked).expect("a package");
     assert!(unlinked["repository"].is_null(), "still linked: {unlinked}");
 
+    // Deleting takes the name as it is stored, unless the registry is named.
+    inst.fjo(["package", "delete", &shouted, "--all", "--yes", "--owner", owner])
+        .assert_code(2, "deleting by a name in another case")
+        .assert_says(&format!("only {pkg} (generic)"));
+    let named = ["package", "delete", &shouted, "1.1", "--yes", "--owner", owner];
+    inst.fjo([&named[..], &["--type", "generic"]].concat())
+        .assert_ok("the same, with the registry named");
     inst.fjo(["package", "delete", &pkg, "--all", "--yes", "--owner", owner])
         .assert_ok("fjo package delete --all");
     inst.fjo(["package", "versions", &pkg, "--owner", owner, "--type", "generic"])
