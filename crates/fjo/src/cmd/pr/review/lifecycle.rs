@@ -35,7 +35,8 @@ Submit your pending review with a verdict.
 
 Without --review, submits your own pending review on the pull request; start one with
 `fjo pr review --pending`. It goes out with the text it has, unless you give another; a
-comment or a change request has to have one.
+comment or a change request has to have one. The editor (-e) starts with the text it
+has, and one left empty submits nothing.
 
 Forgejo records the verdict for the head as it is then. If that is not the commit you
 started the review on, an approval or a change request is refused: look at what is new,
@@ -152,6 +153,14 @@ pub async fn run_submit(
 
     let body = match args.body.given() {
         false if !review.body.trim().is_empty() => review.body.clone(),
+        // Forgejo puts the text sent in place of the review's own.
+        true if args.body.editor && !review.body.trim().is_empty() => {
+            let text = args.body.read(rt, &review.body, Ext::Markdown)?.unwrap_or_default();
+            if text.trim().is_empty() {
+                return Err(interact::cancelled());
+            }
+            text
+        }
         _ if event == ReviewStateType::Approved => {
             args.body.read(rt, "", Ext::Markdown)?.unwrap_or_default()
         }

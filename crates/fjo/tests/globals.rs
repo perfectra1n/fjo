@@ -2376,6 +2376,42 @@ fn a_failure_after_the_editor_closed_keeps_what_was_typed() {
     }
 }
 
+/// Bug this prevents: `pr review submit -e` opening on nothing, so that what the review said was
+/// replaced by the few words added to it; and an emptied editor submitting the review without its
+/// text.
+#[cfg(unix)]
+#[test]
+fn a_pending_review_is_submitted_from_its_own_text() {
+    const ROUTES: &[(&str, &str)] = &[
+        ("GET /api/v1/user", r#"{"login":"me"}"#),
+        ("GET /api/v1/repos/o/r/pulls/5", r#"{"number":5,"head":{"sha":"abc"}}"#),
+        (
+            "GET /api/v1/repos/o/r/pulls/5/reviews",
+            r#"[{"id":9,"state":"PENDING","body":"What I saw.","commit_id":"abc","user":{"login":"me"}}]"#,
+        ),
+        ("POST /api/v1/repos/o/r/pulls/5/reviews/9", r#"{"id":9,"state":"COMMENT"}"#),
+    ];
+    for (then, code, says) in [(":", 0, ""), (r#": > "$1""#, 130, "no write was sent")] {
+        for verdict in ["--comment", "--approve"] {
+            let dir = tmp();
+            let seen = dir.path().join("seen");
+            let editor = format!(r#"f() {{ cp "$1" {}; {then}; }}; f"#, seen.display());
+            let out = cmd(dir.path())
+                .env("FJO_HOST", stub(ROUTES))
+                .envs([("FJO_TOKEN", "t"), ("FJO_EDITOR", editor.as_str())])
+                .env("TMPDIR", dir.path())
+                .args(["pr", "review", "submit", "5", verdict, "-e", "-R", "o/r"])
+                .output()
+                .expect("runs");
+            let said = String::from_utf8_lossy(&out.stderr).into_owned();
+            assert_eq!(std::fs::read_to_string(seen).expect("the seed"), "What I saw.", "{said}");
+            let sent = String::from_utf8_lossy(&out.stdout).contains("Submitted review 9");
+            assert_eq!((out.status.code(), sent), (Some(code), code == 0), "{verdict}: {said}");
+            assert!(said.contains(says), "{said}");
+        }
+    }
+}
+
 /// Bug this prevents: `pr reply --resolve` posting the reply, and then stopping for want of the
 /// web session that resolving takes.
 #[cfg(unix)]
