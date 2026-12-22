@@ -245,6 +245,15 @@ pub(crate) async fn request(
     send(&client, method, path, body, &cred).await
 }
 
+/// Refuse a command whose last step takes a web session before its first, when there is none. A
+/// dry run sends nothing that needs one.
+pub(crate) fn require_session(rt: &mut Runtime) -> Result<()> {
+    if crate::session::dry_run().is_some() || rt.load_web_credential()?.is_some() {
+        return Ok(());
+    }
+    Err(Error::new(ErrorKind::WebSessionMissing { host: rt.host().to_string() }))
+}
+
 /// [`request`] for a write whose answer holds nothing to read. Only a 2xx is success: these
 /// routes answer one when they have done what was asked, and a redirect when they have not (the
 /// repository was renamed, or the account must change its password first).

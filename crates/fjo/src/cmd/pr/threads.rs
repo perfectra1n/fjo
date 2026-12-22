@@ -192,6 +192,10 @@ pub(crate) async fn run_reply(
     let threads = load(&api, &found.slug, found.index()).await?;
     let thread = thread_of(&threads, target.id).ok_or_else(|| not_a_thread(target.id, &found))?;
 
+    if args.resolve && thread.resolver().is_none() {
+        crate::web::require_session(rt)?;
+    }
+
     // The whole buffer: a reply has no title for an editor's first line to become.
     let body = match args.body.read(rt, "", support::Ext::Markdown)? {
         Some(b) if !b.trim().is_empty() => b,

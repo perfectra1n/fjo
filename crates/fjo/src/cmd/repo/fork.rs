@@ -89,6 +89,11 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
         true => Some(Rewiring::plan(rt, args, &source_slug)?),
         false => None,
     };
+    if args.clone {
+        let name = args.fork_name.as_deref().unwrap_or(&source_slug.name);
+        let instead = "move it away, run this in another directory, or pass --fork-name";
+        super::clone::can_land_in(name, instead)?;
+    }
     let Forked { fork, adopted, source } = forked(&api, args, &source_slug).await?;
     if adopted {
         support::note(rt.term(), &format!("{} already exists; using it", fork.full_name));
@@ -152,7 +157,8 @@ pub(crate) async fn forked(api: &Api, args: &Args, source_slug: &RepoSlug) -> Re
 /// failure would make `--clone` unusable the second time round: the fork the user wants exists,
 /// and the only reason the command failed is that it succeeded earlier. `gh` adopts the existing
 /// fork for the same reason, and says so. If the 409 came from something *else*, the lookup fails
-/// too and the original error is what gets reported — never a made-up one.
+/// too and the original error is what gets reported — never a made-up one. It stands as well when
+/// the repository of that name is not a fork of the source.
 pub(crate) async fn fork(api: &Api, args: &Args, source: &RepoSlug) -> Result<(Repository, bool)> {
     let body = CreateForkOption { name: args.fork_name.clone(), organization: args.org.clone() };
     match api.repo().create_fork(&source.owner, &source.name, &body).await {
@@ -163,11 +169,27 @@ pub(crate) async fn fork(api: &Api, args: &Args, source: &RepoSlug) -> Result<(R
                 None => Cow::Owned(crate::args::user::me(api).await?),
             };
             let name = args.fork_name.as_deref().unwrap_or(&source.name);
-            let existing = api.repo().get(&owner, name).await.map_err(|_| e)?;
-            Ok((existing, true))
+            let Ok(existing) = api.repo().get(&owner, name).await else { return Err(e) };
+            if is_fork_of(api, &existing, source).await? {
+                return Ok((existing, true));
+            }
+            Err(e.with_hint(format!(
+                "{} is there already and is not a fork of {source}; pass --fork-name for another \
+                 name, or --org for another owner",
+                existing.full_name
+            )))
         }
         Err(e) => Err(e),
     }
+}
+
+/// Whether `repo` was forked from `source`, which may have been renamed since it was typed.
+async fn is_fork_of(api: &Api, repo: &Repository, source: &RepoSlug) -> Result<bool> {
+    let Some(parent) = repo.parent.as_deref().filter(|_| repo.fork) else { return Ok(false) };
+    if source.is_full_name(&parent.full_name) {
+        return Ok(true);
+    }
+    Ok(api.repo().get(&source.owner, &source.name).await?.id == parent.id)
 }
 
 fn clone_the_fork(
@@ -531,7 +553,10 @@ mod tests {
             t,
             "GET",
             "/api/v1/repos/me/proj",
-            Canned::json(200, r#"{"full_name":"me/proj","name":"proj","fork":true}"#),
+            Canned::json(
+                200,
+                r#"{"full_name":"me/proj","name":"proj","fork":true,"parent":{"full_name":"Them/proj"}}"#,
+            ),
         );
         let api = testing::api_at(testing::EXAMPLE, Arc::new(t));
 
@@ -540,6 +565,42 @@ mod tests {
             .expect("the existing fork is adopted");
         assert_eq!(repo.full_name, "me/proj");
         assert!(adopted);
+    }
+
+    /// Bug this prevents: a repository of the user's that happens to have the name taken for the
+    /// fork, and cloned or added as a remote as one.
+    #[tokio::test]
+    async fn a_repository_of_that_name_is_adopted_only_as_a_fork_of_the_source() {
+        let source = r#"{"id":7,"full_name":"new/name","name":"name"}"#;
+        for (there, adopts) in [
+            (r#"{"full_name":"me/proj","name":"proj"}"#, false),
+            (
+                r#"{"full_name":"me/proj","fork":true,"parent":{"id":9,"full_name":"z/proj"}}"#,
+                false,
+            ),
+            // The source was renamed, and is asked for by its old name.
+            (
+                r#"{"full_name":"me/proj","fork":true,"parent":{"id":7,"full_name":"new/name"}}"#,
+                true,
+            ),
+        ] {
+            let t = testing::transport();
+            let taken = Canned::json(409, r#"{"message":"already exists"}"#);
+            let t = testing::on(t, "POST", "/api/v1/repos/them/proj/forks", taken);
+            let t = testing::on(t, "GET", "/api/v1/user", Canned::json(200, r#"{"login":"me"}"#));
+            let t = testing::on(t, "GET", "/api/v1/repos/me/proj", Canned::json(200, there));
+            let t = testing::on(t, "GET", "/api/v1/repos/them/proj", Canned::json(200, source));
+            let api = testing::api_at(testing::EXAMPLE, Arc::new(t));
+            let done = fork(&api, &args(&["fjo"]), &RepoSlug::new("them", "proj")).await;
+            match done {
+                Ok((_, adopted)) => assert!(adopts && adopted, "{there}"),
+                Err(e) => {
+                    assert!(!adopts && matches!(e.kind(), ErrorKind::Conflict { .. }), "{e:?}");
+                    let hint = e.ctx.hint.as_deref().unwrap_or_default();
+                    assert!(hint.contains("me/proj") && hint.contains("--fork-name"), "{hint}");
+                }
+            }
+        }
     }
 
     /// Bug this prevents: a 409 that is *not* "already forked" being reported as some invented

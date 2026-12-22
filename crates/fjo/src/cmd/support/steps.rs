@@ -591,6 +591,9 @@ mod tests {
             (&["repo", "create", "r", "--private", "--source", ".", "--push"], pushes_elsewhere),
             (&["repo", "fork", "o/r", "--remote"], nowhere),
             (&["repo", "fork", "o/r", "--remote"], taken),
+            // The clone would go to `src`, which is there and holds something.
+            (&["repo", "create", "src", "--private", "--clone"], nowhere),
+            (&["repo", "fork", "o/r", "--clone", "--fork-name", "src"], nowhere),
             // No remote is o/r, and the name it would be added under is another repository's.
             (&["repo", "fork", "o/r", "--remote"], elsewhere),
             (
@@ -642,6 +645,7 @@ mod tests {
                 ("GET ~/projects/1", 200, BOARD),
                 ("GET ~/issues/5", 200, r#"<div data-issue-id="50"></div>"#),
                 ("GET user", 200, r#"{"login":"o"}"#),
+                ("GET repos/o/r", 200, REPO),
             ]);
             testing::run_argv(argv, fake.clone(), *git).unwrap_err();
             let sent = testing::requests(&fake);

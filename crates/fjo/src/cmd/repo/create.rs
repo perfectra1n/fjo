@@ -160,6 +160,10 @@ async fn create(rt: &Runtime, api: &Api, args: &Args) -> Result<Repository> {
     if let Some(source) = &args.source {
         remote_is_free(rt, source, &args.remote, &slug)?;
     }
+    if args.clone {
+        let instead = "move it away, run this in another directory, or leave --clone out";
+        super::clone::can_land_in(&slug.name, instead)?;
+    }
     let private = visibility(rt, args)?;
 
     if let Some(url) = &args.mirror_from {

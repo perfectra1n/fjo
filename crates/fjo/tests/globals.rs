@@ -2324,6 +2324,17 @@ fn a_failure_after_the_editor_closed_keeps_what_was_typed() {
     }
 }
 
+/// Bug this prevents: `pr reply --resolve` posting the reply, and then stopping for want of the
+/// web session that resolving takes.
+#[cfg(unix)]
+#[test]
+fn a_reply_that_is_to_resolve_needs_its_session_first() {
+    let argv = ["pr", "reply", "5", "--to", "123", "--resolve", "-e"];
+    let dir = tmp();
+    let (said, ran) = write_in_an_editor(dir.path(), &argv, "words\n");
+    assert!(!ran && said.contains("no web session for"), "{said}");
+}
+
 /// Bug this prevents: `repo set-default` failing on a choice saved twice, or saying that an older
 /// one is gone while git still reads it from another file, where it is what counts.
 #[cfg(unix)]

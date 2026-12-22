@@ -11,7 +11,7 @@
 //! command is what puts the `upstream` remote there for it to score.
 
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap::Args as ClapArgs;
 use forgejo_core::context::git::{CloneSpec, FetchSpec, GitCtx};
@@ -128,6 +128,24 @@ fn add_upstream(rt: &Runtime, git: &dyn GitCtx, upstream: &str, url: &str) -> Re
         support::note(rt.term(), &format!("could not fetch {upstream}; the remote is configured"));
     }
     Ok(())
+}
+
+/// Refuse `dir` as the place of a clone when git would: it is there, and not an empty directory.
+/// Asked by a command that makes the repository first.
+pub(super) fn can_land_in(dir: &str, instead: &str) -> Result<()> {
+    let at = crate::session::checkout_path(Some(Path::new(dir)))
+        .map_or_else(|| PathBuf::from(dir), crate::session::ResolvedPath::into_path_buf);
+    let free = match std::fs::read_dir(&at) {
+        Ok(mut entries) => entries.next().is_none(),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    };
+    if free {
+        return Ok(());
+    }
+    Err(support::usage(format!(
+        "the clone would go to {}, which is there already and is not an empty directory; {instead}",
+        at.display()
+    )))
 }
 
 /// The URL to clone from.
