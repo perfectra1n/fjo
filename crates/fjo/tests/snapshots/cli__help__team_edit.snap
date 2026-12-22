@@ -21,7 +21,8 @@ Options:
           Description
 
       --permission <LEVEL>
-          What members may do in the team's repositories
+          What members may do in the team's repositories: the new level of every unit the team
+          reaches, or, beside --unit, only of the units named without a level
           
           [possible values: read, write, admin]
 

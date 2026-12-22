@@ -697,6 +697,16 @@ fn editing_a_team_keeps_the_units_and_permission_it_was_not_asked_to_change() {
     assert_eq!(after["units_map"]["repo.issues"], "read", "the unit level did not stick: {after}");
     assert_eq!(after["units_map"]["repo.code"], "write", "an unnamed unit changed: {after}");
 
+    // `--permission` beside `--unit` is the named unit's level, and is said nowhere else.
+    inst.fjo(["team", "edit", org.name(), "Dev", "--unit", "repo.wiki", "--permission", "write"])
+        .assert_ok("fjo team edit --unit repo.wiki --permission write")
+        .assert_says("repo.wiki: none -> write");
+    let after = team_by_id(inst, id);
+    assert_eq!(after["units_map"]["repo.wiki"], "write", "the unit level did not stick: {after}");
+    assert_eq!(after["units_map"]["repo.issues"], "read", "an unnamed unit was raised: {after}");
+
+    inst.fjo(["team", "edit", org.name(), "Dev", "--unit", "wiki=none"])
+        .assert_ok("fjo team edit --unit wiki=none");
     inst.fjo(["team", "edit", org.name(), "Dev", "--unit", "issues=none", "--no-can-create-repos"])
         .assert_ok("fjo team edit --unit issues=none --no-can-create-repos");
     let after = team_by_id(inst, id);

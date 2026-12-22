@@ -26,8 +26,9 @@
 //! and it also recomputes a below-admin `permission` from the map (the lowest level in it), so the
 //! level the caller asked for is ignored too. A team read back from the server always has a
 //! populated map, so everything goes out as the map: a `--unit` that names no level gets the
-//! `--permission` one, which is what the server itself does with `units`, and `--permission`
-//! alone re-levels the units the team can already reach.
+//! `--permission` one, which is what the server itself does with `units`. `--permission` alone
+//! re-levels the units the team can already reach; beside `--unit` it says nothing about a unit
+//! that is not named, so `--unit repo.wiki --permission write` does not raise the others.
 //!
 //! `--unit` is typed ([`UnitGrant`]): `repo.code=write`, `code=read`, `wiki=none`, or a bare
 //! `repo.code` at `--permission`'s level. On `edit` the named units are merged over the team's
@@ -47,7 +48,7 @@ use forgejo_core::types::RepoSlug;
 use forgejo_model::{
     CreateTeamOption, EditTeamOption, PermissionLevel, Team, TeamPermission, User,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::args::team_unit::{merge_units, relevel};
 use crate::args::{
@@ -169,7 +170,8 @@ pub struct EditArgs {
     /// Description
     #[arg(short = 'd', long, value_name = "TEXT")]
     pub description: Option<String>,
-    /// What members may do in the team's repositories
+    /// What members may do in the team's repositories: the new level of every unit the team
+    /// reaches, or, beside --unit, only of the units named without a level
     #[arg(long, value_name = "LEVEL", value_parser = known_enum::<PermissionLevel>())]
     pub permission: Option<PermissionLevel>,
     /// Change one unit's level, e.g. `--unit repo.code=write` or `--unit repo.wiki=none`; the
@@ -387,8 +389,30 @@ async fn edit(
     if is_owners(&current) && narrows(args, &current) {
         return Err(owners_refusal(reach, &args.org, &current));
     }
+    let before = current.units_map.clone();
     let team = api.org().edit_team(current.id.get(), &merge_edit(args, current)?).await?;
+    for change in level_changes(&before, &team.units_map) {
+        support::warn(&change);
+    }
     detail(emit, &team)
+}
+
+/// `repo.wiki: read -> write` for each unit whose level is not what it was, in name order: a level
+/// is access, and an edit may change more units than were named.
+fn level_changes(
+    before: &BTreeMap<String, String>,
+    after: &BTreeMap<String, String>,
+) -> Vec<String> {
+    let level = |map: &BTreeMap<String, String>, unit: &str| {
+        map.get(unit).map_or_else(|| UnitLevel::None.as_str().to_owned(), Clone::clone)
+    };
+    let units: BTreeSet<&String> = before.keys().chain(after.keys()).collect();
+    units
+        .into_iter()
+        .map(|unit| (unit, level(before, unit), level(after, unit)))
+        .filter(|(_, old, new)| old != new)
+        .map(|(unit, old, new)| format!("{unit}: {old} -> {new}"))
+        .collect()
 }
 
 /// The named changes on top of the team as it is.
@@ -398,15 +422,32 @@ async fn edit(
 /// to do by omission; named units are merged over the current map ([`merge_units`]).
 ///
 /// The units go out as `units_map` only (see the module docs), and the server derives a
-/// below-admin level from the map whenever one is present, so `--permission` is applied by
-/// re-levelling the units the team can already reach ([`relevel`]), before any `--unit` is merged.
+/// below-admin level from the map whenever one is present, so `--permission` alone is applied by
+/// re-levelling the units the team can already reach ([`relevel`]). Beside `--unit` it re-levels
+/// none of them, except on a team that had admin access: its units are all at `admin`, which is no
+/// level of a unit, so the ones not named go to the new one.
 fn merge_edit(args: &EditArgs, current: Team) -> Result<EditTeamOption> {
     let team_level = Some(&current.permission)
         .filter(|p| **p != TeamPermission::None)
         .map(TeamPermission::as_str);
     let level = args.permission.as_ref().map(PermissionLevel::as_str).or(team_level);
+    let was_admin = current.permission == TeamPermission::Admin;
+    if args.permission.is_some()
+        && !was_admin
+        && !args.units.is_empty()
+        && args.units.iter().all(|g| g.level.is_some())
+        && level != Some("admin")
+    {
+        return Err(support::usage(
+            "beside --unit, --permission is the level of the units named without one, and each \
+             --unit here has its own; leave --permission out, or change every unit with \
+             --permission alone",
+        ));
+    }
     let relevelled = match args.permission.as_ref().map(PermissionLevel::as_str) {
-        Some(new) if !current.units_map.is_empty() => Some(relevel(&current.units_map, new)),
+        Some(new) if !current.units_map.is_empty() && (args.units.is_empty() || was_admin) => {
+            Some(relevel(&current.units_map, new))
+        }
         Some(_) | None => None,
     };
     // Forgejo works the level out from the units, so with none to give it to it stays as it was.
@@ -797,17 +838,65 @@ mod tests {
         assert_eq!(map["repo.code"], "read", "the requested level did not reach the map");
         assert_eq!(map["repo.wiki"], "none", "a level change granted access");
 
-        // --unit names units at the requested level, and the others are re-levelled.
+        // Beside --unit it is the level of the unit named without one, and of nothing else.
         let named = EditArgs {
             permission: Some(PermissionLevel::Read),
             units: vec![grant("repo.issues")],
             ..relevel
         };
         let body = merge_edit(&named, current.clone()).unwrap();
-        let mut want = units_at(&["repo.code", "repo.issues"], "read");
+        let mut want = units_at(&["repo.issues"], "read");
+        want.insert("repo.code".to_owned(), "write".to_owned());
         want.insert("repo.wiki".to_owned(), "none".to_owned());
         assert_eq!(body.units_map, Some(want));
         assert_eq!(body.permission, Some(PermissionLevel::Read));
+    }
+
+    /// Bug this prevents: `team edit --unit repo.wiki --permission write` raising every other unit
+    /// of the team to `write` too.
+    #[test]
+    fn a_level_beside_a_unit_is_that_units_and_raises_no_other() {
+        let args = edit_args(|a| {
+            a.permission = Some(PermissionLevel::Write);
+            a.units = vec![grant("wiki"), grant("issues=none")];
+        });
+        let units = merge_edit(&args, dev()).unwrap().units_map.unwrap();
+        assert_eq!(units["repo.wiki"], "write");
+        assert_eq!(units["repo.issues"], "none");
+        assert_eq!(units["repo.code"], "read", "a unit nobody named was raised");
+
+        // With a level on every unit it would say nothing, which is refused rather than ignored.
+        let idle = edit_args(|a| {
+            a.permission = Some(PermissionLevel::Write);
+            a.units = vec![grant("wiki=read")];
+        });
+        let e = merge_edit(&idle, dev()).unwrap_err();
+        assert_eq!(e.exit_code(), 2);
+        assert!(e.to_string().contains("leave --permission out"), "{e}");
+
+        // An admin team's units are all at `admin`, so the ones not named need the new level.
+        let all_admin = Team {
+            permission: "admin".into(),
+            units_map: units_at(&["repo.code", "repo.wiki"], "admin"),
+            ..dev()
+        };
+        let down = edit_args(|a| {
+            a.permission = Some(PermissionLevel::Read);
+            a.units = vec![grant("wiki=write")];
+        });
+        let units = merge_edit(&down, all_admin).unwrap().units_map.unwrap();
+        assert_eq!((&*units["repo.code"], &*units["repo.wiki"]), ("read", "write"));
+    }
+
+    #[test]
+    fn each_unit_whose_level_changed_is_named_with_both_levels() {
+        let mut after = units_at(&["repo.code", "repo.wiki"], "write");
+        after.insert("repo.issues".to_owned(), "read".to_owned());
+        assert_eq!(
+            level_changes(&units_at(&["repo.code", "repo.issues", "repo.pulls"], "read"), &after),
+            ["repo.code: read -> write", "repo.pulls: read -> none", "repo.wiki: none -> write"]
+        );
+        assert!(level_changes(&after, &after.clone()).is_empty());
     }
 
     /// `--unit` takes the team's own level when no `--permission` is given, and is refused when
