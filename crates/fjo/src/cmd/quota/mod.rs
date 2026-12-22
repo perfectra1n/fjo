@@ -454,7 +454,7 @@ async fn rules(rt: &Runtime, api: &Api, globals: &GlobalOpts, cmd: &RulesCmd) ->
     match cmd {
         RulesCmd::List(a) => {
             let mut rules = if a.all {
-                api.admin().list_quota_rules().await.map_err(explain_admin)?
+                api.admin().list_quota_rules().await.map_err(explain)?
             } else {
                 // Without admin there is no endpoint that lists rules — but a user's own quota
                 // response embeds every rule that applies to them, which is the question
@@ -472,7 +472,7 @@ async fn rules(rt: &Runtime, api: &Api, globals: &GlobalOpts, cmd: &RulesCmd) ->
             write_rules(rt, globals, &rules, &shown)
         }
         RulesCmd::View(a) => {
-            let rule = api.admin().get_quota_rule(&a.name).await.map_err(explain_admin)?;
+            let rule = api.admin().get_quota_rule(&a.name).await.map_err(explain)?;
             write_rules(rt, globals, std::slice::from_ref(&rule), &Shown::one())
         }
         RulesCmd::Create(a) => {
@@ -482,7 +482,7 @@ async fn rules(rt: &Runtime, api: &Api, globals: &GlobalOpts, cmd: &RulesCmd) ->
                 name: Some(a.name.clone()),
                 subjects: Some(a.subject.clone()),
             };
-            let rule = api.admin().create_quota_rule(&body).await.map_err(explain_admin)?;
+            let rule = api.admin().create_quota_rule(&body).await.map_err(explain)?;
             porcelain::note(
                 rt.term(),
                 &format!(
@@ -499,7 +499,7 @@ async fn rules(rt: &Runtime, api: &Api, globals: &GlobalOpts, cmd: &RulesCmd) ->
             // PATCH replaces both fields, so read first and resend whatever was not named.
             // Otherwise `--bytes 2GiB` alone would silently clear the rule's subjects, and a
             // rule with no subjects limits nothing.
-            let current = api.admin().get_quota_rule(&a.name).await.map_err(explain_admin)?;
+            let current = api.admin().get_quota_rule(&a.name).await.map_err(explain)?;
             let limit = a.limit.map_or(current.limit, ByteLimit::get);
             let subjects =
                 if a.subject.is_empty() { current.subjects.clone() } else { a.subject.clone() };
@@ -508,7 +508,7 @@ async fn rules(rt: &Runtime, api: &Api, globals: &GlobalOpts, cmd: &RulesCmd) ->
                 limit: Some(limit),
                 subjects: Some(subjects),
             };
-            let rule = api.admin().edit_quota_rule(&a.name, &body).await.map_err(explain_admin)?;
+            let rule = api.admin().edit_quota_rule(&a.name, &body).await.map_err(explain)?;
             porcelain::note(
                 rt.term(),
                 &format!(
@@ -529,7 +529,7 @@ async fn rules(rt: &Runtime, api: &Api, globals: &GlobalOpts, cmd: &RulesCmd) ->
                 ),
                 a.yes.given(),
             )?;
-            api.admin().delete_quota_rule(&a.name).await.map_err(explain_admin)?;
+            api.admin().delete_quota_rule(&a.name).await.map_err(explain)?;
             porcelain::note(rt.term(), &format!("Deleted rule {}", a.name));
             Ok(())
         }
@@ -637,7 +637,7 @@ async fn groups(rt: &Runtime, api: &Api, globals: &GlobalOpts, cmd: &GroupsCmd) 
     match cmd {
         GroupsCmd::List(a) => {
             let mut groups = if a.all {
-                api.admin().list_quota_groups().await.map_err(explain_admin)?
+                api.admin().list_quota_groups().await.map_err(explain)?
             } else {
                 api.user().get_quota().await.map_err(explain)?.groups
             };
@@ -650,7 +650,7 @@ async fn groups(rt: &Runtime, api: &Api, globals: &GlobalOpts, cmd: &GroupsCmd) 
             write_groups(rt, globals, &groups, &shown)
         }
         GroupsCmd::View(a) => {
-            let group = api.admin().get_quota_group(&a.name).await.map_err(explain_admin)?;
+            let group = api.admin().get_quota_group(&a.name).await.map_err(explain)?;
             write_groups(rt, globals, std::slice::from_ref(&group), &Shown::one())
         }
         GroupsCmd::Create(a) => {
@@ -658,7 +658,7 @@ async fn groups(rt: &Runtime, api: &Api, globals: &GlobalOpts, cmd: &GroupsCmd) 
                 name: Some(a.name.clone()),
                 rules: Some(Vec::new()),
             };
-            let group = api.admin().create_quota_group(&body).await.map_err(explain_admin)?;
+            let group = api.admin().create_quota_group(&body).await.map_err(explain)?;
             porcelain::note(
                 rt.term(),
                 &format!(
@@ -680,20 +680,17 @@ async fn groups(rt: &Runtime, api: &Api, globals: &GlobalOpts, cmd: &GroupsCmd) 
                 ),
                 a.yes.given(),
             )?;
-            api.admin().delete_quota_group(&a.name).await.map_err(explain_admin)?;
+            api.admin().delete_quota_group(&a.name).await.map_err(explain)?;
             porcelain::note(rt.term(), &format!("Deleted group {}", a.name));
             Ok(())
         }
         GroupsCmd::AddRule(a) => {
-            api.admin().add_rule_to_quota_group(&a.group, &a.rule).await.map_err(explain_admin)?;
+            api.admin().add_rule_to_quota_group(&a.group, &a.rule).await.map_err(explain)?;
             porcelain::note(rt.term(), &format!("{} now applies to group {}", a.rule, a.group));
             Ok(())
         }
         GroupsCmd::RemoveRule(a) => {
-            api.admin()
-                .remove_rule_from_quota_group(&a.group, &a.rule)
-                .await
-                .map_err(explain_admin)?;
+            api.admin().remove_rule_from_quota_group(&a.group, &a.rule).await.map_err(explain)?;
             porcelain::note(
                 rt.term(),
                 &format!("{} no longer applies to group {}", a.rule, a.group),
@@ -702,22 +699,19 @@ async fn groups(rt: &Runtime, api: &Api, globals: &GlobalOpts, cmd: &GroupsCmd) 
         }
         GroupsCmd::AddUser(a) => {
             let user = a.user.resolve(api).await?;
-            api.admin().add_user_to_quota_group(&a.group, &user).await.map_err(explain_admin)?;
+            api.admin().add_user_to_quota_group(&a.group, &user).await.map_err(explain)?;
             porcelain::note(rt.term(), &format!("{user} is now in group {}", a.group));
             Ok(())
         }
         GroupsCmd::RemoveUser(a) => {
             let user = a.user.resolve(api).await?;
-            api.admin()
-                .remove_user_from_quota_group(&a.group, &user)
-                .await
-                .map_err(explain_admin)?;
+            api.admin().remove_user_from_quota_group(&a.group, &user).await.map_err(explain)?;
             porcelain::note(rt.term(), &format!("{user} is no longer in group {}", a.group));
             Ok(())
         }
         GroupsCmd::Users(a) => {
             let mut users =
-                api.admin().list_users_in_quota_group(&a.name).await.map_err(explain_admin)?;
+                api.admin().list_users_in_quota_group(&a.name).await.map_err(explain)?;
             let shown = Shown::cut(&mut users, globals, &format!("Nobody is in group {}", a.name));
             let machine = Machine::compile(globals, USER_FIELDS)?;
             if users.is_empty() {
@@ -776,33 +770,44 @@ pub(crate) fn render_groups(term: &Term, groups: &[QuotaGroup], total: u64) -> S
 
 // ------------------------------------------------------------------------------------ errors
 
-/// A 404 on a quota endpoint almost always means the feature is switched off, not that the
-/// account is missing.
+/// A failure of any quota endpoint, `fjo quota`'s and `fjo admin quota`'s, with what it does not
+/// say of itself.
 ///
-/// `[quota] ENABLED = false` is Forgejo's default, and with it the routes answer 404. Reporting
-/// that as "not found" alone sends the user looking for a typo in their own username. A hint, so
-/// the error keeps its kind and its exit code.
-fn explain(e: Error) -> Error {
-    if !e.is_not_found() {
-        return e;
-    }
-    e.with_hint(
-        "quotas are off by default, and then every quota endpoint answers this. They need \
-         [quota] ENABLED = true in the server's app.ini and a restart. If they are on, check the \
-         account name.",
-    )
-}
-
-/// The same, plus the fact that the endpoint needs an admin token.
-fn explain_admin(e: Error) -> Error {
-    match &*e.kind {
-        ErrorKind::Forbidden { .. } => e.with_hint(
+/// `[quota] ENABLED = false` is Forgejo's default, and with it the routes are not there and answer
+/// 404. So does a rule, a group or an account that does not exist, which the headline names; only
+/// the server's administrator can tell the two apart. A hint, so the error keeps its kind and its
+/// exit code.
+pub(crate) fn explain(e: Error) -> Error {
+    const OFF: &str = "quotas are off by default, and then every quota endpoint answers this. They \
+                       need [quota] ENABLED = true in the server's app.ini and a restart.";
+    let path = e.ctx.path.as_deref();
+    if matches!(*e.kind, ErrorKind::Forbidden { .. }) && path.is_none_or(|p| p.contains("/admin/"))
+    {
+        return e.with_hint(
             "that quota endpoint is administrator-only. Without admin you can still see what \
              applies to you: `fjo quota status`, `fjo quota rules list`, \
              `fjo quota groups list`.",
-        ),
-        _ => explain(e),
+        );
     }
+    if !e.is_not_found() {
+        return e;
+    }
+    // A rule or an account in a group: Forgejo looks the group up first, with the same answer.
+    let group = path
+        .unwrap_or_default()
+        .split_once("/quota/groups/")
+        .and_then(|(_, rest)| rest.split_once('/'))
+        .map(|(group, _)| forgejo_core::http::encode::path_as_routed(group));
+    let hint = match (&*e.kind, group) {
+        (ErrorKind::ResourceNotFound { kind, id, .. }, Some(group)) if *id != group => {
+            format!("either the {kind} {id} or the quota group {group} does not exist. Or {OFF}")
+        }
+        (ErrorKind::ResourceNotFound { kind, id, .. }, _) => {
+            format!("{OFF} If they are on, there is no {kind} {id}.")
+        }
+        _ => OFF.to_owned(),
+    };
+    e.with_hint(hint)
 }
 
 /// A JSON summary of one account's quota, for tests and for future reuse.
@@ -1022,9 +1027,8 @@ mod tests {
     /// admin, rather than just refusing.
     #[test]
     fn an_admin_only_refusal_names_the_non_admin_alternatives() {
-        let e = explain_admin(Error::new(ErrorKind::Forbidden {
-            server_message: "admin only".to_owned(),
-        }));
+        let e =
+            explain(Error::new(ErrorKind::Forbidden { server_message: "admin only".to_owned() }));
         assert_eq!(e.exit_code(), 1);
         let msg = e.ctx.hint.as_deref().unwrap_or_default();
         assert!(msg.contains("fjo quota status"), "{msg}");

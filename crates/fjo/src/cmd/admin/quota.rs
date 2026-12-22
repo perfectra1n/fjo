@@ -187,8 +187,8 @@ pub fn writes(cmd: &Cmd) -> bool {
 
 pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Cmd) -> Result<()> {
     match cmd {
-        Cmd::Rule(r) => rule(api, globals, emit, r).await,
-        Cmd::Group(g) => group(api, globals, emit, g).await,
+        Cmd::Rule(r) => rule(api, globals, emit, r).await.map_err(crate::cmd::quota::explain),
+        Cmd::Group(g) => group(api, globals, emit, g).await.map_err(crate::cmd::quota::explain),
     }
 }
 

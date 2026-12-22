@@ -339,7 +339,13 @@ fn credentials_in_address(address: &str) -> Option<String> {
 /// which spellings that parser accepts.
 fn go_interval(text: &str) -> Result<String> {
     let nanos = duration::parse_nanos(text)?;
-    let seconds = (nanos / 1_000_000_000) as i64;
+    let seconds = i64::try_from(nanos / 1_000_000_000)
+        .map_err(|_| porcelain::usage(format!("a mirror interval of {text} is too long")))?;
+    if seconds == 0 && nanos > 0 {
+        return Err(porcelain::usage(format!(
+            "a mirror interval of {text} is less than a second; write 0 for no schedule"
+        )));
+    }
     if seconds == 0 {
         // Forgejo reads an empty interval as "never on a schedule"; `0` is how a user asks for
         // that, and `0s` is what Go's parser accepts for it.
@@ -501,8 +507,9 @@ pub(crate) fn render_status(
 /// The repository and whether it has any push mirror, concurrently.
 ///
 /// `join!` rather than `try_join!`, and this one is not a preference: the mirror listing is
-/// *allowed* to fail — a non-`Ok` first item is read below as "no push mirrors", which is how an
-/// instance with `ALLOW_PUSH_MIRRORS = false` still gets a working `mirror sync --pull`.
+/// *allowed* to fail — a non-`Ok` first item is read below as "no push mirrors", which is how
+/// someone who may write to the repository without administering it, and so may not list its push
+/// mirrors, still gets a working `mirror sync --pull`.
 /// `try_join!` would turn that tolerated failure into a hard abort. `repo` is unwrapped first,
 /// through [`explain`], so the error precedence is the serial version's.
 ///
@@ -549,15 +556,19 @@ fn first_line(s: &str) -> String {
     s.lines().next().unwrap_or("").trim().to_owned()
 }
 
-/// Push-mirror endpoints 404 when the *instance* has mirroring switched off, which is
-/// indistinguishable from a missing repository by status alone.
+/// Every mirror endpoint answers 400 `Mirror feature is disabled` when the *instance* has
+/// mirroring switched off, which is nothing the values sent can mend. (`DISABLE_NEW_PUSH` stops
+/// only the web form: the API does not read it.)
 fn explain(e: Error) -> Error {
     match &*e.kind {
-        ErrorKind::RouteNotFound { .. } => e.with_hint(
-            "this instance did not answer the mirror endpoint. Mirroring can be switched off \
-             instance-wide with [mirror] ENABLED = false (and push mirrors separately with \
-             ALLOW_PUSH_MIRRORS = false) — ask an administrator, or check `fjo nodeinfo`.",
-        ),
+        ErrorKind::Validation { server_message: Some(said), .. }
+            if said.contains("Mirror feature is disabled") =>
+        {
+            e.with_hint(
+                "mirroring is switched off for the whole instance, with [mirror] ENABLED = false \
+                 in the server's app.ini. Only its administrator can turn it on.",
+            )
+        }
         _ => e,
     }
 }
@@ -829,6 +840,10 @@ mod tests {
         // `0` disables scheduled syncing, which is a real thing to ask for — so unlike a tracked
         // time it must not be refused.
         assert_eq!(go_interval("0").unwrap(), "0s");
+        // Bug this prevents: `500ms` sent as `0s`, which stops the schedule, and an interval
+        // past what an `i64` counts sent as some other one.
+        assert!(go_interval("500ms").is_err());
+        assert!(go_interval("99999999999999999h").is_err());
         assert!(go_interval("soon").is_err());
         assert!(go_interval("8").is_err(), "a bare number is as ambiguous here as anywhere");
     }
@@ -873,19 +888,23 @@ mod tests {
         assert!(rendered(&e).contains("REMOTE column"), "{}", rendered(&e));
     }
 
-    /// A 404 from an instance with mirroring disabled must name the setting, not the repository.
+    /// Bug this prevents: an instance with mirroring switched off reported as if the values sent
+    /// were wrong, or with a setting Forgejo does not have named as the reason.
     #[test]
-    fn a_missing_route_blames_the_instance_setting() {
-        let e = explain(with_status(Error::new(ErrorKind::RouteNotFound {
-            method: "GET".to_owned(),
-            path: "/repos/o/r/push_mirrors".to_owned(),
-            instance: None,
-        })));
-        assert_eq!(e.exit_code(), 5);
-        assert!(matches!(*e.kind, ErrorKind::RouteNotFound { .. }), "{:?}", e.kind);
-        assert_eq!(e.ctx.status, Some(404));
-        let msg = rendered(&e);
-        assert!(msg.contains("[mirror] ENABLED"), "{msg}");
-        assert!(msg.contains("ALLOW_PUSH_MIRRORS"), "{msg}");
+    fn mirroring_switched_off_names_the_instance_setting() {
+        use crate::cmd::support::testing;
+        let off = r#"{"message":"Mirror feature is disabled","url":"x"}"#;
+        let path = "/api/v1/repos/o/r/push_mirrors";
+        for method in ["GET", "POST"] {
+            let fake = testing::on(testing::transport(), method, path, Canned::json(400, off));
+            let argv: &[&str] = match method {
+                "GET" => &["mirror", "list", "-R", "o/r"],
+                _ => &["mirror", "add", "https://h.example/o/r.git", "-R", "o/r"],
+            };
+            let e = testing::run_argv(argv, Arc::new(fake), testing::checkout).unwrap_err();
+            let msg = e.ctx.hint.unwrap_or_default();
+            assert!(msg.contains("[mirror] ENABLED = false"), "{msg}");
+            assert!(!msg.contains("ALLOW_PUSH_MIRRORS"), "{msg}");
+        }
     }
 }

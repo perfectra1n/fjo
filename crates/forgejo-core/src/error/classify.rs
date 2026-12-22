@@ -486,9 +486,10 @@ fn validation_message(sb: &ServerBody, msg: &str) -> Option<String> {
 /// operation was refused on. Returns an empty id when the path names no identifiable thing.
 fn named_resource(path: &str) -> (Resource, String) {
     let segs: Vec<&str> = path.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
-    let tail =
-        if segs.first() == Some(&"repos") && segs.len() >= 3 { &segs[3..] } else { &segs[..] };
-    resource_of(tail)
+    match segs.as_slice() {
+        ["repos", _, _, tail @ ..] => resource_of(REPO_ROUTES, tail),
+        _ => resource_of(ROOT_ROUTES, &segs),
+    }
 }
 
 /// The `server says:` line for a 404, or `None` when the body only restated the status.
@@ -550,27 +551,9 @@ fn classify_404(sb: &ServerBody, path: &str, ctx: &ClassifyCtx) -> ErrorKind {
     }
 
     let segs: Vec<&str> = path.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
-    let Some(root) = segs.first() else {
-        return ErrorKind::RouteNotFound {
-            method: ctx.method.clone(),
-            path: path.to_owned(),
-            instance: ctx.instance.clone(),
-        };
-    };
-
-    // A path root we do not recognise cannot be a missing object, because we would not have
-    // generated a call to it.
-    if !KNOWN_ROOTS.contains(root) {
-        return ErrorKind::RouteNotFound {
-            method: ctx.method.clone(),
-            path: path.to_owned(),
-            instance: ctx.instance.clone(),
-        };
-    }
-
     let server_message = not_found_message(sb);
 
-    if *root == "repos" && segs.len() >= 3 {
+    if segs.first() == Some(&"repos") && segs.len() >= 3 {
         let slug = format!("{}/{}", segs[1], segs[2]);
         // `/repos/{owner}/{repo}` itself: nothing inner to blame. No probe was fired for this
         // path — probing would only repeat the request that just failed — but the request *is*
@@ -588,7 +571,7 @@ fn classify_404(sb: &ServerBody, path: &str, ctx: &ClassifyCtx) -> ErrorKind {
         return match ctx.repo_probe {
             // The probe settled it: the repository is there, so only the inner thing is gone.
             //
-            // *Unless the path never named one.* `resource_of(["pulls"])` returns an empty id,
+            // *Unless the path never named one.* `resource_of` returns an empty id,
             // because `POST /repos/{o}/{r}/pulls` ends on the collection — there is no
             // identifier in it to be wrong about. Carrying that empty id through as though it
             // were an object is what told a user creating a pull request that "that pull request
@@ -598,7 +581,7 @@ fn classify_404(sb: &ServerBody, path: &str, ctx: &ClassifyCtx) -> ErrorKind {
             // would be wrong in the other direction, since both the repository and the endpoint
             // demonstrably exist.
             RepoProbe::Exists => {
-                let (kind, id) = resource_of(&segs[3..]);
+                let (kind, id) = resource_of(REPO_ROUTES, &segs[3..]);
                 ErrorKind::ResourceNotFound {
                     kind,
                     id,
@@ -632,164 +615,207 @@ fn classify_404(sb: &ServerBody, path: &str, ctx: &ClassifyCtx) -> ErrorKind {
         };
     }
 
-    let (kind, id) = resource_of(&segs[1..]);
-    if id.is_empty() {
-        // A known root with no identifier in it — `/notifications`, say. Nothing was named, so
-        // nothing can be missing; the endpoint must be. (The repository branch above cannot use
-        // this reading: there the probe has just proved the repository is served, so the route
-        // under it exists too.)
+    // `POST /orgs/acme/teams` ends on a collection, and what is not there is `acme`.
+    let Some((kind, id)) = identified(ROOT_ROUTES, &segs) else {
+        // Nothing was named, so nothing can be missing: the endpoint must be. That is a route
+        // with no identifier in it (`/notifications`) and any path this client would not have
+        // sent. (The repository branch above cannot use this reading: there the probe has just
+        // proved the repository is served, so the route under it exists too.)
         return ErrorKind::RouteNotFound {
             method: ctx.method.clone(),
             path: path.to_owned(),
             instance: ctx.instance.clone(),
         };
-    }
+    };
     ErrorKind::ResourceNotFound { kind, id, slug: None, org: None, server_message }
 }
 
-/// Top-level API path segments that exist in the Forgejo spec.
+/// The start of a route, down to the identifier of the object it names, and what that object is.
 ///
-/// Used only to tell "an object under a real endpoint is missing" from "this endpoint does not
-/// exist here". Being slightly out of date is harmless in one direction (a new root would be
-/// reported as `RouteNotFound`, which is *approximately* true for a client generated against an
-/// older spec) and this list is cheap to extend.
-const KNOWN_ROOTS: &[&str] = &[
-    "activitypub",
-    "admin",
-    "gitignore",
-    "issues",
-    "label_templates",
-    "labels",
-    "licenses",
-    "markdown",
-    "markup",
-    "nodeinfo",
-    "notifications",
-    "org",
-    "orgs",
-    "packages",
-    "repos",
-    "repositories",
-    "settings",
-    "signing-key.gpg",
-    "teams",
-    "topics",
-    "user",
-    "users",
-    "version",
+/// `*` is one path segment and `**` is all that are left; the last of them is the identifier. The
+/// distinction is not ours to invent: [`crate::http::encode`] draws exactly this line on the way
+/// *out*, because a `/` inside a path parameter is either structural or changes which route
+/// matches. A route with no `*` names nothing, for a word that stands where an identifier would
+/// (`runners/jobs`).
+///
+/// Written out per route rather than guessed from the words in a path: `wiki/page/Home` is not a
+/// wiki page `page`, an attachment of an issue is not a release's, and a label may be called
+/// `comments`. A test holds these against every route in the API's specification.
+type Route = (&'static str, Resource);
+
+/// The routes below `/repos/{owner}/{repo}/`.
+const REPO_ROUTES: &[Route] = &[
+    ("actions/artifacts/*", Resource::Other("workflow artifact")),
+    ("actions/jobs/*", Resource::Job),
+    ("actions/runners/*", Resource::Runner),
+    ("actions/runners/jobs", UNNAMED),
+    ("actions/runners/registration-token", UNNAMED),
+    ("actions/runs/*", Resource::WorkflowRun),
+    ("actions/secrets/*", Resource::Secret),
+    ("actions/variables/*", Resource::Variable),
+    ("actions/workflows/*", Resource::Workflow),
+    ("archive/**", Resource::Other("archive")),
+    ("branch_protections/*", Resource::BranchProtection),
+    ("branches/*", Resource::Branch),
+    ("collaborators/*", Resource::Collaborator),
+    // Not all that is left: `/commits/{ref}/status` goes on after its `ref`.
+    ("commits/*", Resource::Commit),
+    ("compare/**", Resource::Other("comparison")),
+    ("contents/**", Resource::File),
+    ("editorconfig/**", Resource::File),
+    ("flags/*", Resource::Other("flag")),
+    ("git/blobs/*", Resource::Other("blob")),
+    ("git/commits/*", Resource::Commit),
+    ("git/notes/*", Resource::Other("note on commit")),
+    // `refs/heads/main` is three segments, one ref.
+    ("git/refs/**", Resource::Ref),
+    ("git/tags/*", Resource::Tag),
+    ("git/trees/*", Resource::Other("tree")),
+    ("hooks/*", Resource::Webhook),
+    ("hooks/git", UNNAMED),
+    ("hooks/git/*", Resource::Other("Git hook")),
+    ("issues/*", Resource::Issue),
+    ("issues/*/assets/*", Resource::Attachment),
+    ("issues/*/comments/*", Resource::Comment),
+    ("issues/*/labels/*", Resource::Label),
+    ("issues/*/subscriptions/*", Resource::User),
+    ("issues/*/subscriptions/check", UNNAMED),
+    ("issues/*/times/*", Resource::TrackedTime),
+    ("issues/comments", UNNAMED),
+    ("issues/comments/*", Resource::Comment),
+    ("issues/comments/*/assets/*", Resource::Attachment),
+    ("issues/pinned", UNNAMED),
+    ("keys/*", Resource::Key),
+    ("labels/*", Resource::Label),
+    ("media/**", Resource::File),
+    ("milestones/*", Resource::Milestone),
+    ("pulls/*", Resource::PullRequest),
+    ("pulls/*/reviews/*", Resource::Review),
+    ("pulls/*/reviews/*/comments/*", Resource::ReviewComment),
+    ("pulls/pinned", UNNAMED),
+    ("push_mirrors/*", Resource::PushMirror),
+    ("raw/**", Resource::File),
+    ("releases/*", Resource::Release),
+    ("releases/*/assets/*", Resource::Asset),
+    ("releases/tags/*", Resource::Tag),
+    ("statuses/*", Resource::Commit),
+    ("sync_fork/*", Resource::Branch),
+    ("tag_protections/*", Resource::Other("tag protection rule")),
+    ("tags/*", Resource::Tag),
+    ("teams/*", Resource::Team),
+    ("times/*", Resource::User),
+    ("topics/*", Resource::Topic),
+    ("wiki/page/*", Resource::WikiPage),
+    ("wiki/revisions/*", Resource::WikiPage),
 ];
 
-/// How many path segments the identifier after a collection occupies.
-///
-/// The distinction is not ours to invent: [`crate::http::encode`] already draws exactly this
-/// line on the way *out*, because a `/` inside a path parameter is either structural or it
-/// changes which route matches. The parameters it lets through unencoded — `filepath`,
-/// `treePath`, `ref`, `path`, `filename` — are the ones whose values are whole paths, and the
-/// collections below marked [`IdShape::Path`] are the ones the spec gives such a parameter *as
-/// the final segment of the route*. Reading one segment there and dropping the rest is what
-/// reported `file: src` for `GET /repos/o/r/contents/src/main.rs`.
-///
-/// The "final segment" qualifier is the whole safety of it. `/commits/{ref}/status` also has a
-/// path-like `ref`, but something follows it, so `commits` stays [`IdShape::Segment`] rather
-/// than swallowing `status` into the identifier.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum IdShape {
-    /// One segment: `{index}`, `{sha}`, `{username}`.
-    Segment,
-    /// Everything that is left: `{filepath}`, `{ref}`.
-    Path,
-}
-
-/// Human names for collection segments, so `ResourceNotFound` can say "pull request #4212"
-/// instead of "pulls 4212".
-const KINDS: &[(&str, Resource, IdShape)] = &[
-    ("assets", Resource::Asset, IdShape::Segment),
-    ("attachments", Resource::Attachment, IdShape::Segment),
-    ("branch_protections", Resource::BranchProtection, IdShape::Segment),
-    ("branches", Resource::Branch, IdShape::Segment),
-    ("collaborators", Resource::Collaborator, IdShape::Segment),
-    ("comments", Resource::Comment, IdShape::Segment),
-    ("commits", Resource::Commit, IdShape::Segment),
-    // `/repos/{owner}/{repo}/contents/{filepath}` and its three siblings, all terminal.
-    ("contents", Resource::File, IdShape::Path),
-    ("editorconfig", Resource::File, IdShape::Path),
-    ("gpg_keys", Resource::GpgKey, IdShape::Segment),
-    ("hooks", Resource::Webhook, IdShape::Segment),
-    ("issues", Resource::Issue, IdShape::Segment),
-    ("jobs", Resource::Job, IdShape::Segment),
-    ("keys", Resource::Key, IdShape::Segment),
-    ("labels", Resource::Label, IdShape::Segment),
-    ("media", Resource::File, IdShape::Path),
-    ("members", Resource::Member, IdShape::Segment),
-    ("milestones", Resource::Milestone, IdShape::Segment),
-    ("orgs", Resource::Org, IdShape::Segment),
-    ("packages", Resource::Package, IdShape::Segment),
-    ("pulls", Resource::PullRequest, IdShape::Segment),
-    ("raw", Resource::File, IdShape::Path),
-    // `/repos/{owner}/{repo}/git/refs/{ref}`: `refs/heads/main` is three segments, one ref.
-    ("refs", Resource::Ref, IdShape::Path),
-    ("releases", Resource::Release, IdShape::Segment),
-    ("reviews", Resource::Review, IdShape::Segment),
-    ("runners", Resource::Runner, IdShape::Segment),
-    ("runs", Resource::WorkflowRun, IdShape::Segment),
-    ("secrets", Resource::Secret, IdShape::Segment),
-    ("tags", Resource::Tag, IdShape::Segment),
-    ("teams", Resource::Team, IdShape::Segment),
-    ("times", Resource::TrackedTime, IdShape::Segment),
-    ("topics", Resource::Topic, IdShape::Segment),
-    ("users", Resource::User, IdShape::Segment),
-    ("variables", Resource::Variable, IdShape::Segment),
-    ("wiki", Resource::WikiPage, IdShape::Segment),
-    ("workflows", Resource::Workflow, IdShape::Segment),
+/// Every other route.
+const ROOT_ROUTES: &[Route] = &[
+    ("activitypub/repository-id/*", REPOSITORY),
+    ("activitypub/user-id/*", Resource::User),
+    ("activitypub/user-id/*/activities/*", Resource::Other("activity")),
+    ("admin/actions/runners/*", Resource::Runner),
+    ("admin/actions/runners/jobs", UNNAMED),
+    ("admin/actions/runners/registration-token", UNNAMED),
+    ("admin/cron/*", Resource::Other("cron task")),
+    ("admin/hooks/*", Resource::Webhook),
+    ("admin/quota/groups/*", Resource::Other("quota group")),
+    ("admin/quota/groups/*/rules/*", Resource::Other("quota rule")),
+    ("admin/quota/groups/*/users/*", Resource::User),
+    ("admin/quota/rules/*", Resource::Other("quota rule")),
+    ("admin/unadopted/**", Resource::Other("unadopted repository")),
+    ("admin/users/*", Resource::User),
+    ("admin/users/*/keys/*", Resource::Key),
+    ("admin/users/*/tokens/*", Resource::Token),
+    ("gitignore/templates/*", Resource::Other("gitignore template")),
+    ("label/templates/*", Resource::Other("label template")),
+    ("licenses/*", Resource::Other("license")),
+    ("notifications/threads/*", Resource::Other("notification")),
+    ("org/*", Resource::Org),
+    ("orgs/*", Resource::Org),
+    ("orgs/*/actions/runners/*", Resource::Runner),
+    ("orgs/*/actions/runners/jobs", UNNAMED),
+    ("orgs/*/actions/runners/registration-token", UNNAMED),
+    ("orgs/*/actions/secrets/*", Resource::Secret),
+    ("orgs/*/actions/variables/*", Resource::Variable),
+    ("orgs/*/block/*", Resource::User),
+    ("orgs/*/hooks/*", Resource::Webhook),
+    ("orgs/*/labels/*", Resource::Label),
+    ("orgs/*/members/*", Resource::Member),
+    ("orgs/*/public_members/*", Resource::Member),
+    ("orgs/*/unblock/*", Resource::User),
+    ("packages/*", Resource::Other("user or organization")),
+    ("packages/*/*/*", Resource::Package),
+    ("repositories/*", REPOSITORY),
+    ("teams/*", Resource::Team),
+    ("teams/*/members/*", Resource::Member),
+    ("teams/*/repos/**", REPOSITORY),
+    ("user/actions/runners/*", Resource::Runner),
+    ("user/actions/runners/jobs", UNNAMED),
+    ("user/actions/runners/registration-token", UNNAMED),
+    ("user/actions/secrets/*", Resource::Secret),
+    ("user/actions/variables/*", Resource::Variable),
+    ("user/applications/oauth2/*", Resource::Other("OAuth2 application")),
+    ("user/block/*", Resource::User),
+    ("user/following/*", Resource::User),
+    ("user/gpg_keys/*", Resource::GpgKey),
+    ("user/hooks/*", Resource::Webhook),
+    ("user/keys/*", Resource::Key),
+    ("user/starred/**", REPOSITORY),
+    ("user/unblock/*", Resource::User),
+    ("users/*", Resource::User),
+    ("users/*/following/*", Resource::User),
+    ("users/*/orgs/*", Resource::Org),
+    ("users/*/tokens/*", Resource::Token),
+    ("users/search", UNNAMED),
 ];
 
-/// What a path names when none of its segments is a collection this module knows.
+const REPOSITORY: Resource = Resource::Other("repository");
+
+/// What a path names when it names nothing.
 const UNNAMED: Resource = Resource::Other("resource");
 
-fn kind_of(seg: &str) -> Option<(Resource, IdShape)> {
-    KINDS.iter().find(|(k, _, _)| *k == seg).map(|(_, name, shape)| (*name, *shape))
+/// The object a path names, with its identifier decoded: the longest of `routes` the path starts
+/// with, a word before a `*`. `None` when that one names nothing, or none matches.
+///
+/// The longest, because paths nest from general to specific: `/issues/5/comments/91` is a missing
+/// comment, not a missing issue.
+fn identified(routes: &[Route], segs: &[&str]) -> Option<(Resource, String)> {
+    let starts = |route: &str| {
+        let mut left = segs.iter();
+        route
+            .split('/')
+            .all(|part| left.next().is_some_and(|seg| matches!(part, "*" | "**") || part == *seg))
+    };
+    let (route, kind) = routes
+        .iter()
+        .filter(|(route, _)| starts(route))
+        .max_by_key(|(route, _)| (route.split('/').count(), !route.ends_with('*')))?;
+    let at = route.split('/').count() - 1;
+    let id = match route.split('/').next_back()? {
+        "*" => (*segs.get(at)?).to_owned(),
+        "**" => segs.get(at..)?.join("/"),
+        // The word stands in an identifier's place, and what is around it may still name one:
+        // `orgs/acme/actions/runners/jobs`.
+        _ => return identified(routes, segs.get(..at)?),
+    };
+    Some((*kind, crate::http::encode::path_as_routed(&id)))
 }
 
-/// Name the most specific `(collection, identifier)` pair in a path tail.
-///
-/// The *last* pair wins, because paths nest from general to specific:
-/// `/issues/5/comments/91` is a missing comment, not a missing issue. When the tail ends on a
-/// collection with nothing after it, the identifier is empty and the caller decides what that
-/// means.
-///
-/// An [`IdShape::Path`] collection takes the **whole** remaining tail as its identifier, because
-/// its spec parameter is path-like and terminal — see [`IdShape`]. Taking one segment there
-/// reported `file: src` for `/repos/o/r/contents/src/main.rs`, naming a directory that was never
-/// what 404'd, with the rest of the identifier sitting unused two elements away.
-fn resource_of(tail: &[&str]) -> (Resource, String) {
-    let mut best: (Resource, String) = (UNNAMED, String::new());
-    let mut i = 0;
-    while i < tail.len() {
-        if let Some((kind, shape)) = kind_of(tail[i]) {
-            if shape == IdShape::Path {
-                // Terminal by construction, so nothing after this can be a nested collection and
-                // there is nothing to keep walking for.
-                return (kind, tail[i + 1..].join("/"));
-            }
-            let id = tail.get(i + 1).copied().unwrap_or("");
-            // The next segment is another collection (`/issues/5/comments`), so this level has
-            // no identifier of its own here.
-            if !id.is_empty() && kind_of(id).is_none() {
-                best = (kind, id.to_owned());
-                i += 2;
-                continue;
-            }
-            best = (kind, id.to_owned());
-        }
-        i += 1;
+/// Name the most specific object in a repository's path, or the collection it ends on: then the
+/// identifier is empty, and the caller decides what that means.
+fn resource_of(routes: &[Route], segs: &[&str]) -> (Resource, String) {
+    let ends_on = |route: &str| {
+        let mut parts = route.split('/');
+        let id = parts.next_back();
+        matches!(id, Some("*" | "**"))
+            && parts.clone().count() == segs.len()
+            && parts.zip(segs).all(|(part, seg)| part == "*" || part == *seg)
+    };
+    match routes.iter().find(|(route, _)| ends_on(route)) {
+        Some((_, kind)) => (*kind, String::new()),
+        None => identified(routes, segs).unwrap_or((UNNAMED, String::new())),
     }
-    if best.1.is_empty() && best.0 == UNNAMED {
-        // No recognised collection at all: name the last segment, which is usually the thing.
-        if let Some(last) = tail.last() {
-            best = (UNNAMED, (*last).to_owned());
-        }
-    }
-    best
 }
 
 /// `owner/name` from a repository path, or `None` when the path is not repository-scoped.
@@ -902,6 +928,7 @@ fn mentions_two_factor(msg: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::render::headline;
 
     fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
         let mut h = HeaderMap::new();
@@ -1307,16 +1334,25 @@ mod tests {
     #[test]
     fn the_most_specific_resource_in_the_path_is_named() {
         assert_eq!(
-            resource_of(&["issues", "5", "comments", "91"]),
+            resource_of(REPO_ROUTES, &["issues", "5", "comments", "91"]),
             (Resource::Comment, "91".to_owned())
         );
-        assert_eq!(resource_of(&["pulls", "4212"]), (Resource::PullRequest, "4212".to_owned()));
-        assert_eq!(resource_of(&["releases", "tags", "v1.0"]), (Resource::Tag, "v1.0".to_owned()));
         assert_eq!(
-            resource_of(&["contents", "src/main.rs"]),
+            resource_of(REPO_ROUTES, &["pulls", "4212"]),
+            (Resource::PullRequest, "4212".to_owned())
+        );
+        assert_eq!(
+            resource_of(REPO_ROUTES, &["releases", "tags", "v1.0"]),
+            (Resource::Tag, "v1.0".to_owned())
+        );
+        assert_eq!(
+            resource_of(REPO_ROUTES, &["contents", "src/main.rs"]),
             (Resource::File, "src/main.rs".to_owned())
         );
-        assert_eq!(resource_of(&["issues", "5", "comments"]), (Resource::Comment, String::new()));
+        assert_eq!(
+            resource_of(REPO_ROUTES, &["issues", "5", "comments"]),
+            (Resource::Comment, String::new())
+        );
     }
 
     /// Bug this prevents: `GET /repos/o/r/contents/src/main.rs` reported as `file: src`. A URL
@@ -1325,37 +1361,117 @@ mod tests {
     #[test]
     fn a_path_like_identifier_keeps_every_segment_of_itself() {
         assert_eq!(
-            resource_of(&["contents", "src", "main.rs"]),
+            resource_of(REPO_ROUTES, &["contents", "src", "main.rs"]),
             (Resource::File, "src/main.rs".to_owned())
         );
         assert_eq!(
-            resource_of(&["raw", "docs", "guide", "index.md"]),
+            resource_of(REPO_ROUTES, &["raw", "docs", "guide", "index.md"]),
             (Resource::File, "docs/guide/index.md".to_owned())
         );
         assert_eq!(
-            resource_of(&["media", "img", "logo.png"]),
+            resource_of(REPO_ROUTES, &["media", "img", "logo.png"]),
             (Resource::File, "img/logo.png".to_owned())
         );
         assert_eq!(
-            resource_of(&["editorconfig", "src", "lib.rs"]),
+            resource_of(REPO_ROUTES, &["editorconfig", "src", "lib.rs"]),
             (Resource::File, "src/lib.rs".to_owned())
         );
         // `git/refs/{ref}`: `refs/heads/feature/x` is four segments and one ref.
         assert_eq!(
-            resource_of(&["git", "refs", "refs", "heads", "feature", "x"]),
+            resource_of(REPO_ROUTES, &["git", "refs", "refs", "heads", "feature", "x"]),
             (Resource::Ref, "refs/heads/feature/x".to_owned())
         );
         // Ending on the collection still yields no identifier, which the caller reads as "the
         // path named nothing".
-        assert_eq!(resource_of(&["contents"]), (Resource::File, String::new()));
+        assert_eq!(resource_of(REPO_ROUTES, &["contents"]), (Resource::File, String::new()));
 
         // And the qualifier that keeps this safe: `commits` is *not* path-like, because its
         // path-like `{ref}` is followed by more route. Swallowing the tail there would report a
         // missing commit called `abc123/status`.
         assert_eq!(
-            resource_of(&["commits", "abc123", "status"]),
+            resource_of(REPO_ROUTES, &["commits", "abc123", "status"]),
             (Resource::Commit, "abc123".to_owned())
         );
+    }
+
+    /// Every route the API's specification has, asked for something that is not there. Bug this
+    /// prevents: a route no one wrote down reported as `there is no resource X`, a word of the
+    /// route (`page`, `pages`) named as what is missing, and a route with an identifier in it
+    /// reported as one this instance does not support.
+    #[test]
+    fn a_404_on_every_route_names_what_the_route_identifies() {
+        let spec = concat!(env!("CARGO_MANIFEST_DIR"), "/../../spec/forgejo-v17.0.4.json");
+        let spec: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(spec).expect("the specification"))
+                .expect("JSON");
+        let paths = spec["paths"].as_object().expect("paths");
+        assert!(paths.len() > 250, "only {} paths", paths.len());
+        for template in paths.keys() {
+            // `{pageName}` is asked for as `the-pageName`.
+            let path = template.replace('{', "the-").replace('}', "");
+            let mut c = ctx();
+            c.path = format!("/api/v1{path}");
+            c.repo_probe = RepoProbe::Exists;
+            let params: Vec<&str> = path.split('/').filter(|s| s.starts_with("the-")).collect();
+            let inner = path.starts_with("/repos/the-");
+            let named = if inner { &params[2..] } else { &params[..] };
+            match classify(404, &json(), br#"{"message":"Not Found"}"#, &c) {
+                ErrorKind::RepoNotFound { .. } => assert_eq!(named.len(), 0, "{template}"),
+                ErrorKind::RouteNotFound { .. } => {
+                    assert!(named.is_empty(), "{template} is not reported as a missing endpoint");
+                }
+                ErrorKind::ResourceNotFound { kind, id, .. } if id.is_empty() => {
+                    // The path ends on a collection, whose kind the message names.
+                    assert!(inner, "{template}: {kind}");
+                    assert!(
+                        named.is_empty() || !path.ends_with(named[named.len() - 1]),
+                        "{template} ends on an identifier"
+                    );
+                }
+                ErrorKind::ResourceNotFound { kind, id, .. } => {
+                    assert_ne!(kind, UNNAMED, "{template}: {id}");
+                    // `releases/latest` stands for a release: a repository without one has none.
+                    let known = id.starts_with("the-") || id == "latest";
+                    assert!(known, "{template}: {kind} {id}");
+                }
+                other => panic!("{template}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_404_names_the_object_and_not_a_word_of_the_route() {
+        let missing = |path: &str| {
+            let mut c = ctx();
+            c.path = format!("/api/v1/{path}");
+            c.repo_probe = RepoProbe::Exists;
+            headline(&classify(404, &json(), br#"{"message":"Not Found"}"#, &c))
+        };
+        for (path, want) in [
+            ("repos/o/r/wiki/page/Release-Process", "there is no wiki page Release-Process"),
+            ("repos/o/r/push_mirrors/remote_mirror_a", "there is no push mirror remote_mirror_a"),
+            ("repos/o/r/issues/5/assets/3", "there is no attachment 3"),
+            ("repos/o/r/issues/5/labels/comments", "there is no label comments"),
+            ("repos/o/r/times/bob", "there is no user bob"),
+            ("repos/o/r/branches/feat%2Fx", "there is no branch feat/x"),
+            ("repos/o/r/wiki/pages", "referenced resource not found in o/r"),
+            ("packages/acme", "there is no user or organization acme"),
+            ("packages/acme/cargo/crate/1.0.0", "there is no package crate"),
+            ("users/bob", "there is no user bob"),
+            ("users/bob/tokens", "there is no user bob"),
+            ("users/bob/tokens/ci", "there is no token ci"),
+            ("orgs/acme/members", "there is no organization acme"),
+            ("orgs/acme/actions/runners/jobs", "there is no organization acme"),
+            ("teams/3", "there is no team 3"),
+            ("teams/3/repos/o/r", "there is no repository o/r"),
+            ("admin/users/bob/orgs", "there is no user bob"),
+            ("admin/quota/groups/g/rules/small", "there is no quota rule small"),
+            ("notifications/threads/9", "there is no notification 9"),
+            ("user/times", "API endpoint not found"),
+            ("user/actions/runners/jobs", "API endpoint not found"),
+        ] {
+            assert_eq!(missing(path), format!("{want} (HTTP 404)"), "{path}");
+        }
     }
 
     /// The same thing through the real entry point, since that is where the segments get split.

@@ -25,7 +25,7 @@ pub(crate) mod markdown;
 
 use clap::{Args as ClapArgs, Subcommand};
 use forgejo_client::Api;
-use forgejo_core::error::{Error, Result};
+use forgejo_core::error::{Error, Resource, Result};
 use forgejo_core::types::RepoSlug;
 use forgejo_core::types::sha::abbreviate;
 use forgejo_model::{CreateWikiPageOptions, WikiPage, WikiPageMetaData};
@@ -642,18 +642,26 @@ fn explain(e: Error, slug: &RepoSlug, page: Option<&str>) -> Error {
     if !e.is_not_found() {
         return e;
     }
-    let hint = match page {
-        Some(p) => format!(
-            "{slug} has no wiki page {p:?} — check `fjo wiki list`. If the list is also \
+    let (kind, id, hint) = match page {
+        Some(p) => (
+            Resource::WikiPage,
+            p.to_owned(),
+            format!(
+                "{slug} has no wiki page {p:?} — check `fjo wiki list`. If the list is also \
              empty, the repository's wiki may be switched off (Settings ▸ Units ▸ Wiki), \
              or this may be a mirror whose wiki was never cloned."
+            ),
         ),
-        None => format!(
-            "{slug} has no wiki. Enable it in Settings ▸ Units ▸ Wiki, or check \
+        None => (
+            Resource::Other("wiki"),
+            slug.to_string(),
+            format!(
+                "{slug} has no wiki. Enable it in Settings ▸ Units ▸ Wiki, or check \
              `fjo repo view --json has_wiki`."
+            ),
         ),
     };
-    e.with_hint(hint)
+    e.retarget_not_found(kind, id, Some(slug)).with_hint(hint)
 }
 
 #[cfg(test)]

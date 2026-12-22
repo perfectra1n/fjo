@@ -38,6 +38,8 @@ pub mod man;
 pub mod milestone;
 pub mod mirror;
 pub mod nodeinfo;
+#[cfg(test)]
+mod not_found_tests;
 pub mod notification;
 pub mod org;
 pub mod package;

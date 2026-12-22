@@ -572,19 +572,16 @@ fn explain_missing(
     ))
 }
 
+/// The 404 of an owner's packages: Forgejo looks up the owner first, and answers with an empty
+/// list for one who has none, a registry that is switched off included.
 fn explain(e: Error, owner: &str) -> Error {
-    match &*e.kind {
-        ErrorKind::RouteNotFound { .. } => e.with_hint(
-            "this instance did not answer the package endpoint; the registry can be switched off \
-             with [packages] ENABLED = false in app.ini. `fjo nodeinfo` shows what the instance \
-             is running.",
-        ),
-        ErrorKind::ResourceNotFound { .. } => e.with_hint(format!(
-            "no such owner {owner:?}, or they have no package registry. Packages belong to a user \
-             or an organization, never to a repository."
-        )),
-        _ => e,
+    if !e.is_not_found() {
+        return e;
     }
+    e.with_hint(format!(
+        "check the owner {owner:?}. Packages belong to a user or an organization, never to a \
+         repository."
+    ))
 }
 
 /// Warn about a `--type` this build does not know, without refusing it.
@@ -811,36 +808,17 @@ mod tests {
         assert!(msg.contains("organization name"), "{msg}");
     }
 
-    /// The same bug, for the owner-wide listing: a missing owner and a disabled registry are both
-    /// still a not-found, and still name their likely cause.
+    /// The same bug, for the owner-wide listing, through the request that answers it.
     #[test]
-    fn a_missing_owner_or_registry_stays_a_not_found() {
-        let owner = explain(
-            served_404(ErrorKind::ResourceNotFound {
-                kind: Resource::User,
-                id: "acme".to_owned(),
-                slug: None,
-                org: None,
-                server_message: None,
-            }),
-            "acme",
-        );
-        assert_eq!(owner.exit_code(), 5);
-        assert_eq!(owner.ctx.status, Some(404));
-        assert!(rendered(&owner).contains("never to a repository"), "{}", rendered(&owner));
-
-        let route = explain(
-            served_404(ErrorKind::RouteNotFound {
-                method: "GET".to_owned(),
-                path: "/packages/acme".to_owned(),
-                instance: None,
-            }),
-            "acme",
-        );
-        assert_eq!(route.exit_code(), 5);
-        assert!(matches!(*route.kind, ErrorKind::RouteNotFound { .. }), "{:?}", route.kind);
-        assert_eq!(route.ctx.host.as_deref(), Some("forge.test"));
-        assert!(rendered(&route).contains("[packages] ENABLED"), "{}", rendered(&route));
+    fn a_missing_owner_stays_a_not_found() {
+        use crate::cmd::support::testing;
+        let missing = Canned::json(404, r#"{"message":"GetUserByName"}"#);
+        let fake = testing::on(testing::transport(), "GET", "/api/v1/packages/acme", missing);
+        let e = testing::run_argv(&["package", "list", "acme"], Arc::new(fake), testing::checkout)
+            .expect_err("no such owner");
+        assert_eq!(e.exit_code(), 5);
+        assert_eq!(e.to_string(), "there is no user or organization acme (HTTP 404)");
+        assert!(rendered(&e).contains("never to a repository"), "{}", rendered(&e));
     }
 
     #[test]

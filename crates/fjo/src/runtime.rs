@@ -1194,7 +1194,7 @@ fn withholding(client: WebClient) -> WebClient {
 /// binary has no way to be pointed anywhere else.
 #[cfg(test)]
 pub mod testing {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::path::Path;
     use std::sync::Arc;
 
@@ -1216,6 +1216,13 @@ pub mod testing {
 
     thread_local! {
         static SEAM: RefCell<Option<Seam>> = const { RefCell::new(None) };
+        static PROBE_404: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Ask for the repository after a 404 under it, as a real client does, until [`clear`]. Off
+    /// by default, for the tests that count requests.
+    pub fn probe_404() {
+        PROBE_404.set(true);
     }
 
     /// Make every [`Runtime::new`] on this thread use `seam` until [`clear`].
@@ -1225,6 +1232,7 @@ pub mod testing {
 
     pub fn clear() {
         SEAM.with(|s| *s.borrow_mut() = None);
+        PROBE_404.set(false);
     }
 
     pub(super) fn installed() -> Option<Seam> {
@@ -1265,7 +1273,7 @@ pub mod testing {
             client_builder(&hosts, BASE, Credentials::new(Auth::token("t")), TlsPolicy::Verify)
                 .transport(seam.transport)
                 .retry(RetryPolicy::none())
-                .probe_404(false)
+                .probe_404(PROBE_404.get())
                 .build()?;
         let git: Box<dyn GitCtx> = match crate::session::dry_run() {
             Some(dry_run) => Box::new(DryRunGit::new((seam.git)(), dry_run.log(), None)),

@@ -162,7 +162,7 @@ fn fully_decoded(s: &str) -> Vec<u8> {
 }
 
 /// A URL path the way whatever routes it may read it: decoded once, with `\\` for `/`.
-pub(crate) fn path_as_routed(path: &str) -> String {
+pub fn path_as_routed(path: &str) -> String {
     String::from_utf8_lossy(&percent_decoded(path.as_bytes())).replace('\\', "/")
 }
 
