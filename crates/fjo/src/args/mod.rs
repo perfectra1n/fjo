@@ -28,7 +28,7 @@ pub use actions::{ActionsOutcome, RunStatus, RunStatusFilter, Verdict};
 pub use bytes::ByteLimit;
 pub use color::ColorEdit;
 pub use open_enum::{OpenEnumParser, known_enum, open_enum};
-pub use refusal::{Refusal, refusing};
+pub use refusal::{Refusal, ref_name, refusing, repo_path};
 pub use repo::{DefaultOwner, RepoArg};
 pub use scope::OwnerScope;
 pub use select::{PrRef, PrSelector};

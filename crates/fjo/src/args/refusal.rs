@@ -16,6 +16,7 @@ use clap::error::{ContextKind, ContextValue, ErrorKind as ClapKind};
 
 use forgejo_core::error::usage;
 use forgejo_core::http::redact;
+use forgejo_core::types::written_as_url;
 use forgejo_core::{Error, ErrorKind};
 
 /// Why a value parser refused a value: a usage error's message, naming what to write instead.
@@ -64,6 +65,48 @@ impl Refusal {
             _ => None,
         }
     }
+}
+
+/// A clap error that keeps clap's rendering, with the credentials masked in what it quotes of the
+/// command line: `fjo ci view https://user:pass@host/…` is an unexpected argument, not a value.
+pub fn masked(mut e: clap::Error) -> clap::Error {
+    for kind in [ContextKind::InvalidArg, ContextKind::InvalidSubcommand, ContextKind::InvalidValue]
+    {
+        let shown = match e.get(kind) {
+            Some(ContextValue::String(s)) => ContextValue::String(redact::typed(s)),
+            Some(ContextValue::Strings(all)) => {
+                ContextValue::Strings(all.iter().map(|s| redact::typed(s)).collect())
+            }
+            _ => continue,
+        };
+        e.insert(kind, shown);
+    }
+    e
+}
+
+/// The value parser for a branch, a tag, or any other name git gives a commit. No such name can
+/// hold a `:` with `//` after it, so a URL is refused before it is sent as one, password and all.
+pub fn ref_name(s: &str) -> Result<String, Refusal> {
+    if written_as_url(s) {
+        return Err(Refusal::new(format!(
+            "{:?} is a URL, not the name of a branch, a tag or a commit",
+            redact::typed(s)
+        )));
+    }
+    Ok(s.to_owned())
+}
+
+/// The value parser for a path in a repository: a URL is not one, and has no place in the page
+/// address it would be put in.
+pub fn repo_path(s: &str) -> Result<String, Refusal> {
+    if written_as_url(s) {
+        return Err(Refusal::new(format!(
+            "{:?} is a URL, not a path in the repository; give the path alone, and the repository \
+             with -R",
+            redact::typed(s)
+        )));
+    }
+    Ok(s.to_owned())
 }
 
 fn context_str(e: &clap::Error, kind: ContextKind) -> Option<&str> {

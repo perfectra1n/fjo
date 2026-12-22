@@ -36,7 +36,7 @@ impl From<clap::Error> for Fail {
     fn from(e: clap::Error) -> Self {
         match crate::args::Refusal::of_clap(&e) {
             Some(refusal) => Fail::Run(refusal.into()),
-            None => Fail::Clap(Box::new(e)),
+            None => Fail::Clap(Box::new(crate::args::refusal::masked(e))),
         }
     }
 }
@@ -408,6 +408,44 @@ mod tests {
         let text = warning_text(&e, render::Color::Never);
         assert!(text.starts_with("warning: there is no job deploy\n"), "{text}");
         assert!(text.contains("the jobs are: build (id 11), lint (id 12)"), "{text}");
+    }
+
+    /// Bug this prevents: a URL given where a branch, a tag, a path, a new name or nothing at all
+    /// belongs, sent to Forgejo or put in a page's address, or echoed with its password by the
+    /// error that refuses it. Checked in both error formats.
+    #[test]
+    fn a_url_out_of_place_is_refused_and_its_password_is_not_shown() {
+        let url = "https://me:s3cret@forge.test/o/r";
+        for argv in [
+            &["ci", "view", url][..],
+            &["pr", "create", "--title", "t", "--base", url],
+            &["pr", "create", "--title", "t", "--head", url],
+            &["pr", "edit", "1", "--base", url],
+            &["pr", "list", "--base", url],
+            &["workflow", "run", "ci.yml", "--ref", url],
+            &["release", "view", url],
+            &["release", "create", "v1", "--target", url],
+            &["browse", "-n", url],
+            &["browse", "-n", "--branch", url],
+            &["repo", "fork", "o/r", "--fork-name", url],
+        ] {
+            let argv: Vec<std::ffi::OsString> =
+                std::iter::once("fjo").chain(argv.iter().copied()).map(Into::into).collect();
+            let Err(refused) = crate::cli::Parsed::from_argv(&argv) else {
+                panic!("{argv:?} is accepted");
+            };
+            let (text, json) = match refused {
+                Fail::Clap(e) => (e.render().to_string(), clap_json(&e).to_string()),
+                Fail::Run(e) => {
+                    assert_eq!(e.exit_code(), 2, "{argv:?}");
+                    (render::render(&e, render::Color::Never), error_json(&e).to_string())
+                }
+            };
+            for shown in [text, json] {
+                assert!(shown.contains("forge.test"), "{argv:?}: {shown}");
+                assert!(!shown.contains("s3cret"), "{argv:?}: {shown}");
+            }
+        }
     }
 
     /// Bug this prevents: `fjo … | head -1` exiting non-zero, which turns every such pipeline

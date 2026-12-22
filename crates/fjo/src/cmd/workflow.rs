@@ -112,7 +112,7 @@ pub enum Cmd {
 #[derive(Debug, ClapArgs)]
 pub struct ListArgs {
     /// Read the workflows at this ref instead of the default branch
-    #[arg(long = "ref", value_name = "REF")]
+    #[arg(long = "ref", value_name = "REF", value_parser = crate::args::ref_name)]
     pub git_ref: Option<String>,
     /// Only workflows that can be started with `fjo workflow run`
     #[arg(long)]
@@ -128,7 +128,7 @@ pub struct ViewArgs {
     #[arg(long)]
     pub yaml: bool,
     /// Read the workflow at this ref instead of the default branch
-    #[arg(long = "ref", value_name = "REF")]
+    #[arg(long = "ref", value_name = "REF", value_parser = crate::args::ref_name)]
     pub git_ref: Option<String>,
 }
 
@@ -138,7 +138,7 @@ pub struct RunArgs {
     #[arg(value_name = "FILE")]
     pub file: String,
     /// The ref to run on; defaults to the checked-out branch, else the default branch
-    #[arg(short = 'r', long = "ref", value_name = "REF")]
+    #[arg(short = 'r', long = "ref", value_name = "REF", value_parser = crate::args::ref_name)]
     pub git_ref: Option<String>,
     /// An input as a string: `-f environment=staging`
     #[arg(short = 'f', long = "raw-field", value_name = "KEY=VALUE")]

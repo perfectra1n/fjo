@@ -48,6 +48,7 @@ pub mod remote_url;
 
 use crate::config::{Env, HostKey, Hosts, Instance, NamedHost};
 use crate::error::{Attempt, Error, ErrorKind, RemoteCandidate, Result};
+use crate::http::redact;
 use crate::types::{RepoRef, RepoSlug};
 
 pub use git::{FakeGit, GitCli, GitCtx, Remote};
@@ -184,7 +185,8 @@ impl std::fmt::Display for RepoSource {
             Self::Env { var } => write!(f, "${var}"),
             Self::Url => f.write_str("the URL given"),
             Self::GitConfig { remote, value } => {
-                write!(f, "git config remote.{remote}.{RESOLVED_SUFFIX}={value}")
+                // A URL is a legal value, and one with a password in it is what git allows too.
+                write!(f, "git config remote.{remote}.{RESOLVED_SUFFIX}={}", redact::typed(value))
             }
             Self::Remote { remote, score } => write!(f, "remote {remote:?} (score {score})"),
         }
@@ -369,8 +371,9 @@ pub fn resolve_repo(
         // any URL shape this parser gets wrong.
         let r: RepoRef = value.parse().map_err(|e| {
             Error::new(ErrorKind::Usage(format!(
-                "git config {key} is {value:?}, which is not `{RESOLVED_BASE}`, \
-                 `{RESOLVED_NONE}`, `owner/name`, or `host/owner/name`: {e}"
+                "git config {key} is {:?}, which is not `{RESOLVED_BASE}`, \
+                 `{RESOLVED_NONE}`, `owner/name`, or `host/owner/name`: {e}",
+                redact::typed(value)
             )))
         })?;
         let named_by = format!("git config {key}");
@@ -499,7 +502,7 @@ fn repo_host(
 }
 
 fn disagree(named_by: &str, named: &NamedHost, label: &str, from_host: &str) -> Error {
-    let from_host = crate::http::redact::typed(from_host);
+    let from_host = redact::typed(from_host);
     Error::new(ErrorKind::Usage(format!(
         "{named_by} names host {named}, but {label} says {from_host}; they must agree, so drop \
          one of them, or name the repository with -R owner/name"
@@ -649,6 +652,24 @@ mod tests {
             ctx.source,
             RepoSource::GitConfig { remote: "origin".into(), value: "base".into() }
         );
+    }
+
+    /// Bug this prevents: a URL saved with a password in it printed by `--debug` and by
+    /// `repo set-default --view`, or by the refusal of a value that names no repository.
+    #[test]
+    fn a_saved_url_is_shown_without_its_password() {
+        let hosts = hosts_with(&["git.example.org"]);
+        let resolved = |value: &str| {
+            let git = FakeGit::repo()
+                .with_remote("origin", "https://git.example.org/me/fork.git")
+                .with_config(&resolved_key("origin"), value);
+            resolve(&git, &hosts, &MapEnv::new(), ResolveOptions::default())
+        };
+        let source = resolved("https://me:s3cret@git.example.org/o/r").unwrap().source.to_string();
+        assert!(source.ends_with("@git.example.org/o/r"), "{source}");
+        assert!(!source.contains("s3cret"), "{source}");
+        let refused = resolved("https://me:s3cret@git.example.org/o").unwrap_err().to_string();
+        assert!(refused.contains("fjo-resolved") && !refused.contains("s3cret"), "{refused}");
     }
 
     #[test]

@@ -30,7 +30,7 @@ use crate::runtime::Runtime;
 #[derive(Debug, ClapArgs)]
 pub struct Args {
     /// An issue or pull request number (`42`), or a file path (`src/main.rs`, `src/main.rs:120`)
-    #[arg(value_name = "NUMBER | PATH")]
+    #[arg(value_name = "NUMBER | PATH", value_parser = crate::args::repo_path)]
     pub target: Option<String>,
 
     /// Open the repository's settings
@@ -56,10 +56,10 @@ pub struct Args {
     #[arg(short = 'n', long = "no-browser")]
     pub no_browser: bool,
     /// Browse a branch other than the current one
-    #[arg(short = 'b', long, value_name = "BRANCH", conflicts_with = "commit")]
+    #[arg(short = 'b', long, value_name = "BRANCH", value_parser = crate::args::ref_name, conflicts_with = "commit")]
     pub branch: Option<String>,
     /// Browse one commit
-    #[arg(short = 'c', long, value_name = "SHA")]
+    #[arg(short = 'c', long, value_name = "SHA", value_parser = crate::args::ref_name)]
     pub commit: Option<String>,
 }
 

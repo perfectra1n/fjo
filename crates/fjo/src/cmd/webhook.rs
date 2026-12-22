@@ -124,7 +124,7 @@ pub struct Test {
     #[arg(value_parser = crate::args::refusing::<HookId>, value_name = "ID")]
     pub id: HookId,
     /// Pretend the push was to this ref
-    #[arg(long, value_name = "REF")]
+    #[arg(long, value_name = "REF", value_parser = crate::args::ref_name)]
     pub r#ref: Option<String>,
 }
 

@@ -129,10 +129,10 @@ pub struct ListArgs {
     #[arg(long, value_name = "EVENT")]
     pub event: Vec<String>,
     /// Only runs for this git reference, e.g. `refs/heads/main`
-    #[arg(long = "ref", value_name = "REF")]
+    #[arg(long = "ref", value_name = "REF", value_parser = crate::args::ref_name)]
     pub git_ref: Option<String>,
     /// Only runs for this commit
-    #[arg(long, value_name = "SHA")]
+    #[arg(long, value_name = "SHA", value_parser = crate::args::ref_name)]
     pub commit: Option<String>,
 }
 

@@ -54,11 +54,11 @@ pub struct Args {
     pub state: PrStateFilter,
 
     /// Only pull requests targeting this branch
-    #[arg(short = 'B', long, value_name = "BRANCH")]
+    #[arg(short = 'B', long, value_name = "BRANCH", value_parser = crate::args::ref_name)]
     pub base: Option<String>,
 
     /// Only pull requests from this branch
-    #[arg(short = 'H', long, value_name = "BRANCH")]
+    #[arg(short = 'H', long, value_name = "BRANCH", value_parser = crate::args::ref_name)]
     pub head: Option<String>,
 
     /// Only pull requests assigned to this user; `@me` is you

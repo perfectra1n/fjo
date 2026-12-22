@@ -24,6 +24,7 @@ use forgejo_core::Result;
 use forgejo_core::context::{
     RESOLVED_BASE, RESOLVED_NONE, RESOLVED_SUFFIX, remote_score, resolved_key,
 };
+use forgejo_core::http::redact;
 use forgejo_core::types::RepoSlug;
 
 use crate::args::{DefaultOwner, RepoArg};
@@ -69,7 +70,11 @@ impl Candidate {
     fn label(&self) -> String {
         match &self.slug {
             Some(slug) => format!("{slug}  ({})", self.remote),
-            None => format!("{}  ({} — not a repository URL on this host)", self.url, self.remote),
+            None => format!(
+                "{}  ({} — not a repository URL on this host)",
+                redact::typed(&self.url),
+                self.remote
+            ),
         }
     }
 }
@@ -240,6 +245,14 @@ mod tests {
             url: format!("https://git.example.org/{}", slug.unwrap_or("weird/thing")),
             score: remote_score(remote),
         }
+    }
+
+    /// Bug this prevents: the picker printing the password in a remote's URL.
+    #[test]
+    fn a_candidate_is_named_without_its_password() {
+        let url = "https://me:s3cret@git.example.org/weird".to_owned();
+        let label = Candidate { url, ..candidate("origin", None) }.label();
+        assert!(label.contains("@git.example.org/weird") && !label.contains("s3cret"), "{label}");
     }
 
     /// Bug this prevents: a picker whose first entry is not the choice the resolver would have made

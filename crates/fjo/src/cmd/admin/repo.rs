@@ -62,7 +62,7 @@ pub struct List {
 #[derive(Debug, ClapArgs)]
 pub struct Create {
     /// The repository name
-    #[arg(value_name = "NAME")]
+    #[arg(value_name = "NAME", value_parser = crate::args::repo::new_name)]
     pub name: String,
 
     /// The account or organization that will own it
@@ -82,7 +82,7 @@ pub struct Create {
     pub auto_init: bool,
 
     /// Name of the first branch
-    #[arg(long, value_name = "BRANCH")]
+    #[arg(long, value_name = "BRANCH", value_parser = crate::args::ref_name)]
     pub default_branch: Option<String>,
 
     /// Licence to add, by name, when --auto-init is given

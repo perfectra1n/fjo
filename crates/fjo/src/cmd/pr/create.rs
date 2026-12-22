@@ -114,11 +114,11 @@ pub struct Args {
     pub draft: bool,
 
     /// Branch to merge into. Defaults to the repository's default branch
-    #[arg(short = 'B', long, value_name = "BRANCH")]
+    #[arg(short = 'B', long, value_name = "BRANCH", value_parser = crate::args::ref_name)]
     pub base: Option<String>,
 
     /// Branch to merge from. Defaults to the current branch
-    #[arg(short = 'H', long, value_name = "BRANCH", conflicts_with = "agit")]
+    #[arg(short = 'H', long, value_name = "BRANCH", value_parser = crate::args::ref_name, conflicts_with = "agit")]
     pub head: Option<String>,
 
     /// Assign a user. Repeatable; `@me` is you

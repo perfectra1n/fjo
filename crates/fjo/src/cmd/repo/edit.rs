@@ -58,7 +58,7 @@ pub struct Args {
     pub website: Option<String>,
 
     /// Branch new pull requests target by default
-    #[arg(long, value_name = "BRANCH")]
+    #[arg(long, value_name = "BRANCH", value_parser = crate::args::ref_name)]
     pub default_branch: Option<String>,
 
     /// public or private
@@ -208,7 +208,8 @@ pub fn run_rename(globals: &GlobalOpts, args: &RenameArgs) -> Result<()> {
     };
     if name.contains('/') {
         return Err(usage(format!(
-            "repository name {name:?} cannot contain '/'. To change owners, use `fjo transfer`."
+            "repository name {:?} cannot contain '/'. To change owners, use `fjo transfer`.",
+            forgejo_core::http::redact::typed(&name)
         )));
     }
     // Parsed here rather than by clap: which positional names the repository depends on how many
@@ -439,5 +440,8 @@ mod tests {
         let e = run_rename(&GlobalOpts::default(), &args).unwrap_err();
         assert!(e.to_string().contains("fjo transfer"), "{e}");
         assert_eq!(e.exit_code(), 2);
+        let args = RenameArgs { first: "https://me:s3cret@h/o/r".to_owned(), second: None };
+        let e = run_rename(&GlobalOpts::default(), &args).unwrap_err();
+        assert!(!e.to_string().contains("s3cret"), "{e}");
     }
 }

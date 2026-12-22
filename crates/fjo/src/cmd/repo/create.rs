@@ -15,13 +15,13 @@ use clap::Args as ClapArgs;
 use forgejo_client::Api;
 use forgejo_core::Result;
 use forgejo_core::context::git::{CloneSpec, PushSpec};
-use forgejo_core::types::RepoSlug;
+use forgejo_core::types::{RepoRef, RepoSlug};
 use forgejo_model::{
     CreateRepoOption, CreateRepoOptionTrustModel, GenerateRepoOption, MigrateRepoOptions,
     ObjectFormatName, Repository,
 };
 
-use crate::args::known_enum;
+use crate::args::{DefaultOwner, RepoArg, known_enum};
 use crate::cmd::support;
 use crate::cmd::support::resolve::same_name_ci;
 use crate::cmd::support::usage;
@@ -45,7 +45,7 @@ Choose --public or --private, or answer the visibility prompt.
 pub struct Args {
     /// `owner/name`, or a bare name in your own account
     #[arg(value_name = "OWNER/NAME")]
-    pub name: Option<String>,
+    pub name: Option<RepoArg>,
 
     /// Anyone can read it
     #[arg(long, conflicts_with = "private")]
@@ -90,7 +90,7 @@ pub struct Args {
     /// Create from a template repository. Spelled `--from-template` because `--template` is the
     /// global Go-template flag
     #[arg(long = "from-template", value_name = "OWNER/NAME", conflicts_with = "mirror_from")]
-    pub from_template: Option<String>,
+    pub from_template: Option<RepoRef>,
 
     /// Create as a pull mirror of this URL. Only possible at creation time — Forgejo cannot
     /// convert an existing repository into a pull mirror
@@ -106,7 +106,7 @@ pub struct Args {
     pub trust_model: Option<CreateRepoOptionTrustModel>,
 
     /// Name of the initial branch
-    #[arg(long, value_name = "BRANCH")]
+    #[arg(long, value_name = "BRANCH", value_parser = crate::args::ref_name)]
     pub default_branch: Option<String>,
 }
 
@@ -128,7 +128,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 
 /// The one API call, and the interaction that has to happen before it.
 async fn create(rt: &Runtime, api: &Api, args: &Args) -> Result<Repository> {
-    let slug = name_for(rt, api, args).await?;
+    let (slug, named_owner) = name_for(rt, api, args).await?;
     let private = visibility(rt, args)?;
 
     if let Some(url) = &args.mirror_from {
@@ -148,9 +148,7 @@ async fn create(rt: &Runtime, api: &Api, args: &Args) -> Result<Repository> {
     }
 
     if let Some(template) = &args.from_template {
-        let template = template
-            .parse::<RepoSlug>()
-            .map_err(|_| usage(format!("--from-template wants owner/name, not {template:?}")))?;
+        let template = rt.host().slug_of(&format!("--from-template {template}"), template)?;
         let body = GenerateRepoOption {
             name: slug.name.clone(),
             owner: slug.owner.clone(),
@@ -168,13 +166,7 @@ async fn create(rt: &Runtime, api: &Api, args: &Args) -> Result<Repository> {
     }
 
     let body = repo_option(args, &slug.name, private);
-    let named_owner = args.name.as_deref().and_then(owner_named);
     post(api, named_owner.as_deref(), &body).await
-}
-
-/// The owner an `owner/name` argument names; `None` for a bare name.
-fn owner_named(arg: &str) -> Option<String> {
-    arg.parse::<RepoSlug>().ok().map(|slug| slug.owner)
 }
 
 /// Create from scratch. The owner decides the endpoint: `POST /user/repos` for your own account,
@@ -244,13 +236,11 @@ fn visibility(rt: &Runtime, args: &Args) -> Result<bool> {
     )? == 1)
 }
 
-/// The repository to create: the argument, the `--source` directory's name, or a prompt.
-async fn name_for(rt: &Runtime, api: &Api, args: &Args) -> Result<RepoSlug> {
+/// The repository to create: the argument, the `--source` directory's name, or a prompt. And its
+/// owner, when one was named.
+async fn name_for(rt: &Runtime, api: &Api, args: &Args) -> Result<(RepoSlug, Option<String>)> {
     if let Some(arg) = &args.name {
-        return match arg.parse::<RepoSlug>() {
-            Ok(slug) => Ok(slug),
-            Err(_) => Ok(RepoSlug::new(crate::args::user::me(api).await?, arg.trim())),
-        };
+        return named(rt, api, arg).await;
     }
     // `--source .` is the common shape, and `.` has no useful basename, so the *canonical* path
     // is what gets read. Without this the repository would be called ".".
@@ -260,7 +250,7 @@ async fn name_for(rt: &Runtime, api: &Api, args: &Args) -> Result<RepoSlug> {
             .map_or_else(|| source.clone(), crate::session::ResolvedPath::into_path_buf);
         let canonical = source.canonicalize().unwrap_or_else(|_| source.clone());
         if let Some(name) = canonical.file_name().and_then(|s| s.to_str()) {
-            return Ok(RepoSlug::new(crate::args::user::me(api).await?, name));
+            return Ok((RepoSlug::new(crate::args::user::me(api).await?, name), None));
         }
     }
     if !support::can_prompt(rt) {
@@ -271,10 +261,13 @@ async fn name_for(rt: &Runtime, api: &Api, args: &Args) -> Result<RepoSlug> {
         "Repository name",
         None,
     )?;
-    match name.parse::<RepoSlug>() {
-        Ok(slug) => Ok(slug),
-        Err(_) => Ok(RepoSlug::new(crate::args::user::me(api).await?, name.trim())),
-    }
+    named(rt, api, &name.parse()?).await
+}
+
+/// What `arg` names, on this instance: yours, unless it says whose.
+async fn named(rt: &Runtime, api: &Api, arg: &RepoArg) -> Result<(RepoSlug, Option<String>)> {
+    let slug = arg.complete(rt.host(), api, DefaultOwner::Me).await?;
+    Ok((slug, arg.owner().map(str::to_owned)))
 }
 
 /// `--source`, `--push` and `--clone`, in the only order that works.
@@ -457,5 +450,65 @@ mod tests {
     #[test]
     fn public_and_private_are_mutually_exclusive() {
         assert!(Harness::try_parse_from(["fjo", "t", "--public", "--private"]).is_err());
+    }
+
+    /// Bug this prevents: a repository's URL sent whole as the name of the new one, and one with
+    /// a password in it printed in the refusal of `--from-template`.
+    #[test]
+    fn a_url_is_the_repository_it_names_on_this_instance() {
+        use crate::cmd::support::testing;
+        use forgejo_core::http::transport::Canned;
+
+        let run = |argv: &[&str]| {
+            let made = r#"{"id":1,"name":"r","full_name":"acme/r"}"#;
+            let mut fake = testing::on(
+                testing::transport(),
+                "GET",
+                "/api/v1/user",
+                Canned::json(200, r#"{"id":1,"login":"alice"}"#),
+            );
+            for path in ["user/repos", "orgs/acme/repos", "repos/t/base/generate"] {
+                fake =
+                    testing::on(fake, "POST", &format!("/api/v1/{path}"), Canned::json(201, made));
+            }
+            let fake = std::sync::Arc::new(fake);
+            let argv = [&["repo", "create", "--private"], argv].concat();
+            let done = testing::run_argv(&argv, fake.clone(), testing::checkout);
+            let sent: Vec<_> = fake.calls().into_iter().filter(|c| c.method == *"POST").collect();
+            (done, sent)
+        };
+
+        for name in ["acme/r", "https://me:s3cret@forge.test/acme/r.git", "forge.test/acme/r"] {
+            let (done, sent) = run(&[name]);
+            done.expect(name);
+            assert_eq!(sent[0].path, "/api/v1/orgs/acme/repos", "{name}");
+            let body: serde_json::Value = serde_json::from_str(&sent[0].body_str()).unwrap();
+            assert_eq!(body["name"], "r", "{name}");
+        }
+        for template in ["t/base", "https://me:s3cret@forge.test/t/base"] {
+            let (done, sent) = run(&["r", "--from-template", template]);
+            done.expect(template);
+            assert_eq!(sent[0].path, "/api/v1/repos/t/base/generate", "{template}");
+        }
+        for argv in [
+            &["https://me:s3cret@other.test/acme/r"][..],
+            &["r", "--from-template", "https://me:s3cret@other.test/t/base"],
+        ] {
+            let (done, sent) = run(argv);
+            let e = done.expect_err("another instance");
+            assert_eq!(e.exit_code(), 2, "{e}");
+            assert!(e.to_string().contains("--host other.test"), "{e}");
+            assert!(!e.to_string().contains("s3cret"), "{e}");
+            assert!(sent.is_empty());
+        }
+        for argv in [
+            &["fjo", "https://me:s3cret@forge.test/r"][..],
+            &["fjo", "r", "--from-template", "https://me:s3cret@forge.test/base"],
+            &["fjo", "r", "--from-template", "base"],
+        ] {
+            let e = Harness::try_parse_from(argv).map(|_| ()).expect_err("no repository");
+            let e = crate::args::Refusal::of_clap(&e).expect("a refused value");
+            assert!(!e.to_string().contains("s3cret"), "{e}");
+        }
     }
 }

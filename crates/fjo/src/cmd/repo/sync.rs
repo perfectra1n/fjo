@@ -48,7 +48,7 @@ pub struct Args {
     pub destination: Option<RepoArg>,
 
     /// Branch to sync. Defaults to the current branch locally, or the default branch on the server
-    #[arg(short = 'b', long, value_name = "BRANCH")]
+    #[arg(short = 'b', long, value_name = "BRANCH", value_parser = crate::args::ref_name)]
     pub branch: Option<String>,
 
     /// Repository to sync *from*, when syncing this checkout

@@ -42,7 +42,7 @@ pub struct Args {
     pub web: bool,
 
     /// Read the README at this branch, tag or commit
-    #[arg(long, value_name = "REF")]
+    #[arg(long, value_name = "REF", value_parser = crate::args::ref_name)]
     pub r#ref: Option<String>,
 
     /// Do not print the README

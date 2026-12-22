@@ -23,8 +23,10 @@
 
 use clap::{Args as ClapArgs, Subcommand};
 use forgejo_client::Api;
+use forgejo_core::config::Instance;
 use forgejo_core::error::Result;
-use forgejo_core::types::RepoSlug;
+use forgejo_core::http::redact;
+use forgejo_core::types::{RepoRef, RepoSlug};
 
 use crate::args::{Refusal, YesArg};
 use crate::cmd::support::{self, Emit};
@@ -58,7 +60,7 @@ pub struct List {
 pub struct One {
     /// The directory, as `fjo admin adopt list` prints it: owner/name
     #[arg(value_name = "OWNER/NAME", value_parser = owner_name)]
-    pub path: RepoSlug,
+    pub path: RepoRef,
 
     #[command(flatten)]
     pub yes: YesArg,
@@ -73,7 +75,13 @@ pub fn writes(cmd: &Cmd) -> bool {
     !matches!(cmd, Cmd::List(_))
 }
 
-pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Cmd) -> Result<()> {
+pub async fn run(
+    host: &Instance,
+    api: &Api,
+    globals: &GlobalOpts,
+    emit: &mut Emit<'_>,
+    cmd: &Cmd,
+) -> Result<()> {
     match cmd {
         Cmd::List(a) => {
             let mut q = forgejo_client::query::AdminUnadoptedListQuery::default();
@@ -93,7 +101,7 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Cmd
         }
 
         Cmd::Adopt(a) => {
-            let RepoSlug { owner, name } = &a.path;
+            let RepoSlug { owner, name } = &host.slug_of(&a.path.to_string(), &a.path)?;
             support::confirm_term(
                 emit.term(),
                 a.yes.given(),
@@ -108,7 +116,7 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Cmd
         }
 
         Cmd::Delete(a) => {
-            let RepoSlug { owner, name } = &a.path;
+            let RepoSlug { owner, name } = &host.slug_of(&a.path.to_string(), &a.path)?;
             support::confirm_term(
                 emit.term(),
                 a.yes.given(),
@@ -125,14 +133,15 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Cmd
 
 /// `owner/name`, split once and validated.
 ///
-/// The API takes the two halves as separate path segments, so a value with no `/` — or with two —
-/// would be silently mis-routed. Refusing it by name is the difference between "that is not a
+/// The API takes the two halves as separate path segments, so a value with no `/` would be
+/// silently mis-routed. Refusing it by name is the difference between "that is not a
 /// repository path" and a 404 nobody can explain.
-fn owner_name(path: &str) -> std::result::Result<RepoSlug, Refusal> {
+fn owner_name(path: &str) -> std::result::Result<RepoRef, Refusal> {
     path.trim().trim_matches('/').parse().map_err(|_| {
         Refusal::new(format!(
-            "{path:?} is not an owner/name pair; `fjo admin adopt list` prints them in exactly \
-             the form this command wants"
+            "{:?} is not an owner/name pair; `fjo admin adopt list` prints them in exactly the \
+             form this command wants",
+            redact::typed(path)
         ))
     })
 }
@@ -146,11 +155,18 @@ mod tests {
 
     #[test]
     fn an_owner_name_pair_is_validated_before_anything_is_sent() {
-        assert_eq!(owner_name("ada/widget").unwrap(), RepoSlug::new("ada", "widget"));
-        assert_eq!(owner_name(" /ada/widget/ ").unwrap(), RepoSlug::new("ada", "widget"));
-        for bad in ["widget", "ada/", "/widget", "a/b/c", ""] {
-            let e = forgejo_core::Error::from(owner_name(bad).unwrap_err());
+        let host = Instance::alone(testing::BASE).unwrap();
+        let on_it = |given: &str| {
+            let repo = owner_name(given)?;
+            host.slug_of(given, &repo)
+        };
+        for given in ["ada/widget", " /ada/widget/ ", "https://me:s3cret@forge.test/ada/widget"] {
+            assert_eq!(on_it(given).unwrap(), RepoSlug::new("ada", "widget"), "{given}");
+        }
+        for bad in ["widget", "ada/", "/widget", "a/b/c", "", "https://me:s3cret@forge.test/ada"] {
+            let e = on_it(bad).unwrap_err();
             assert_eq!(e.exit_code(), 2, "{bad:?} should be a usage error");
+            assert!(!e.to_string().contains("s3cret"), "{e}");
         }
     }
 
@@ -168,7 +184,15 @@ mod tests {
         {
             let mut emit =
                 Emit::new(&globals, None, &crate::output::Term::piped(), &mut buf).unwrap();
-            run(&api, &globals, &mut emit, &Cmd::List(List { pattern: None })).await.unwrap();
+            run(
+                &Instance::alone(testing::BASE).unwrap(),
+                &api,
+                &globals,
+                &mut emit,
+                &Cmd::List(List { pattern: None }),
+            )
+            .await
+            .unwrap();
         }
         assert_eq!(String::from_utf8(buf).unwrap(), "ada/restored\nacme/leftover\n");
     }
@@ -194,9 +218,25 @@ mod tests {
         let mut buf: Vec<u8> = Vec::new();
         let mut emit = Emit::new(&globals, None, &crate::output::Term::piped(), &mut buf).unwrap();
 
-        let one = |yes| One { path: RepoSlug::new("ada", "restored"), yes: YesArg { yes } };
-        run(&api, &globals, &mut emit, &Cmd::Adopt(one(true))).await.unwrap();
-        run(&api, &globals, &mut emit, &Cmd::Delete(one(true))).await.unwrap();
+        let one = |yes| One { path: "ada/restored".parse().unwrap(), yes: YesArg { yes } };
+        run(
+            &Instance::alone(testing::BASE).unwrap(),
+            &api,
+            &globals,
+            &mut emit,
+            &Cmd::Adopt(one(true)),
+        )
+        .await
+        .unwrap();
+        run(
+            &Instance::alone(testing::BASE).unwrap(),
+            &api,
+            &globals,
+            &mut emit,
+            &Cmd::Delete(one(true)),
+        )
+        .await
+        .unwrap();
 
         let seen: Vec<String> =
             fake.calls().into_iter().map(|c| format!("{} {}", c.method.as_str(), c.path)).collect();
@@ -218,8 +258,10 @@ mod tests {
         let mut buf: Vec<u8> = Vec::new();
         let mut emit = Emit::new(&globals, None, &crate::output::Term::piped(), &mut buf).unwrap();
         let cmd =
-            Cmd::Delete(One { path: RepoSlug::new("ada", "restored"), yes: YesArg::default() });
-        let e = run(&api, &globals, &mut emit, &cmd).await.unwrap_err();
+            Cmd::Delete(One { path: "ada/restored".parse().unwrap(), yes: YesArg::default() });
+        let e = run(&Instance::alone(testing::BASE).unwrap(), &api, &globals, &mut emit, &cmd)
+            .await
+            .unwrap_err();
         assert_eq!(e.exit_code(), 2);
         assert!(e.to_string().contains("ada/restored"), "{e}");
         assert!(e.to_string().contains("--yes"), "{e}");

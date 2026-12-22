@@ -105,6 +105,18 @@ impl FromStr for RepoArg {
     }
 }
 
+/// The name of a repository about to be made, where its owner is said elsewhere: a name alone. A
+/// value parser, so an `owner/name` or a URL is refused before it is sent as the name.
+pub fn new_name(s: &str) -> std::result::Result<String, Refusal> {
+    let shown = redact::typed(s);
+    match s.parse::<RepoArg>() {
+        Ok(RepoArg { named: Named::Bare(name), .. }) => Ok(name),
+        _ => Err(Refusal::new(format!(
+            "{shown:?} is not a repository name; give the name alone, without an owner or a host"
+        ))),
+    }
+}
+
 /// The repository a bare name names: trimmed, and without the `.git` a clone URL ends in.
 fn bare_name(s: &str) -> &str {
     s.trim().trim_end_matches(".git")
@@ -146,6 +158,17 @@ mod tests {
             parts("https://h.example/me/fjo.git"),
             (some("h.example"), some("me"), "fjo".to_owned())
         );
+    }
+
+    /// Bug this prevents: `repo fork --fork-name URL` sending the URL, password and all, as the
+    /// name.
+    #[test]
+    fn a_new_name_is_a_name_alone() {
+        assert_eq!(new_name("widget").unwrap(), "widget");
+        for bad in ["o/widget", "https://me:s3cret@h.example/o/widget", "me:s3cret@h", ""] {
+            let e = forgejo_core::Error::from(new_name(bad).unwrap_err()).to_string();
+            assert!(!e.contains("s3cret"), "{e}");
+        }
     }
 
     async fn complete(arg: &str, default: DefaultOwner<'_>) -> Result<RepoSlug> {

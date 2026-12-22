@@ -57,7 +57,7 @@ pub struct Args {
     pub org: Option<String>,
 
     /// Name for the fork. Defaults to the source repository's name
-    #[arg(long, value_name = "NAME")]
+    #[arg(long, value_name = "NAME", value_parser = crate::args::repo::new_name)]
     pub fork_name: Option<String>,
 
     /// Add a remote for the fork to the current checkout, renaming `origin` to `upstream`

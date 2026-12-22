@@ -83,7 +83,7 @@ pub enum Cmd {
 #[derive(Debug, ClapArgs)]
 pub struct TagArgs {
     /// Tag name, e.g. v1.0.0
-    #[arg(value_name = "TAG")]
+    #[arg(value_name = "TAG", value_parser = crate::args::ref_name)]
     pub tag: String,
 }
 
@@ -101,7 +101,7 @@ pub struct ListArgs {
 #[derive(Debug, ClapArgs)]
 pub struct CreateArgs {
     /// Tag to release. Created from --target if it does not exist
-    #[arg(value_name = "TAG")]
+    #[arg(value_name = "TAG", value_parser = crate::args::ref_name)]
     pub tag: String,
 
     /// Files to attach. Shell globs work: ./dist/*
@@ -133,7 +133,7 @@ pub struct CreateArgs {
     pub prerelease: bool,
 
     /// Branch or commit the tag should point at, when the tag does not exist yet
-    #[arg(long, value_name = "REF")]
+    #[arg(long, value_name = "REF", value_parser = crate::args::ref_name)]
     pub target: Option<String>,
 
     /// Refuse to create the release unless the tag already exists
@@ -180,7 +180,7 @@ pub struct EditArgs {
     ///
     /// The field is `new_tag` so that its clap id does not collide with the positional `tag`
     /// flattened in above; clap answers two arguments with one id with a panic.
-    #[arg(long = "tag", value_name = "TAG")]
+    #[arg(long = "tag", value_name = "TAG", value_parser = crate::args::ref_name)]
     pub new_tag: Option<String>,
 }
 
