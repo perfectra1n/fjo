@@ -12,7 +12,9 @@
 //! ("what is left in 1.0?").
 
 use clap::{Args as ClapArgs, Subcommand};
+use forgejo_client::Api;
 use forgejo_core::error::Result;
+use forgejo_core::types::RepoSlug;
 use forgejo_core::types::ids::IssueIndex;
 use forgejo_model::{
     CreateMilestoneOption, CreateMilestoneOptionState, Issue, Milestone, StateType,
@@ -445,10 +447,33 @@ async fn delete(cx: &mut Cx, a: &DeleteArgs) -> Result<()> {
         )
     })?;
     plan.run(async |existing| {
-        cx.api.issue().delete_milestone(cx.owner()?, cx.name()?, existing.id.get()).await?;
+        delete_once(&cx.api, cx.repo()?, &existing).await?;
         cx.emit.one_text(&existing, |_| format!("Deleted milestone {:?}\n", existing.title))
     })
     .await
+}
+
+/// Delete `milestone`, with a request that is never repeated. Forgejo takes the number in its path
+/// for an id and, when no milestone has that, for a title. Sent again after it was carried out and
+/// the answer lost, it would delete the milestone that is titled with that number.
+async fn delete_once(api: &Api, slug: &RepoSlug, milestone: &Milestone) -> Result<()> {
+    let id = milestone.id;
+    let command = |words: &str| support::command(words).with_repo(slug);
+    let once = Api::new(api.client().without_retries());
+    match once.issue().delete_milestone(&slug.owner, &slug.name, id.get()).await {
+        Err(e) if e.may_have_arrived() => match support::resolve::milestones(api, slug).await {
+            Ok(all) if all.iter().all(|m| m.id != id) => Ok(()),
+            Ok(_) => Err(e.with_hint(format!(
+                "the milestone is still there; `{}` deletes it",
+                command("milestone delete").operand(&milestone.title).flag("--yes")
+            ))),
+            Err(_) => Err(e.with_hint(format!(
+                "the milestone may have been deleted all the same; `{}` lists those there are",
+                command("milestone list").flag_value("--state", "all")
+            ))),
+        },
+        answered => answered,
+    }
 }
 
 /// Every milestone named, looked up by title before any is changed.
@@ -936,10 +961,14 @@ mod output_contract {
 #[cfg(test)]
 mod writes {
     use std::sync::Arc;
+    use std::time::Duration;
 
+    use forgejo_client::Api;
     use forgejo_core::error::Result;
-    use forgejo_core::http::FakeTransport;
+    use forgejo_core::error::render::{Color, render};
     use forgejo_core::http::transport::Canned;
+    use forgejo_core::http::{Auth, Client, FakeTransport, RetryPolicy};
+    use forgejo_core::types::RepoSlug;
     use serde_json::json;
 
     use crate::cmd::support::testing as t;
@@ -1136,5 +1165,42 @@ mod writes {
         t::run_captured(&argv, fake.clone(), t::checkout).0.expect("listed");
         let call = t::calls(&fake, "GET", ISSUES).pop().expect("the list");
         assert_eq!((call.query_param("milestones"), call.query_param("type")), (Some("7"), None));
+    }
+
+    /// Bug this prevents: `milestone delete` of id 7, whose answer was lost, sent again and
+    /// deleting the milestone titled `7`, since Forgejo looks for a title once the id is gone.
+    #[tokio::test]
+    async fn a_delete_without_an_answer_is_not_sent_again() {
+        let at = format!("{STONES}/7");
+        let both = r#"[{"id":7,"title":"Beta"},{"id":8,"title":"7"}]"#;
+        let down = || Canned::json(502, r#"{"message":"down"}"#);
+        for (answer, after, says) in [
+            (t::empty(), Canned::json(403, "{}"), None),
+            (Canned::lost(), t::one_page(r#"[{"id":8,"title":"7"}]"#), None),
+            (down(), t::one_page(both), Some("is still there; `fjo milestone delete Beta ")),
+            (Canned::lost(), Canned::json(403, "{}"), Some("may have been deleted all the same")),
+        ] {
+            let fake = t::on(t::transport(), "GET", STONES, after);
+            let fake = Arc::new(t::on(fake, "DELETE", &at, answer));
+            let client = Client::builder(t::BASE, Auth::token("t"))
+                .transport(fake.clone())
+                .retry(RetryPolicy { base: Duration::from_millis(1), ..RetryPolicy::default() })
+                .probe_404(false)
+                .build()
+                .expect("test client");
+            let beta = serde_json::from_str(r#"{"id":7,"title":"Beta"}"#).expect("a milestone");
+            let slug = RepoSlug::new("o", "r");
+            let ended = super::delete_once(&Api::new(client), &slug, &beta).await;
+            assert_eq!(t::calls(&fake, "DELETE", &at).len(), 1);
+            let Some(says) = says else {
+                ended.expect("deleted");
+                continue;
+            };
+            let said = render(&ended.expect_err("not known to be deleted"), Color::Never);
+            let said = said.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(said.contains(says), "{said}");
+            assert!(!said.contains("-X DELETE"), "{said}");
+            t::assert_pasteable(&said);
+        }
     }
 }

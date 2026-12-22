@@ -399,6 +399,26 @@ fn a_milestone_is_filled_listed_and_kept_the_only_one_of_its_title() {
     assert_eq!(numbers(&["issues", "next", "--kind", "all"]), json(&[&one, &two]));
 }
 
+/// Forgejo takes the number in a milestone's path for an id and then for a title. So a deletion
+/// that is sent twice deletes another milestone, which is why `milestone delete` sends it once.
+#[test]
+fn a_milestone_titled_with_the_id_of_another_survives_its_deletion() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["milestone delete"], hits: ["issueDeleteMilestone"]);
+    let repo = TestRepo::create_initialized(inst, "milestone-ids");
+    let slug = repo.slug();
+    let titles = || {
+        let args = ["milestone", "list", "--state", "all", "--jq", "map(.title)", "-R", &slug];
+        inst.fjo(args).json()
+    };
+    let first = sent(&repo, "POST", "milestones", &json!({"title": "first"}))["id"].to_string();
+    sent(&repo, "POST", "milestones", &json!({"title": first}));
+    inst.fjo(["milestone", "delete", "first", "--yes", "-R", &slug]).assert_ok("deleted");
+    assert_eq!(titles(), json!([first]), "the other one is there");
+    assert_eq!(repo.api("DELETE", &format!("milestones/{first}"), None).0, 204);
+    assert_eq!(titles(), json!([]), "and is what the same request deletes next");
+}
+
 /// Forgejo closes the open pull requests that have a deleted branch as their head or base, and a
 /// closed one's `head.sha` follows its branch while `refs/pull/N/head` does not. Both are why
 /// `pr close -d` keeps a branch.
