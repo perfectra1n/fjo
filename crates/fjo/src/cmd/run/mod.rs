@@ -1,0 +1,321 @@
+//! `fjo run` — Forgejo Actions runs.
+//!
+//! # Why this group is not `gh run` with the names changed
+//!
+//! Forgejo Actions differs from GitHub Actions in one way that dominates the design here:
+//! **`runs-on` is a runner *label*, not a hosted image name.** GitHub guarantees that
+//! `runs-on: ubuntu-latest` finds a machine; Forgejo guarantees nothing at all. What a job gets
+//! depends entirely on the labels the runner was registered with, and if no runner carries the
+//! label the job does not fail — it **waits forever**, with no error anywhere in the API.
+//!
+//! That single fact is why:
+//!
+//! * [`runners`](Cmd::Runners) prints **labels** as a first-class column, and asks the server for
+//!   the *visible* runners (repository plus the org- and instance-level ones the repository
+//!   inherits) rather than only the ones it owns. "What could possibly run this?" is the
+//!   question, and only the visible set answers it.
+//! * `run view`, `run jobs` and `run watch` cross-reference each waiting job's `runs_on` labels
+//!   against those runners and say *why* the job is not moving. Without that, the honest answer
+//!   `fjo` could give a stuck user is a status column reading `waiting` forever.
+//! * `run list` notices waiting runs and points at the two commands that explain them.
+//!
+//! # Run ids
+//!
+//! `ActionRun` carries both `id` (the database row) and `index_in_repo` (the number in the web
+//! UI's `/actions/runs/3`). The API path parameter is documented as "id of the action run", and
+//! the ID column here prints the value the path wants, so what you read is what you can pass
+//! back. `INDEX` is printed alongside precisely because the two differ once an instance has more
+//! than one repository, and mixing them up addresses a real run belonging to someone else.
+//!
+//! Every `<RUN>` positional is a [`RunRef`], resolved by [`resolve_run`](run_ref::resolve_run) before anything else
+//! happens, and accepts three forms:
+//!
+//! * `6442` — an id. **Only** if no run has that id (a 404) is it retried as a run number, and a
+//!   warning on stderr says so; an id that is neither is still the server's 404. A command that
+//!   changes something (`rerun`, `cancel`, `delete`) takes the 404 as the answer instead, because
+//!   an id and a number that are both valid name two different runs.
+//! * `#3623` — explicitly the run number, found with the listing's `run_number` filter.
+//! * the run's web URL, `…/actions/runs/3623[/jobs/1]` — which on Forgejo carries the run
+//!   **number**, and with `/jobs/<n>` the job at that 0-based position, which `view --log` and
+//!   `logs` act on unless `--job` says otherwise.
+//!
+//! `--job` is a [`JobRef`]: a job id, or a job's name — an exact match, else an unambiguous
+//! substring. An ambiguous name is refused with the candidates listed, never guessed. See
+//! `run_ref.rs` for both.
+
+use clap::{Args as ClapArgs, Subcommand};
+use forgejo_core::context::RepoContext;
+use forgejo_core::error::Result;
+use forgejo_core::types::RepoSlug;
+
+use crate::args::{RunStatusFilter, YesArg};
+use crate::cmd::support::{self, Emit, FieldTable, Prepared};
+use crate::global::GlobalOpts;
+use crate::runtime::Runtime;
+use run_ref::{JobRef, RunRef};
+
+mod artifacts;
+mod cancel;
+mod delete;
+mod jobs;
+mod list;
+mod logs;
+mod rerun;
+pub(crate) mod run_ref;
+mod runners;
+mod view;
+mod watch;
+
+pub(crate) use list::warn_if_actions_disabled;
+pub(crate) use logs::{concat_logs, fetch_logs};
+pub(crate) use rerun::rerun_failed_jobs;
+pub(crate) use runners::diagnose_waiting;
+
+/// How many job logs [`print_logs`] fetches at once.
+///
+/// Bounded rather than "one per job": a matrix build has dozens of jobs, and an unbounded burst
+/// against a self-hosted instance behind a reverse proxy trips its rate limit — after which
+/// `forgejo_core::http`'s retry layer spends the whole win back in backoff.
+pub(crate) const LOG_CONCURRENCY: usize = 6;
+
+/// The field tables `--json` validates against, shared with `fjo ci`.
+pub(crate) const RUN_FIELDS: FieldTable = FieldTable::Op("ActionRun");
+pub(crate) const JOB_FIELDS: FieldTable = FieldTable::Op("ListActionRunJobs");
+/// Why a log pump has no `--json` fields.
+pub(crate) const LOGS_ARE_TEXT: &str = "job logs are text, not a JSON document";
+
+#[derive(Debug, ClapArgs)]
+pub struct Args {
+    #[command(subcommand)]
+    pub command: Cmd,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Cmd {
+    /// List Actions runs in this repository
+    List(ListArgs),
+    /// Show one run, its jobs, and why any of them is waiting
+    View(ViewArgs),
+    /// Run a finished run again, or only its failed jobs, or one job
+    #[command(long_about = "\
+Run a finished run again. By default every job; --failed only the jobs that failed or were
+cancelled, and the jobs that depend on them; --job one job and the jobs that depend on it.
+A pasted job URL (`…/runs/3623/jobs/1`) reruns that job unless --failed says otherwise.
+
+A rerun deletes the run's artifacts, those of jobs it does not rerun included: Forgejo
+keeps artifacts per run, not per job.
+
+Needs Forgejo 17 or later: earlier releases have no rerun route.
+
+  fjo run rerun 6442
+  fjo run rerun 6442 --failed
+  fjo run rerun '#3623' --job build")]
+    Rerun(RerunArgs),
+    /// Cancel a pending or running run
+    Cancel(OneArgs),
+    /// Delete a finished run
+    Delete(DeleteArgs),
+    /// Print the logs of a run's jobs
+    Logs(LogsArgs),
+    /// Follow a run until it finishes
+    Watch(WatchArgs),
+    /// List the jobs of a run, with the labels each one asks for
+    Jobs(OneArgs),
+    /// List artifacts of a run, or of the whole repository
+    Artifacts(ArtifactsArgs),
+    /// List the runners that could pick up this repository's jobs, and their labels
+    Runners(RunnersArgs),
+}
+
+#[derive(Debug, ClapArgs)]
+pub struct ListArgs {
+    /// Only runs of this workflow file, e.g. `ci.yml`
+    #[arg(long, value_name = "FILE")]
+    pub workflow: Option<String>,
+    /// Only runs with this status; repeatable
+    #[arg(long, value_name = "STATUS", value_enum)]
+    pub status: Vec<RunStatusFilter>,
+    /// Only runs triggered by this event, e.g. `push`, `workflow_dispatch`; repeatable
+    #[arg(long, value_name = "EVENT")]
+    pub event: Vec<String>,
+    /// Only runs for this git reference, e.g. `refs/heads/main`
+    #[arg(long = "ref", value_name = "REF", value_parser = crate::args::ref_name)]
+    pub git_ref: Option<String>,
+    /// Only runs for this commit
+    #[arg(long, value_name = "SHA", value_parser = crate::args::ref_name)]
+    pub commit: Option<String>,
+}
+
+#[derive(Debug, ClapArgs)]
+pub struct ViewArgs {
+    /// The run: an id (6442), a run number (#3623), or the run's URL
+    pub run: RunRef,
+    /// Print the run's logs instead of its summary
+    #[arg(long)]
+    pub log: bool,
+    /// Print only the logs of the jobs that failed
+    #[arg(long = "log-failed")]
+    pub log_failed: bool,
+    /// Only this job: its id, or its name (an unambiguous part of it)
+    #[arg(short = 'j', long, value_name = "JOB")]
+    pub job: Option<JobRef>,
+    /// Exit non-zero unless the run passed (success or skipped)
+    #[arg(long = "exit-status")]
+    pub exit_status: bool,
+    /// Open the run in a browser instead
+    #[arg(short = 'w', long)]
+    pub web: bool,
+}
+
+#[derive(Debug, ClapArgs)]
+pub struct RerunArgs {
+    /// The run: an id (6442), a run number (#3623), or the run's URL
+    pub run: RunRef,
+    /// Only the jobs that failed or were cancelled, and the jobs that depend on them
+    #[arg(long, conflicts_with = "job")]
+    pub failed: bool,
+    /// Only this job, and the jobs that depend on it: its id, or its name (an unambiguous part
+    /// of it)
+    #[arg(short = 'j', long, value_name = "JOB")]
+    pub job: Option<JobRef>,
+}
+
+#[derive(Debug, ClapArgs)]
+pub struct OneArgs {
+    /// The run: an id (6442), a run number (#3623), or the run's URL
+    pub run: RunRef,
+}
+
+#[derive(Debug, ClapArgs)]
+pub struct DeleteArgs {
+    /// The run: an id (6442), a run number (#3623), or the run's URL
+    pub run: RunRef,
+    #[command(flatten)]
+    pub yes: YesArg,
+}
+
+#[derive(Debug, ClapArgs)]
+pub struct LogsArgs {
+    /// The run: an id (6442), a run number (#3623), or the run's URL
+    pub run: RunRef,
+    /// Only this job: its id, or its name (an unambiguous part of it)
+    #[arg(short = 'j', long, value_name = "JOB")]
+    pub job: Option<JobRef>,
+    /// Only the logs of jobs that failed
+    #[arg(long)]
+    pub failed: bool,
+}
+
+#[derive(Debug, ClapArgs)]
+pub struct WatchArgs {
+    /// The run: an id (6442), a run number (#3623), or the run's URL
+    pub run: RunRef,
+    /// Seconds between polls
+    #[arg(short = 'i', long, value_name = "SECONDS", default_value = "3")]
+    pub interval: support::Interval,
+    /// Exit non-zero unless the run passed (success or skipped)
+    #[arg(long = "exit-status")]
+    pub exit_status: bool,
+}
+
+#[derive(Debug, ClapArgs)]
+pub struct ArtifactsArgs {
+    /// Only artifacts of this run: an id (6442), a run number (#3623), or the run's URL; omit for
+    /// the whole repository
+    pub run: Option<RunRef>,
+    /// Only artifacts with this name
+    #[arg(long, value_name = "NAME")]
+    pub name: Option<String>,
+}
+
+#[derive(Debug, ClapArgs)]
+pub struct RunnersArgs {
+    /// Runners of an organization instead of this repository
+    #[arg(long, value_name = "ORG", value_parser = crate::args::account_name, conflicts_with_all = ["user", "admin"])]
+    pub org: Option<String>,
+    /// Your own runners instead of this repository's
+    #[arg(long, conflicts_with = "admin")]
+    pub user: bool,
+    /// Every runner on the instance (admin only)
+    #[arg(long)]
+    pub admin: bool,
+    /// Only runners registered directly against the scope, excluding inherited ones
+    #[arg(long = "owned-only")]
+    pub owned_only: bool,
+}
+
+pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
+    // Before the runtime, so `fjo run list --json` needs no host, no token and no network.
+    let Prepared::Ready(emit) = Emit::prepare(globals, fields_for(&args.command))? else {
+        return Ok(());
+    };
+    support::in_runtime(globals, emit, async |rt, emit| {
+        let api = support::api(rt);
+        match &args.command {
+            Cmd::List(a) => list::list(rt, emit, globals, &api, a).await,
+            Cmd::View(a) => view::view(rt, emit, globals, &api, a).await,
+            Cmd::Rerun(a) => rerun::rerun(rt, globals, &api, a).await,
+            Cmd::Cancel(a) => cancel::cancel(rt, globals, &api, a).await,
+            Cmd::Delete(a) => delete::delete(rt, globals, &api, a).await,
+            Cmd::Logs(a) => logs::logs(rt, emit, globals, &api, a).await,
+            Cmd::Watch(a) => watch::watch(rt, globals, &api, a).await,
+            Cmd::Jobs(a) => jobs::jobs(rt, emit, globals, &api, a).await,
+            Cmd::Artifacts(a) => artifacts::artifacts(rt, emit, globals, &api, a).await,
+            Cmd::Runners(a) => runners::runners(rt, emit, globals, &api, a).await,
+        }
+    })
+}
+
+/// Which generated field table `--json` validates against, per subcommand.
+fn fields_for(cmd: &Cmd) -> FieldTable {
+    match cmd {
+        Cmd::List(_) => RUN_FIELDS,
+        // `--log` turns the command into a text pump, which no output flag can apply to: refused
+        // before the logs are downloaded rather than after.
+        Cmd::View(a) if a.log || a.log_failed => FieldTable::Prose(LOGS_ARE_TEXT),
+        Cmd::View(_) => RUN_FIELDS,
+        Cmd::Jobs(_) => JOB_FIELDS,
+        Cmd::Artifacts(_) => FieldTable::Op("ListActionRunArtifacts"),
+        Cmd::Runners(_) => FieldTable::Op("getRepoRunners"),
+        Cmd::Logs(_) => FieldTable::Prose(LOGS_ARE_TEXT),
+        Cmd::Rerun(_) | Cmd::Cancel(_) | Cmd::Delete(_) | Cmd::Watch(_) => {
+            FieldTable::Prose("this command reports on stderr and prints no document")
+        }
+    }
+}
+
+fn slug<'a>(rt: &'a Runtime, globals: &GlobalOpts) -> Result<&'a RepoSlug> {
+    Ok(&here(rt, globals)?.slug)
+}
+
+/// The repository the command works in, and the instance it is on.
+fn here<'a>(rt: &'a Runtime, globals: &GlobalOpts) -> Result<&'a RepoContext> {
+    rt.repo(globals)
+}
+
+/// Labels as `a, b`, or a dash when there are none. A dash rather than an empty cell because in
+/// this table an empty `RUNS-ON` is itself the bug being looked for.
+pub(crate) fn labels(labels: &[String]) -> String {
+    if labels.is_empty() { "-".to_owned() } else { labels.join(", ") }
+}
+
+/// A run's `duration`, which Forgejo serialises as a Go `time.Duration` — **nanoseconds**
+/// (measured: a one-second run reports `1000000000`). Nothing for zero, which is what a run that
+/// has not finished reports; `<1s` for a run that finished faster than a second rounds to.
+pub(crate) fn duration(nanos: i64) -> String {
+    const NANOS_PER_SEC: i64 = 1_000_000_000;
+    if nanos <= 0 {
+        return String::new();
+    }
+    let seconds = nanos / NANOS_PER_SEC;
+    if seconds == 0 {
+        return "<1s".to_owned();
+    }
+    let (m, s) = (seconds / 60, seconds % 60);
+    if m == 0 { format!("{s}s") } else { format!("{m}m{s:02}s") }
+}
+
+#[cfg(test)]
+mod output_contract;
+#[cfg(test)]
+mod tests;

@@ -51,7 +51,7 @@ pub mod reaction;
 pub mod release;
 pub mod repo;
 pub mod run;
-pub mod run_ref;
+pub(crate) use run::run_ref;
 pub mod schema;
 pub mod search;
 pub mod secret;

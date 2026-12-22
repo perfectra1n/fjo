@@ -1,5 +1,5 @@
 ---
-source: crates/fjo/src/cmd/run.rs
+source: crates/fjo/src/cmd/run/tests.rs
 expression: report
 ---
 == human/tty
