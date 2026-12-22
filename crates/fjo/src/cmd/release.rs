@@ -391,6 +391,7 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
     for path in &a.assets {
         check_readable(path)?;
     }
+    distinct_names(&a.assets)?;
 
     if a.verify_tag {
         // gh's `--verify-tag`: refuse rather than create the tag. Forgejo creates a tag from
@@ -668,6 +669,7 @@ async fn upload(cx: &mut Cx, a: &UploadArgs) -> Result<()> {
     for path in &a.assets {
         check_readable(path)?;
     }
+    distinct_names(&a.assets)?;
     let release = shared::release_by_tag(cx, &a.target.tag).await?;
     let to = Upload { release: &release, rename: a.name.as_deref(), clobber: a.clobber };
     // Every name is checked before the first upload, so one already taken changes nothing.
@@ -686,6 +688,32 @@ async fn upload(cx: &mut Cx, a: &UploadArgs) -> Result<()> {
     })
 }
 
+/// The asset name of a file no `--name` renames: its own.
+fn asset_name(path: &Path) -> Result<String> {
+    path.file_name().map(|n| n.to_string_lossy().into_owned()).ok_or_else(|| {
+        support::usage(format!("{} has no file name to use as the asset name", path.display()))
+    })
+}
+
+/// Refuse two files that would be one asset name: Forgejo keeps both under it, and `--clobber`
+/// would replace the first with the second.
+fn distinct_names(paths: &[PathBuf]) -> Result<()> {
+    let mut seen: Vec<(String, &PathBuf)> = Vec::new();
+    for path in paths {
+        let name = asset_name(path)?;
+        if let Some((_, first)) = seen.iter().find(|(taken, _)| *taken == name) {
+            return Err(support::usage(format!(
+                "{} and {} would both be the asset {name:?}; rename one, or upload it on its own \
+                 with `release upload --name`",
+                first.display(),
+                path.display()
+            )));
+        }
+        seen.push((name, path));
+    }
+    Ok(())
+}
+
 /// Where `release upload` and `release create` put files, and under which names.
 struct Upload<'a> {
     release: &'a Release,
@@ -698,12 +726,7 @@ impl Upload<'_> {
     fn name(&self, path: &Path) -> Result<String> {
         match self.rename {
             Some(n) => Ok(n.to_owned()),
-            None => path.file_name().map(|n| n.to_string_lossy().into_owned()).ok_or_else(|| {
-                support::usage(format!(
-                    "{} has no file name to use as the asset name",
-                    path.display()
-                ))
-            }),
+            None => asset_name(path),
         }
     }
 

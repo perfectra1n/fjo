@@ -524,7 +524,8 @@ mod tests {
     }
 
     /// What can be checked before the first write is, so that a mistake there changes nothing:
-    /// a directory that is no repository, a remote name that is taken, an asset already there.
+    /// a directory that is no repository, a remote name that is taken, an asset already there,
+    /// two files that would be one asset.
     #[test]
     fn a_mistake_found_on_this_side_stops_a_command_before_its_first_write() {
         let nowhere: Checkout = FakeGit::not_a_repo;
@@ -538,6 +539,43 @@ mod tests {
             (&["repo", "fork", "o/r", "--remote"], elsewhere),
             (
                 &["release", "upload", "v1", "src/lib.rs", "Cargo.toml", "-R", "o/r"],
+                testing::checkout,
+            ),
+            (
+                &[
+                    "release",
+                    "upload",
+                    "v1",
+                    "src/lib.rs",
+                    "../forgejo-core/src/lib.rs",
+                    "-R",
+                    "o/r",
+                ],
+                testing::checkout,
+            ),
+            (
+                &[
+                    "release",
+                    "upload",
+                    "v1",
+                    "Cargo.toml",
+                    "../forgejo-core/Cargo.toml",
+                    "--clobber",
+                    "-R",
+                    "o/r",
+                ],
+                testing::checkout,
+            ),
+            (
+                &[
+                    "release",
+                    "create",
+                    "v2",
+                    "src/lib.rs",
+                    "../forgejo-core/src/lib.rs",
+                    "-R",
+                    "o/r",
+                ],
                 testing::checkout,
             ),
         ];
