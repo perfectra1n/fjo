@@ -2799,8 +2799,14 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
         // ones that passed. A failure while acting left the rest done, and acting on them again
         // is not a no-op for every verb (a second delete is a 404), so the retry is only what
         // failed, or a command that redoes only what is undone.
-        TargetsFailed { phase, failed, retry, .. } => {
+        TargetsFailed { phase, failed, total, retry } => {
             let a = failures(a, failed);
+            // Said only when there are any.
+            let fix = if failed.len() < *total {
+                "the other targets are done. Fix what each failure names, then run"
+            } else {
+                "fix what each failure names, then run"
+            };
             let names = || {
                 let quoted: Vec<String> =
                     failed.iter().map(|(target, _)| crate::dry_run::shell_word(target)).collect();
@@ -2821,15 +2827,12 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 // what is still undone (`fjo ci rerun` for the same commit), so the wording
                 // promises neither.
                 (TargetsPhase::Act, Some(cmd)) => a
-                    .todo(Line::text(
-                        "the other targets are done. Fix what each failure names, then run:",
-                    ))
+                    .todo(Line::text(format!("{fix}:")))
                     .todo(Line::step(1, reaching(ctx, cmd))),
                 (TargetsPhase::Act, None) => a
-                    .todo(Line::text(
-                        "the other targets are done. Fix what each failure names, then run the \
-                         command again naming only these targets:",
-                    ))
+                    .todo(Line::text(format!(
+                        "{fix} the command again naming only these targets:"
+                    )))
                     .todo(Line::text("  ").and_literal(names())),
             }
         }
@@ -3173,6 +3176,25 @@ mod tests {
             hint: None,
             withheld_body: None,
             route: crate::error::Route::Api,
+        }
+    }
+
+    /// Bug this prevents: "the other targets are done" said of a command whose every target
+    /// failed.
+    #[test]
+    fn the_other_targets_are_done_only_when_there_are_others() {
+        let text = |total, retry: Option<Command>| {
+            let failed = vec![("4".to_owned(), "gone".into()), ("5".to_owned(), "gone".into())];
+            let phase = TargetsPhase::Act;
+            let kind = ErrorKind::TargetsFailed { phase, failed, total, retry };
+            render(&Error::new(kind), Color::Never)
+        };
+        for retry in [None, Some(Command::new("ci rerun"))] {
+            let some = text(3, retry.clone());
+            assert!(some.contains("the other targets are done"), "{some}");
+            let all = text(2, retry);
+            assert!(!all.contains("other targets"), "{all}");
+            assert!(all.contains("fix what each failure names, then run"), "{all}");
         }
     }
 
