@@ -206,6 +206,59 @@ mod tests {
         assert_eq!(patched, ["/api/v1/notifications/threads/1"]);
     }
 
+    /// Bug this prevents: `--mark-read` calling `PUT /notifications`, which also marks threads
+    /// that arrived between the listing and the request — silently losing a notification the user
+    /// never saw. Here the third is one that `--limit` left out.
+    #[test]
+    fn mark_read_only_marks_the_threads_that_were_listed() {
+        let settings = Canned::json(200, r#"{"max_response_items":50}"#);
+        let mut fake = t::on(t::transport(), "GET", "/api/v1/settings/api", settings);
+        fake = t::on_fn(fake, "GET", "/api/v1/notifications", |c| t::paged(c, THREADS));
+        for id in 1..=3 {
+            let path = format!("/api/v1/notifications/threads/{id}");
+            fake = t::on(fake, "PATCH", &path, Canned::json(205, format!(r#"{{"id":{id}}}"#)));
+        }
+        let fake = Arc::new(fake);
+        let argv = ["notification", "list", "-L", "2", "--mark-read"];
+        let (result, out) = t::run_captured(&argv, Arc::clone(&fake), t::checkout);
+        result.unwrap();
+        assert_eq!(out.lines().count(), 2, "{out}");
+        let mut wrote = t::requests(&fake);
+        wrote.retain(|r| !r.starts_with("GET "));
+        wrote.sort_unstable();
+        let thread = |id| format!("PATCH /api/v1/notifications/threads/{id}");
+        assert_eq!(wrote, [thread(1), thread(2)]);
+    }
+
+    /// What was marked is said, and so is what was not and why.
+    #[test]
+    fn mark_read_says_what_it_marked_and_what_it_left() {
+        let unread = r#"{"id":1,"unread":true}"#;
+        let kept = r#"{"id":2,"unread":false},{"id":3,"unread":true,"pinned":true}"#;
+        for (threads, note) in [
+            (format!("[{unread}]"), "marked 1 thread read\n"),
+            (
+                format!("[{unread},{kept}]"),
+                "marked 1 thread read; 2 already read or pinned left as they are\n",
+            ),
+            (
+                format!("[{kept}]"),
+                "nothing unread to mark; read and pinned threads are left as they are\n",
+            ),
+        ] {
+            let settings = Canned::json(200, r#"{"max_response_items":50}"#);
+            let fake = t::on(t::transport(), "GET", "/api/v1/settings/api", settings);
+            let fake = t::on(fake, "GET", "/api/v1/notifications", t::one_page(&threads));
+            let marked = Canned::json(205, r#"{"id":1}"#);
+            let fake = t::on(fake, "PATCH", "/api/v1/notifications/threads/1", marked);
+            crate::runtime::testing::draw_for(crate::output::Term::tty(80));
+            let argv = ["notification", "list", "-a", "--mark-read"];
+            let (result, _, said) = t::run_heard(&argv, Arc::new(fake), t::checkout);
+            result.unwrap();
+            assert_eq!(said, note);
+        }
+    }
+
     #[test]
     fn a_backwards_window_is_refused_before_any_request() {
         let fake = server();

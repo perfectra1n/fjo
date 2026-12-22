@@ -479,12 +479,11 @@ fn to_status(status: ThreadState) -> query::NotifyReadThreadQuery {
 mod tests {
     use super::*;
     use crate::cmd::support::Shown;
+    use crate::cmd::support::testing as t;
     use crate::output::Term;
     use forgejo_core::http::transport::Canned;
     use forgejo_core::http::{Auth, Client, FakeTransport, RetryPolicy};
-    use forgejo_core::types::RepoRef;
     use forgejo_model::{NotificationSubject, Repository};
-    use futures::TryStreamExt;
     use std::sync::Arc;
 
     fn api_for(fake: Arc<FakeTransport>) -> Api {
@@ -528,36 +527,23 @@ mod tests {
 
     /// The inbox is instance-wide unless `-R` was typed. Bug this prevents: standing in a
     /// checkout silently hiding notifications from every other repository.
-    #[tokio::test]
-    async fn the_inbox_is_instance_wide_unless_a_repo_was_named() {
-        let fake = Arc::new(
-            FakeTransport::new()
-                .on("GET".parse().unwrap(), "/api/v1/notifications", Canned::json(200, "[]"))
-                .on(
-                    "GET".parse().unwrap(),
-                    "/api/v1/repos/o/r/notifications",
-                    Canned::json(200, "[]"),
-                ),
-        );
-        let api = api_for(fake.clone());
-        let q = query::NotifyGetListQuery::default();
-        let _: Vec<NotificationThread> = api.notify().get_list(&q).try_collect().await.unwrap();
-        let q = query::NotifyGetRepoListQuery::default();
-        let _: Vec<NotificationThread> =
-            api.notify().get_repo_list("o", "r", &q).try_collect().await.unwrap();
-        // The paginator probes `/settings/api` and `/nodeinfo` first; those are not the subject.
-        let paths: Vec<String> = fake
-            .calls()
-            .iter()
-            .map(|c| c.path.clone())
-            .filter(|p| p.contains("notifications"))
-            .collect();
-        assert_eq!(paths, vec!["/api/v1/notifications", "/api/v1/repos/o/r/notifications"]);
-
-        // And the choice is driven by `globals.repo` — an explicit `-R` — not by the resolver.
-        let globals =
-            GlobalOpts { repo: Some("o/r".parse::<RepoRef>().unwrap()), ..GlobalOpts::default() };
-        assert!(globals.repo.is_some());
+    #[test]
+    fn the_inbox_is_instance_wide_unless_a_repo_was_named() {
+        for leaf in [&["list"][..], &["watch", "--timeout", "1", "-i", "1h"]] {
+            for (named, route) in [
+                (&[][..], "/api/v1/notifications"),
+                (&["-R", "o/r"], "/api/v1/repos/o/r/notifications"),
+            ] {
+                let settings = Canned::json(200, r#"{"max_response_items":50}"#);
+                let fake = t::on(t::transport(), "GET", "/api/v1/settings/api", settings);
+                let fake = Arc::new(t::on(fake, "GET", route, t::one_page("[]")));
+                // In a checkout of `o/r` either way.
+                let argv = [&["notification"][..], leaf, named].concat();
+                let (result, _) = t::run_captured(&argv, Arc::clone(&fake), t::checkout);
+                result.unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+                assert_eq!(t::calls(&fake, "GET", route).len(), 1, "{argv:?}");
+            }
+        }
     }
 
     /// `pin`/`unpin`/`read`/`unread` are one route with a query parameter, and `unpin` has to pick
@@ -578,35 +564,6 @@ mod tests {
         assert_eq!(sent, vec!["to-status=read", "to-status=unread", "to-status=pinned"]);
         // Unpin maps onto a state the API knows.
         assert_eq!(to_status(ThreadState::Unread).to_status.as_deref(), Some("unread"));
-    }
-
-    /// Bug this prevents: `--mark-read` calling `PUT /notifications`, which also marks threads
-    /// that arrived between the listing and the request — silently losing a notification the user
-    /// never saw.
-    #[tokio::test]
-    async fn mark_read_only_marks_the_threads_that_were_listed() {
-        let fake = Arc::new(
-            FakeTransport::new()
-                .on(
-                    "PATCH".parse().unwrap(),
-                    "/api/v1/notifications/threads/1",
-                    Canned::json(200, r#"{"id":1}"#),
-                )
-                .on(
-                    "PATCH".parse().unwrap(),
-                    "/api/v1/notifications/threads/2",
-                    Canned::json(200, r#"{"id":2}"#),
-                ),
-        );
-        let api = api_for(fake.clone());
-        for id in [1, 2] {
-            api.notify().read_thread(id, &to_status(ThreadState::Read)).await.unwrap();
-        }
-        assert!(
-            fake.calls().iter().all(|c| c.path.starts_with("/api/v1/notifications/threads/")),
-            "the collection route must not be used: {:?}",
-            fake.calls()
-        );
     }
 
     /// Bug this prevents: a botched fan-out marking only the first `MARK_CONCURRENCY` threads and
