@@ -28,7 +28,7 @@ use futures::StreamExt;
 
 use super::common;
 use crate::args::{PrSelector, Refusal};
-use crate::cmd::support::{self, BodyOpts, usage};
+use crate::cmd::support::{self, BodyOpts, Emit, usage};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -49,6 +49,8 @@ Both can be repeated. With inline comments and no verdict, the review is a comme
   fjo pr review --approve -F -
   fjo pr review --line src/lex.rs:42='CRLF is dropped here' --line src/lex.rs:57='and here'
   fjo pr review -r -b 'see inline' --old-line README.md:3='why remove this?'")]
+// No title here: the editor buffer is the body whole, so `-e` says so.
+#[command(mut_arg("editor", |a| a.help(support::WHOLE_BUFFER_HELP)))]
 pub struct Args {
     /// Pull request number, URL, or branch. Defaults to the branch you are on
     #[arg(value_name = "PR")]
@@ -108,64 +110,51 @@ fn parse_line_comment(raw: &str) -> std::result::Result<LineComment, Refusal> {
     Ok(LineComment { path: path.to_owned(), line, body: body.to_owned() })
 }
 
-pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    let wanted = support::machine::plan(globals, forgejo_client::fields::FIELDS_PULL_REVIEW)?;
-    if matches!(wanted, support::machine::Wanted::Listed) {
-        return Ok(());
+pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emit) -> Result<()> {
+    let api = support::api(rt);
+    let event = event_of(args)?;
+    let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
+    let comments = inline_comments(&api, &found, args).await?;
+    let needs_body = needs_body(&event, !comments.is_empty());
+
+    // The whole buffer: a review has no title for an editor's first line to become.
+    let body = match args.body.read(rt, "", support::Ext::Markdown)? {
+        Some(b) => b,
+        None if !needs_body => String::new(),
+        None if support::can_prompt(rt) => {
+            support::interact::ask(support::interact::Needed::Flag("--body"), "Review body", None)?
+        }
+        None => {
+            return Err(usage(format!(
+                "Forgejo requires a body for a {} review; pass -b/--body, -F/--body-file, or \
+                 -e/--editor",
+                event.as_str()
+            )));
+        }
+    };
+    if needs_body && body.trim().is_empty() {
+        return Err(Error::new(ErrorKind::Cancelled));
     }
-    crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
-        let api = support::api(&rt);
-        let event = event_of(args)?;
-        let found = common::find(&rt, globals, &api, args.pr.as_ref()).await?;
-        let comments = inline_comments(&api, &found, args).await?;
-        let needs_body = needs_body(&event, !comments.is_empty());
 
-        let supplied = args.body.resolve(&rt, "")?;
-        let body = match supplied.body {
-            Some(b) => b,
-            None if !needs_body => String::new(),
-            None if support::can_prompt(&rt) => support::interact::ask(
-                support::interact::Needed::Flag("--body"),
-                "Review body",
-                None,
-            )?,
-            None => {
-                return Err(usage(format!(
-                    "Forgejo requires a body for a {} review; pass -b/--body, -F/--body-file, or \
-                     -e/--editor",
-                    event.as_str()
-                )));
-            }
-        };
-        if needs_body && body.trim().is_empty() {
-            return Err(Error::new(ErrorKind::Cancelled));
-        }
+    let options = CreatePullReviewOptions {
+        body: Some(body),
+        event: Some(event.clone()),
+        comments: (!comments.is_empty()).then_some(comments),
+        ..CreatePullReviewOptions::default()
+    };
+    let review = api
+        .repo()
+        .create_pull_review(&found.slug.owner, &found.slug.name, found.index(), &options)
+        .await?;
 
-        let options = CreatePullReviewOptions {
-            body: Some(body),
-            event: Some(event.clone()),
-            comments: (!comments.is_empty()).then_some(comments),
-            ..CreatePullReviewOptions::default()
-        };
-        let review = api
-            .repo()
-            .create_pull_review(&found.slug.owner, &found.slug.name, found.index(), &options)
-            .await?;
-
-        match &wanted {
-            support::machine::Wanted::Machine(m) => {
-                support::machine::emit(&rt, globals, m, support::to_value(&review)?)
-            }
-            _ => {
-                support::note(
-                    rt.term(),
-                    &format!("{} review submitted on #{}", event.as_str(), found.pr.number),
-                );
-                Ok(())
-            }
-        }
-    })
+    if emit.machine() {
+        return emit.json(&review);
+    }
+    support::note(
+        rt.term(),
+        &format!("{} review submitted on #{}", event.as_str(), found.pr.number),
+    );
+    Ok(())
 }
 
 /// The `--line` and `--old-line` comments, once every path is known to be in the diff.

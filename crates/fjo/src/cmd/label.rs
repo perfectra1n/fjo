@@ -26,12 +26,11 @@ use forgejo_core::types::{HexColor, RepoSlug};
 use forgejo_model::Label;
 
 use crate::args::{DefaultOwner, RepoArg, YesArg};
-use crate::cmd::issue::shared::{self, Cx, LabelPatch, Out, label_chip};
+use crate::cmd::issue::shared::{self, Cx, LabelPatch};
 use crate::cmd::support;
+use crate::cmd::support::emit::{Emit, FieldTable, Prepared};
 use crate::cmd::support::resolve::{self, LabelScope};
 use crate::global::GlobalOpts;
-use crate::output::Table;
-use crate::runtime::Runtime;
 
 #[derive(Debug, ClapArgs)]
 #[command(long_about = LONG_ABOUT)]
@@ -168,12 +167,13 @@ pub struct CloneArgs {
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    let Some(out) = Out::prepare(globals, forgejo_client::fields::FIELDS_LABEL)? else {
+    let Prepared::Ready(emit) =
+        Emit::prepare(globals, FieldTable::Model(forgejo_client::fields::FIELDS_LABEL))?
+    else {
         return Ok(());
     };
 
-    crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
+    support::with_runtime(globals, async |rt| {
         // `--org` genuinely needs no repository, and resolving one anyway would make
         // `fjo label list --org acme` fail outside a checkout for no reason.
         let scope_args = match &args.cmd {
@@ -183,20 +183,20 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             Cmd::Delete(a) => &a.scope,
             Cmd::Clone(a) => &a.scope,
         };
-        let cx = match &scope_args.org {
-            Some(_) => Cx::global(&rt, globals, out),
-            None => Cx::in_repo(&rt, globals, out)?,
+        let cx = &mut match &scope_args.org {
+            Some(_) => Cx::global(rt, globals, emit),
+            None => Cx::in_repo(rt, globals, emit)?,
         };
-        let scope = scope_of(&cx, scope_args)?;
+        let scope = scope_of(cx, scope_args)?;
 
         match &args.cmd {
-            Cmd::List(a) => list(&cx, globals, &scope, a).await,
-            Cmd::Create(a) => create(&cx, &scope, a).await,
-            Cmd::Edit(a) => edit(&cx, &scope, a).await,
-            Cmd::Delete(a) => delete(&cx, &scope, a).await,
+            Cmd::List(a) => list(cx, globals, &scope, a).await,
+            Cmd::Create(a) => create(cx, &scope, a).await,
+            Cmd::Edit(a) => edit(cx, &scope, a).await,
+            Cmd::Delete(a) => delete(cx, &scope, a).await,
             Cmd::Clone(a) => {
-                let source = source_of(&cx, rt.host(), &scope, a).await?;
-                clone_from(&cx, &scope, &source, a).await
+                let source = source_of(cx, rt.host(), &scope, a).await?;
+                clone_from(cx, &scope, &source, a).await
             }
         }
     })
@@ -211,7 +211,7 @@ fn scope_of(cx: &Cx, args: &ScopeArgs) -> Result<LabelScope> {
 
 // ---------------------------------------------------------------------------------- list
 
-async fn list(cx: &Cx, globals: &GlobalOpts, scope: &LabelScope, a: &ListArgs) -> Result<()> {
+async fn list(cx: &mut Cx, globals: &GlobalOpts, scope: &LabelScope, a: &ListArgs) -> Result<()> {
     let mut rows: Vec<(String, Label)> = if a.include_org {
         // Two independent scope walks, so they run at the same time rather than one after the
         // other.
@@ -245,38 +245,37 @@ async fn list(cx: &Cx, globals: &GlobalOpts, scope: &LabelScope, a: &ListArgs) -
     let window = support::Window::new(globals);
     window.apply_vec(&mut rows);
 
-    if cx.out.is_machine() {
-        let labels: Vec<&Label> = rows.iter().map(|(_, l)| l).collect();
-        return cx.out.machine(support::to_value(&labels)?, &cx.term);
-    }
-    if rows.is_empty() {
+    let labels: Vec<&Label> = rows.iter().map(|(_, l)| l).collect();
+    if rows.is_empty() && !cx.emit.machine() {
         support::note(&cx.term, &window.empty_note(Some(total), format!("no labels in {scope}")));
-        return cx.out.table(&Table::new(&cx.term));
     }
-
-    let mut table = Table::new(&cx.term);
-    let scoped = a.include_org;
-    if scoped {
-        table.headers(["SCOPE", "NAME", "COLOR", "DESCRIPTION"]);
-    } else {
-        table.headers(["NAME", "COLOR", "DESCRIPTION"]);
-    }
-    for (where_, label) in &rows {
-        let mut cells = Vec::new();
-        if scoped {
-            cells.push(where_.clone());
+    let term = *cx.emit.term();
+    cx.emit.one(&labels, |table| {
+        if rows.is_empty() {
+            return;
         }
-        cells.push(label_chip(&cx.term, label));
-        cells.push(shown(&label.color));
-        cells.push(label.description.clone());
-        table.row(cells);
-    }
-    table.banner(support::banner(
-        rows.len(),
-        Some(total),
-        &format!("label{} in {scope}", support::plural_s(total)),
-    ));
-    cx.out.table(&table)
+        let scoped = a.include_org;
+        if scoped {
+            table.headers(["SCOPE", "NAME", "COLOR", "DESCRIPTION"]);
+        } else {
+            table.headers(["NAME", "COLOR", "DESCRIPTION"]);
+        }
+        for (where_, label) in &rows {
+            let mut cells = Vec::new();
+            if scoped {
+                cells.push(where_.clone());
+            }
+            cells.push(support::render::label_chip(&term, label));
+            cells.push(shown(&label.color));
+            cells.push(label.description.clone());
+            table.row(cells);
+        }
+        table.banner(support::banner(
+            rows.len(),
+            Some(total),
+            &format!("label{} in {scope}", support::plural_s(total)),
+        ));
+    })
 }
 
 fn scope_word(scope: &LabelScope) -> String {
@@ -294,7 +293,7 @@ fn scope_word(scope: &LabelScope) -> String {
 /// alternative is making `-c` mandatory, which no other label tool does.
 const DEFAULT_COLOR: &str = "#ededed";
 
-async fn create(cx: &Cx, scope: &LabelScope, a: &CreateArgs) -> Result<()> {
+async fn create(cx: &mut Cx, scope: &LabelScope, a: &CreateArgs) -> Result<()> {
     let color = a.color.as_ref().map_or(DEFAULT_COLOR, HexColor::as_api);
     let body = forgejo_model::CreateLabelOption {
         name: a.name.clone(),
@@ -314,7 +313,7 @@ async fn create(cx: &Cx, scope: &LabelScope, a: &CreateArgs) -> Result<()> {
 
 // ---------------------------------------------------------------------------------- edit
 
-async fn edit(cx: &Cx, scope: &LabelScope, a: &EditArgs) -> Result<()> {
+async fn edit(cx: &mut Cx, scope: &LabelScope, a: &EditArgs) -> Result<()> {
     let patch = LabelPatch {
         name: a.new_name.clone(),
         color: a.color.as_ref().map(HexColor::to_string),
@@ -339,14 +338,14 @@ async fn edit(cx: &Cx, scope: &LabelScope, a: &EditArgs) -> Result<()> {
 
 // -------------------------------------------------------------------------------- delete
 
-async fn delete(cx: &Cx, scope: &LabelScope, a: &DeleteArgs) -> Result<()> {
+async fn delete(cx: &mut Cx, scope: &LabelScope, a: &DeleteArgs) -> Result<()> {
     let existing = resolve::label(&cx.api, scope, &a.name).await?;
-    cx.confirm(
-        &format!(
+    support::confirm(
+        a.yes,
+        support::Action::Fragment(&format!(
             "Delete label {:?} from {scope} (it is removed from every issue using it)",
             existing.name
-        ),
-        a.yes.given(),
+        )),
     )?;
     match scope {
         LabelScope::Repo(slug) => {
@@ -354,10 +353,7 @@ async fn delete(cx: &Cx, scope: &LabelScope, a: &DeleteArgs) -> Result<()> {
         }
         LabelScope::Org(org) => cx.api.org().delete_label(org, existing.id.get()).await?,
     }
-    if cx.out.is_machine() {
-        return cx.out.machine(support::to_value(&existing)?, &cx.term);
-    }
-    cx.out.text(&format!("Deleted label {:?} from {scope}\n", existing.name))
+    cx.emit.one_text(&existing, |_| format!("Deleted label {:?} from {scope}\n", existing.name))
 }
 
 // --------------------------------------------------------------------------------- clone
@@ -373,11 +369,18 @@ async fn source_of(
     a.source.complete(host, &cx.api, DefaultOwner::Owner(scope.owner())).await
 }
 
-async fn clone_from(cx: &Cx, scope: &LabelScope, source: &RepoSlug, a: &CloneArgs) -> Result<()> {
+async fn clone_from(
+    cx: &mut Cx,
+    scope: &LabelScope,
+    source: &RepoSlug,
+    a: &CloneArgs,
+) -> Result<()> {
     let from = resolve::labels(&cx.api, &LabelScope::Repo(source.clone())).await?;
     if from.is_empty() {
         support::note(&cx.term, &format!("{source} has no labels to copy"));
-        return cx.out.table(&Table::new(&cx.term));
+        // Nothing copied: `[]` under machine output, and nothing for a human.
+        let none: [&Label; 0] = [];
+        return cx.emit.one_text(&none, |_| String::new());
     }
     let existing = resolve::labels(&cx.api, scope).await?;
 
@@ -417,14 +420,21 @@ async fn clone_from(cx: &Cx, scope: &LabelScope, source: &RepoSlug, a: &CloneArg
         }
     }
 
-    if cx.out.is_machine() {
-        let touched: Vec<&Label> = created.iter().chain(updated.iter()).collect();
-        return cx.out.machine(support::to_value(&touched)?, &cx.term);
-    }
+    let touched: Vec<&Label> = created.iter().chain(updated.iter()).collect();
+    cx.emit.one_text(&touched, |_| clone_summary(source, scope, touched.len(), &skipped))
+}
+
+/// What `label clone` did, for a human: how many it copied, and what it left alone.
+fn clone_summary(
+    source: &RepoSlug,
+    scope: &LabelScope,
+    copied: usize,
+    skipped: &[String],
+) -> String {
     let mut text = format!(
         "Copied {} label{} from {source} to {scope}\n",
-        created.len() + updated.len(),
-        if created.len() + updated.len() == 1 { "" } else { "s" }
+        copied,
+        if copied == 1 { "" } else { "s" }
     );
     if !skipped.is_empty() {
         // Three parts, not one pronoun: "they already exist" wants the subject form and
@@ -437,7 +447,7 @@ async fn clone_from(cx: &Cx, scope: &LabelScope, source: &RepoSlug, a: &CloneArg
             skipped.join(", ")
         ));
     }
-    cx.out.text(&text)
+    text
 }
 
 // ------------------------------------------------------------------------------- helpers
@@ -452,20 +462,20 @@ fn shown(color: &str) -> String {
     color.parse::<HexColor>().map_or_else(|_| color.trim().to_owned(), |c| c.to_string())
 }
 
-fn emit(cx: &Cx, label: &Label, verb: &str, scope: &LabelScope) -> Result<()> {
-    if cx.out.is_machine() {
-        return cx.out.machine(support::to_value(label)?, &cx.term);
-    }
-    cx.out.text(&format!("{verb} label {:?} ({}) in {scope}\n", label.name, shown(&label.color)))
+fn emit(cx: &mut Cx, label: &Label, verb: &str, scope: &LabelScope) -> Result<()> {
+    cx.emit.one_text(label, |_| {
+        format!("{verb} label {:?} ({}) in {scope}\n", label.name, shown(&label.color))
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::output::Term;
+    use crate::output::capture::Buffer;
     use forgejo_core::http::transport::Canned;
     use forgejo_core::http::{Auth, Client, FakeTransport, RetryPolicy};
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     macro_rules! method {
         ($name:literal) => {
@@ -477,23 +487,18 @@ mod tests {
         RepoSlug::new("perf3ct", "fjo")
     }
 
-    fn cx(
-        fake: Arc<FakeTransport>,
-        buf: &Arc<Mutex<Vec<u8>>>,
-        globals: &GlobalOpts,
-        term: Term,
-    ) -> Cx {
+    fn cx(fake: Arc<FakeTransport>, buf: &Buffer, globals: &GlobalOpts, term: Term) -> Cx {
         let client = Client::builder("https://git.example.org", Auth::token("t"))
             .transport(fake)
             .retry(RetryPolicy { max: 1, ..RetryPolicy::default() })
             .build()
             .expect("a well-formed base URL");
-        let out = Out::to_buffer(globals, forgejo_client::fields::FIELDS_LABEL, buf);
-        Cx::for_test(forgejo_client::Api::new(client), Some(slug()), term, out)
+        let api = forgejo_client::Api::new(client);
+        Cx::for_test(api, Some(slug()), term, globals, forgejo_client::fields::FIELDS_LABEL, buf)
     }
 
-    fn text(buf: &Arc<Mutex<Vec<u8>>>) -> String {
-        String::from_utf8(buf.lock().unwrap().clone()).expect("utf-8 output")
+    fn text(buf: &Buffer) -> String {
+        buf.text()
     }
 
     const LABELS: &str = r#"[
@@ -518,11 +523,11 @@ mod tests {
     #[tokio::test]
     async fn list_renders_a_table_and_normalises_colours() {
         let fake = Arc::new(label_routes());
-        let buf = Arc::new(Mutex::new(Vec::new()));
+        let buf = Buffer::default();
         let globals = GlobalOpts::default();
-        let cx = cx(fake, &buf, &globals, Term::tty(80));
+        let mut cx = cx(fake, &buf, &globals, Term::tty(80));
         let args = ListArgs { scope: ScopeArgs { org: None }, include_org: false };
-        list(&cx, &globals, &LabelScope::Repo(slug()), &args).await.unwrap();
+        list(&mut cx, &globals, &LabelScope::Repo(slug()), &args).await.unwrap();
         insta::assert_snapshot!("list_human", text(&buf));
     }
 
@@ -533,11 +538,11 @@ mod tests {
     #[tokio::test]
     async fn a_truncated_list_says_how_many_it_withheld() {
         let fake = Arc::new(label_routes());
-        let buf = Arc::new(Mutex::new(Vec::new()));
+        let buf = Buffer::default();
         let globals = GlobalOpts { limit: Some(1), ..GlobalOpts::default() };
-        let cx = cx(fake, &buf, &globals, Term::tty(80));
+        let mut cx = cx(fake, &buf, &globals, Term::tty(80));
         let args = ListArgs { scope: ScopeArgs { org: None }, include_org: false };
-        list(&cx, &globals, &LabelScope::Repo(slug()), &args).await.unwrap();
+        list(&mut cx, &globals, &LabelScope::Repo(slug()), &args).await.unwrap();
 
         let out = text(&buf);
         assert!(
@@ -554,11 +559,11 @@ mod tests {
             (30, "Showing 2 labels in perf3ct/fjo\n"),
         ] {
             let fake = Arc::new(label_routes());
-            let buf = Arc::new(Mutex::new(Vec::new()));
+            let buf = Buffer::default();
             let globals = GlobalOpts { limit: Some(cap), ..GlobalOpts::default() };
-            let cx = cx(fake, &buf, &globals, Term::tty(80));
+            let mut cx = cx(fake, &buf, &globals, Term::tty(80));
             let args = ListArgs { scope: ScopeArgs { org: None }, include_org: false };
-            list(&cx, &globals, &LabelScope::Repo(slug()), &args).await.unwrap();
+            list(&mut cx, &globals, &LabelScope::Repo(slug()), &args).await.unwrap();
             assert!(text(&buf).starts_with(expected), "-L {cap}: {}", text(&buf));
         }
     }
@@ -575,12 +580,12 @@ mod tests {
             "/api/v1/orgs/perf3ct/labels",
             Canned::json(404, r#"{"message":"user redirect does not exist"}"#),
         ));
-        let buf = Arc::new(Mutex::new(Vec::new()));
+        let buf = Buffer::default();
         let globals = GlobalOpts::default();
-        let cx = cx(fake.clone(), &buf, &globals, Term::tty(80));
+        let mut cx = cx(fake.clone(), &buf, &globals, Term::tty(80));
         let args = ListArgs { scope: ScopeArgs { org: None }, include_org: true };
 
-        list(&cx, &globals, &LabelScope::Repo(slug()), &args).await.unwrap();
+        list(&mut cx, &globals, &LabelScope::Repo(slug()), &args).await.unwrap();
 
         let out = text(&buf);
         assert!(out.starts_with("Showing 2 labels in perf3ct/fjo\n"), "{out}");
@@ -597,11 +602,11 @@ mod tests {
     #[tokio::test]
     async fn list_json_is_the_api_field_names() {
         let fake = Arc::new(label_routes());
-        let buf = Arc::new(Mutex::new(Vec::new()));
+        let buf = Buffer::default();
         let globals = GlobalOpts { json: Some("name,color".to_owned()), ..GlobalOpts::default() };
-        let cx = cx(fake, &buf, &globals, Term::piped());
+        let mut cx = cx(fake, &buf, &globals, Term::piped());
         let args = ListArgs { scope: ScopeArgs { org: None }, include_org: false };
-        list(&cx, &globals, &LabelScope::Repo(slug()), &args).await.unwrap();
+        list(&mut cx, &globals, &LabelScope::Repo(slug()), &args).await.unwrap();
         insta::assert_snapshot!("list_json", text(&buf));
     }
 
@@ -628,9 +633,9 @@ mod tests {
                     Canned::json(200, r#"{"id":4,"name":"defect","color":"e11d21"}"#),
                 ),
         );
-        let buf = Arc::new(Mutex::new(Vec::new()));
+        let buf = Buffer::default();
         let globals = GlobalOpts::default();
-        let cx = cx(fake.clone(), &buf, &globals, Term::piped());
+        let mut cx = cx(fake.clone(), &buf, &globals, Term::piped());
         let args = EditArgs {
             name: "bug".to_owned(),
             scope: ScopeArgs { org: Some("acme".to_owned()) },
@@ -640,7 +645,7 @@ mod tests {
             exclusive: None,
             archived: None,
         };
-        edit(&cx, &LabelScope::Org("acme".to_owned()), &args).await.unwrap();
+        edit(&mut cx, &LabelScope::Org("acme".to_owned()), &args).await.unwrap();
 
         let patch = fake.calls_to(&method!("PATCH"), "/api/v1/orgs/acme/labels/4");
         assert_eq!(patch.len(), 1);
@@ -686,7 +691,7 @@ mod tests {
     #[tokio::test]
     async fn a_bare_source_is_a_repository_of_the_targets_owner() {
         let fake = Arc::new(FakeTransport::new());
-        let buf = Arc::new(Mutex::new(Vec::new()));
+        let buf = Buffer::default();
         let globals = GlobalOpts::default();
         let cx = cx(fake.clone(), &buf, &globals, Term::piped());
         let host = forgejo_core::config::Instance::alone("git.example.org").unwrap();
@@ -737,16 +742,16 @@ mod tests {
                     Canned::json(201, r#"{"id":10,"name":"ci","color":"1d76db"}"#),
                 ),
         );
-        let buf = Arc::new(Mutex::new(Vec::new()));
+        let buf = Buffer::default();
         let globals = GlobalOpts::default();
-        let cx = cx(fake.clone(), &buf, &globals, Term::piped());
+        let mut cx = cx(fake.clone(), &buf, &globals, Term::piped());
         let args = CloneArgs {
             source: "forgejo/forgejo".parse().unwrap(),
             scope: ScopeArgs { org: None },
             overwrite: false,
         };
         let source = RepoSlug::new("forgejo", "forgejo");
-        clone_from(&cx, &LabelScope::Repo(slug()), &source, &args).await.unwrap();
+        clone_from(&mut cx, &LabelScope::Repo(slug()), &source, &args).await.unwrap();
 
         let posts = fake.calls_to(&method!("POST"), "/api/v1/repos/perf3ct/fjo/labels");
         assert_eq!(posts.len(), 1, "only the label that did not already exist");
@@ -791,9 +796,9 @@ mod tests {
     #[tokio::test]
     async fn edit_with_no_flags_is_a_usage_error_before_any_request() {
         let fake = Arc::new(FakeTransport::new());
-        let buf = Arc::new(Mutex::new(Vec::new()));
+        let buf = Buffer::default();
         let globals = GlobalOpts::default();
-        let cx = cx(fake.clone(), &buf, &globals, Term::piped());
+        let mut cx = cx(fake.clone(), &buf, &globals, Term::piped());
         let args = EditArgs {
             name: "bug".to_owned(),
             scope: ScopeArgs { org: None },
@@ -803,17 +808,101 @@ mod tests {
             exclusive: None,
             archived: None,
         };
-        assert_eq!(edit(&cx, &LabelScope::Repo(slug()), &args).await.unwrap_err().exit_code(), 2);
+        assert_eq!(
+            edit(&mut cx, &LabelScope::Repo(slug()), &args).await.unwrap_err().exit_code(),
+            2
+        );
         assert_eq!(fake.call_count(), 0);
     }
 
     #[tokio::test]
     async fn a_missing_label_names_the_ones_that_exist() {
         let fake = Arc::new(label_routes());
-        let buf = Arc::new(Mutex::new(Vec::new()));
+        let buf = Buffer::default();
         let globals = GlobalOpts::default();
         let cx = cx(fake, &buf, &globals, Term::piped());
         let e = resolve::label(&cx.api, &LabelScope::Repo(slug()), "nope").await.unwrap_err();
         assert!(e.to_string().contains("bug, ci"), "{e}");
+    }
+}
+
+#[cfg(test)]
+mod output_contract {
+    use std::sync::Arc;
+
+    use forgejo_core::http::transport::Canned;
+
+    use crate::cmd::support::testing as t;
+
+    const LABELS: &str = r##"[
+      {"id":4,"name":"bug","color":"e11d21","description":"Something is broken","exclusive":false},
+      {"id":5,"name":"docs","color":"#0075ca","description":"","exclusive":false}
+    ]"##;
+    const ORG_LABELS: &str = r#"[{"id":9,"name":"triage","color":"fbca04","description":"Needs a look","exclusive":false}]"#;
+    const BUG: &str = r#"{"id":4,"name":"bug","color":"e11d21","description":"Something is broken","exclusive":false}"#;
+
+    /// Human (piped), `--json <fields>`, `--jq`, bare `--json`, and the empty list, per leaf.
+    #[test]
+    fn every_leaf_in_every_output_mode() {
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/settings/api",
+            Canned::json(200, r#"{"max_response_items":50}"#),
+        );
+        let fake = t::on(fake, "GET", "/api/v1/repos/o/r/labels", t::one_page(LABELS));
+        let fake = t::on(fake, "GET", "/api/v1/repos/o/empty/labels", t::one_page("[]"));
+        let fake = t::on(fake, "GET", "/api/v1/orgs/o/labels", t::one_page(ORG_LABELS));
+        let fake = t::on(fake, "GET", "/api/v1/orgs/acme/labels", t::one_page(ORG_LABELS));
+        let fake = t::on(fake, "POST", "/api/v1/repos/o/r/labels", Canned::json(201, BUG));
+        let fake = t::on(fake, "POST", "/api/v1/orgs/acme/labels", Canned::json(201, BUG));
+        let fake = t::on(fake, "PATCH", "/api/v1/repos/o/r/labels/4", Canned::json(200, BUG));
+        let fake = t::on(fake, "PATCH", "/api/v1/repos/o/r/labels/5", Canned::json(200, BUG));
+        let fake = t::on(fake, "DELETE", "/api/v1/repos/o/r/labels/4", t::empty());
+        let fake = t::on(
+            fake,
+            "GET",
+            "/api/v1/repos/other/src/labels",
+            t::one_page(
+                r#"[{"id":1,"name":"bug","color":"ff0000","description":"x","exclusive":false},
+                    {"id":2,"name":"feature","color":"00ff00","description":"y","exclusive":false},
+                    {"id":3,"name":"docs","color":"0000ff","description":"z","exclusive":false}]"#,
+            ),
+        );
+        let fake = t::on(fake, "GET", "/api/v1/repos/other/none/labels", t::one_page("[]"));
+
+        let runs: [&[&str]; 30] = [
+            &["label", "list"],
+            &["label", "list", "--json", "name,color"],
+            &["label", "list", "--jq", ".[].name"],
+            &["label", "list", "--json"],
+            &["label", "list", "-R", "o/empty"],
+            &["label", "list", "-R", "o/empty", "--json", "name"],
+            &["label", "list", "--include-org"],
+            &["label", "list", "--include-org", "--json", "name"],
+            &["label", "list", "--org", "acme"],
+            &["label", "list", "--org", "acme", "--jq", ".[].name"],
+            &["label", "create", "bug", "-c", "e11d21"],
+            &["label", "create", "bug", "--json", "id,name"],
+            &["label", "create", "bug", "--jq", ".color"],
+            &["label", "create", "bug", "--org", "acme"],
+            &["label", "edit", "bug", "-d", "Something is broken"],
+            &["label", "edit", "bug", "-d", "Something is broken", "--json", "description"],
+            &["label", "edit", "bug", "-d", "Something is broken", "--jq", ".id"],
+            &["label", "delete", "bug", "--yes"],
+            &["label", "delete", "bug", "--yes", "--json", "name"],
+            &["label", "delete", "bug", "--yes", "--jq", ".id"],
+            &["label", "delete", "bug", "--json"],
+            &["label", "clone", "other/src"],
+            &["label", "clone", "other/src", "--json", "name"],
+            &["label", "clone", "other/src", "--jq", ".[].name"],
+            &["label", "clone", "other/src", "--json"],
+            &["label", "clone", "other/none"],
+            &["label", "clone", "other/none", "--json", "name"],
+            &["label", "clone", "other/src", "--overwrite"],
+            &["label", "clone", "other/src", "--overwrite", "--json", "name"],
+            &["label", "list", "-L", "1"],
+        ];
+        insta::assert_snapshot!(t::output_report(&runs, &Arc::new(fake), t::checkout));
     }
 }

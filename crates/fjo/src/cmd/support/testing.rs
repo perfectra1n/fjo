@@ -17,7 +17,7 @@ use forgejo_core::http::transport::{Canned, RecordedCall};
 use forgejo_core::http::{Auth, Client, FakeTransport, Request, RetryPolicy};
 use serde_json::Value;
 
-use super::emit::Emit;
+use super::emit::{Emit, FieldTable, Prepared, Shown, Sink};
 use crate::global::GlobalOpts;
 use crate::output::Term;
 
@@ -95,6 +95,16 @@ pub fn method<T: std::str::FromStr>(name: &str) -> T {
     name.parse().unwrap_or_else(|_| panic!("{name} is a literal method name"))
 }
 
+/// A route that pages by number (a search or an Actions route) holding one page of items:
+/// `first` for `?page=1` (or no page), `empty` for every later page. For `on_fn`, so a walk
+/// through [`super::pages`] ends where the real route would rather than reading `first` for ever.
+pub fn numbered(call: &RecordedCall, first: &str, empty: &str) -> Canned {
+    match call.query_param("page") {
+        None | Some("1") => Canned::json(200, first.to_owned()),
+        Some(_) => Canned::json(200, empty.to_owned()),
+    }
+}
+
 /// A canned JSON page that the paginator can *terminate* on.
 ///
 /// A bare `Canned::json` repeats for ever, and `http::paginate` deliberately refuses to treat a
@@ -120,6 +130,30 @@ pub fn calls(t: &FakeTransport, method: &str, path: &str) -> Vec<RecordedCall> {
     t.calls().into_iter().filter(|c| c.method == *method && c.path == path).collect()
 }
 
+/// The command's own requests, as `METHOD path`, in order.
+///
+/// The client's one-off capability probe (`/settings/api`, then `/version`) is left out: it is
+/// cached on the client and belongs to whichever walk asked first, not to the command under test.
+pub fn requests(t: &FakeTransport) -> Vec<String> {
+    t.calls()
+        .into_iter()
+        .filter(|c| !matches!(c.path.as_str(), "/api/v1/settings/api" | "/api/v1/version"))
+        .map(|c| format!("{} {}", c.method.as_str(), c.path))
+        .collect()
+}
+
+/// The `?page=` and `?limit=` of every `GET` to `path`, in order, as `page=P limit=L`: the
+/// request sequence of a walk that pages by number.
+pub fn page_requests(t: &FakeTransport, path: &str) -> Vec<String> {
+    calls(t, "GET", path)
+        .iter()
+        .map(|c| {
+            let param = |k| c.query_param(k).unwrap_or("-").to_owned();
+            format!("page={} limit={}", param("page"), param("limit"))
+        })
+        .collect()
+}
+
 /// The JSON body of the single request to `(method, path)`.
 pub fn body(t: &FakeTransport, method: &str, path: &str) -> Value {
     let calls = calls(t, method, path);
@@ -141,19 +175,58 @@ pub fn term() -> Term {
     Term::tty(100)
 }
 
-/// Run `body` with an [`Emit`] over a buffer, and return what it wrote to stdout.
-pub fn captured(
+/// Run `body` with a prepared and bound [`Emit`] for `table` over a buffer, and return what it
+/// wrote: what a command's output step prints, without the command around it.
+pub fn emitted(
     globals: &GlobalOpts,
-    fields: Option<Vec<String>>,
+    table: FieldTable,
     term: &Term,
-    body: impl FnOnce(&mut Emit<'_>) -> forgejo_core::Result<()>,
+    body: impl FnOnce(&mut Emit) -> forgejo_core::Result<()>,
 ) -> String {
-    let mut buf: Vec<u8> = Vec::new();
-    {
-        let mut emit = Emit::new(globals, fields, term, &mut buf).expect("output flags");
-        body(&mut emit).expect("command body");
-    }
-    String::from_utf8(buf).expect("output is UTF-8")
+    let (mut emit, buf) = buffered(globals, table, term);
+    body(&mut emit).expect("output step");
+    buf.text()
+}
+
+/// A prepared and bound [`Emit`] for `table` that writes into `buf`, for a test that drives a
+/// verb itself and reads back with [`crate::output::capture::Buffer::text`].
+pub fn emit_into(
+    globals: &GlobalOpts,
+    table: FieldTable,
+    term: &Term,
+    buf: &crate::output::capture::Buffer,
+) -> Emit {
+    let Prepared::Ready(emit) = Emit::prepare(globals, table).expect("output flags") else {
+        panic!("a bare --json is answered before any output step")
+    };
+    emit.bind(term).to(Sink::Buffer(buf.clone()))
+}
+
+/// A prepared and bound [`Emit`] for `table` over a fresh buffer, for a test that drives an
+/// async output step itself; read what it wrote with [`crate::output::capture::Buffer::text`].
+pub fn buffered(
+    globals: &GlobalOpts,
+    table: FieldTable,
+    term: &Term,
+) -> (Emit, crate::output::capture::Buffer) {
+    let buf = crate::output::capture::Buffer::default();
+    (emit_into(globals, table, term, &buf), buf)
+}
+
+/// `value` the way `--json <select>` prints it, piped (so: compact, one line).
+pub fn as_json<T: serde::Serialize + ?Sized>(table: FieldTable, select: &str, value: &T) -> String {
+    emitted(&json_globals(select), table, &Term::piped(), |e| e.json(value))
+}
+
+/// `items` the way a list command prints them for a human on `term`: the table `fill` builds,
+/// with the banner and empty-list behaviour `shown` asks for.
+pub fn listed<T: serde::Serialize>(
+    term: &Term,
+    items: &[T],
+    shown: Shown<'_>,
+    fill: impl FnOnce(&mut crate::output::Table),
+) -> String {
+    emitted(&GlobalOpts::default(), FieldTable::REPORTS, term, |e| e.list(items, shown, fill))
 }
 
 /// A throwaway [`Request`] carrying the named method, so this module never names `http::Method`.
@@ -180,13 +253,15 @@ pub fn run_argv(
     let mut words: Vec<std::ffi::OsString> = vec!["fjo".into()];
     words.extend(argv.iter().map(Into::into));
     let result = match Parsed::from_argv(&words) {
+        Ok(Parsed { cli: crate::cli::Cli { command: Cmd::Raw { .. }, .. }, .. }) => run_raw(&words),
         Ok(parsed) => {
             let mut globals = parsed.globals();
             crate::cli::start(&mut globals, &parsed.leaf_path(), parsed.leaf()).and_then(|()| {
                 match &parsed.cli.command {
                     Cmd::Porcelain(p) => p.run(&globals),
                     Cmd::Api(args) => crate::api::run(&globals, args, parsed.leaf()),
-                    Cmd::Web(_) | Cmd::Raw { .. } => Ok(()),
+                    Cmd::Web(args) => crate::web::run(&globals, args, parsed.leaf()),
+                    Cmd::Raw { .. } => unreachable!("matched above"),
                 }
             })
         }
@@ -197,9 +272,201 @@ pub fn run_argv(
     result
 }
 
+/// One `fjo raw <group> <command>`, parsed and run as `main` does.
+fn run_raw(words: &[std::ffi::OsString]) -> forgejo_core::Result<()> {
+    let peeked = fjo_raw::peek(words).expect("a `raw` command line");
+    let matches = crate::raw::parse(words, peeked.group, peeked.leaf)
+        .unwrap_or_else(|e| panic!("{words:?} does not parse: {e:?}"));
+    let raw = matches.subcommand_matches("raw").expect("`raw`");
+    let (group, in_group) = raw.subcommand().expect("a group");
+    let (command, leaf) = in_group.subcommand().expect("a command");
+    let op = forgejo_client::meta::lookup::op(forgejo_client::meta::OPS, group, command)
+        .expect("an operation");
+    let mut globals = GlobalOpts::from_chain(&[leaf, in_group, raw, &matches]);
+    crate::cli::start(&mut globals, &format!("raw {group} {command}"), leaf)?;
+    crate::raw::run(&globals, op, leaf)
+}
+
 /// A checkout of `o/r` on branch `feature`, whose `origin` is the seam's instance.
 pub fn checkout() -> forgejo_core::context::git::FakeGit {
     forgejo_core::context::git::FakeGit::repo()
         .with_branch("feature")
         .with_remote("origin", "https://forge.test/o/r.git")
+}
+
+/// [`run_argv`], also returning what the command wrote to standard output.
+pub fn run_captured(
+    argv: &[&str],
+    fake: Arc<FakeTransport>,
+    git: fn() -> forgejo_core::context::git::FakeGit,
+) -> (forgejo_core::Result<()>, String) {
+    let buf = crate::output::capture::install();
+    let result = run_argv(argv, fake, git);
+    crate::output::capture::release();
+    (result, buf.text())
+}
+
+/// `fjo <argv>` run twice: once as typed into a pipe, and once on a colour terminal with
+/// `--output` naming a fresh file. Returns what the first printed and what the second wrote to
+/// the file, having checked that the second printed nothing on stdout, wrote no escape sequence,
+/// and succeeded.
+///
+/// For a test that a leaf's output honours `--output`: the two must be equal, because a file is
+/// read by a program (`git apply`, `cut`) the way a pipe is, whatever terminal the command ran on.
+pub fn printed_and_saved(
+    argv: &[&str],
+    fake: &Arc<FakeTransport>,
+    git: fn() -> forgejo_core::context::git::FakeGit,
+) -> (String, String) {
+    let (result, printed) = run_captured(argv, Arc::clone(fake), git);
+    result.unwrap_or_else(|e| panic!("`fjo {}` failed: {e}", argv.join(" ")));
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let path = dir.path().join("out");
+    let path_arg = path.display().to_string();
+    let mut with = argv.to_vec();
+    with.extend(["--output", path_arg.as_str()]);
+    crate::runtime::testing::draw_for(crate::output::Term {
+        tty: true,
+        width: 80,
+        color: true,
+        hyperlinks: true,
+    });
+    // A `--web` that ignored `--output` fails here rather than opening a page on the machine
+    // the tests run on.
+    crate::runtime::testing::configure("browser", "fjo-test-no-such-browser");
+    let (result, stdout) = run_captured(&with, Arc::clone(fake), git);
+    result.unwrap_or_else(|e| panic!("`fjo {}` failed: {e}", with.join(" ")));
+    assert_eq!(stdout, "", "`fjo {}` printed on stdout despite --output", with.join(" "));
+    let saved = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("`fjo {}` wrote no file: {e}", with.join(" ")));
+    assert!(
+        !saved.contains('\x1b'),
+        "`fjo {}` on a terminal wrote escape sequences to its --output file: {saved:?}",
+        with.join(" ")
+    );
+    (printed, saved)
+}
+
+/// `fjo <argv> --output <file>` over a file an earlier run left behind, returning what the file
+/// holds afterwards, having checked that the command succeeded.
+///
+/// For a test that a command whose answer is empty still replaces `--output`'s file, so a script
+/// does not read the earlier run's output as this one's.
+pub fn saved_over_stale(
+    argv: &[&str],
+    fake: &Arc<FakeTransport>,
+    git: fn() -> forgejo_core::context::git::FakeGit,
+) -> String {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let path = dir.path().join("out");
+    std::fs::write(&path, STALE).expect("the stale file is written");
+    let path_arg = path.display().to_string();
+    let mut with = argv.to_vec();
+    with.extend(["--output", path_arg.as_str()]);
+    let (result, _) = run_captured(&with, Arc::clone(fake), git);
+    result.unwrap_or_else(|e| panic!("`fjo {}` failed: {e}", with.join(" ")));
+    std::fs::read_to_string(&path).expect("the output file is still there")
+}
+
+/// `fjo <argv> --output <file>` over a file an earlier run left behind, for a command that fails:
+/// its error, and what the file holds afterwards.
+///
+/// For a test that a failure before anything could be printed leaves `--output`'s file alone.
+pub fn stale_after_failure(
+    argv: &[&str],
+    fake: &Arc<FakeTransport>,
+    git: fn() -> forgejo_core::context::git::FakeGit,
+) -> (forgejo_core::Error, String) {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let path = dir.path().join("out");
+    std::fs::write(&path, STALE).expect("the stale file is written");
+    let path_arg = path.display().to_string();
+    let mut with = argv.to_vec();
+    with.extend(["--output", path_arg.as_str()]);
+    let (result, printed) = run_captured(&with, Arc::clone(fake), git);
+    let e = result.expect_err(&format!("`fjo {}` succeeded", with.join(" ")));
+    assert_eq!(printed, "", "`fjo {}` printed on stdout", with.join(" "));
+    (e, std::fs::read_to_string(&path).expect("the output file is still there"))
+}
+
+/// What [`stale_after_failure`] finds in a file the command left alone.
+pub const STALE: &str = "an earlier run's output\n";
+
+/// Every line of `runs` through [`run_captured`], as one reviewable report: the command line,
+/// what it printed, and how it ended.
+///
+/// For pinning a group's whole output contract (human, `--json`, `--jq`, bare `--json`, an empty
+/// list) in one snapshot, so a change to any of it shows up as one reviewed diff.
+pub fn output_report(
+    runs: &[&[&str]],
+    fake: &Arc<FakeTransport>,
+    git: fn() -> forgejo_core::context::git::FakeGit,
+) -> String {
+    let mut report = String::new();
+    for argv in runs {
+        let (result, out) = run_captured(argv, Arc::clone(fake), git);
+        let ending = match result {
+            Ok(()) => "ok".to_owned(),
+            Err(e) => format!("exit {}: {e}", e.exit_code()),
+        };
+        report.push_str(&format!("$ fjo {}\n{out}-> {ending}\n\n", argv.join(" ")));
+    }
+    report
+}
+
+/// The same helpers, with [`example::api`] at [`EXAMPLE`]: for the groups (`times`, `stopwatch`,
+/// `wiki`, `mirror`, `package`, `nodeinfo`) whose snapshots name that host.
+pub mod example {
+    pub use super::{as_json, emitted, listed, method, one_page, term};
+
+    /// An `Api` over a fake transport, at [`super::EXAMPLE`].
+    pub fn api(
+        fake: std::sync::Arc<forgejo_core::http::transport::FakeTransport>,
+    ) -> forgejo_client::Api {
+        super::api_at(super::EXAMPLE, fake)
+    }
+}
+
+/// `line` split into words as a POSIX shell splits it, for the quoting [`shell_word`] writes:
+/// blanks separate words, and `'…'` holds anything but a `'`, which is spelled `'\''`.
+///
+/// [`shell_word`]: forgejo_core::dry_run::shell_word
+pub fn shell_words(line: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word: Option<String> = None;
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            ' ' | '\t' => words.extend(word.take()),
+            '\'' => {
+                let w = word.get_or_insert_with(String::new);
+                for q in chars.by_ref() {
+                    if q == '\'' {
+                        break;
+                    }
+                    w.push(q);
+                }
+            }
+            '\\' => word.get_or_insert_with(String::new).extend(chars.next()),
+            other => word.get_or_insert_with(String::new).push(other),
+        }
+    }
+    words.extend(word);
+    words
+}
+
+/// A printed `fjo …` command parsed back by the real command line, as if pasted into a shell:
+/// what it means, or clap's refusal.
+pub fn parse_back(printed: &str) -> Result<clap::ArgMatches, clap::Error> {
+    crate::cli::command().try_get_matches_from(shell_words(printed))
+}
+
+/// The values the argument `id` has on the leaf [`parse_back`] reached through `path`, as given;
+/// empty when it has none or there is no such leaf.
+pub fn leaf_values(matches: &clap::ArgMatches, path: &[&str], id: &str) -> Vec<String> {
+    path.iter()
+        .try_fold(matches, |m, name| m.subcommand_matches(name))
+        .and_then(|leaf| leaf.get_raw(id))
+        .map(|raw| raw.map(|v| v.to_string_lossy().into_owned()).collect())
+        .unwrap_or_default()
 }

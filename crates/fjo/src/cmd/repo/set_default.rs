@@ -28,8 +28,8 @@ use forgejo_core::types::RepoSlug;
 use forgejo_core::{Error, Result};
 
 use crate::args::{DefaultOwner, RepoArg};
-use crate::cmd::support;
 use crate::cmd::support::usage;
+use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -90,30 +90,27 @@ impl Candidate {
     }
 }
 
-pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
-        // Every path here writes or reads git config in *this* checkout, so unlike the rest of the
-        // group there is no `-R` shortcut: without a work tree there is nothing to configure.
-        forgejo_core::context::require_git_repo(rt.git())?;
+pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emit) -> Result<()> {
+    // Every path here writes or reads git config in *this* checkout, so unlike the rest of the
+    // group there is no `-R` shortcut: without a work tree there is nothing to configure.
+    forgejo_core::context::require_git_repo(rt.git())?;
 
-        if args.view {
-            return view(&rt, globals);
-        }
-        if args.unset {
-            return unset(&rt);
-        }
+    if args.view {
+        return view(rt, globals, emit);
+    }
+    if args.unset {
+        return unset(rt);
+    }
 
-        let candidates = candidates(&rt)?;
-        match &args.repo {
-            Some(arg) => {
-                let api = support::api(&rt);
-                let slug = arg.complete(rt.host(), &api, DefaultOwner::Me).await?;
-                record(&rt, &candidates, &slug)
-            }
-            None => pick(&rt, &candidates),
+    let candidates = candidates(rt)?;
+    match &args.repo {
+        Some(arg) => {
+            let api = support::api(rt);
+            let slug = arg.complete(rt.host(), &api, DefaultOwner::Me).await?;
+            record(rt, &candidates, &slug)
         }
-    })
+        None => pick(rt, &candidates),
+    }
 }
 
 /// `--view`: what is resolved, and which rule produced it.
@@ -121,9 +118,9 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 /// The `source` line is the point. "fjo is talking to them/proj" invites the question "why?", and
 /// `RepoSource` already knows the answer — `-R`, an environment variable, this very config key, or
 /// remote-name scoring with the score it won by.
-fn view(rt: &Runtime, globals: &GlobalOpts) -> Result<()> {
+fn view(rt: &Runtime, globals: &GlobalOpts, emit: &mut Emit) -> Result<()> {
     let ctx = rt.repo(globals)?;
-    support::say(&ctx.slug)?;
+    emit.line(&ctx.slug.to_string())?;
     support::note(rt.term(), &format!("resolved from {}", ctx.source));
     Ok(())
 }

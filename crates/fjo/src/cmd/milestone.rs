@@ -13,15 +13,14 @@
 
 use clap::{Args as ClapArgs, Subcommand};
 use forgejo_core::error::Result;
-use forgejo_model::Milestone;
-use futures::StreamExt;
+use forgejo_model::{Issue, Milestone};
 
 use crate::args::{Deadline, OpenClosed, StateFilter, YesArg};
-use crate::cmd::issue::shared::{self, Cx, MilestonePatch, Out, label_chip, timeago};
+use crate::cmd::issue::shared::{self, Cx, MilestonePatch};
 use crate::cmd::support;
+use crate::cmd::support::emit::{Emit, FieldTable, Prepared};
+use crate::cmd::support::render::Blank;
 use crate::global::GlobalOpts;
-use crate::output::Table;
-use crate::runtime::Runtime;
 
 #[derive(Debug, ClapArgs)]
 #[command(long_about = LONG_ABOUT)]
@@ -136,82 +135,74 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         Cmd::Issues(_) => forgejo_client::fields::FIELDS_ISSUE,
         _ => forgejo_client::fields::FIELDS_MILESTONE,
     };
-    let Some(out) = Out::prepare(globals, table)? else { return Ok(()) };
+    let Prepared::Ready(emit) = Emit::prepare(globals, FieldTable::Model(table))? else {
+        return Ok(());
+    };
 
-    crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
-        let cx = Cx::in_repo(&rt, globals, out)?;
+    support::with_runtime(globals, async |rt| {
+        let cx = &mut Cx::in_repo(rt, globals, emit)?;
         match &args.cmd {
-            Cmd::List(a) => list(&cx, globals, a).await,
-            Cmd::Create(a) => create(&cx, a).await,
-            Cmd::Edit(a) => edit(&cx, a).await,
-            Cmd::Close(a) => set_state(&cx, a, OpenClosed::Closed).await,
-            Cmd::Reopen(a) => set_state(&cx, a, OpenClosed::Open).await,
-            Cmd::Delete(a) => delete(&cx, a).await,
-            Cmd::Issues(a) => issues(&cx, globals, a).await,
+            Cmd::List(a) => list(cx, globals, a).await,
+            Cmd::Create(a) => create(cx, a).await,
+            Cmd::Edit(a) => edit(cx, a).await,
+            Cmd::Close(a) => set_state(cx, a, OpenClosed::Closed).await,
+            Cmd::Reopen(a) => set_state(cx, a, OpenClosed::Open).await,
+            Cmd::Delete(a) => delete(cx, a).await,
+            Cmd::Issues(a) => issues(cx, globals, a).await,
         }
     })
 }
 
 // ---------------------------------------------------------------------------------- list
 
-async fn list(cx: &Cx, globals: &GlobalOpts, a: &ListArgs) -> Result<()> {
+async fn list(cx: &mut Cx, globals: &GlobalOpts, a: &ListArgs) -> Result<()> {
     let query = forgejo_client::query::IssueGetMilestonesListQuery::default()
         .with_state(a.state.as_query());
-    let window = support::Window::new(globals);
-    let mut stream = std::pin::pin!(window.apply(cx.api.issue().get_milestones_list(
-        cx.owner()?,
-        cx.name()?,
-        &query
-    )));
-
-    let mut milestones: Vec<Milestone> = Vec::new();
-    while let Some(item) = stream.next().await {
-        milestones.push(item?);
-    }
-
-    if cx.out.is_machine() {
-        return cx.out.machine(support::to_value(&milestones)?, &cx.term);
-    }
-    // What the capped stream could not say — see `support::total_if_truncated`.
-    let total = {
+    // Scoped so the borrow of `cx.api` ends before the table is written.
+    let support::Fetched { items: milestones, total, window } = {
         let (owner, name) = (cx.owner()?, cx.name()?);
         let ops = cx.api.issue();
-        support::total_if_truncated(milestones.len(), window, |p| {
-            ops.get_milestones_list_page(owner, name, &query, p)
-        })
-        .await
+        support::fetch(
+            globals,
+            support::Window::new(globals),
+            ops.get_milestones_list(owner, name, &query),
+            |p| ops.get_milestones_list_page(owner, name, &query, p),
+        )
+        .await?
     };
-    if milestones.is_empty() {
-        let otherwise = format!("no {} milestones in {}", a.state.as_query(), cx.repo()?);
-        support::note(&cx.term, &window.empty_note(total, otherwise));
-        return cx.out.table(&Table::new(&cx.term));
-    }
 
-    let mut table = Table::new(&cx.term);
-    table.headers(["TITLE", "STATE", "OPEN", "CLOSED", "DUE", "UPDATED"]);
-    for m in &milestones {
-        table.row([
-            m.title.clone(),
-            m.state.to_string(),
-            m.open_issues.to_string(),
-            m.closed_issues.to_string(),
-            shared::date(m.due_on),
-            timeago(m.updated_at),
-        ]);
+    if cx.emit.machine() {
+        return cx.emit.json(&milestones);
+    }
+    let repo = cx.repo()?.clone();
+    if milestones.is_empty() {
+        let otherwise = format!("no {} milestones in {repo}", a.state.as_query());
+        support::note(&cx.term, &window.empty_note(total, otherwise));
     }
     let n = total.unwrap_or(milestones.len() as u64);
-    table.banner(support::banner(
-        milestones.len(),
-        total,
-        &format!("{} milestone{} in {}", a.state.as_query(), support::plural_s(n), cx.repo()?),
-    ));
-    cx.out.table(&table)
+    let noun = format!("{} milestone{} in {repo}", a.state.as_query(), support::plural_s(n));
+    cx.emit.one(&milestones, |table| {
+        if milestones.is_empty() {
+            return;
+        }
+        table.headers(["TITLE", "STATE", "OPEN", "CLOSED", "DUE", "UPDATED"]);
+        for m in &milestones {
+            table.row([
+                m.title.clone(),
+                m.state.to_string(),
+                m.open_issues.to_string(),
+                m.closed_issues.to_string(),
+                support::render::date(m.due_on.as_ref(), Blank::EmDash),
+                support::render::ago(m.updated_at.as_ref(), Blank::EmDash),
+            ]);
+        }
+        table.banner(support::banner(milestones.len(), total, &noun));
+    })
 }
 
 // -------------------------------------------------------------------------------- create
 
-async fn create(cx: &Cx, a: &CreateArgs) -> Result<()> {
+async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
     let mut body = forgejo_model::CreateMilestoneOption {
         title: Some(a.title.clone()),
         description: a.description.clone(),
@@ -226,7 +217,7 @@ async fn create(cx: &Cx, a: &CreateArgs) -> Result<()> {
 
 // ---------------------------------------------------------------------- edit, close, reopen
 
-async fn edit(cx: &Cx, a: &EditArgs) -> Result<()> {
+async fn edit(cx: &mut Cx, a: &EditArgs) -> Result<()> {
     let state = a
         .state
         .map(OpenClosed::try_from)
@@ -252,7 +243,7 @@ async fn edit(cx: &Cx, a: &EditArgs) -> Result<()> {
     emit(cx, &milestone, "Updated")
 }
 
-async fn set_state(cx: &Cx, a: &TitleArgs, state: OpenClosed) -> Result<()> {
+async fn set_state(cx: &mut Cx, a: &TitleArgs, state: OpenClosed) -> Result<()> {
     let existing = support::resolve::milestone(&cx.api, cx.repo()?, &a.title).await?;
     // A sparse patch: `EditMilestoneOption` would also send `description:""`, erasing it, and
     // `title:""`, which Forgejo rejects outright.
@@ -265,28 +256,25 @@ async fn set_state(cx: &Cx, a: &TitleArgs, state: OpenClosed) -> Result<()> {
     emit(cx, &milestone, verb)
 }
 
-async fn delete(cx: &Cx, a: &DeleteArgs) -> Result<()> {
+async fn delete(cx: &mut Cx, a: &DeleteArgs) -> Result<()> {
     let existing = support::resolve::milestone(&cx.api, cx.repo()?, &a.target.title).await?;
-    cx.confirm(
-        &format!(
+    support::confirm(
+        a.yes,
+        support::Action::Fragment(&format!(
             "Delete milestone {:?} from {} ({} open, {} closed issue(s) lose it)",
             existing.title,
             cx.repo()?,
             existing.open_issues,
             existing.closed_issues
-        ),
-        a.yes.given(),
+        )),
     )?;
     cx.api.issue().delete_milestone(cx.owner()?, cx.name()?, existing.id.get()).await?;
-    if cx.out.is_machine() {
-        return cx.out.machine(support::to_value(&existing)?, &cx.term);
-    }
-    cx.out.text(&format!("Deleted milestone {:?}\n", existing.title))
+    cx.emit.one_text(&existing, |_| format!("Deleted milestone {:?}\n", existing.title))
 }
 
 // -------------------------------------------------------------------------------- issues
 
-async fn issues(cx: &Cx, globals: &GlobalOpts, a: &IssuesArgs) -> Result<()> {
+async fn issues(cx: &mut Cx, globals: &GlobalOpts, a: &IssuesArgs) -> Result<()> {
     // Resolved first, so a mistyped title is "no milestone titled …, it has: …" rather than an
     // empty list that looks like a finished milestone.
     let milestone = support::resolve::milestone(&cx.api, cx.repo()?, &a.target.title).await?;
@@ -299,68 +287,67 @@ async fn issues(cx: &Cx, globals: &GlobalOpts, a: &IssuesArgs) -> Result<()> {
         .with_type("issues")
         .with_milestones(&milestone.title);
     let window = support::Window::new(globals);
-    let mut stream =
-        std::pin::pin!(window.apply(cx.api.issue().list_issues(cx.owner()?, cx.name()?, &query)));
+    let found: Vec<Issue> =
+        window.drain(cx.api.issue().list_issues(cx.owner()?, cx.name()?, &query)).await?;
 
-    let mut found = Vec::new();
-    while let Some(item) = stream.next().await {
-        found.push(item?);
-    }
-
-    if cx.out.is_machine() {
-        return cx.out.machine(support::to_value(&found)?, &cx.term);
-    }
-    if found.is_empty() {
+    if found.is_empty() && !cx.emit.machine() {
         let otherwise =
             format!("no {} issues in milestone {:?}", a.state.as_query(), milestone.title);
         support::note(&cx.term, &window.empty_note(None, otherwise));
-        return cx.out.table(&Table::new(&cx.term));
     }
-
-    let mut table = Table::new(&cx.term);
-    table.headers(["NUMBER", "STATE", "TITLE", "LABELS", "UPDATED"]);
-    for issue in &found {
-        table.row([
-            format!("#{}", issue.number),
-            issue.state.to_string(),
-            issue.title.clone(),
-            issue.labels.iter().map(|l| label_chip(&cx.term, l)).collect::<Vec<_>>().join(", "),
-            timeago(issue.updated_at),
-        ]);
-    }
-    // The milestone's own counters, which is the number people are after: "2 of 5 done".
-    table.banner(format!(
-        "Milestone {:?}: {} open, {} closed, due {}",
-        milestone.title,
-        milestone.open_issues,
-        milestone.closed_issues,
-        shared::date(milestone.due_on)
-    ));
-    cx.out.table(&table)
+    let term = *cx.emit.term();
+    cx.emit.one(&found, |table| {
+        if found.is_empty() {
+            return;
+        }
+        table.headers(["NUMBER", "STATE", "TITLE", "LABELS", "UPDATED"]);
+        for issue in &found {
+            table.row([
+                format!("#{}", issue.number),
+                issue.state.to_string(),
+                issue.title.clone(),
+                issue
+                    .labels
+                    .iter()
+                    .map(|l| support::render::label_chip(&term, l))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                support::render::ago(issue.updated_at.as_ref(), Blank::EmDash),
+            ]);
+        }
+        // The milestone's own counters, which is the number people are after: "2 of 5 done".
+        table.banner(format!(
+            "Milestone {:?}: {} open, {} closed, due {}",
+            milestone.title,
+            milestone.open_issues,
+            milestone.closed_issues,
+            support::render::date(milestone.due_on.as_ref(), Blank::EmDash)
+        ));
+    })
 }
 
 // ------------------------------------------------------------------------------- helpers
 
-fn emit(cx: &Cx, milestone: &Milestone, verb: &str) -> Result<()> {
-    if cx.out.is_machine() {
-        return cx.out.machine(support::to_value(milestone)?, &cx.term);
-    }
-    cx.out.text(&format!(
-        "{verb} milestone {:?} ({}, due {})\n",
-        milestone.title,
-        milestone.state,
-        shared::date(milestone.due_on)
-    ))
+fn emit(cx: &mut Cx, milestone: &Milestone, verb: &str) -> Result<()> {
+    cx.emit.one_text(milestone, |_| {
+        format!(
+            "{verb} milestone {:?} ({}, due {})\n",
+            milestone.title,
+            milestone.state,
+            support::render::date(milestone.due_on.as_ref(), Blank::EmDash)
+        )
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::output::Term;
+    use crate::output::capture::Buffer;
     use forgejo_core::http::transport::Canned;
     use forgejo_core::http::{Auth, Client, FakeTransport, RetryPolicy};
     use forgejo_core::types::RepoSlug;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     macro_rules! method {
         ($name:literal) => {
@@ -370,7 +357,7 @@ mod tests {
 
     fn cx(
         fake: Arc<FakeTransport>,
-        buf: &Arc<Mutex<Vec<u8>>>,
+        buf: &Buffer,
         globals: &GlobalOpts,
         term: Term,
         table: &'static [forgejo_client::meta_types::FieldSpec],
@@ -380,17 +367,12 @@ mod tests {
             .retry(RetryPolicy { max: 1, ..RetryPolicy::default() })
             .build()
             .expect("a well-formed base URL");
-        let out = Out::to_buffer(globals, table, buf);
-        Cx::for_test(
-            forgejo_client::Api::new(client),
-            Some(RepoSlug::new("perf3ct", "fjo")),
-            term,
-            out,
-        )
+        let api = forgejo_client::Api::new(client);
+        Cx::for_test(api, Some(RepoSlug::new("perf3ct", "fjo")), term, globals, table, buf)
     }
 
-    fn text(buf: &Arc<Mutex<Vec<u8>>>) -> String {
-        String::from_utf8(buf.lock().unwrap().clone()).expect("utf-8 output")
+    fn text(buf: &Buffer) -> String {
+        buf.text()
     }
 
     const MILESTONES: &str = r#"[
@@ -423,16 +405,18 @@ mod tests {
             "/api/v1/repos/perf3ct/fjo/milestones/7",
             Canned::json(200, r#"{"id":7,"title":"1.0","state":"closed"}"#),
         ));
-        let buf = Arc::new(Mutex::new(Vec::new()));
+        let buf = Buffer::default();
         let globals = GlobalOpts::default();
-        let cx = cx(
+        let mut cx = cx(
             fake.clone(),
             &buf,
             &globals,
             Term::piped(),
             forgejo_client::fields::FIELDS_MILESTONE,
         );
-        set_state(&cx, &TitleArgs { title: "1.0".to_owned() }, OpenClosed::Closed).await.unwrap();
+        set_state(&mut cx, &TitleArgs { title: "1.0".to_owned() }, OpenClosed::Closed)
+            .await
+            .unwrap();
 
         let patch = fake.calls_to(&method!("PATCH"), "/api/v1/repos/perf3ct/fjo/milestones/7");
         assert_eq!(patch.len(), 1, "the id came from the lookup, not from the title");
@@ -473,16 +457,16 @@ mod tests {
                     ]),
                 ),
         );
-        let buf = Arc::new(Mutex::new(Vec::new()));
+        let buf = Buffer::default();
         let globals = GlobalOpts::default();
-        let cx = cx(
+        let mut cx = cx(
             fake.clone(),
             &buf,
             &globals,
             Term::piped(),
             forgejo_client::fields::FIELDS_MILESTONE,
         );
-        let e = set_state(&cx, &TitleArgs { title: "1.0".to_owned() }, OpenClosed::Closed)
+        let e = set_state(&mut cx, &TitleArgs { title: "1.0".to_owned() }, OpenClosed::Closed)
             .await
             .unwrap_err();
         assert_eq!(e.exit_code(), 2);
@@ -496,10 +480,11 @@ mod tests {
     #[tokio::test]
     async fn an_unknown_title_lists_the_titles_that_exist() {
         let fake = Arc::new(with_milestones());
-        let buf = Arc::new(Mutex::new(Vec::new()));
+        let buf = Buffer::default();
         let globals = GlobalOpts::default();
-        let cx = cx(fake, &buf, &globals, Term::piped(), forgejo_client::fields::FIELDS_MILESTONE);
-        let e = set_state(&cx, &TitleArgs { title: "3.0".to_owned() }, OpenClosed::Closed)
+        let mut cx =
+            cx(fake, &buf, &globals, Term::piped(), forgejo_client::fields::FIELDS_MILESTONE);
+        let e = set_state(&mut cx, &TitleArgs { title: "3.0".to_owned() }, OpenClosed::Closed)
             .await
             .unwrap_err();
         // Exit 2: the argument was wrong, and nothing reached the server — so this must not
@@ -511,25 +496,27 @@ mod tests {
     #[tokio::test]
     async fn list_renders_progress_counters() {
         let fake = Arc::new(with_milestones());
-        let buf = Arc::new(Mutex::new(Vec::new()));
+        let buf = Buffer::default();
         let globals = GlobalOpts::default();
-        let cx = cx(fake, &buf, &globals, Term::tty(90), forgejo_client::fields::FIELDS_MILESTONE);
+        let mut cx =
+            cx(fake, &buf, &globals, Term::tty(90), forgejo_client::fields::FIELDS_MILESTONE);
         let args = ListArgs { state: StateFilter::Open };
-        list(&cx, &globals, &args).await.unwrap();
+        list(&mut cx, &globals, &args).await.unwrap();
         insta::assert_snapshot!("list_human", text(&buf));
     }
 
     #[tokio::test]
     async fn list_json_uses_the_api_field_names() {
         let fake = Arc::new(with_milestones());
-        let buf = Arc::new(Mutex::new(Vec::new()));
+        let buf = Buffer::default();
         let globals = GlobalOpts {
             json: Some("title,open_issues,closed_issues".to_owned()),
             ..GlobalOpts::default()
         };
-        let cx = cx(fake, &buf, &globals, Term::piped(), forgejo_client::fields::FIELDS_MILESTONE);
+        let mut cx =
+            cx(fake, &buf, &globals, Term::piped(), forgejo_client::fields::FIELDS_MILESTONE);
         let args = ListArgs { state: StateFilter::Open };
-        list(&cx, &globals, &args).await.unwrap();
+        list(&mut cx, &globals, &args).await.unwrap();
         insta::assert_snapshot!("list_json", text(&buf));
     }
 
@@ -548,13 +535,13 @@ mod tests {
                 Canned::json(200, "[]"),
             ]),
         ));
-        let buf = Arc::new(Mutex::new(Vec::new()));
+        let buf = Buffer::default();
         let globals = GlobalOpts::default();
-        let cx =
+        let mut cx =
             cx(fake.clone(), &buf, &globals, Term::tty(90), forgejo_client::fields::FIELDS_ISSUE);
         let args =
             IssuesArgs { target: TitleArgs { title: "1.0".to_owned() }, state: StateFilter::Open };
-        issues(&cx, &globals, &args).await.unwrap();
+        issues(&mut cx, &globals, &args).await.unwrap();
 
         let call = fake
             .calls()
@@ -569,9 +556,9 @@ mod tests {
     #[tokio::test]
     async fn edit_with_no_flags_is_a_usage_error_before_any_request() {
         let fake = Arc::new(FakeTransport::new());
-        let buf = Arc::new(Mutex::new(Vec::new()));
+        let buf = Buffer::default();
         let globals = GlobalOpts::default();
-        let cx = cx(
+        let mut cx = cx(
             fake.clone(),
             &buf,
             &globals,
@@ -585,7 +572,78 @@ mod tests {
             description: None,
             state: None,
         };
-        assert_eq!(edit(&cx, &args).await.unwrap_err().exit_code(), 2);
+        assert_eq!(edit(&mut cx, &args).await.unwrap_err().exit_code(), 2);
         assert_eq!(fake.call_count(), 0);
+    }
+}
+
+#[cfg(test)]
+mod output_contract {
+    use std::sync::Arc;
+
+    use forgejo_core::http::transport::Canned;
+
+    use crate::cmd::support::testing as t;
+
+    const MILESTONES: &str = r#"[
+        {"id": 7, "title": "1.0", "state": "open", "open_issues": 2, "closed_issues": 3,
+         "due_on": "2026-12-31T00:00:00Z", "description": "first stable release"},
+        {"id": 8, "title": "2.0", "state": "open", "open_issues": 0, "closed_issues": 0}
+    ]"#;
+    const ONE: &str = r#"{"id": 7, "title": "1.0", "state": "closed", "open_issues": 2,
+        "closed_issues": 3, "due_on": "2026-12-31T00:00:00Z"}"#;
+    const ISSUES: &str = r#"[{"id": 942, "number": 42, "title": "It broke", "state": "open",
+        "labels": [{"id": 4, "name": "bug", "color": "e11d21"}]}]"#;
+
+    /// Human (piped), `--json <fields>`, `--jq`, bare `--json`, and the empty list, per leaf.
+    #[test]
+    fn every_leaf_in_every_output_mode() {
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/settings/api",
+            Canned::json(200, r#"{"max_response_items":50}"#),
+        );
+        let fake = t::on(fake, "GET", "/api/v1/repos/o/r/milestones", t::one_page(MILESTONES));
+        let fake = t::on(fake, "GET", "/api/v1/repos/o/empty/milestones", t::one_page("[]"));
+        let fake = t::on(fake, "POST", "/api/v1/repos/o/r/milestones", Canned::json(201, ONE));
+        let fake = t::on(fake, "PATCH", "/api/v1/repos/o/r/milestones/7", Canned::json(200, ONE));
+        let fake = t::on(fake, "DELETE", "/api/v1/repos/o/r/milestones/7", t::empty());
+        let fake = t::on_fn(fake, "GET", "/api/v1/repos/o/r/issues", |call| {
+            match call.query_param("milestones") {
+                Some("1.0") => t::one_page(ISSUES),
+                _ => t::one_page("[]"),
+            }
+        });
+
+        let runs: [&[&str]; 26] = [
+            &["milestone", "list"],
+            &["milestone", "list", "--json", "title,open_issues"],
+            &["milestone", "list", "--jq", ".[].title"],
+            &["milestone", "list", "--json"],
+            &["milestone", "list", "-R", "o/empty"],
+            &["milestone", "list", "-R", "o/empty", "--json", "title"],
+            &["milestone", "create", "1.0"],
+            &["milestone", "create", "1.0", "--json", "id,title"],
+            &["milestone", "create", "1.0", "--jq", ".due_on"],
+            &["milestone", "edit", "1.0", "--description", "x"],
+            &["milestone", "edit", "1.0", "--description", "x", "--json", "state"],
+            &["milestone", "close", "1.0"],
+            &["milestone", "close", "1.0", "--json", "state"],
+            &["milestone", "close", "1.0", "--jq", ".state"],
+            &["milestone", "reopen", "1.0"],
+            &["milestone", "reopen", "1.0", "--json", "title"],
+            &["milestone", "delete", "1.0", "--yes"],
+            &["milestone", "delete", "1.0", "--yes", "--json", "title"],
+            &["milestone", "delete", "1.0", "--yes", "--jq", ".id"],
+            &["milestone", "delete", "1.0", "--json"],
+            &["milestone", "issues", "1.0"],
+            &["milestone", "issues", "1.0", "--json", "number,title"],
+            &["milestone", "issues", "1.0", "--jq", ".[].number"],
+            &["milestone", "issues", "1.0", "--json"],
+            &["milestone", "issues", "2.0"],
+            &["milestone", "issues", "2.0", "--json", "number"],
+        ];
+        insta::assert_snapshot!(t::output_report(&runs, &Arc::new(fake), t::checkout));
     }
 }

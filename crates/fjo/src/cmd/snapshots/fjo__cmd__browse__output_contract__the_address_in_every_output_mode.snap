@@ -1,0 +1,24 @@
+---
+source: crates/fjo/src/cmd/browse.rs
+expression: "t::output_report(&runs, &Arc::new(t::transport()), t::checkout)"
+---
+$ fjo browse -n
+https://forge.test/o/r
+-> ok
+
+$ fjo browse -n 42
+https://forge.test/o/r/issues/42
+-> ok
+
+$ fjo browse -n --releases
+https://forge.test/o/r/releases
+-> ok
+
+$ fjo browse -n --json
+-> exit 2: `browse` opens a page or prints its address, so there are no --json fields to select; drop --json
+
+$ fjo browse -n --json url
+-> exit 2: `browse` opens a page or prints its address, so there are no --json fields to select; drop --json
+
+$ fjo browse -n --jq .
+-> exit 2: `browse` opens a page or prints its address, so --jq has nothing to work on; drop --jq

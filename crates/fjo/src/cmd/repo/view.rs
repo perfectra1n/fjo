@@ -5,17 +5,15 @@
 //! **only on a terminal**: `fjo repo view | …` is a data pipeline, and forty kilobytes of prose in
 //! front of it is not a feature.
 
-use std::io::Write;
-
 use clap::Args as ClapArgs;
 use forgejo_client::Api;
-use forgejo_core::types::RepoSlug;
+use forgejo_core::types::{CommitSha, RepoSlug};
 use forgejo_core::{Result, http::Mime};
 use forgejo_model::Repository;
 use futures::StreamExt;
 
 use crate::args::RepoArg;
-use crate::cmd::support;
+use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
 use crate::output::color::{paint, style_by_name};
 use crate::output::{Term, escape, table::Table};
@@ -41,7 +39,7 @@ pub struct Args {
     #[arg(short = 'w', long)]
     pub web: bool,
 
-    /// Read the README at this branch, tag or commit
+    /// Read the README, or with --web open the code, at this branch, tag or commit
     #[arg(long, value_name = "REF", value_parser = crate::args::ref_name)]
     pub r#ref: Option<String>,
 
@@ -50,43 +48,58 @@ pub struct Args {
     pub no_readme: bool,
 }
 
-pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    let wanted = support::machine::plan(globals, forgejo_client::fields::FIELDS_REPOSITORY)?;
-    if matches!(wanted, support::machine::Wanted::Listed) {
-        return Ok(());
+pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emit) -> Result<()> {
+    let api = support::api(rt);
+    let slug = super::target(rt, globals, &api, args.repo.as_ref()).await?;
+
+    if args.web {
+        // No repository fetch: the web URL is derivable, and `--web` should not fail because
+        // the API is slow when all the user wanted was a browser tab.
+        let mut url = support::WebUrl::root(rt).repo(&slug)?;
+        if let Some(rev) = &args.r#ref {
+            url = source_at(url, &api, &slug, rev).await?;
+        }
+        return support::Interact::of(rt).open(&url);
     }
-    crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
-        let api = support::api(&rt);
-        let slug = super::target(&rt, globals, &api, args.repo.as_ref()).await?;
 
-        if args.web {
-            // No repository fetch: the web URL is derivable, and `--web` should not fail because
-            // the API is slow when all the user wanted was a browser tab.
-            let url = format!("{}/{slug}", rt.client().web_base().trim_end_matches('/'));
-            return support::open_web(&rt, &url);
-        }
+    // Decided *before* either request goes out, so `--json`/`--jq`/`--template` still costs
+    // exactly one call: forty kilobytes of prose in front of a data pipeline is not a
+    // feature, and a README fetch started speculatively and thrown away is worse than the
+    // serial one it replaced.
+    let want_readme = emit.term().tty && !args.no_readme && !emit.machine();
 
-        // Decided *before* either request goes out, so `--json`/`--jq`/`--template` still costs
-        // exactly one call: forty kilobytes of prose in front of a data pipeline is not a
-        // feature, and a README fetch started speculatively and thrown away is worse than the
-        // serial one it replaced.
-        let want_readme = rt.term().tty
-            && !args.no_readme
-            && !matches!(wanted, support::machine::Wanted::Machine(_));
+    let (repo, readme) = fetch(&api, &slug, args.r#ref.as_deref(), want_readme).await?;
+    if emit.machine() {
+        return emit.json(&repo);
+    }
 
-        let (repo, readme) = fetch(&api, &slug, args.r#ref.as_deref(), want_readme).await?;
-        if let support::machine::Wanted::Machine(m) = &wanted {
-            return support::machine::emit(&rt, globals, m, support::to_value(&repo)?);
-        }
+    let drawn = *emit.term();
+    let repo = escape::shown(&drawn, repo)?;
+    let readme = readme.map(|text| escape::shown_text(&drawn, &text).into_owned());
+    emit.text(&render(&repo, readme.as_deref(), &drawn))
+}
 
-        let repo = escape::shown(rt.term(), repo)?;
-        let readme = readme.map(|text| escape::shown_text(rt.term(), &text).into_owned());
-        let mut out = support::Sink::new(globals);
-        out.write_all(render(&repo, readme.as_deref(), rt.term()).as_bytes())?;
-        out.flush()?;
-        Ok(())
-    })
+/// The page of the code at `rev`, a branch, a tag or a commit, under the repository's page `root`.
+///
+/// Forgejo's `src/{ref}` finds out which of the two names `rev` is and redirects, but takes a
+/// commit only by its whole id. What may be a short id is looked up, and so is a name that starts
+/// as the address of one kind does (`branch/x`), which `src/` would read as that.
+async fn source_at(
+    root: support::WebUrl,
+    api: &Api,
+    slug: &RepoSlug,
+    rev: &str,
+) -> Result<support::WebUrl> {
+    if let Ok(id) = rev.parse::<CommitSha>() {
+        return root.path("src/commit").segment(id.as_str());
+    }
+    let short_id = rev.len() >= 4 && rev.bytes().all(|b| b.is_ascii_hexdigit());
+    let ambiguous = ["branch/", "tag/", "commit/"].iter().any(|kind| rev.starts_with(kind));
+    if short_id || ambiguous {
+        let id = support::resolve::named_commit(api, slug, rev).await?;
+        return root.path("src/commit").segment(&id);
+    }
+    root.segment("src")?.segment(rev)
 }
 
 /// The repository and, when a human is going to read it, its README — concurrently.

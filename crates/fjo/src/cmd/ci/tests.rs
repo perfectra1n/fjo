@@ -180,14 +180,13 @@ fn every_subcommand_describes_itself() {
 /// none, and say so before any request.
 #[test]
 fn json_fields_are_the_run_table_for_status_only() {
-    assert!(matches!(fields_for(None), Fields::Op("ActionRun")));
+    assert!(matches!(fields_for(None), FieldTable::Op("ActionRun")));
     let status = Cmd::Status(StatusArgs::default());
-    assert!(matches!(fields_for(Some(&status)), Fields::Op("ActionRun")));
-    {
-        let cmd = Cmd::Logs(LogsArgs::default());
-        assert!(matches!(fields_for(Some(&cmd)), Fields::None));
-        let err = emit::discover(&testing::json_globals(""), fields_for(Some(&cmd))).unwrap_err();
-        assert_eq!(err.exit_code(), 2);
+    assert!(matches!(fields_for(Some(&status)), FieldTable::Op("ActionRun")));
+    for cmd in [Cmd::Logs(LogsArgs::default()), Cmd::Rerun(RerunArgs::default())] {
+        assert!(matches!(fields_for(Some(&cmd)), FieldTable::None(_) | FieldTable::Prose(_)));
+        let err = Emit::prepare(&testing::json_globals(""), fields_for(Some(&cmd))).err();
+        assert_eq!(err.map(|e| e.exit_code()), Some(2));
     }
 }
 
@@ -488,16 +487,9 @@ fn status_human_output_for_a_commit_with_no_runs() {
 }
 
 fn json_of(selected: &[&ActionRun], fields: &str) -> String {
-    let mut buf = Vec::new();
-    emit::list_to(
-        &mut buf,
-        &testing::term(),
-        &testing::json_globals(fields),
-        listing(selected).unwrap(),
-        |_| {},
-    )
-    .unwrap();
-    String::from_utf8(buf).unwrap()
+    testing::emitted(&testing::json_globals(fields), RUN_FIELDS, &testing::term(), |e| {
+        e.json(selected)
+    })
 }
 
 #[test]
@@ -544,9 +536,17 @@ fn skipped_counts_as_success() {
 // ------------------------------------------------------------------------------------ logs
 
 fn two_workflows() -> FakeTransport {
+    // A third one that has no run.
+    let files = r#"[{"name":"idle.yml","path":".forgejo/workflows/idle.yml","type":"file"}]"#;
+    let transport = on(
+        testing::transport(),
+        "GET",
+        "/api/v1/repos/o/r/contents/.forgejo/workflows",
+        Canned::json(200, files),
+    );
     on(
         on(
-            testing::transport(),
+            transport,
             "GET",
             &jobs_path(6442),
             Canned::json(
@@ -1101,7 +1101,7 @@ fn a_workflow_filter_is_carried_into_the_next_command_and_the_advice() {
     let runs = [run(1, "my ci.yml", "failure")];
     let views = red_views(&runs);
     let r = resolved(Some("main"));
-    let want = "fjo ci logs main -W 'my ci.yml' --host git.example.org";
+    let want = "fjo ci logs main --host git.example.org -W 'my ci.yml'";
     assert_eq!(hint("logs", &r, &GlobalOpts::default(), Some("my ci.yml")), want);
     let out = rendered_on(view::verdict(&r, &views, None, Some("my ci.yml")).unwrap_err(), &r);
     assert!(out.contains(&format!("1. {want}  (")), "{out}");
@@ -1163,4 +1163,140 @@ async fn an_auth_failure_stops_the_reruns_and_keeps_the_ones_before_it() {
         let err = reruns.into_result().expect_err("the second run's failure");
         assert_eq!(err.exit_code(), exit, "{status}: {err}");
     }
+}
+
+// ------------------------------------------------------------------------- output contract
+
+/// Every leaf, run whole: human (piped), `--json <fields>`, `--jq`, bare `--json`, the log text,
+/// and the leaves that print no document.
+#[test]
+fn every_leaf_in_every_output_mode() {
+    let runs = runs_body(&logs_runs());
+    let fake = on_fn(two_workflows(), "GET", RUNS, move |call| testing::paged(call, &runs));
+    let fake =
+        on(fake, "GET", "/api/v1/repos/o/r/actions/jobs/11/logs", Canned::text(200, "boom\n"));
+    let fake = on(
+        fake,
+        "GET",
+        "/api/v1/repos/o/r/actions/jobs/11",
+        Canned::json(200, json!(job(11, "build", "failure")).to_string()),
+    );
+    let fake = on(fake, "POST", "/api/v1/repos/o/r/actions/jobs/11/rerun", testing::empty());
+    let fake = Arc::new(fake);
+
+    let argv: [&[&str]; 13] = [
+        &["ci", SHA],
+        &["ci", SHA, "--json", "id,status"],
+        &["ci", "status", SHA, "--jq", ".[].id"],
+        &["ci", "--json"],
+        &["ci", SHA, "--workflow", "idle.yml", "--json", "id"],
+        &["ci", "logs", SHA],
+        &["ci", "logs", SHA, "--json"],
+        &["ci", "logs", SHA, "--jq", "."],
+        &["ci", "rerun", SHA],
+        &["ci", "rerun", SHA, "--json", "id"],
+        &["ci", "rerun", SHA, "--jq", "."],
+        &["ci", "watch", SHA],
+        &["ci", "watch", SHA, "--jq", ".[].id"],
+    ];
+    insta::assert_snapshot!(testing::output_report(&argv, &fake, testing::checkout));
+}
+
+/// Bug this prevents: `fjo ci logs` for a commit with no matching run leaving an earlier run's
+/// logs in `--output`'s file, read by a script as this commit's.
+#[test]
+fn logs_with_no_run_replace_an_old_output_file() {
+    let runs = runs_body(&logs_runs());
+    let fake = on_fn(two_workflows(), "GET", RUNS, move |call| testing::paged(call, &runs));
+    let argv = ["ci", "logs", SHA, "--workflow", "idle.yml"];
+    assert_eq!(testing::saved_over_stale(&argv, &Arc::new(fake), testing::checkout), "");
+}
+
+/// Bug this prevents: `fjo ci logs` for a commit where nothing failed leaving an earlier run's
+/// logs in `--output`'s file, read by a script as this commit's.
+#[test]
+fn logs_with_nothing_failed_replace_an_old_output_file() {
+    let runs = runs_body(&logs_runs());
+    let fake = on_fn(two_workflows(), "GET", RUNS, move |call| testing::paged(call, &runs));
+    let argv = ["ci", "logs", SHA, "--workflow", "release.yml"];
+    assert_eq!(testing::saved_over_stale(&argv, &Arc::new(fake), testing::checkout), "");
+}
+
+/// Bug this prevents: `fjo ci rerun` with no run to look at, or no run that failed, leaving an
+/// earlier rerun's `next:` line in `--output`'s file.
+#[test]
+fn rerun_with_nothing_to_rerun_replaces_an_old_output_file() {
+    for workflow in ["idle.yml", "release.yml"] {
+        let runs = runs_body(&logs_runs());
+        let fake = on_fn(two_workflows(), "GET", RUNS, move |call| testing::paged(call, &runs));
+        let argv = ["ci", "rerun", SHA, "--workflow", workflow];
+        assert_eq!(
+            testing::saved_over_stale(&argv, &Arc::new(fake), testing::checkout),
+            "",
+            "{workflow}"
+        );
+    }
+}
+
+/// Bug this prevents: `fjo ci rerun` saying "no run failed" and exiting 0 for a run that failed
+/// before any of its jobs did, or whose failed jobs were rerun and failed again meanwhile. A run
+/// that is no longer failed is being rerun, and that is not a failure.
+#[tokio::test]
+async fn a_failed_run_with_no_failed_job_is_not_a_success() {
+    for (now, code) in [("failure", 1), ("cancelled", 1), ("running", 0), ("success", 0)] {
+        let runs = [run(6442, "ci.yml", "failure")];
+        let listed = runs_body(&runs);
+        let jobs = Canned::json(200, jobs_body(&[job(11, "build", "success")]));
+        let fake = on_fn(testing::transport(), "GET", RUNS, move |c| testing::paged(c, &listed));
+        let fake = on(fake, "GET", &jobs_path(6442), jobs);
+        let again = Canned::json(200, json!(run(6442, "ci.yml", now)).to_string());
+        let fake = on(fake, "GET", &format!("{RUNS}/6442"), again);
+        let fake = Arc::new(fake);
+
+        let selected = select(&runs, false, None);
+        let mut said = Vec::new();
+        let api = testing::api(fake.clone());
+        let mut done = rerun_failed(&api, &slug(), &selected, |l| said.push(l.to_owned())).await;
+        let repo = repo_flag(
+            &resolved(None),
+            &GlobalOpts { repo: Some("o/r".parse().unwrap()), ..GlobalOpts::default() },
+            FollowUp::Run,
+        );
+        done.refuse_stuck(&resolved(None), repo, |l| said.push(l.to_owned()));
+        let [line] = said.as_slice() else { panic!("{now}: {said:?}") };
+        assert!(line.contains("ci.yml (run 6442)"), "{line}");
+        assert_eq!(line.contains("`fjo run rerun 6442 --host"), code == 1, "{now}: {line}");
+
+        let result = tokio::task::spawn_blocking(move || {
+            testing::run_argv(&["ci", "rerun", SHA], fake, testing::checkout)
+        });
+        let exit = result.await.unwrap().map_or_else(|e| e.exit_code(), |()| 0);
+        assert_eq!(exit, code, "{now}");
+    }
+}
+
+/// Bug this prevents: `fjo ci rerun`, with one run refused by the server and nowhere to print the
+/// `next:` line, saying "the command itself succeeded". The refusal is the answer.
+#[test]
+fn a_refused_rerun_is_the_answer_even_when_nothing_can_be_printed() {
+    if !std::path::Path::new("/dev/full").exists() {
+        return;
+    }
+    let runs = runs_body(&[run(6442, "ci.yml", "failure"), run(6445, "docs.yml", "failure")]);
+    let build = job(11, "build", "failure");
+    let fake = on_fn(testing::transport(), "GET", RUNS, move |call| testing::paged(call, &runs));
+    let jobs = Canned::json(200, jobs_body(std::slice::from_ref(&build)));
+    let fake = on(fake, "GET", &jobs_path(6442), jobs);
+    let one = Canned::json(200, json!(build).to_string());
+    let fake = on(fake, "GET", "/api/v1/repos/o/r/actions/jobs/11", one);
+    let fake = on(fake, "POST", "/api/v1/repos/o/r/actions/jobs/11/rerun", testing::empty());
+    let refused = Canned::json(409, r#"{"message":"workflow is disabled"}"#);
+    let fake = Arc::new(on(fake, "GET", &jobs_path(6445), refused));
+
+    let argv = ["ci", "rerun", SHA, "--output", "/dev/full"];
+    let e = testing::run_argv(&argv, Arc::clone(&fake), testing::checkout).unwrap_err();
+    let said = forgejo_core::error::render::render(&e, forgejo_core::error::render::Color::Never);
+    assert_eq!(testing::calls(&fake, "POST", "/api/v1/repos/o/r/actions/jobs/11/rerun").len(), 1);
+    assert!(said.contains("workflow is disabled"), "{said}");
+    assert!(!said.contains("succeeded"), "{said}");
 }

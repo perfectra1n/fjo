@@ -1,0 +1,83 @@
+---
+source: crates/fjo/tests/setup.rs
+expression: report
+---
+== fjo alias list
+prs	pr list
+-> Some(0)
+
+== fjo alias list --json name
+[{"name":"prs"}]
+-> Some(0)
+
+== fjo alias list --jq .[].expansion
+pr list
+-> Some(0)
+
+== fjo alias list --json
+name
+expansion
+-> Some(0)
+
+== fjo config list --json key,value
+[{"key":"browser","value":""},{"key":"color","value":"auto"},{"key":"credential_store","value":"keyring"},{"key":"editor","value":"hx"},{"key":"oauth_client_id","value":""},{"key":"pager","value":""},{"key":"prompt","value":"enabled"}]
+-> Some(0)
+
+== fjo config list --jq .[0].key
+browser
+-> Some(0)
+
+== fjo config list --json
+key
+value
+source
+-> Some(0)
+
+== fjo config get editor
+hx
+-> Some(0)
+
+== fjo config get editor --json x
+-> Some(2)
+
+== fjo auth status --json
+host
+url
+login
+active
+active_host
+credential_store
+token_source
+authenticated
+scopes
+credential_kind
+expires_at
+web_session
+is_admin
+error
+-> Some(0)
+
+== fjo auth status --jq .[].login
+perf3ct
+-> Some(0)
+
+== fjo auth token --jq .
+-> Some(2)
+
+== fjo auth switch --host localhost:1 --login perf3ct
+Active account is now perf3ct on localhost:1
+-> Some(0)
+
+== fjo auth switch --host localhost:1 --login perf3ct --json x
+-> Some(2)
+
+== fjo schema topic list
+{"schema_version":1,"commands":[{"command":"fjo topic list","fields":[{"name":"topics","type":"[string]","description":""}]}]}
+-> Some(0)
+
+== fjo schema topic list --jq .commands[0].command
+fjo topic list
+-> Some(0)
+
+== fjo help environment --json x
+-> Some(2)

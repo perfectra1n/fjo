@@ -1,0 +1,134 @@
+---
+source: crates/fjo/src/cmd/search.rs
+expression: "t::output_report(&runs, &Arc::new(fake), t::checkout)"
+---
+$ fjo search repos anvil
+acme/anvil	public	3	Heavy	
+-> ok
+
+$ fjo search repos anvil --json full_name,stars_count
+[{"full_name":"acme/anvil","stars_count":3}]
+-> ok
+
+$ fjo search repos --json
+allow_fast_forward_only_merge
+allow_merge_commits
+allow_rebase
+allow_rebase_explicit
+allow_rebase_update
+allow_squash_merge
+archived
+archived_at
+avatar_url
+clone_url
+created_at
+default_allow_maintainer_edit
+default_branch
+default_delete_branch_after_merge
+default_merge_style
+default_update_style
+description
+empty
+external_tracker
+external_wiki
+fork
+forks_count
+full_name
+globally_editable_wiki
+has_actions
+has_issues
+has_packages
+has_projects
+has_pull_requests
+has_releases
+has_wiki
+has_wiki_contents
+html_url
+id
+ignore_whitespace_conflicts
+internal
+internal_tracker
+language
+languages_url
+link
+mirror
+mirror_interval
+mirror_updated
+name
+object_format_name
+open_issues_count
+open_pr_counter
+original_url
+owner
+parent
+permissions
+private
+release_counter
+repo_transfer
+size
+ssh_url
+stars_count
+template
+topics
+updated_at
+url
+watchers_count
+website
+wiki_branch
+wiki_clone_url
+wiki_ssh_url
+-> ok
+
+$ fjo search issues heavy
+acme/anvil	4	open	Too heavy	bug	
+-> ok
+
+$ fjo search issues heavy --jq .[].title
+Too heavy
+-> ok
+
+$ fjo search prs heavy --json number
+[{"number":4}]
+-> ok
+
+$ fjo search users ada
+ada	Ada L	London	2
+-> ok
+
+$ fjo search users ada --json login
+[{"login":"ada"}]
+-> ok
+
+$ fjo search topics rust
+rust	5	
+-> ok
+
+$ fjo search topics rust --json topic_name,repo_count
+[{"topic_name":"rust","repo_count":5}]
+-> ok
+
+$ fjo search topics --json
+id
+topic_name
+repo_count
+created
+updated
+-> ok
+
+$ fjo search code fn
+-> exit 2: Forgejo code search is only available in the web interface. Open it with:
+  fjo search code fn --host forge.test --web
+or search repository names and descriptions:
+  fjo search repos fn --host forge.test
+
+$ fjo search code fn --json
+-> exit 2: Forgejo code search is only available in the web interface. Open it with:
+  fjo search code fn --web
+or search repository names and descriptions:
+  fjo search repos fn
+
+$ fjo search code fn --jq .
+-> exit 2: Forgejo code search is only available in the web interface. Open it with:
+  fjo search code fn --web
+or search repository names and descriptions:
+  fjo search repos fn

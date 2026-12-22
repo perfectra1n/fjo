@@ -1,0 +1,60 @@
+---
+source: crates/fjo/src/cmd/git_hook.rs
+expression: "t::output_report(&runs, &fake, t::checkout)"
+---
+$ fjo git-hook list
+pre-receive	active	2 lines
+update	inactive	empty
+-> ok
+
+$ fjo git-hook list --json name,is_active
+[{"name":"pre-receive","is_active":true},{"name":"update","is_active":false}]
+-> ok
+
+$ fjo git-hook list --jq .[].name
+pre-receive
+update
+-> ok
+
+$ fjo git-hook list --json
+content
+is_active
+name
+-> ok
+
+$ fjo git-hook view pre-receive
+#!/bin/sh
+exit 0
+-> ok
+
+$ fjo git-hook view pre-receive --json content
+{"content":"#!/bin/sh\nexit 0"}
+-> ok
+
+$ fjo git-hook view update
+-> ok
+
+$ fjo git-hook edit pre-receive -b exit 0
+name	pre-receive
+active	true
+script	2 lines
+-> ok
+
+$ fjo git-hook edit pre-receive -b exit 0 --jq .is_active
+true
+-> ok
+
+$ fjo git-hook edit pre-receive -b exit 0 --json
+content
+is_active
+name
+-> ok
+
+$ fjo git-hook disable update --yes
+-> ok
+
+$ fjo git-hook disable update --yes --json name
+-> exit 2: this command reports what it changed on stderr and prints no document, so there are no --json fields to select; drop --json
+
+$ fjo git-hook delete update
+-> exit 2: Git hooks cannot be deleted (fixed hooks: pre-receive, update, post-receive). Disable "update" with `fjo git-hook disable update`. This clears the script; the hook remains listed with active=false.

@@ -1,0 +1,62 @@
+---
+source: crates/fjo/src/cmd/topic.rs
+expression: "t::output_report(&runs, &Arc::new(fake), t::checkout)"
+---
+$ fjo topic list
+cli
+rust
+-> ok
+
+$ fjo topic list --json topics
+{"topics":["cli","rust"]}
+-> ok
+
+$ fjo topic list --jq .topics[0]
+cli
+-> ok
+
+$ fjo topic list --json
+topics
+-> ok
+
+$ fjo topic list -R o/empty
+-> ok
+
+$ fjo topic list -R o/empty --json topics
+{"topics":[]}
+-> ok
+
+$ fjo topic add cli
+cli
+rust
+-> ok
+
+$ fjo topic add cli --json topics
+{"topics":["cli","rust"]}
+-> ok
+
+$ fjo topic add cli --jq .topics
+["cli","rust"]
+-> ok
+
+$ fjo topic remove cli
+cli
+rust
+-> ok
+
+$ fjo topic remove cli --jq .topics
+["cli","rust"]
+-> ok
+
+$ fjo topic set cli rust
+cli
+rust
+-> ok
+
+$ fjo topic set cli rust --json
+topics
+-> ok
+
+$ fjo topic set cli rust --jq .topics | length
+2
+-> ok

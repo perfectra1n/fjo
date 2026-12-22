@@ -633,23 +633,20 @@ fn a_stored_configuration_value_survives_the_file_and_reaches_a_live_command() {
     bad.assert_code(2, "fjo config get with an unknown key");
     bad.assert_says("credential_store");
 
-    // The live consequence: `browse` reads `browser` out of the file just written.
+    // The live consequence: `browse` reads `browser` out of the file just written. With no
+    // terminal there is no browser to start, so the address is the answer, on stdout.
     let repo = TestRepo::create(inst, "config-browser");
     let elsewhere = Scratch::new("config-browse");
     inst.fjo_env(Path::new("."), &env, ["config", "set", "browser", "fjo-itest-no-such-browser"])
         .assert_ok("fjo config set browser");
 
     let opened = inst.fjo_env(elsewhere.path(), &env, ["browse", "-R", &repo.slug()]);
+    opened.assert_ok("fjo browse in a pipe prints the address instead of starting a browser");
     assert!(
-        !opened.ok(),
-        "the configured browser does not exist, so opening it must fail rather than silently \
-         doing nothing:\n{}\n{}",
-        opened.stdout,
-        opened.stderr
+        opened.stdout.contains(&format!("{}/{}", inst.base_url, repo.slug())),
+        "the address is printed:\n{}",
+        opened.stdout
     );
-    opened.assert_says("could not open a browser");
-    // The URL survives the failure, which is what makes `-n` a remedy rather than a riddle.
-    opened.assert_says(&format!("{}/{}", inst.base_url, repo.slug()));
 }
 
 // ------------------------------------------------------------------------------------- alias
@@ -870,7 +867,7 @@ fn status_reports_what_was_assigned_and_exclusion_removes_exactly_it() {
 #[test]
 fn browse_composes_every_route_and_asks_the_server_only_when_it_must() {
     let inst = instance_or_skip!();
-    cover!(porcelain: ["browse"], hits: ["repoGet"]);
+    cover!(porcelain: ["browse"], hits: ["repoGet", "repoGetSingleCommit"]);
 
     let repo = TestRepo::create_initialized(inst, "browse");
     let outside = Scratch::new("browse");
@@ -896,7 +893,14 @@ fn browse_composes_every_route_and_asks_the_server_only_when_it_must() {
     assert_eq!(url(&["--settings"]), format!("{root}/settings"));
     assert_eq!(url(&["--actions"]), format!("{root}/actions"));
     assert_eq!(url(&["-b", "dev"]), format!("{root}/src/branch/dev"));
-    assert_eq!(url(&["-c", "0123456789abcdef"]), format!("{root}/commit/0123456789abcdef"));
+    // A name or a short id is looked up, because `feed` may be either; a whole id is not.
+    let main = format!("repos/{slug}/git/commits/main");
+    let tip = inst.fjo_in(outside.path(), ["api", main.as_str(), "--jq", ".sha"]);
+    tip.assert_ok("fjo api …/git/commits/main");
+    let tip = tip.stdout.trim().trim_matches('"').to_owned();
+    for named in ["main", &tip[..8], &tip] {
+        assert_eq!(url(&["-c", named]), format!("{root}/commit/{tip}"), "{named}");
+    }
     assert_eq!(url(&["-b", "dev", "docs/a b.md"]), format!("{root}/src/branch/dev/docs/a%20b.md"));
     assert_eq!(
         url(&["-b", "dev", "src/main.rs:120"]),

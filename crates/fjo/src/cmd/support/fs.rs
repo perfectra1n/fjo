@@ -62,38 +62,15 @@ fn fresh_dir() -> PathBuf {
     DIR.with(|dir| dir.path().to_owned())
 }
 
-/// A file in `dir` that did not exist before this call, holding `contents`.
-///
-/// A taken name is retried with another; after a handful of collisions something other than
-/// chance is squatting on the names, and that is reported rather than looped on.
+/// A private file in `dir` that did not exist before this call, holding `contents`.
 fn create_unique(dir: &Path, prefix: &str, ext: &str, contents: &[u8]) -> std::io::Result<PathBuf> {
-    for attempt in 0..16u32 {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.subsec_nanos())
-            .unwrap_or_default();
-        let path = dir.join(format!("{prefix}-{}-{nanos:x}{attempt}.{ext}", std::process::id()));
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        match options.open(&path) {
-            Ok(mut file) => {
-                if let Err(e) = file.write_all(contents).and_then(|()| file.sync_all()) {
-                    drop(file);
-                    let _ = std::fs::remove_file(&path);
-                    return Err(e);
-                }
-                return Ok(path);
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e),
-        }
+    let (mut file, path) = crate::output::whole::unique(dir, prefix, ext, true)?;
+    if let Err(e) = file.write_all(contents).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = std::fs::remove_file(&path);
+        return Err(e);
     }
-    Err(std::io::Error::new(
-        std::io::ErrorKind::AlreadyExists,
-        format!("could not create a private file in {}: every name tried was taken", dir.display()),
-    ))
+    Ok(path)
 }
 
 #[cfg(test)]
@@ -178,7 +155,8 @@ mod tests {
     fn user_content_is_written_only_through_this_module() {
         const ALLOWED: &[&str] = &[
             "cmd/support/fs.rs",
-            "output/mod.rs", // --output FILE: the user's path, the user's choice
+            "output/mod.rs",   // --output FILE: the user's path, the user's choice
+            "output/whole.rs", // the same, for a body that is streamed there
             "cmd/upgrade/completions.rs", // generated completion scripts
             "cmd/upgrade/guard.rs", // an empty probe for a writable directory
         ];

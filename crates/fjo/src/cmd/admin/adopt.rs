@@ -29,7 +29,7 @@ use forgejo_core::http::redact;
 use forgejo_core::types::{RepoRef, RepoSlug};
 
 use crate::args::{Refusal, YesArg};
-use crate::cmd::support::{self, Emit};
+use crate::cmd::support::{self, Emit, FieldTable};
 use crate::global::GlobalOpts;
 
 #[derive(Debug, Subcommand)]
@@ -66,9 +66,15 @@ pub struct One {
     pub yes: YesArg,
 }
 
-/// Empty for every subcommand: the listing is untyped and the two mutations answer 204.
-pub fn op(_cmd: &Cmd) -> &'static str {
-    ""
+/// What `--json` selects from, per subcommand.
+pub fn fields(cmd: &Cmd) -> FieldTable {
+    match cmd {
+        // The listing is an untyped array of strings: `--jq` works on it, `--json` has nothing
+        // to select and says so.
+        Cmd::List(_) => FieldTable::Op("adminUnadoptedList"),
+        // The two mutations answer 204.
+        Cmd::Adopt(_) | Cmd::Delete(_) => FieldTable::REPORTS,
+    }
 }
 
 pub fn writes(cmd: &Cmd) -> bool {
@@ -79,7 +85,7 @@ pub async fn run(
     host: &Instance,
     api: &Api,
     globals: &GlobalOpts,
-    emit: &mut Emit<'_>,
+    emit: &mut Emit,
     cmd: &Cmd,
 ) -> Result<()> {
     match cmd {
@@ -88,13 +94,18 @@ pub async fn run(
             if let Some(p) = &a.pattern {
                 q = q.with_pattern(p);
             }
-            let window = support::Window::new(globals);
             let ops = api.admin();
-            let (paths, total) = window
-                .counted(ops.unadopted_list(&q), emit.machine(), |p| ops.unadopted_list_page(&q, p))
-                .await?;
-            emit.many(&paths, total, window, "unadopted directories", |table, paths| {
-                for p in paths {
+            let paths = support::fetch(
+                globals,
+                support::Window::new(globals),
+                ops.unadopted_list(&q),
+                |p| ops.unadopted_list_page(&q, p),
+            )
+            .await?;
+            let shown = paths.counted("unadopted directories");
+            let paths = paths.items;
+            emit.list(&paths, shown, |table| {
+                for p in &paths {
                     table.row([p.clone()]);
                 }
             })
@@ -102,13 +113,12 @@ pub async fn run(
 
         Cmd::Adopt(a) => {
             let RepoSlug { owner, name } = &host.slug_of(&a.path.to_string(), &a.path)?;
-            support::confirm_term(
-                emit.term(),
-                a.yes.given(),
-                &format!(
+            support::confirm(
+                a.yes,
+                support::Action::Fragment(&format!(
                     "adopt the directory {}/{} as a repository owned by {}",
                     owner, name, owner
-                ),
+                )),
             )?;
             api.admin().adopt_repository(owner, name).await?;
             emit.done(&format!("adopted repository {owner}/{name}"));
@@ -117,12 +127,11 @@ pub async fn run(
 
         Cmd::Delete(a) => {
             let RepoSlug { owner, name } = &host.slug_of(&a.path.to_string(), &a.path)?;
-            support::confirm_term(
-                emit.term(),
-                a.yes.given(),
-                &format!(
+            support::confirm(
+                a.yes,
+                support::Action::Fragment(&format!(
                     "permanently delete the git directory {owner}/{name} from this server's disk"
-                ),
+                )),
             )?;
             api.admin().delete_unadopted_repository(owner, name).await?;
             emit.done(&format!("deleted the unadopted directory {owner}/{name}"));
@@ -180,10 +189,14 @@ mod tests {
         ));
         let api = testing::api(fake.clone());
         let globals = GlobalOpts::default();
-        let mut buf: Vec<u8> = Vec::new();
+        let buf = crate::output::capture::Buffer::default();
         {
-            let mut emit =
-                Emit::new(&globals, None, &crate::output::Term::piped(), &mut buf).unwrap();
+            let mut emit = testing::emit_into(
+                &globals,
+                crate::cmd::support::FieldTable::REPORTS,
+                &crate::output::Term::piped(),
+                &buf,
+            );
             run(
                 &Instance::alone(testing::BASE).unwrap(),
                 &api,
@@ -194,7 +207,7 @@ mod tests {
             .await
             .unwrap();
         }
-        assert_eq!(String::from_utf8(buf).unwrap(), "ada/restored\nacme/leftover\n");
+        assert_eq!(buf.text(), "ada/restored\nacme/leftover\n");
     }
 
     /// Bug this prevents: `adopt` and `delete` sharing a path or a method. They differ only by
@@ -215,8 +228,13 @@ mod tests {
         ));
         let api = testing::api(fake.clone());
         let globals = GlobalOpts::default();
-        let mut buf: Vec<u8> = Vec::new();
-        let mut emit = Emit::new(&globals, None, &crate::output::Term::piped(), &mut buf).unwrap();
+        let buf = crate::output::capture::Buffer::default();
+        let mut emit = testing::emit_into(
+            &globals,
+            crate::cmd::support::FieldTable::REPORTS,
+            &crate::output::Term::piped(),
+            &buf,
+        );
 
         let one = |yes| One { path: "ada/restored".parse().unwrap(), yes: YesArg { yes } };
         run(
@@ -255,8 +273,13 @@ mod tests {
     async fn delete_refuses_without_yes_when_there_is_no_terminal() {
         let api = testing::api(Arc::new(FakeTransport::new()));
         let globals = GlobalOpts::default();
-        let mut buf: Vec<u8> = Vec::new();
-        let mut emit = Emit::new(&globals, None, &crate::output::Term::piped(), &mut buf).unwrap();
+        let buf = crate::output::capture::Buffer::default();
+        let mut emit = testing::emit_into(
+            &globals,
+            crate::cmd::support::FieldTable::REPORTS,
+            &crate::output::Term::piped(),
+            &buf,
+        );
         let cmd =
             Cmd::Delete(One { path: "ada/restored".parse().unwrap(), yes: YesArg::default() });
         let e = run(&Instance::alone(testing::BASE).unwrap(), &api, &globals, &mut emit, &cmd)

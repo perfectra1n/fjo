@@ -574,7 +574,8 @@ impl Config {
     // ------------------------------------------------------------------- typed getters
 
     /// The configured editor, if any. The full chain, which also reads the environment and
-    /// `core.editor`, is the binary's (`fjo`'s `support::editor`), where a `GitCtx` is to hand.
+    /// `core.editor`, is the binary's (`fjo`'s `support::interact::EditorCmd`), where a `GitCtx`
+    /// is to hand.
     pub fn editor(&self, host: Option<&str>) -> Option<String> {
         self.string(host, "editor")
     }

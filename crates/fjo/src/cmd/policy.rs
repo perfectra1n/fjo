@@ -85,16 +85,16 @@ impl Flag {
 
 /// Flags `--dry-run` refuses on any command: each hands control to something a dry run cannot
 /// preview.
-const DRY_RUN_REFUSED_FLAGS: &[Flag] = &[
-    Flag {
-        id: "web",
-        spelled: "--web",
-        why: "it opens a browser instead of sending anything",
-        // A web *session*, on commands that refuse a dry run as a whole anyway.
-        elsewhere: &["auth export", "auth import", "auth login"],
-    },
-    EDITOR,
-];
+const DRY_RUN_REFUSED_FLAGS: &[Flag] = &[WEB, EDITOR];
+
+/// `-w/--web`, which opens a page instead of doing or printing anything else.
+const WEB: Flag = Flag {
+    id: "web",
+    spelled: "--web",
+    why: "it opens a browser instead of sending anything",
+    // A web *session*, on commands that refuse a dry run as a whole anyway.
+    elsewhere: &["auth export", "auth import", "auth login"],
+};
 
 /// `-e/--editor`, refused by a dry run and by `--no-input` alike.
 const EDITOR: Flag = Flag {
@@ -372,6 +372,9 @@ pub fn check(leaf: &str, matches: &ArgMatches, globals: &GlobalOpts) -> Result<(
              --body-file instead",
         ));
     }
+    if WEB.applies_to(leaf, matches) {
+        crate::cmd::support::no_document(globals, "--web opens a page and prints no document")?;
+    }
     if globals.page.is_some() && leaf.starts_with("raw ") {
         // An operation that has pages has its own `--page`, which clap gives it instead.
         return Err(usage(format!("`fjo {leaf}` has no --page; it does not answer in pages")));
@@ -403,6 +406,21 @@ mod tests {
         check(&parsed.leaf_path(), parsed.leaf(), &globals)
     }
 
+    /// Bug this prevents: `pr view 5 --web --json title` opening a page and leaving the script that
+    /// asked for a document with none.
+    #[test]
+    fn web_and_an_output_flag_are_refused_together() {
+        for flags in [&["--json", "id"][..], &["--jq", "."], &["-t", "x"], &["--csv", "id"]] {
+            for leaf in [&["pr", "view", "5"][..], &["issue", "list"], &["repo", "view"]] {
+                let words = [&["fjo"], leaf, &["--web"], flags].concat();
+                let e = check_argv(&words).expect_err("refused");
+                assert!(e.to_string().starts_with("--web opens a page"), "{words:?}: {e}");
+            }
+        }
+        // There `--web` is a kind of login.
+        check_argv(&["fjo", "auth", "export", "--web", "--jq", "."]).expect("the command answers");
+    }
+
     #[test]
     fn every_refused_leaf_exists_in_the_tree() {
         let mut leaves = Vec::new();
@@ -412,6 +430,60 @@ mod tests {
         }
         for leaf in PAGED {
             assert!(leaves.iter().any(|l| l == leaf), "{leaf} is not a command");
+        }
+    }
+
+    /// Bug this prevents: a list in [`PAGED`] that accepts `--page` and prints page 1 anyway.
+    /// Each serves two items; `--limit 1 --page 2` must show the second and only the second.
+    #[test]
+    fn every_newly_paged_list_shows_the_page_it_was_asked_for() {
+        use crate::cmd::support::testing as t;
+        let two = |a: &str, b: &str| t::one_page(&format!("[{a},{b}]"));
+        let named =
+            |key: &str| two(&format!(r#"{{"{key}":"one"}}"#), &format!(r#"{{"{key}":"two"}}"#));
+        let routes = [
+            (
+                "/api/v1/repos/o/r/hooks",
+                two(r#"{"id":1,"type":"one"}"#, r#"{"id":2,"type":"two"}"#),
+            ),
+            (
+                "/api/v1/repos/o/r/keys",
+                two(r#"{"id":1,"title":"one"}"#, r#"{"id":2,"title":"two"}"#),
+            ),
+            ("/api/v1/user/list_blocked", two(r#"{"block_id":1}"#, r#"{"block_id":2}"#)),
+            ("/api/v1/repos/o/r/issues/7/reactions", named("content")),
+            ("/api/v1/admin/emails", named("email")),
+            ("/api/v1/admin/unadopted", t::one_page(r#"["one","two"]"#)),
+            ("/api/v1/admin/cron", named("name")),
+            ("/api/v1/admin/users", named("login")),
+            ("/api/v1/admin/orgs", named("username")),
+        ];
+        let fake = routes
+            .into_iter()
+            .fold(t::transport(), |f, (path, reply)| t::on(f, "GET", path, reply));
+        let fake = std::sync::Arc::new(fake);
+        for leaf in [
+            &["webhook", "list"][..],
+            &["deploy-key", "list"],
+            &["block", "list"],
+            &["reaction", "list", "--issue", "7"],
+            &["admin", "email", "search"],
+            &["admin", "adopt", "list"],
+            &["admin", "cron", "list"],
+            &["admin", "user", "list"],
+            &["admin", "org", "list"],
+        ] {
+            let mut argv = leaf.to_vec();
+            argv.extend(["--limit", "1", "--page", "2", "--jq", ".[] | tostring"]);
+            let (result, out) = t::run_captured(&argv, fake.clone(), t::checkout);
+            result.unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+            // A block is only a user id and a time: nothing in it can be named.
+            let (first, second) = match leaf[0] {
+                "block" => (r#""block_id":1"#, r#""block_id":2"#),
+                _ => ("one", "two"),
+            };
+            assert!(out.contains(second) && !out.contains(first), "{argv:?} printed {out:?}");
+            assert_eq!(out.lines().count(), 1, "{argv:?} printed {out:?}");
         }
     }
 

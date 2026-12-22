@@ -47,13 +47,12 @@ use forgejo_model::{CombinedStatus, CommitStatus, CommitStatusState};
 use super::common;
 use crate::args::PrSelector;
 use crate::cmd::run_ref::parse_run_url;
-use crate::cmd::support;
+use crate::cmd::support::render::Blank;
+use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
 use crate::output::Term;
-use crate::output::color::autocolor;
 use crate::output::escape;
 use crate::output::table::Table;
-use crate::output::template::funcs::timeago;
 use crate::runtime::Runtime;
 
 /// `gh`'s exit code for "the checks have not finished yet".
@@ -77,7 +76,7 @@ pub struct Args {
     #[arg(value_name = "PR")]
     pub pr: Option<PrSelector>,
 
-    /// Open the pull request's checks in a browser
+    /// Open the pull request, whose page shows the checks, in a browser
     #[arg(short = 'w', long)]
     pub web: bool,
 }
@@ -96,102 +95,91 @@ pub struct StatusArgs {
     pub pr: Option<PrSelector>,
 }
 
-pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    let wanted = support::machine::plan(globals, forgejo_client::fields::FIELDS_COMBINED_STATUS)?;
-    if matches!(wanted, support::machine::Wanted::Listed) {
-        return Ok(());
+pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emit) -> Result<()> {
+    let api = support::api(rt);
+    let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
+
+    if args.web {
+        // The pull request's own page: it is where Forgejo shows the checks, and there is no
+        // page of its own for them.
+        return support::Interact::of(rt).open(&support::WebUrl::from_server(&found.pr.html_url));
     }
-    crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
-        let api = support::api(&rt);
-        let found = common::find(&rt, globals, &api, args.pr.as_ref()).await?;
 
-        if args.web {
-            return support::open_web(&rt, &format!("{}/checks", found.pr.html_url));
-        }
+    let Some(sha) = head_sha(&found.pr) else {
+        return emit.empty(&format!(
+            "#{} has no head commit, so there is nothing to check",
+            found.pr.number
+        ));
+    };
+    let status = combined(&api, &found.slug, &sha).await?;
 
-        let Some(sha) = head_sha(&found.pr) else {
-            support::note(
-                rt.term(),
-                &format!("#{} has no head commit, so there is nothing to check", found.pr.number),
-            );
-            return Ok(());
-        };
-        let status = combined(&api, &found.slug, &sha).await?;
+    let hint = Hint { host: rt.host() };
+    print_checks(emit, &status, &found, hint, &mut crate::output::stderr())?;
+    if status.statuses.is_empty() && !emit.machine() {
+        support::empty_note(rt.term(), "checks");
+    }
+    let repo = RepoRef { host: Some(rt.host().key().into()), slug: found.slug.clone() };
+    finish(verdict(&status), &repo, &found.pr.number.to_string(), &status)
+}
 
-        if let support::machine::Wanted::Machine(m) = &wanted {
-            write_report(
-                Some(m),
-                &status,
-                rt.term(),
-                &found,
-                Hint { host: rt.host() },
-                &mut support::writer(globals)?,
-                &mut std::io::sink(),
-            )?;
-        } else {
-            write_report(
-                None,
-                &status,
-                rt.term(),
-                &found,
-                Hint { host: rt.host() },
-                &mut support::Sink::new(globals),
-                &mut crate::output::stderr(),
-            )?;
-            if status.statuses.is_empty() {
-                support::empty_note(rt.term(), "checks");
-            }
-        }
-        let repo = RepoRef { host: Some(rt.host().key().into()), slug: found.slug.clone() };
-        finish(verdict(&status), &repo, &found.pr.number.to_string(), &status)
+pub async fn run_status(
+    rt: &Runtime,
+    globals: &GlobalOpts,
+    args: &StatusArgs,
+    emit: &mut Emit,
+) -> Result<()> {
+    let api = support::api(rt);
+    let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
+
+    let checks = status_for(&api, &found, !emit.machine()).await;
+
+    let shown = escape::shown(emit.term(), found.pr.clone())?;
+    emit.one_text(&found.pr, |term| {
+        let mut view = common::detail(&shown, term, false);
+        let mut table = Table::new(term);
+        table.row([
+            "mergeable".to_owned(),
+            if found.pr.merged {
+                "already merged".to_owned()
+            } else if found.pr.mergeable {
+                "yes".to_owned()
+            } else {
+                "no (conflict or merge rule)".to_owned()
+            },
+        ]);
+        table.row([
+            "checks".to_owned(),
+            match &checks {
+                Some(s) if s.statuses.is_empty() => "none configured".to_owned(),
+                Some(s) => summary(s),
+                None => "unknown".to_owned(),
+            },
+        ]);
+        table.row(["comments".to_owned(), found.pr.comments.to_string()]);
+        table.row(["review comments".to_owned(), found.pr.review_comments.to_string()]);
+        view.push('\n');
+        view.push_str(&table.render_to_string());
+        view
     })
 }
 
-pub fn run_status(globals: &GlobalOpts, args: &StatusArgs) -> Result<()> {
-    let wanted = support::machine::plan(globals, forgejo_client::fields::FIELDS_PULL_REQUEST)?;
-    if matches!(wanted, support::machine::Wanted::Listed) {
-        return Ok(());
+/// What `pr checks` prints: the selected document alone, or the table with its summary and hint,
+/// which go to `stderr` when stdout is not a terminal ([`report`]).
+fn print_checks(
+    emit: &mut Emit,
+    status: &CombinedStatus,
+    found: &common::Found,
+    hint: Hint<'_>,
+    stderr: &mut impl Write,
+) -> Result<()> {
+    if emit.machine() {
+        return emit.json(status);
     }
-    crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
-        let api = support::api(&rt);
-        let found = common::find(&rt, globals, &api, args.pr.as_ref()).await?;
-
-        let checks =
-            status_for(&api, &found, !matches!(wanted, support::machine::Wanted::Machine(_))).await;
-
-        common::emit_or(&rt, globals, &wanted, &found.pr, || {
-            let mut out = support::Sink::new(globals);
-            let pr = escape::shown(rt.term(), found.pr.clone())?;
-            out.write_all(common::detail(&pr, rt.term(), false).as_bytes())?;
-            let mut table = Table::new(rt.term());
-            table.row([
-                "mergeable".to_owned(),
-                if found.pr.merged {
-                    "already merged".to_owned()
-                } else if found.pr.mergeable {
-                    "yes".to_owned()
-                } else {
-                    "no (conflict or merge rule)".to_owned()
-                },
-            ]);
-            table.row([
-                "checks".to_owned(),
-                match &checks {
-                    Some(s) if s.statuses.is_empty() => "none configured".to_owned(),
-                    Some(s) => summary(s),
-                    None => "unknown".to_owned(),
-                },
-            ]);
-            table.row(["comments".to_owned(), found.pr.comments.to_string()]);
-            table.row(["review comments".to_owned(), found.pr.review_comments.to_string()]);
-            out.write_all(b"\n")?;
-            out.write_all(table.render_to_string().as_bytes())?;
-            out.flush()?;
-            Ok(())
-        })
-    })
+    let (out, err) = report(status, emit.term(), found, hint);
+    emit.text(&out)?;
+    stderr.write_all(err.as_bytes())?;
+    stderr.flush()?;
+    Ok(())
 }
 
 /// The combined status, but only when something is going to print it.
@@ -202,9 +190,9 @@ pub fn run_status(globals: &GlobalOpts, args: &StatusArgs) -> Result<()> {
 ///   should still get the pull request's state and mergeability rather than an error — which is
 ///   why this answers `Option` and not `Result`.
 /// * Bug this prevents: `fjo pr status --json state` paying for a status request that only the
-///   human table reads. `emit_or` renders the pull request alone on the machine path, and
-///   `pr status --json` is precisely the shape a script polls in a loop, so that wasted call was
-///   being made once a second.
+///   human table reads. The machine path prints the pull request alone, and `pr status --json`
+///   is precisely the shape a script polls in a loop, so that wasted call was being made once a
+///   second.
 ///
 /// Takes a bare [`Api`] rather than the [`Runtime`] it comes from, so a `FakeTransport` test can
 /// assert the request this does *not* make without a network or a config file.
@@ -216,41 +204,31 @@ async fn status_for(api: &Api, found: &common::Found, wanted: bool) -> Option<Co
     combined(api, &found.slug, &sha).await.ok()
 }
 
-/// Write what `pr checks` prints: the document through `machine` when there is one, otherwise the
-/// table, the summary line and the `next:` hint.
+/// What `pr checks` prints for a human, as `(stdout, stderr)`: the table, the summary line and
+/// the `next:` hint.
 ///
-/// One function for both paths so a test can hold the machine bytes against the human ones: the
-/// summary and the hint are human output only, and a script parsing `--json` must see exactly
-/// the document it always did.
+/// The summary and the hint are human output only: under `--json` the command emits the combined
+/// status alone, so a script parsing it sees exactly the document it always did.
 ///
 /// Where the summary and hint go depends on the layout, the same switch that makes the table TSV:
-/// on a terminal they follow the table on `out`; piped, `out` stays pure TSV (`fjo pr checks |
-/// cut -f2` keeps working, as it does with `gh`) and they go to `err` instead, which an agent
+/// on a terminal they follow the table on stdout; piped, stdout stays pure TSV (`fjo pr checks |
+/// cut -f2` keeps working, as it does with `gh`) and they go to stderr instead, which an agent
 /// capturing both streams still reads.
-fn write_report(
-    machine: Option<&support::machine::Triad>,
+fn report(
     status: &CombinedStatus,
     term: &Term,
     found: &common::Found,
     hint: Hint<'_>,
-    out: &mut impl Write,
-    err: &mut impl Write,
-) -> Result<()> {
-    if let Some(m) = machine {
-        return m.render(support::to_value(status)?, term, out);
-    }
-    out.write_all(render(status, term).as_bytes())?;
+) -> (String, String) {
+    let mut out = render(status, term);
     let footer = footer(status, hint, &found.slug, found.index());
     if term.tty {
-        out.write_all(footer.as_bytes())?;
-        out.flush()?;
+        out.push_str(&footer);
+        (out, String::new())
     } else {
-        out.flush()?;
         // No blank separator line on stderr: there is no table above it to set the summary off from.
-        err.write_all(footer.trim_start_matches('\n').as_bytes())?;
-        err.flush()?;
+        (out, footer.trim_start_matches('\n').to_owned())
     }
-    Ok(())
 }
 
 /// The commit the checks are attached to.
@@ -360,8 +338,8 @@ pub(crate) fn render(status: &CombinedStatus, term: &Term) -> String {
     for check in &status.statuses {
         t.row([
             display_name(check),
-            autocolor(term, &state_word(check)),
-            check.updated_at.map(|ts| timeago(&ts.to_string())).unwrap_or_default(),
+            support::render::state_cell(term, state_word(check)),
+            support::render::ago(check.updated_at.as_ref(), Blank::Empty),
             check.target_url.clone(),
         ]);
     }
@@ -419,7 +397,7 @@ fn is_own_actions_run(check: &CommitStatus, host: &Instance, slug: &RepoSlug) ->
 /// What the human view prints after the table: the summary line and, when `fjo ci` can help,
 /// one `next:` line.
 ///
-/// On a terminal this follows the table on stdout; piped, [`write_report`] sends it to stderr so
+/// On a terminal this follows the table on stdout; piped, [`report`] sends it to stderr so
 /// stdout stays pure TSV. Printed before [`finish`] turns the verdict into an error, so a pending
 /// or failed run still shows it. Empty when there are no checks, which keeps that path's output
 /// as it was.
@@ -473,7 +451,7 @@ fn display_name(check: &CommitStatus) -> String {
     if check.context.trim().is_empty() { check.description.clone() } else { check.context.clone() }
 }
 
-/// The state as a word `autocolor` recognises.
+/// The state as a word `render::state_cell` colours.
 fn state_word(check: &CommitStatus) -> String {
     match tally(check) {
         // An empty status is Forgejo's "queued but not started", and printing nothing there makes
@@ -501,6 +479,21 @@ mod tests {
     use crate::cmd::support::testing;
     use forgejo_model::CommitStatusState;
 
+    /// Bug this prevents: a pull request with no head commit leaving an earlier run's checks in
+    /// `--output`'s file, read by a script as this pull request's.
+    #[test]
+    fn a_pull_request_with_no_head_replaces_an_old_output_file() {
+        let fake = testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/pulls/5",
+            forgejo_core::http::transport::Canned::json(200, r#"{"number":5}"#),
+        );
+        let argv = ["pr", "checks", "5", "-R", "o/r"];
+        let saved = testing::saved_over_stale(&argv, &std::sync::Arc::new(fake), testing::checkout);
+        assert_eq!(saved, "");
+    }
+
     fn check(context: &str, state: &str) -> CommitStatus {
         CommitStatus {
             context: context.to_owned(),
@@ -520,9 +513,9 @@ mod tests {
     }
 
     /// Bug this prevents — the reported one. `fjo pr status --json state` fetched the combined
-    /// commit status and then threw it away: `emit_or` prints the pull request alone on the
-    /// machine path, and the status only ever reaches the human table. `pr status --json` is
-    /// exactly the shape a script polls in a loop, so that was a wasted request once a second.
+    /// commit status and then threw it away: the machine path prints the pull request alone, and
+    /// the status only ever reaches the human table. `pr status --json` is exactly the shape a
+    /// script polls in a loop, so that was a wasted request once a second.
     #[tokio::test]
     async fn the_machine_path_does_not_fetch_checks_it_will_not_print() {
         let head = forgejo_model::PrBranchInfo {
@@ -715,10 +708,7 @@ mod tests {
 
     /// `(stdout, stderr)` of the human path under `term`.
     fn streams(s: &CombinedStatus, term: &Term) -> (String, String) {
-        let (mut out, mut err) = (Vec::new(), Vec::new());
-        let hint = Hint { host: &host() };
-        write_report(None, s, term, &found(), hint, &mut out, &mut err).unwrap();
-        (String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
+        report(s, term, &found(), Hint { host: &host() })
     }
 
     /// Bug this prevents: `fjo pr checks | cut -f2` choking on a summary line that is not TSV.
@@ -856,36 +846,21 @@ mod tests {
     }
 
     /// `--json` is a contract with scripts: the summary line and the hint are human output, and
-    /// the machine bytes must be exactly the document `support::machine::emit` always wrote.
+    /// the machine output is the selected document and nothing else, on either stream.
     #[test]
     fn json_output_carries_no_summary_and_no_hint() {
         let s = status(vec![actions("ci / test", "failure", 6442), check("lint", "pending")]);
-        let globals = GlobalOpts::default();
-        let triad = support::machine::Triad::compile(
-            &globals,
-            Some(vec!["state".to_owned(), "statuses".to_owned()]),
-        )
-        .unwrap();
-
-        let mut via_report = Vec::new();
-        let mut err = Vec::new();
-        write_report(
-            Some(&triad),
-            &s,
-            &Term::piped(),
-            &found(),
-            Hint { host: &host() },
-            &mut via_report,
-            &mut err,
-        )
-        .unwrap();
-        assert!(err.is_empty(), "--json writes no summary or hint to stderr either");
-        let mut before = Vec::new();
-        triad.render(support::to_value(&s).unwrap(), &Term::piped(), &mut before).unwrap();
-        assert_eq!(via_report, before, "--json must be byte-identical to the old path");
-
-        let text = String::from_utf8(via_report).unwrap();
-        assert!(!text.contains("passed,") && !text.contains("next:"), "{text}");
+        let table = support::FieldTable::Model(forgejo_client::fields::FIELDS_COMBINED_STATUS);
+        let globals = support::testing::json_globals("state,statuses");
+        for term in [Term::piped(), Term::tty(120)] {
+            let mut stderr = Vec::new();
+            let text = support::testing::emitted(&globals, table, &term, |emit| {
+                print_checks(emit, &s, &found(), Hint { host: &host() }, &mut stderr)
+            });
+            assert!(stderr.is_empty(), "--json writes no summary or hint to stderr either");
+            let document: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(document, serde_json::json!({"state": s.state, "statuses": s.statuses}));
+        }
     }
 
     /// No checks keeps printing nothing on stdout: the "no checks" note is stderr's job.

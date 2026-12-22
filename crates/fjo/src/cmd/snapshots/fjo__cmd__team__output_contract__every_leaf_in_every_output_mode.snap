@@ -1,0 +1,94 @@
+---
+source: crates/fjo/src/cmd/team.rs
+expression: "t::output_report(&runs, &Arc::new(fake), t::checkout)"
+---
+$ fjo team list acme
+3	core	write	repo.code		Maintainers
+-> ok
+
+$ fjo team list acme --json id,name
+[{"id":3,"name":"core"}]
+-> ok
+
+$ fjo team list acme --jq .[].name
+core
+-> ok
+
+$ fjo team list acme --json
+can_create_org_repo
+description
+id
+includes_all_repositories
+name
+organization
+permission
+units
+units_map
+-> ok
+
+$ fjo team list empty
+-> ok
+
+$ fjo team list empty --json id
+[]
+-> ok
+
+$ fjo team view acme core
+name	core
+id	3
+description	Maintainers
+permission	write
+units	repo.code
+all repositories	no
+can create repos	yes
+unit repo.code	write
+unit repo.wiki	none
+-> ok
+
+$ fjo team view acme core --json name,permission
+{"name":"core","permission":"write"}
+-> ok
+
+$ fjo team create acme core --jq .id
+3
+-> ok
+
+$ fjo team edit acme core -d Maintainers
+name	core
+id	3
+description	Maintainers
+permission	write
+units	repo.code
+all repositories	no
+can create repos	yes
+unit repo.code	write
+unit repo.wiki	none
+-> ok
+
+$ fjo team delete acme core --yes
+-> ok
+
+$ fjo team delete acme core --yes --json id
+-> exit 2: this command reports what it changed on stderr and prints no document, so there are no --json fields to select; drop --json
+
+$ fjo team member list acme core
+ada	Ada L	ada@acme.test
+-> ok
+
+$ fjo team member list acme core --json login
+[{"login":"ada"}]
+-> ok
+
+$ fjo team member add acme core ada
+-> ok
+
+$ fjo team member add acme core ada --jq .
+-> exit 2: this command reports what it changed on stderr and prints no document, so --jq has nothing to work on; drop --jq
+
+$ fjo team repo list acme core
+acme/anvil	private	Heavy
+-> ok
+
+$ fjo team repo list acme core --jq .[].full_name
+acme/anvil
+-> ok

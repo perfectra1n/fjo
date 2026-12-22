@@ -21,6 +21,7 @@ use forgejo_core::web::{LoginStep, WebClient, WebCredential, login, session};
 
 use crate::cmd::auth::common::{Setup, warn};
 use crate::cmd::support::usage;
+use crate::global::GlobalOpts;
 
 pub struct Ctx<'a> {
     pub key: HostKey,
@@ -35,7 +36,7 @@ pub struct Ctx<'a> {
     pub tls: TlsPolicy,
 }
 
-pub fn run(mut setup: Setup, ctx: Ctx<'_>) -> Result<()> {
+pub fn run(globals: &GlobalOpts, mut setup: Setup, ctx: Ctx<'_>) -> Result<()> {
     let client = crate::runtime::web_client(&setup.hosts, &ctx.url, ctx.tls)?;
     let user = ask_user(&ctx)?;
 
@@ -50,11 +51,12 @@ pub fn run(mut setup: Setup, ctx: Ctx<'_>) -> Result<()> {
     store(&mut setup, &ctx.key, &cred)?;
 
     let when = cred.remember_expires_at.strftime("%Y-%m-%d");
-    crate::cmd::support::say(format!(
+    let mut emit = crate::cmd::support::Emit::plain(globals);
+    emit.line(&format!(
         "✓ web session for {} on {} stored; it lapses on {when}",
         cred.user, ctx.key
     ))?;
-    crate::cmd::support::say(format!(
+    emit.line(&format!(
         "  renew it with `{}`",
         forgejo_core::error::render::login_command(&ctx.key.to_string(), "--with-password")
     ))

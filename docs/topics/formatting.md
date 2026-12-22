@@ -46,6 +46,11 @@ such as the files of a pull request, are shown whole unless `--limit` or `--page
 given. A command that is not a list refuses `--page`. For `fjo raw`, `--page N` goes after the
 operation and is the server's own page N.
 
+`pr list` and `repo list` filter some of their rows here rather than on the server
+(`--head`, `--search`, `--fork`, `--topic`, …), and count their pages in the rows that
+match: `--page 2` is the second `--limit` matching rows, so `--page 1` is exactly what
+the list shows without `--page`.
+
 ## The --dry-run report
 
 `--dry-run` stops at the first write and prints it, then exits 0:

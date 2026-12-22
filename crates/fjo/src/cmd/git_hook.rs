@@ -44,15 +44,13 @@
 //! `fjo raw` kept working. Guessing wrong costs one 404 that names the hook.
 
 use clap::{Args as ClapArgs, Subcommand};
-use forgejo_client::Api;
 use forgejo_client::forgejo_model::{EditGitHookOption, GitHook};
-use forgejo_core::error::Result;
+use forgejo_core::error::{Error, Result};
 
 use crate::args::YesArg;
-use crate::cmd::support::{self, Emit, Json};
+use crate::cmd::support::{self, Emit, FieldTable, Prepared};
 use crate::global::GlobalOpts;
 use crate::output::Table;
-use crate::runtime::Runtime;
 
 /// The git hooks Forgejo ships. Advisory — see the module comment.
 pub const KNOWN_HOOKS: &[&str] = &["pre-receive", "update", "post-receive"];
@@ -142,21 +140,14 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         return Err(delete_is_not_what_it_sounds_like(&a.hook));
     }
 
-    let op = match &args.command {
-        Cmd::List => OP_LIST,
-        Cmd::View(_) => OP_ONE,
-        Cmd::Edit(_) => OP_EDIT,
+    let table = match &args.command {
+        Cmd::List => FieldTable::Op(OP_LIST),
+        Cmd::View(_) => FieldTable::Op(OP_ONE),
+        Cmd::Edit(_) => FieldTable::Op(OP_EDIT),
         // A 204 with no body: there are no fields to select from.
-        Cmd::Disable(_) | Cmd::Delete(_) => "",
+        Cmd::Disable(_) | Cmd::Delete(_) => FieldTable::REPORTS,
     };
-    let fields = if op.is_empty() {
-        None
-    } else {
-        match Json::resolve(globals, op)? {
-            Json::Listed => return Ok(()),
-            Json::Fields(f) => f,
-        }
-    };
+    let Prepared::Ready(emit) = Emit::prepare(globals, table)? else { return Ok(()) };
 
     // Where `edit`'s script comes from is settled before the runtime exists, for the same reason
     // `deploy-key add` reads its key here: an unreadable file should be reported as an unreadable
@@ -168,23 +159,26 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         _ => None,
     };
 
-    crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
-        let api = Api::new(rt.client().clone());
+    support::in_runtime(globals, emit, async |rt, emit| {
+        // Settled again now that the host's `prompt` setting is in the session, and still before
+        // any request.
+        let given = match (given, &args.command) {
+            (Some(source), Cmd::Edit(a)) => Some(source.settle(support::can_prompt(rt), &a.hook)?),
+            (given, _) => given,
+        };
+        let api = support::api(rt);
         let slug = rt.repo(globals)?.slug.clone();
-        let mut out = support::Sink::new(globals);
 
         match &args.command {
             Cmd::List => {
-                let mut hooks = api.repo().list_git_hooks(&slug.owner, &slug.name).await?;
-                let mut emit = Emit::new(globals, fields, rt.term(), &mut out)?;
+                let hooks = api.repo().list_git_hooks(&slug.owner, &slug.name).await?;
                 // Not paginated: the route answers with the whole fixed set in one response.
-                let total = hooks.len() as u64;
-                let window = support::Window::whole(globals);
-                window.apply_vec(&mut hooks);
-                emit.many(&hooks, Some(total), window, "git hooks", |table, hooks| {
+                let hooks = support::Window::whole(globals).of_whole(hooks);
+                let shown = hooks.counted("git hooks");
+                let hooks = hooks.items;
+                emit.list(&hooks, shown, |table| {
                     table.headers(["NAME", "ACTIVE", "SCRIPT"]);
-                    for h in hooks {
+                    for h in &hooks {
                         table.row([h.name.clone(), active(h).to_owned(), summary(h)]);
                     }
                 })
@@ -192,19 +186,15 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 
             Cmd::View(a) => {
                 let hook = api.repo().get_git_hook(&slug.owner, &slug.name, &a.hook).await?;
-                if globals.wants_machine_output() {
-                    let mut emit = Emit::new(globals, fields, rt.term(), &mut out)?;
+                if emit.machine() {
                     return emit.one(&hook, |t| detail(t, &hook));
                 }
                 // The human rendering of a script is the script. See the module comment.
                 if hook.content.is_empty() {
-                    support::note(
-                        rt.term(),
-                        &format!("{} is not active: its script is empty", hook.name),
-                    );
-                    return Ok(());
+                    return emit
+                        .empty(&format!("{} is not active: its script is empty", hook.name));
                 }
-                write_verbatim(&mut out, &hook.content)
+                emit.text(&verbatim(&hook.content))
             }
 
             Cmd::Edit(a) => {
@@ -212,30 +202,30 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                     Source::Text(t) => t.clone(),
                     // Both the explicit `-e` and the interactive fallback need what is there
                     // now, which is the second call that makes this more than a renamed PATCH.
-                    Source::Editor => {
+                    // (`settle` has turned the fallback into one or the other.)
+                    Source::Editor | Source::Asked => {
                         let current =
                             api.repo().get_git_hook(&slug.owner, &slug.name, &a.hook).await?;
                         // `.sh`, so the editor highlights what is, in fact, a shell script.
-                        let editor = support::editor::command(&rt)?;
-                        support::interact::edit_text(&editor, &seed(&current), "sh")?
+                        support::Interact::of(rt).edit(&seed(&current), support::Ext::Shell)?
                     }
                 };
                 let body = EditGitHookOption { content: Some(content) };
                 let hook =
                     api.repo().edit_git_hook(&slug.owner, &slug.name, &a.hook, &body).await?;
-                let mut emit = Emit::new(globals, fields, rt.term(), &mut out)?;
                 emit.done(&format!("{} is now {} ({})", hook.name, active(&hook), summary(&hook)));
                 emit.one(&hook, |t| detail(t, &hook))
             }
 
             Cmd::Disable(a) => {
-                let emit = Emit::new(globals, fields, rt.term(), &mut out)?;
                 // Worded as what it is. "delete the pre-receive hook" would be a confirmation
                 // for something that is not about to happen.
-                support::confirm_term(
-                    emit.term(),
-                    a.yes.given(),
-                    &format!("empty the {} git hook on {slug}, so it stops running", a.hook),
+                support::confirm(
+                    a.yes,
+                    support::Action::Fragment(&format!(
+                        "empty the {} git hook on {slug}, so it stops running",
+                        a.hook
+                    )),
                 )?;
                 api.repo().delete_git_hook(&slug.owner, &slug.name, &a.hook).await?;
                 emit.done(&format!(
@@ -251,13 +241,19 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     })
 }
 
-/// Where `edit`'s new script comes from, settled from the flags alone.
-#[derive(Debug, PartialEq)]
+/// Where `edit`'s new script comes from, settled from the flags alone, then again once the
+/// host's configuration is known ([`Source::settle`]).
+#[derive(Debug, Clone, PartialEq)]
 enum Source {
     /// `-b` or `-F`: the script is already in hand.
     Text(String),
-    /// `-e`, or the interactive fallback: fetch the current script and open an editor on it.
+    /// `-e`, or the interactive fallback once allowed: fetch the current script and open an
+    /// editor on it.
     Editor,
+    /// No script was given and a prompt may appear as far as the flags, the environment and the
+    /// terminal say. Whether the host's `prompt = "disabled"` forbids it is known only once the
+    /// runtime has loaded the configuration.
+    Asked,
 }
 
 impl Source {
@@ -277,20 +273,40 @@ impl Source {
         }
         if args.editor {
             // The one rule for opening an editor: refused only for a dry run of a write or
-            // `--no-input`, each saying why.
-            // The host's `prompt = "disabled"` is checked when the editor opens, once the
-            // configuration is loaded; everything else is known now.
-            support::interact::editor_allowed(false)?;
+            // `--no-input`, each saying why. The host's `prompt = "disabled"` is checked by
+            // `settle`, once the configuration is loaded; everything else is known now.
+            support::interact::editor_allowed()?;
             return Ok(Self::Editor);
         }
         if support::may_prompt() {
-            return Ok(Self::Editor);
+            return Ok(Self::Asked);
         }
-        Err(support::usage(format!(
-            "{} needs a script; pass -b/--body, -F/--body-file (- reads stdin), or -e/--editor",
-            args.hook
-        )))
+        Err(no_script(&args.hook))
     }
+
+    /// Settle what the flags left open, once the runtime has put the host's `prompt` setting in
+    /// the session and before any request: `-e` is refused as every editor is (`--no-input`, the
+    /// host's `prompt = "disabled"`), and the interactive fallback becomes the editor only when
+    /// `may_prompt` (the host's own gate) allows it.
+    fn settle(self, may_prompt: bool, hook: &str) -> Result<Self> {
+        match self {
+            Self::Text(_) => Ok(self),
+            Self::Editor => {
+                support::interact::editor_allowed()?;
+                Ok(self)
+            }
+            Self::Asked if may_prompt => Ok(Self::Editor),
+            Self::Asked => Err(no_script(hook)),
+        }
+    }
+}
+
+/// The refusal for `edit` with no script and no way to ask for one, naming the three ways to give
+/// it.
+fn no_script(hook: &str) -> Error {
+    support::usage(format!(
+        "{hook} needs a script; pass -b/--body, -F/--body-file (- reads stdin), or -e/--editor"
+    ))
 }
 
 /// What the editor opens on: the script that is running now, or a shebang for an empty hook.
@@ -306,13 +322,8 @@ fn seed(current: &GitHook) -> String {
 ///
 /// Adding the newline unconditionally would change the bytes of a script that already ends in
 /// one; omitting it entirely leaves a shell prompt glued to the last line of output.
-fn write_verbatim(out: &mut impl std::io::Write, content: &str) -> Result<()> {
-    out.write_all(content.as_bytes())?;
-    if !content.ends_with('\n') {
-        out.write_all(b"\n")?;
-    }
-    out.flush()?;
-    Ok(())
+fn verbatim(content: &str) -> String {
+    if content.ends_with('\n') { content.to_owned() } else { format!("{content}\n") }
 }
 
 fn active(h: &GitHook) -> &'static str {
@@ -387,9 +398,7 @@ mod tests {
     /// unrunnable line, and nothing about the output would say it had been mangled.
     #[test]
     fn view_writes_the_script_verbatim_rather_than_through_a_table() {
-        let mut buf: Vec<u8> = Vec::new();
-        write_verbatim(&mut buf, SCRIPT).unwrap();
-        assert_eq!(String::from_utf8(buf).unwrap(), SCRIPT);
+        assert_eq!(verbatim(SCRIPT), SCRIPT);
 
         // ...and the table it is deliberately not going through would have flattened it.
         let mut table = Table::new(&crate::output::Term::piped());
@@ -403,9 +412,7 @@ mod tests {
     /// a byte the server does not hold.
     #[test]
     fn a_script_without_a_trailing_newline_gains_exactly_one() {
-        let mut buf: Vec<u8> = Vec::new();
-        write_verbatim(&mut buf, "echo hi").unwrap();
-        assert_eq!(String::from_utf8(buf).unwrap(), "echo hi\n");
+        assert_eq!(verbatim("echo hi"), "echo hi\n");
     }
 
     #[tokio::test]
@@ -420,21 +427,23 @@ mod tests {
         let hooks = api.repo().list_git_hooks("acme", "widget").await.unwrap();
         assert_eq!(fake.calls().len(), 1);
 
-        let human =
-            testing::captured(&GlobalOpts::default(), None, &crate::output::Term::piped(), |e| {
-                e.many(
+        let human = testing::emitted(
+            &GlobalOpts::default(),
+            crate::cmd::support::FieldTable::REPORTS,
+            &crate::output::Term::piped(),
+            |e| {
+                e.list(
                     &hooks,
-                    None,
-                    crate::cmd::support::Window::ALL,
-                    "git hooks",
-                    |table, hooks| {
+                    crate::cmd::support::Shown::counted("git hooks").total(None),
+                    |table| {
                         table.headers(["NAME", "ACTIVE", "SCRIPT"]);
-                        for h in hooks {
+                        for h in &hooks {
                             table.row([h.name.clone(), active(h).to_owned(), summary(h)]);
                         }
                     },
                 )
-            });
+            },
+        );
         assert_eq!(
             human,
             "pre-receive\tactive\t4 lines\nupdate\tinactive\tempty\npost-receive\tinactive\tempty\n"
@@ -444,16 +453,18 @@ mod tests {
     /// An empty result set is exit 0 with nothing on stdout, per `docs/porcelain-conventions.md`.
     #[test]
     fn a_repository_with_no_hooks_is_success_not_an_error() {
-        let human =
-            testing::captured(&GlobalOpts::default(), None, &crate::output::Term::piped(), |e| {
-                e.many::<GitHook>(
+        let human = testing::emitted(
+            &GlobalOpts::default(),
+            crate::cmd::support::FieldTable::REPORTS,
+            &crate::output::Term::piped(),
+            |e| {
+                e.list::<GitHook>(
                     &[],
-                    None,
-                    crate::cmd::support::Window::ALL,
-                    "git hooks",
-                    |_, _| unreachable!(),
+                    crate::cmd::support::Shown::counted("git hooks"),
+                    |_| unreachable!(),
                 )
-            });
+            },
+        );
         assert_eq!(human, "");
     }
 
@@ -555,6 +566,20 @@ mod tests {
         assert!(e.to_string().contains("--no-input"), "{e}");
     }
 
+    /// The interactive fallback is settled again once the host's configuration is known: its
+    /// `prompt = "disabled"` turns it into the same refusal, naming the flags.
+    #[test]
+    fn the_editor_fallback_is_refused_when_the_host_disables_prompts() {
+        let e = Source::Asked.settle(false, "update").unwrap_err();
+        assert_eq!(e.exit_code(), 2);
+        for flag in ["-b/--body", "-F/--body-file", "-e/--editor"] {
+            assert!(e.to_string().contains(flag), "{e}");
+        }
+        assert_eq!(Source::Asked.settle(true, "update").unwrap(), Source::Editor);
+        let text = Source::Text("exit 0".into());
+        assert_eq!(text.clone().settle(false, "update").unwrap(), text);
+    }
+
     /// Bug this prevents: an editor seeded with an empty buffer for an inactive hook, so the
     /// script the user writes has no shebang and the server never runs it.
     #[test]
@@ -619,5 +644,77 @@ mod tests {
             Root::try_parse_from(["git-hook", "edit", "update", "-b", "x", "-F", "f"]).is_err()
         );
         assert!(Root::try_parse_from(["git-hook", "edit", "update", "-e", "-F", "f"]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod output_contract {
+    use std::sync::Arc;
+
+    use forgejo_core::http::transport::Canned;
+
+    use crate::cmd::support::testing as t;
+
+    const HOOKS: &str = r##"[{"name":"pre-receive","is_active":true,"content":"#!/bin/sh\nexit 0"},{"name":"update","is_active":false,"content":""}]"##;
+    const PRE: &str = r##"{"name":"pre-receive","is_active":true,"content":"#!/bin/sh\nexit 0"}"##;
+    const UPDATE: &str = r#"{"name":"update","is_active":false,"content":""}"#;
+
+    /// Human (piped), `--json <fields>`, `--jq` and bare `--json`, per leaf.
+    #[test]
+    fn every_leaf_in_every_output_mode() {
+        let fake =
+            t::on(t::transport(), "GET", "/api/v1/repos/o/r/hooks/git", Canned::json(200, HOOKS));
+        let fake =
+            t::on(fake, "GET", "/api/v1/repos/o/r/hooks/git/pre-receive", Canned::json(200, PRE));
+        let fake =
+            t::on(fake, "GET", "/api/v1/repos/o/r/hooks/git/update", Canned::json(200, UPDATE));
+        let fake =
+            t::on(fake, "PATCH", "/api/v1/repos/o/r/hooks/git/pre-receive", Canned::json(200, PRE));
+        let fake = t::on(fake, "DELETE", "/api/v1/repos/o/r/hooks/git/update", t::empty());
+
+        let runs: [&[&str]; 13] = [
+            &["git-hook", "list"],
+            &["git-hook", "list", "--json", "name,is_active"],
+            &["git-hook", "list", "--jq", ".[].name"],
+            &["git-hook", "list", "--json"],
+            &["git-hook", "view", "pre-receive"],
+            &["git-hook", "view", "pre-receive", "--json", "content"],
+            &["git-hook", "view", "update"],
+            &["git-hook", "edit", "pre-receive", "-b", "exit 0"],
+            &["git-hook", "edit", "pre-receive", "-b", "exit 0", "--jq", ".is_active"],
+            &["git-hook", "edit", "pre-receive", "-b", "exit 0", "--json"],
+            &["git-hook", "disable", "update", "--yes"],
+            &["git-hook", "disable", "update", "--yes", "--json", "name"],
+            &["git-hook", "delete", "update"],
+        ];
+        let fake = Arc::new(fake);
+        insta::assert_snapshot!(t::output_report(&runs, &fake, t::checkout));
+
+        // `--output` gets what stdout would have, and stdout gets nothing.
+        let (printed, saved) =
+            t::printed_and_saved(&["git-hook", "view", "pre-receive"], &fake, t::checkout);
+        assert_eq!(printed, saved);
+        assert!(!saved.is_empty());
+        let (printed, saved) = t::printed_and_saved(&["git-hook", "list"], &fake, t::checkout);
+        assert_eq!(printed, saved);
+        assert!(!saved.is_empty());
+
+        // Bug this prevents: an empty script leaving an earlier run's script in `--output`'s
+        // file, where a script would install it as this hook's.
+        assert_eq!(t::saved_over_stale(&["git-hook", "view", "update"], &fake, t::checkout), "");
+    }
+
+    /// Bug this prevents: the host's `prompt = "disabled"` being read only once the editor was
+    /// about to open, after the `GET` of the current script, because whether an editor may open
+    /// was settled before the runtime (and so the host's setting) existed.
+    #[test]
+    fn the_hosts_prompt_setting_refuses_the_editor_before_any_request() {
+        let fake = Arc::new(t::transport());
+        crate::runtime::testing::configure("prompt", "disabled");
+        let e = t::run_argv(&["git-hook", "edit", "update", "-e"], Arc::clone(&fake), t::checkout)
+            .unwrap_err();
+        assert_eq!(e.exit_code(), 2, "{e}");
+        assert!(e.to_string().contains("prompt = \"disabled\""), "{e}");
+        assert!(fake.calls().is_empty(), "sent {:?}", fake.calls());
     }
 }

@@ -1,0 +1,296 @@
+---
+source: crates/fjo/src/cmd/issue/ops.rs
+expression: "t::output_report(&runs, &Arc::new(fake), t::checkout)"
+---
+$ fjo issue list
+#42	open	It broke	bug	—
+-> ok
+
+$ fjo issue list --json number,title
+[{"number":42,"title":"It broke"}]
+-> ok
+
+$ fjo issue list --jq .[].title
+It broke
+-> ok
+
+$ fjo issue list --json
+assets
+assignee
+assignees
+body
+closed_at
+comments
+created_at
+due_date
+html_url
+id
+is_locked
+labels
+milestone
+number
+original_author
+original_author_id
+pin_order
+pull_request
+ref
+repository
+state
+title
+updated_at
+url
+user
+-> ok
+
+$ fjo issue list -R o/empty
+-> ok
+
+$ fjo issue list -R o/empty --json number
+[]
+-> ok
+
+$ fjo issue view 42
+It broke #42
+open • opened by alice • 1 comment
+Labels: bug
+Milestone: 1.0
+Assignees: bob
+
+# Steps
+
+- one
+
+https://forge.test/o/r/issues/42
+-> ok
+
+$ fjo issue view 42 -c
+It broke #42
+open • opened by alice • 1 comment
+Labels: bug
+Milestone: 1.0
+Assignees: bob
+
+# Steps
+
+- one
+
+No comments.
+
+https://forge.test/o/r/issues/42
+-> ok
+
+$ fjo issue view 42 --json number,title
+{"number":42,"title":"It broke"}
+-> ok
+
+$ fjo issue view 42 --jq .title
+It broke
+-> ok
+
+$ fjo issue view 42 --json
+assets
+assignee
+assignees
+body
+closed_at
+comments
+created_at
+due_date
+html_url
+id
+is_locked
+labels
+milestone
+number
+original_author
+original_author_id
+pin_order
+pull_request
+ref
+repository
+state
+title
+updated_at
+url
+user
+-> ok
+
+$ fjo issue create --title It broke
+Created issue #42 (It broke)
+https://forge.test/o/r/issues/42
+-> ok
+
+$ fjo issue create --title It broke --json number
+{"number":42}
+-> ok
+
+$ fjo issue create --title It broke --jq .html_url
+https://forge.test/o/r/issues/42
+-> ok
+
+$ fjo issue close 42
+Closed issue #42 (It broke)
+https://forge.test/o/r/issues/42
+-> ok
+
+$ fjo issue close 42 --json state
+{"state":"closed"}
+-> ok
+
+$ fjo issue close 42 --jq .state
+closed
+-> ok
+
+$ fjo issue reopen 42
+Reopened issue #42 (It broke)
+https://forge.test/o/r/issues/42
+-> ok
+
+$ fjo issue reopen 42 --json number
+{"number":42}
+-> ok
+
+$ fjo issue comment 42 -b hi
+https://forge.test/o/r/issues/42#issuecomment-555
+-> ok
+
+$ fjo issue comment 42 -b hi --json id
+{"id":555}
+-> ok
+
+$ fjo issue comment 42 -b hi --jq .body
+hi
+-> ok
+
+$ fjo issue comment 42 --json
+assets
+body
+created_at
+html_url
+id
+issue_url
+original_author
+original_author_id
+pull_request_url
+updated_at
+user
+-> ok
+
+$ fjo issue edit 42 --title It broke
+Updated issue #42 (It broke)
+https://forge.test/o/r/issues/42
+-> ok
+
+$ fjo issue edit 42 --title It broke --json title,state
+{"title":"It broke","state":"closed"}
+-> ok
+
+$ fjo issue edit 42 --title It broke --jq .number
+42
+-> ok
+
+$ fjo issue delete 42 --yes
+Deleted issue #42 (It broke)
+-> ok
+
+$ fjo issue delete 42 --yes --json number
+{"number":42}
+-> ok
+
+$ fjo issue delete 42 --yes --jq .title
+It broke
+-> ok
+
+$ fjo issue pin 42
+Pinned issue #42 (It broke)
+https://forge.test/o/r/issues/42
+-> ok
+
+$ fjo issue pin 42 --json number
+{"number":42}
+-> ok
+
+$ fjo issue pin 42 --jq .number
+42
+-> ok
+
+$ fjo issue unpin 42
+Unpinned issue #42
+-> ok
+
+$ fjo issue unpin 42 --json number
+{"number":42}
+-> ok
+
+$ fjo issue unpin 42 --jq .title
+It broke
+-> ok
+
+$ fjo issue depends list 42
+blocked by	#7	open	It broke
+blocks	#9	closed	It broke
+-> ok
+
+$ fjo issue depends list 42 --json number,state
+[{"number":7,"state":"open"},{"number":9,"state":"closed"}]
+-> ok
+
+$ fjo issue depends list 42 --jq .[] | [.number, .dependency]
+[7,"blocked_by"]
+[9,"blocks"]
+-> ok
+
+$ fjo issue depends list 42 --json
+assets
+assignee
+assignees
+body
+closed_at
+comments
+created_at
+due_date
+html_url
+id
+is_locked
+labels
+milestone
+number
+original_author
+original_author_id
+pin_order
+pull_request
+ref
+repository
+state
+title
+updated_at
+url
+user
+-> ok
+
+$ fjo issue depends list 43
+-> ok
+
+$ fjo issue depends list 43 --json number
+[]
+-> ok
+
+$ fjo issue depends add 42 --blocked-by 7
+#42 is now blocked by #7
+-> ok
+
+$ fjo issue depends add 42 --blocked-by 7 --json number
+{"number":42}
+-> ok
+
+$ fjo issue depends add 42 --blocked-by 7 --jq .title
+It broke
+-> ok
+
+$ fjo issue depends remove 42 --blocks 9
+#42 no longer blocks #9
+-> ok
+
+$ fjo issue depends remove 42 --blocks 9 --json number
+{"number":42}
+-> ok

@@ -227,7 +227,12 @@ async fn single(
     // On a plain failure the diagnostic already carries the server's message, and printing the
     // body as well would double it. `-i` is the explicit request to see it regardless.
     if args.include || failure.is_none() {
-        write_response(rt, globals, args, pipeline, &resp)?;
+        let written = write_response(rt, globals, args, pipeline, &resp);
+        let answered = || serde_json::from_slice(&resp.body).ok();
+        match failure {
+            None => return crate::cmd::support::emit::printed(globals, written, answered),
+            Some(_) => written?,
+        }
     }
     match failure {
         Some(e) => Err(e),
@@ -243,38 +248,37 @@ fn write_response(
     resp: &RawResponse,
 ) -> Result<()> {
     let dest = output::dest_for(globals.output.as_deref());
-    let mut out = output::open_dest(&dest)?;
-
+    // Everything but a binary body is assembled before the destination is opened: a `--jq` that
+    // fails on this document must leave `--output`'s file as it was.
+    let mut text = Vec::new();
     if args.include {
-        writeln!(out, "HTTP/1.1 {}", resp.status)?;
+        writeln!(text, "HTTP/1.1 {}", resp.status)?;
         for (name, value) in &resp.headers {
             // A response cannot carry our credential, but it can carry a `set-cookie` session
             // token, and `redact` already knows the list.
-            writeln!(out, "{name}: {}", redact::header_value(name, value))?;
+            writeln!(text, "{name}: {}", redact::header_value(name, value))?;
         }
-        writeln!(out)?;
-    }
-    if args.silent {
-        return Ok(());
+        writeln!(text)?;
     }
 
+    // A 204, or a HEAD, has nothing to print, and an empty JSON parse would be a confusing
+    // "expected value at line 1 column 1".
+    let body: &[u8] = if args.silent { &[] } else { &resp.body };
     let mime = Mime::new(resp.header("content-type").unwrap_or_default());
-    if resp.body.is_empty() {
-        // A 204, or a HEAD. Nothing to print, and an empty JSON parse would be a confusing
-        // "expected value at line 1 column 1".
-        return Ok(());
+    if body.is_empty() {
+        return write_text(&dest, &text, None);
     }
 
-    if mime.is_json() || looks_like_json(&resp.body) {
-        let value: Value = serde_json::from_slice(&resp.body).map_err(|e| {
+    if mime.is_json() || looks_like_json(body) {
+        let value: Value = serde_json::from_slice(body).map_err(|e| {
             Error::new(ErrorKind::Decode {
                 pointer: "/".to_owned(),
                 expected: e.to_string(),
-                body_excerpt: String::from_utf8_lossy(&resp.body).chars().take(400).collect(),
+                body_excerpt: String::from_utf8_lossy(body).chars().take(400).collect(),
             })
         })?;
-        pipeline.render(value, rt.term(), &mut out)?;
-        return Ok(());
+        pipeline.render(value, &dest.drawn_for(rt.term()), &mut text)?;
+        return write_text(&dest, &text, None);
     }
 
     if pipeline.is_explicit() {
@@ -287,15 +291,33 @@ fn write_response(
     if mime.is_text() {
         // Verbatim, with no trailing newline added: `fjo api repos/o/r/raw/README` is how you
         // fetch a file, and "helpfully" appending a byte corrupts it.
-        let mut out = output::server_text(out, rt.term());
-        out.write_all(&resp.body)?;
-        return Ok(out.flush()?);
+        return write_text(&dest, &text, Some((body, rt.term())));
     }
 
-    drop(out);
-    let mut body: &[u8] = &resp.body;
-    output::write_bytes(mime.as_str(), &mut body, &dest, rt.term(), globals.force)?;
-    Ok(())
+    // On a terminal the head is shown even when the body is then refused; in a file the two are
+    // one write.
+    if dest == output::Dest::Stdout {
+        write_text(&dest, &std::mem::take(&mut text), None)?;
+    }
+    let mut out = output::open_body(mime.as_str(), &dest, rt.term(), globals.force)?;
+    out.write_all(&text)?;
+    out.write_all(body)?;
+    Ok(out.finish()?)
+}
+
+/// `head`, then `body` as server text, on `dest`.
+fn write_text(
+    dest: &output::Dest,
+    head: &[u8],
+    body: Option<(&[u8], &output::Term)>,
+) -> Result<()> {
+    let mut out = output::open_dest(dest)?;
+    out.write_all(head)?;
+    if let Some((body, term)) = body {
+        out = output::server_text(out, term);
+        out.write_all(body)?;
+    }
+    Ok(out.flush()?)
 }
 
 // -------------------------------------------------------------------------------- pagination
@@ -324,29 +346,25 @@ async fn paginated(
     ));
 
     let dest = output::dest_for(globals.output.as_deref());
-    let mut out = output::open_dest(&dest)?;
-    if args.silent {
-        return Ok(());
-    }
-
-    // CSV is one table, so every page's items go under one header — with or without
-    // `--slurp`, whose array-of-pages shape has no CSV form.
-    if pipeline.encoding == output::Encoding::Csv {
-        pipeline.render(paginate::flatten(walked.pages), rt.term(), &mut out)?;
-        return Ok(());
-    }
-    if args.slurp {
-        // One document: an array whose elements are the pages. `gh --slurp` does the same, and
-        // it is the shape that survives `--jq 'add'`.
-        pipeline.render(Value::Array(walked.pages), rt.term(), &mut out)?;
-        return Ok(());
-    }
-    // One document per page, matching `gh --paginate`. The pipeline is reused, not rebuilt, so
-    // a `--jq` expression is compiled once for a hundred pages.
-    for page in walked.pages {
-        pipeline.render(page, rt.term(), &mut out)?;
-    }
-    Ok(())
+    output::write_rendered(&dest, |out| {
+        let term = dest.drawn_for(rt.term());
+        if args.silent {
+            return Ok(());
+        }
+        // CSV is one table, so every page's items go under one header — with or without
+        // `--slurp`, whose array-of-pages shape has no CSV form.
+        if pipeline.encoding == output::Encoding::Csv {
+            return pipeline.render(paginate::flatten(walked.pages), &term, out);
+        }
+        if args.slurp {
+            // One document: an array whose elements are the pages. `gh --slurp` does the same,
+            // and it is the shape that survives `--jq 'add'`.
+            return pipeline.render(Value::Array(walked.pages), &term, out);
+        }
+        // One document per page, matching `gh --paginate`. The pipeline is reused, not rebuilt,
+        // so a `--jq` expression is compiled once for a hundred pages.
+        walked.pages.into_iter().try_for_each(|page| pipeline.render(page, &term, out))
+    })
 }
 
 // ------------------------------------------------------------------------ request assembly

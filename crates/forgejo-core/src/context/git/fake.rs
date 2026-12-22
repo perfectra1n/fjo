@@ -50,6 +50,8 @@ pub struct FakeGit {
     remotes: RefCell<Vec<Remote>>,
     config: RefCell<BTreeMap<String, String>>,
     branch: Option<String>,
+    /// What `git rev-parse --show-prefix` prints in a repository.
+    prefix: String,
     remote_heads: BTreeMap<String, String>,
     /// What `git ls-remote <remote> <ref>` advertises, by ref: one id per call, in order, the
     /// last repeated — so a test can stage a ref that moves between two calls.
@@ -122,6 +124,14 @@ impl FakeGit {
     #[must_use]
     pub fn with_config(self, key: &str, value: &str) -> Self {
         self.config.borrow_mut().insert(key.to_owned(), value.to_owned());
+        self
+    }
+
+    /// Where the working directory is in the work tree, as `git rev-parse --show-prefix`
+    /// prints it (`docs/`); a repository's root, the empty prefix, unless a test says otherwise.
+    #[must_use]
+    pub fn with_prefix(mut self, prefix: &str) -> Self {
+        self.prefix = prefix.to_owned();
         self
     }
 
@@ -261,6 +271,12 @@ impl GitCtx for FakeGit {
             ["merge-base", "--is-ancestor", a, b] => {
                 let pair = ((*a).to_owned(), (*b).to_owned());
                 return Ok(ok_or_no(self.ancestors.contains(&pair)));
+            }
+            ["rev-parse", "--show-prefix"] => {
+                return Ok(match self.git_dir {
+                    Some(_) => GitOutput::success().with_stdout(format!("{}\n", self.prefix)),
+                    None => GitOutput::failure(128, "fatal: not a git repository"),
+                });
             }
             ["status", "--porcelain"] => {
                 return Ok(GitOutput::success().with_stdout(self.status.clone()));

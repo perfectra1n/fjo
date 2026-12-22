@@ -39,13 +39,13 @@ use forgejo_model::{PushMirror, Repository};
 use futures::StreamExt;
 
 use crate::args::{YesArg, duration};
-use crate::cmd::support::Window;
-use crate::cmd::times::porcelain::{self, Fields, Machine};
+use crate::cmd::support::render::YesNo;
+use crate::cmd::support::{self, Emit, FieldTable, Prepared, Shown, Window};
 use crate::global::GlobalOpts;
-use crate::output::Term;
+use crate::output::{Table, Term};
 use crate::runtime::Runtime;
 
-const MIRROR_FIELDS: Fields = Fields::Generated(forgejo_client::fields::FIELDS_PUSH_MIRROR);
+const MIRROR_FIELDS: FieldTable = FieldTable::Model(forgejo_client::fields::FIELDS_PUSH_MIRROR);
 
 const LONG_ABOUT: &str = "\
 Manage push mirrors and sync existing pull mirrors.
@@ -160,60 +160,43 @@ pub struct SyncArgs {
 }
 
 impl Cmd {
-    fn fields(&self) -> Option<Fields> {
+    fn fields(&self) -> FieldTable {
         match self {
-            Self::List | Self::Add(_) | Self::Status => Some(MIRROR_FIELDS),
+            Self::List | Self::Add(_) | Self::Status => MIRROR_FIELDS,
             // Both are 204s.
-            Self::Delete(_) | Self::Sync(_) => None,
+            Self::Delete(_) | Self::Sync(_) => FieldTable::REPORTS,
         }
     }
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    if let Some(fields) = args.command.fields()
-        && porcelain::discovery(globals, fields)?
-    {
+    let Prepared::Ready(emit) = Emit::prepare(globals, args.command.fields())? else {
         return Ok(());
-    }
-    crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
-        let api = Api::new(rt.client().clone());
+    };
+    support::in_runtime(globals, emit, async |rt, emit| {
+        let api = support::api(rt);
         let slug = rt.repo(globals)?.slug.clone();
         match &args.command {
-            Cmd::List => list(&rt, &api, globals, &slug).await,
-            Cmd::Add(a) => add(&rt, &api, globals, &slug, a).await,
-            Cmd::Delete(a) => delete(&rt, &api, &slug, a).await,
-            Cmd::Sync(a) => sync(&rt, &api, &slug, a).await,
-            Cmd::Status => status(&rt, &api, globals, &slug).await,
+            Cmd::List => list(&api, globals, &slug, emit).await,
+            Cmd::Add(a) => add(rt, &api, &slug, a, emit).await,
+            Cmd::Delete(a) => delete(rt, &api, &slug, a).await,
+            Cmd::Sync(a) => sync(rt, &api, &slug, a).await,
+            Cmd::Status => status(&api, &slug, emit).await,
         }
     })
 }
 
 // -------------------------------------------------------------------------------------- list
 
-async fn list(rt: &Runtime, api: &Api, globals: &GlobalOpts, slug: &RepoSlug) -> Result<()> {
+async fn list(api: &Api, globals: &GlobalOpts, slug: &RepoSlug, emit: &mut Emit) -> Result<()> {
     let window = Window::new(globals);
     let mirrors = fetch(api, window, slug).await?;
-    let machine = Machine::compile(globals, MIRROR_FIELDS)?;
-    if mirrors.is_empty() {
-        return porcelain::empty(
-            globals,
-            rt.term(),
-            machine.as_ref(),
-            &window.empty_note(
-                None,
-                format!("{slug} has no push mirrors. Add one with `fjo mirror add <address>`. For a new pull mirror, use `fjo repo create --mirror-from`."),
-            ),
-        );
-    }
-    if let Some(m) = machine {
-        return m.write(globals, rt.term(), porcelain::json_of(&mirrors)?);
-    }
-
-    porcelain::print(globals, &render_list(rt.term(), &mirrors))?;
-    if mirrors.iter().any(|m| !m.last_error.trim().is_empty()) {
-        porcelain::note(
-            rt.term(),
+    let shown = Shown::counted("push mirrors").when_empty(format!(
+        "{slug} has no push mirrors. Add one with `fjo mirror add <address>`. For a new pull mirror, use `fjo repo create --mirror-from`."
+    )).window(window);
+    emit.list(&mirrors, shown, |t| fill_list(t, &mirrors))?;
+    if !emit.machine() && mirrors.iter().any(|m| !m.last_error.trim().is_empty()) {
+        emit.done(
             "A mirror with an ERROR is not retrying on its own schedule until the cause is fixed; \
              `fjo mirror sync --push` retries now.",
         );
@@ -222,21 +205,19 @@ async fn list(rt: &Runtime, api: &Api, globals: &GlobalOpts, slug: &RepoSlug) ->
 }
 
 /// The `list` table.
-pub(crate) fn render_list(term: &Term, mirrors: &[PushMirror]) -> String {
-    let mut t = porcelain::table(term);
+pub(crate) fn fill_list(t: &mut Table, mirrors: &[PushMirror]) {
     t.headers(["REMOTE", "ADDRESS", "BRANCHES", "INTERVAL", "ON COMMIT", "LAST SYNC", "ERROR"]);
     for m in mirrors {
         t.row([
-            porcelain::dash(&m.remote_name),
-            porcelain::dash(&m.remote_address),
+            support::render::dash(&m.remote_name),
+            support::render::dash(&m.remote_address),
             branches(&m.branch_filter),
-            porcelain::dash(&m.interval),
-            if m.sync_on_commit { "yes".to_owned() } else { "no".to_owned() },
-            porcelain::when(m.last_update),
-            porcelain::dash(&first_line(&m.last_error)),
+            support::render::dash(&m.interval),
+            support::render::yes_no(m.sync_on_commit, YesNo::YesNo).to_owned(),
+            support::render::when(m.last_update),
+            support::render::dash(&first_line(&m.last_error)),
         ]);
     }
-    porcelain::rendered_table(term, t, "push mirrors", None)
 }
 
 /// `(all branches and tags)` rather than an empty cell.
@@ -252,17 +233,17 @@ fn branches(filter: &str) -> String {
 async fn add(
     rt: &Runtime,
     api: &Api,
-    globals: &GlobalOpts,
     slug: &RepoSlug,
     args: &AddArgs,
+    emit: &mut Emit,
 ) -> Result<()> {
     if let Some(warning) = credentials_in_address(&args.address) {
-        porcelain::note(rt.term(), &warning);
+        support::note(rt.term(), &warning);
     }
     if args.ssh {
         // Said before the call, not after: someone mirroring an LFS repository as a backup needs
         // to know this while they can still choose an https:// address.
-        porcelain::note(
+        support::note(
             rt.term(),
             "note: SSH mirroring excludes LFS objects. Use an https:// address to include them.",
         );
@@ -273,7 +254,7 @@ async fn add(
         None => None,
     };
     let password = match (&args.username, &args.password) {
-        (Some(user), None) => Some(porcelain::ask_secret(
+        (Some(user), None) => Some(ask_secret(
             rt,
             &format!("Password or token for {user} on the remote"),
             "--password (or omit --username for an unauthenticated remote)",
@@ -293,24 +274,22 @@ async fn add(
     let mirror =
         api.repo().add_push_mirror(&slug.owner, &slug.name, &body).await.map_err(explain)?;
 
-    porcelain::note(
+    support::note(
         rt.term(),
         &format!(
             "Mirroring {slug} to {} as {}: {}, every {}",
-            porcelain::dash(&mirror.remote_address),
-            porcelain::dash(&mirror.remote_name),
+            support::render::dash(&mirror.remote_address),
+            support::render::dash(&mirror.remote_name),
             if mirror.branch_filter.trim().is_empty() {
                 "all branches and tags (force push, like git push --mirror)".to_owned()
             } else {
                 format!("branches matching {} (force push)", mirror.branch_filter)
             },
-            porcelain::dash(&mirror.interval)
+            support::render::dash(&mirror.interval)
         ),
     );
-    match Machine::compile(globals, MIRROR_FIELDS)? {
-        Some(m) => m.write(globals, rt.term(), porcelain::json_of(&mirror)?),
-        None => Ok(()),
-    }
+    // The note above is the human's answer; the document is a machine's.
+    if emit.machine() { emit.json(&mirror) } else { Ok(()) }
 }
 
 /// A warning when the address embeds credentials.
@@ -340,9 +319,9 @@ fn credentials_in_address(address: &str) -> Option<String> {
 fn go_interval(text: &str) -> Result<String> {
     let nanos = duration::parse_nanos(text)?;
     let seconds = i64::try_from(nanos / 1_000_000_000)
-        .map_err(|_| porcelain::usage(format!("a mirror interval of {text} is too long")))?;
+        .map_err(|_| support::usage(format!("a mirror interval of {text} is too long")))?;
     if seconds == 0 && nanos > 0 {
-        return Err(porcelain::usage(format!(
+        return Err(support::usage(format!(
             "a mirror interval of {text} is less than a second; write 0 for no schedule"
         )));
     }
@@ -352,7 +331,7 @@ fn go_interval(text: &str) -> Result<String> {
         return Ok("0s".to_owned());
     }
     if seconds < 0 {
-        return Err(porcelain::usage("a mirror interval cannot be negative"));
+        return Err(support::usage("a mirror interval cannot be negative"));
     }
     Ok(format!("{}h{}m{}s", seconds / 3_600, seconds % 3_600 / 60, seconds % 60))
 }
@@ -360,16 +339,15 @@ fn go_interval(text: &str) -> Result<String> {
 // ------------------------------------------------------------------------------------ delete
 
 async fn delete(rt: &Runtime, api: &Api, slug: &RepoSlug, args: &DeleteArgs) -> Result<()> {
-    porcelain::confirm(
-        rt,
-        &format!("Stop mirroring {slug} to {}?", args.remote),
-        args.yes.given(),
+    support::confirm(
+        args.yes,
+        support::Action::Question(&format!("Stop mirroring {slug} to {}?", args.remote)),
     )?;
     api.repo()
         .delete_push_mirror(&slug.owner, &slug.name, &args.remote)
         .await
         .map_err(|e| explain_named(e, &args.remote))?;
-    porcelain::note(rt.term(), &format!("Removed push mirror {}", args.remote));
+    support::note(rt.term(), &format!("Removed push mirror {}", args.remote));
     Ok(())
 }
 
@@ -385,29 +363,29 @@ async fn sync(rt: &Runtime, api: &Api, slug: &RepoSlug, args: &SyncArgs) -> Resu
     let do_push = args.push || (!args.pull && has_push);
 
     if !do_pull && !do_push {
-        return Err(porcelain::usage(format!(
+        return Err(support::usage(format!(
             "{slug} has no mirrors to sync. Add a push mirror with `fjo mirror add <address>`. Pull mirrors must be created with `fjo repo create --mirror-from`."
         )));
     }
 
     if do_pull {
         if !repo.mirror {
-            return Err(porcelain::usage(format!(
+            return Err(support::usage(format!(
                 "{slug} is not a pull mirror. Pull mirroring must be enabled when creating the repository."
             )));
         }
         api.repo().mirror_sync(&slug.owner, &slug.name).await.map_err(explain)?;
-        porcelain::note(
+        support::note(
             rt.term(),
             &format!(
                 "Queued a pull-mirror sync of {slug} from {}",
-                porcelain::dash(&repo.original_url)
+                support::render::dash(&repo.original_url)
             ),
         );
     }
     if do_push {
         api.repo().push_mirror_sync(&slug.owner, &slug.name).await.map_err(explain)?;
-        porcelain::note(
+        support::note(
             rt.term(),
             &format!(
                 "Queued a push to all mirrors of {slug}. Check results with `fjo mirror list`."
@@ -419,14 +397,9 @@ async fn sync(rt: &Runtime, api: &Api, slug: &RepoSlug, args: &SyncArgs) -> Resu
 
 // ------------------------------------------------------------------------------------ status
 
-async fn status(rt: &Runtime, api: &Api, globals: &GlobalOpts, slug: &RepoSlug) -> Result<()> {
+async fn status(api: &Api, slug: &RepoSlug, emit: &mut Emit) -> Result<()> {
     let (repo, mirrors) = status_state(api, slug).await?;
-
-    if let Some(m) = Machine::compile(globals, MIRROR_FIELDS)? {
-        return m.write(globals, rt.term(), porcelain::json_of(&mirrors)?);
-    }
-
-    porcelain::print(globals, &render_status(rt.term(), slug, &repo, &mirrors))
+    emit.one_text(&mirrors, |term| render_status(term, slug, &repo, &mirrors))
 }
 
 /// The `status` detail view: the pull mirror (or the fact that there is none, and why one cannot
@@ -465,9 +438,9 @@ pub(crate) fn render_status(
     let _ = writeln!(o);
     if repo.mirror {
         let _ = writeln!(o, "pull mirror  (this repository is read-only)");
-        let _ = writeln!(o, "  from      {}", porcelain::dash(&repo.original_url));
-        let _ = writeln!(o, "  interval  {}", porcelain::dash(&repo.mirror_interval));
-        let _ = writeln!(o, "  last      {}", porcelain::when(repo.mirror_updated));
+        let _ = writeln!(o, "  from      {}", support::render::dash(&repo.original_url));
+        let _ = writeln!(o, "  interval  {}", support::render::dash(&repo.mirror_interval));
+        let _ = writeln!(o, "  last      {}", support::render::when(repo.mirror_updated));
     } else {
         let _ = writeln!(o, "pull mirror  none");
         let _ = writeln!(
@@ -484,12 +457,16 @@ pub(crate) fn render_status(
     let _ = writeln!(o, "push mirrors  {} (force push)", mirrors.len());
     for m in mirrors {
         let _ = writeln!(o);
-        let _ = writeln!(o, "  {}", porcelain::dash(&m.remote_name));
-        let _ = writeln!(o, "    to        {}", porcelain::dash(&m.remote_address));
+        let _ = writeln!(o, "  {}", support::render::dash(&m.remote_name));
+        let _ = writeln!(o, "    to        {}", support::render::dash(&m.remote_address));
         let _ = writeln!(o, "    branches  {}", branches(&m.branch_filter));
-        let _ = writeln!(o, "    interval  {}", porcelain::dash(&m.interval));
-        let _ = writeln!(o, "    on commit {}", if m.sync_on_commit { "yes" } else { "no" });
-        let _ = writeln!(o, "    last sync {}", porcelain::when(m.last_update));
+        let _ = writeln!(o, "    interval  {}", support::render::dash(&m.interval));
+        let _ = writeln!(
+            o,
+            "    on commit {}",
+            support::render::yes_no(m.sync_on_commit, YesNo::YesNo)
+        );
+        let _ = writeln!(o, "    last sync {}", support::render::when(m.last_update));
         if !m.last_error.trim().is_empty() {
             let _ = writeln!(o, "    error     {}", first_line(&m.last_error));
         }
@@ -582,10 +559,19 @@ fn explain_named(e: Error, remote: &str) -> Error {
     }
 }
 
+/// Ask for a secret the flags did not carry, echoing nothing; with nobody to ask, a usage error
+/// saying which flag supplies it.
+fn ask_secret(rt: &Runtime, question: &str, flag: &str) -> Result<String> {
+    if !support::can_prompt(rt) {
+        return Err(support::usage(format!("{question}; pass {flag}")));
+    }
+    support::interact::secret(support::interact::Needed::Flag(flag), question)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cmd::times::porcelain::testing;
+    use crate::cmd::support::testing::example as testing;
     use forgejo_core::http::transport::{Canned, FakeTransport};
     use std::sync::Arc;
 
@@ -792,6 +778,10 @@ mod tests {
         );
     }
 
+    fn render_list(term: &Term, mirrors: &[PushMirror]) -> String {
+        testing::listed(term, mirrors, Shown::counted("push mirrors"), |t| fill_list(t, mirrors))
+    }
+
     #[test]
     fn the_list_table_renders_the_same_data_two_ways() {
         insta::assert_snapshot!("mirror_list_human", render_list(&testing::term(), &mirrors()));
@@ -805,7 +795,7 @@ mod tests {
             testing::as_json(
                 MIRROR_FIELDS,
                 "remote_name,remote_address,branch_filter,interval,sync_on_commit",
-                porcelain::json_of(&mirrors()).unwrap()
+                &mirrors()
             )
         );
     }
@@ -906,5 +896,77 @@ mod tests {
             assert!(msg.contains("[mirror] ENABLED = false"), "{msg}");
             assert!(!msg.contains("ALLOW_PUSH_MIRRORS"), "{msg}");
         }
+    }
+}
+
+/// The whole output contract of every leaf, as the binary runs it.
+#[cfg(test)]
+mod output_contract {
+    use std::sync::Arc;
+
+    use crate::cmd::support::testing as t;
+
+    const MIRRORS: &str = r#"[
+      {"remote_name":"remote_mirror_abc123",
+       "remote_address":"https://github.com/me/proj.git",
+       "interval":"8h0m0s","sync_on_commit":true,
+       "last_error":"","last_update":null,"repo_name":"proj"},
+      {"remote_name":"remote_mirror_def456",
+       "remote_address":"https://codeberg.org/me/proj.git",
+       "interval":"10m0s","sync_on_commit":false,
+       "last_error":"authentication required\nsee the log","last_update":null,
+       "repo_name":"proj"}
+    ]"#;
+    const REPO: &str = r#"{"id":1,"name":"proj","full_name":"them/proj","mirror":false,
+       "owner":{"login":"them"}}"#;
+
+    /// Human (piped), `--json <fields>`, `--jq`, bare `--json`, and the empty list, per leaf.
+    #[test]
+    fn every_leaf_in_every_output_mode() {
+        use forgejo_core::http::transport::Canned;
+        let fake = t::on(t::transport(), "GET", "/api/v1/repos/them/proj", Canned::json(200, REPO));
+        let fake = t::on(fake, "GET", "/api/v1/repos/them/proj/push_mirrors", t::one_page(MIRRORS));
+        let fake = t::on(
+            fake,
+            "GET",
+            "/api/v1/repos/them/empty",
+            Canned::json(200, REPO.replace("them/proj", "them/empty")),
+        );
+        let fake = t::on(fake, "GET", "/api/v1/repos/them/empty/push_mirrors", t::one_page("[]"));
+        let fake = t::on(
+            fake,
+            "POST",
+            "/api/v1/repos/them/proj/push_mirrors",
+            Canned::json(
+                200,
+                r#"{"remote_name":"remote_mirror_new","remote_address":"https://elsewhere.test/r.git",
+                   "interval":"8h0m0s","sync_on_commit":false,"last_error":"","last_update":null}"#,
+            ),
+        );
+        let r = ["-R", "them/proj"];
+        let line = |args: &[&'static str]| -> Vec<&'static str> {
+            args.iter().copied().chain(r.iter().copied()).collect()
+        };
+        let runs = [
+            line(&["mirror", "list"]),
+            line(&["mirror", "list", "--json", "remote_name,interval"]),
+            line(&["mirror", "list", "--jq", ".[].remote_address"]),
+            line(&["mirror", "list", "--json"]),
+            vec!["mirror", "list", "-R", "them/empty"],
+            vec!["mirror", "list", "-R", "them/empty", "--json", "remote_name"],
+            line(&["mirror", "status"]),
+            line(&["mirror", "status", "--json", "remote_name"]),
+            line(&["mirror", "status", "--jq", "length"]),
+            line(&["mirror", "status", "--json"]),
+            line(&["mirror", "add", "https://elsewhere.test/r.git"]),
+            line(&["mirror", "add", "https://elsewhere.test/r.git", "--json", "remote_name"]),
+            line(&["mirror", "add", "https://elsewhere.test/r.git", "--jq", ".interval"]),
+        ];
+        let runs: Vec<&[&str]> = runs.iter().map(Vec::as_slice).collect();
+        insta::assert_snapshot!(t::output_report(
+            &runs,
+            &Arc::new(fake),
+            forgejo_core::context::git::FakeGit::not_a_repo
+        ));
     }
 }

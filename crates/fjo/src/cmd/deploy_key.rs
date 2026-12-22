@@ -24,16 +24,14 @@
 use std::path::PathBuf;
 
 use clap::{Args as ClapArgs, Subcommand};
-use forgejo_client::Api;
 use forgejo_client::forgejo_model::{CreateKeyOption, DeployKey};
 use forgejo_core::error::Result;
 use forgejo_core::types::ids::KeyId;
 
 use crate::args::YesArg;
-use crate::cmd::support::{self, Emit, Json};
+use crate::cmd::support::{self, Emit, FieldTable, Prepared};
 use crate::global::GlobalOpts;
 use crate::output::Table;
-use crate::runtime::Runtime;
 
 const OP_LIST: &str = "repoListKeys";
 const OP_ONE: &str = "repoGetKey";
@@ -94,19 +92,12 @@ pub struct Delete {
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    let op = match &args.command {
-        Cmd::List => OP_LIST,
-        Cmd::Add(_) | Cmd::View(_) => OP_ONE,
-        Cmd::Delete(_) => "",
+    let table = match &args.command {
+        Cmd::List => FieldTable::Op(OP_LIST),
+        Cmd::Add(_) | Cmd::View(_) => FieldTable::Op(OP_ONE),
+        Cmd::Delete(_) => FieldTable::REPORTS,
     };
-    let fields = if op.is_empty() {
-        None
-    } else {
-        match Json::resolve(globals, op)? {
-            Json::Listed => return Ok(()),
-            Json::Fields(f) => f,
-        }
-    };
+    let Prepared::Ready(emit) = Emit::prepare(globals, table)? else { return Ok(()) };
 
     // The key is read before the runtime exists: a missing file should be reported as a missing
     // file, not preceded by a complaint about configuration. Reading stdin here also keeps it out
@@ -116,27 +107,26 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         _ => None,
     };
 
-    crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
-        let api = Api::new(rt.client().clone());
+    support::in_runtime(globals, emit, async |rt, emit| {
+        let api = support::api(rt);
         let slug = rt.repo(globals)?.slug.clone();
-        let mut out = support::Sink::new(globals);
-        let mut emit = Emit::new(globals, fields, rt.term(), &mut out)?;
 
         match &args.command {
             Cmd::List => {
-                let window = support::Window::new(globals);
                 let q = forgejo_client::query::RepoListKeysQuery::default();
                 let ops = api.repo();
-                let stream = ops.list_keys(&slug.owner, &slug.name, &q);
-                let (keys, total) = window
-                    .counted(stream, emit.machine(), |p| {
-                        ops.list_keys_page(&slug.owner, &slug.name, &q, p)
-                    })
-                    .await?;
-                emit.many(&keys, total, window, "deploy keys", |table, keys| {
+                let keys = support::fetch(
+                    globals,
+                    support::Window::new(globals),
+                    ops.list_keys(&slug.owner, &slug.name, &q),
+                    |p| ops.list_keys_page(&slug.owner, &slug.name, &q, p),
+                )
+                .await?;
+                let shown = keys.counted("deploy keys");
+                let keys = keys.items;
+                emit.list(&keys, shown, |table| {
                     table.headers(["ID", "TITLE", "ACCESS", "FINGERPRINT"]);
-                    for k in keys {
+                    for k in &keys {
                         table.row([
                             k.id.to_string(),
                             k.title.clone(),
@@ -160,10 +150,9 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             }
 
             Cmd::Delete(a) => {
-                support::confirm_term(
-                    emit.term(),
-                    a.yes.given(),
-                    &format!("delete deploy key {} from {slug}", a.id),
+                support::confirm(
+                    a.yes,
+                    support::Action::Fragment(&format!("delete deploy key {} from {slug}", a.id)),
                 )?;
                 api.repo().delete_key(&slug.owner, &slug.name, a.id.get()).await?;
                 emit.done(&format!("deleted deploy key {}", a.id));
@@ -338,19 +327,17 @@ mod tests {
                 {"id":2,"title":"release","read_only":false,"fingerprint":"SHA256:bb"}]"#,
         )
         .unwrap();
-        let out = testing::captured(
+        let out = testing::emitted(
             &GlobalOpts::default(),
-            None,
+            crate::cmd::support::FieldTable::REPORTS,
             &crate::output::Term::piped(),
             |emit| {
-                emit.many(
+                emit.list(
                     &keys,
-                    Some(2),
-                    crate::cmd::support::Window::ALL,
-                    "deploy keys",
-                    |table, keys| {
+                    crate::cmd::support::Shown::counted("deploy keys").total(Some(2)),
+                    |table| {
                         table.headers(["ID", "TITLE", "ACCESS", "FINGERPRINT"]);
-                        for k in keys {
+                        for k in &keys {
                             table.row([
                                 k.id.to_string(),
                                 k.title.clone(),
@@ -363,5 +350,57 @@ mod tests {
             },
         );
         insta::assert_snapshot!(out);
+    }
+}
+
+#[cfg(test)]
+mod output_contract {
+    use std::sync::Arc;
+
+    use forgejo_core::http::transport::Canned;
+
+    use crate::cmd::support::testing as t;
+
+    const KEYS: &str = r#"[{"id":3,"title":"ci","key":"ssh-ed25519 AAAA ci","fingerprint":"SHA256:abc","read_only":true}]"#;
+    const KEY: &str = r#"{"id":3,"title":"ci","key":"ssh-ed25519 AAAA ci","fingerprint":"SHA256:abc","read_only":true}"#;
+
+    /// Human (piped), `--json <fields>`, `--jq`, bare `--json`, and the empty list, per leaf.
+    #[test]
+    fn every_leaf_in_every_output_mode() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let file = dir.path().join("ci.pub");
+        std::fs::write(&file, "ssh-ed25519 AAAA ci\n").expect("a key file");
+        let file = file.display().to_string();
+
+        let fake = t::on(t::transport(), "GET", "/api/v1/repos/o/r/keys", t::one_page(KEYS));
+        let fake = t::on(fake, "GET", "/api/v1/repos/o/empty/keys", t::one_page("[]"));
+        let fake = t::on(fake, "GET", "/api/v1/repos/o/r/keys/3", Canned::json(200, KEY));
+        let fake = t::on(fake, "POST", "/api/v1/repos/o/r/keys", Canned::json(201, KEY));
+        let fake = t::on(fake, "DELETE", "/api/v1/repos/o/r/keys/3", t::empty());
+
+        let runs: [&[&str]; 13] = [
+            &["deploy-key", "list"],
+            &["deploy-key", "list", "--json", "id,title"],
+            &["deploy-key", "list", "--jq", ".[].fingerprint"],
+            &["deploy-key", "list", "--json"],
+            &["deploy-key", "list", "-R", "o/empty"],
+            &["deploy-key", "list", "-R", "o/empty", "--json", "id"],
+            &["deploy-key", "view", "3"],
+            &["deploy-key", "view", "3", "--json", "title"],
+            &["deploy-key", "add", &file],
+            &["deploy-key", "add", &file, "--jq", ".id"],
+            &["deploy-key", "delete", "3", "--yes"],
+            &["deploy-key", "delete", "3", "--yes", "--json", "id"],
+            &["deploy-key", "delete", "3", "--json"],
+        ];
+        let fake = Arc::new(fake);
+        let report = t::output_report(&runs, &fake, t::checkout);
+        insta::assert_snapshot!(report.replace(&file, "ci.pub"));
+
+        // `--output` gets what stdout would have, and stdout gets nothing.
+        let (printed, saved) =
+            t::printed_and_saved(&["deploy-key", "view", "3"], &fake, t::checkout);
+        assert_eq!(printed, saved);
+        assert!(!saved.is_empty());
     }
 }

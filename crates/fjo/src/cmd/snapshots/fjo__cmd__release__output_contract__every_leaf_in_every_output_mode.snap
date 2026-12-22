@@ -1,0 +1,206 @@
+---
+source: crates/fjo/src/cmd/release.rs
+expression: "report.replace(&root, \"[tmp]\")"
+---
+$ fjo release list
+v1.0.0	First	release	2	—
+v0.1.0		draft	0	—
+-> ok
+
+$ fjo release list --json tag_name,draft
+[{"tag_name":"v1.0.0","draft":false},{"tag_name":"v0.1.0","draft":true}]
+-> ok
+
+$ fjo release list --jq .[].tag_name
+v1.0.0
+v0.1.0
+-> ok
+
+$ fjo release list --json
+archive_download_count
+assets
+author
+body
+created_at
+draft
+hide_archive_links
+html_url
+id
+name
+prerelease
+published_at
+tag_name
+tarball_url
+target_commitish
+upload_url
+url
+zipball_url
+-> ok
+
+$ fjo release list -R o/empty
+-> ok
+
+$ fjo release list -R o/empty --json id
+[]
+-> ok
+
+$ fjo release view v1.0.0
+v1.0.0 — First
+release • published by alice
+
+notes here
+fjo-x86_64.tar.gz	2.0 KiB	7
+checksums.txt	64 B	1
+
+https://forge.test/o/r/releases/tag/v1.0.0
+-> ok
+
+$ fjo release view v0.1.0
+v0.1.0 — 
+draft
+
+No release notes.
+
+https://forge.test/o/r/releases/tag/v0.1.0
+-> ok
+
+$ fjo release view v1.0.0 --json tag_name,name
+{"tag_name":"v1.0.0","name":"First"}
+-> ok
+
+$ fjo release view v1.0.0 --jq .assets[].name
+fjo-x86_64.tar.gz
+checksums.txt
+-> ok
+
+$ fjo release view v1.0.0 --json
+archive_download_count
+assets
+author
+body
+created_at
+draft
+hide_archive_links
+html_url
+id
+name
+prerelease
+published_at
+tag_name
+tarball_url
+target_commitish
+upload_url
+url
+zipball_url
+-> ok
+
+$ fjo release create v1.0.0 -n notes here
+Created release v1.0.0
+https://forge.test/o/r/releases/tag/v1.0.0
+-> ok
+
+$ fjo release create v1.0.0 -n notes here --json id,tag_name
+{"id":3,"tag_name":"v1.0.0"}
+-> ok
+
+$ fjo release create v1.0.0 -n notes here --jq .assets | length
+2
+-> ok
+
+$ fjo release create v1.0.0 [tmp]/notes.txt
+Created release v1.0.0
+https://forge.test/o/r/releases/tag/v1.0.0
+Uploaded notes.txt
+-> ok
+
+$ fjo release edit v1.0.0 --title First
+Updated release v1.0.0
+https://forge.test/o/r/releases/tag/v1.0.0
+-> ok
+
+$ fjo release edit v1.0.0 --title First --json name
+{"name":"First"}
+-> ok
+
+$ fjo release edit v1.0.0 --title First --jq .html_url
+https://forge.test/o/r/releases/tag/v1.0.0
+-> ok
+
+$ fjo release delete v1.0.0 --yes
+Deleted release v1.0.0
+-> ok
+
+$ fjo release delete v1.0.0 --yes --json tag_name
+{"tag_name":"v1.0.0"}
+-> ok
+
+$ fjo release delete v1.0.0 --yes --jq .id
+3
+-> ok
+
+$ fjo release delete-asset v1.0.0 checksums.txt --yes
+Deleted asset "checksums.txt" from v1.0.0
+-> ok
+
+$ fjo release delete-asset v1.0.0 checksums.txt --yes --json id,name
+{"id":12,"name":"checksums.txt"}
+-> ok
+
+$ fjo release delete-asset v1.0.0 checksums.txt --yes --jq .size
+64
+-> ok
+
+$ fjo release delete-asset v1.0.0 checksums.txt --json
+browser_download_url
+created_at
+download_count
+id
+name
+size
+type
+uuid
+-> ok
+
+$ fjo release upload v1.0.0 [tmp]/notes.txt
+Uploaded notes.txt (5 B)
+-> ok
+
+$ fjo release upload v1.0.0 [tmp]/notes.txt --json name,size
+[{"name":"notes.txt","size":5}]
+-> ok
+
+$ fjo release upload v1.0.0 [tmp]/notes.txt --jq .[].name
+notes.txt
+-> ok
+
+$ fjo release upload v1.0.0 [tmp]/notes.txt --json
+browser_download_url
+created_at
+download_count
+id
+name
+size
+type
+uuid
+-> ok
+
+$ fjo release download v1.0.0 -D [tmp]/all
+Downloaded [tmp]/all/fjo-x86_64.tar.gz (7 B)
+Downloaded [tmp]/all/checksums.txt (9 B)
+-> ok
+
+$ fjo release download v1.0.0 -D [tmp]/one -p *.txt --json id
+-> exit 2: `release download` writes files, not a document, so there are no --json fields to select; drop --json
+
+$ fjo release download v1.0.0 -D [tmp]/all --skip-existing
+-> ok
+
+$ fjo release download v1.0.0 -D [tmp]/both --jq .
+-> exit 2: `release download` writes files, not a document, so --jq has nothing to work on; drop --jq
+
+$ fjo release download v0.1.0
+-> ok
+
+$ fjo release download v1.0.0 -A tar.gz -O -
+ARCHIVE
+-> ok

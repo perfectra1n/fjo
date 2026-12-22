@@ -186,7 +186,13 @@ async fn execute(
     // the server said rather than only that it said no.
     let shown = args.include || resp.status.is_success() || resp.status.is_redirection();
     if shown {
-        write_response(rt, globals, args, &triad, &resp)?;
+        let written = write_response(rt, globals, args, &triad, &resp);
+        let classified = classify(rt, &m, &path, &resp);
+        let answered = || serde_json::from_slice(&resp.body).ok();
+        return match classified {
+            Ok(()) => crate::cmd::support::emit::printed(globals, written, answered),
+            Err(e) => written.and(Err(e)),
+        };
     }
     classify(rt, &m, &path, &resp)
 }
@@ -488,11 +494,6 @@ fn write_response(
     triad: &crate::cmd::support::machine::Triad,
     resp: &WebResponse,
 ) -> Result<()> {
-    let mut out = crate::cmd::support::Sink::new(globals);
-    if args.include {
-        write_head(resp, &mut out)?;
-    }
-
     let looks_json = resp
         .headers
         .get("content-type")
@@ -510,15 +511,21 @@ fn write_response(
         )));
     }
 
-    if looks_json {
-        let value: serde_json::Value = serde_json::from_slice(&resp.body)
-            .map_err(|e| usage(format!("the response is not valid JSON: {e}")))?;
-        triad.render(value, rt.term(), &mut out)?;
-    } else {
+    let dest = crate::output::dest_for(globals.output.as_deref());
+    let term = dest.drawn_for(rt.term());
+    crate::output::write_rendered(&dest, |out| {
+        if args.include {
+            write_head(resp, out)?;
+        }
+        if looks_json {
+            let value: serde_json::Value = serde_json::from_slice(&resp.body)
+                .map_err(|e| usage(format!("the response is not valid JSON: {e}")))?;
+            return triad.render(value, &term, out);
+        }
         // As it came: a page need not be UTF-8.
-        crate::output::server_text(Box::new(&mut out), rt.term()).write_all(&resp.body)?;
-    }
-    Ok(out.flush()?)
+        crate::output::server_text(Box::new(out), &term).write_all(&resp.body)?;
+        Ok(())
+    })
 }
 
 /// The status line and headers for `-i`, with a session the server just issued masked as

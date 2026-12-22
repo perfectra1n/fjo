@@ -82,7 +82,7 @@ pub fn export(globals: &GlobalOpts, args: &ExportArgs) -> Result<()> {
         key,
         cred.remember_expires_at.strftime("%Y-%m-%d")
     ));
-    crate::cmd::support::say(cred.to_export_json()?)
+    crate::cmd::support::Emit::plain(globals).line(&cred.to_export_json()?)
 }
 
 pub fn import(globals: &GlobalOpts, args: &ImportArgs) -> Result<()> {
@@ -111,7 +111,7 @@ pub fn import(globals: &GlobalOpts, args: &ImportArgs) -> Result<()> {
     let cred = crate::runtime::block_on_value(session::renew(&client, cred))?;
 
     web_password::store(&mut setup, &key, &cred)?;
-    crate::cmd::support::say(format!(
+    crate::cmd::support::Emit::plain(globals).line(&format!(
         "✓ web session for {} on {key} imported; it lapses on {}",
         cred.user,
         cred.remember_expires_at.strftime("%Y-%m-%d")

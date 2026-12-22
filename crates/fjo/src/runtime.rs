@@ -238,7 +238,9 @@ impl Runtime {
             None,
         );
         let term = term_for(globals, &config, &host);
+        spell_hosts(&hosts);
         crate::session::ran_against(&host);
+        crate::session::adopt_host_prompt(config.prompt(Some(host.as_str())));
         let rt = Self {
             config,
             host: Instance::new(host, &hosts).in_job(crate::env::job_checkout(env)),
@@ -1082,6 +1084,18 @@ fn describe_source(source: Option<&TokenSource>) -> String {
     }
 }
 
+/// Have every hint this run prints name a host whose saved name would read back with another
+/// scheme (a plain-http instance from `FJO_HOST`, or saved as `http://`) by its address, so a
+/// pasted `--host` reconnects as this run did. See
+/// [`render::spell_host_as`](forgejo_core::error::render::spell_host_as).
+fn spell_hosts(hosts: &Hosts) {
+    for entry in hosts.hosts() {
+        if let Some(address) = entry.host_flag() {
+            forgejo_core::error::render::spell_host_as(entry.name.as_str(), &address);
+        }
+    }
+}
+
 /// Terminal detection, then the `--color` flag or the stored preference on top.
 fn term_for(globals: &GlobalOpts, config: &Config, host: &HostKey) -> Term {
     let pref = globals.color.unwrap_or_else(|| config.color(Some(host.as_str())));
@@ -1245,6 +1259,8 @@ pub mod testing {
     thread_local! {
         static SEAM: RefCell<Option<Seam>> = const { RefCell::new(None) };
         static PROBE_404: Cell<bool> = const { Cell::new(false) };
+        static TERM: RefCell<Option<Term>> = const { RefCell::new(None) };
+        static SETTINGS: RefCell<Vec<(&'static str, String)>> = const { RefCell::new(Vec::new()) };
     }
 
     /// Ask for the repository after a 404 under it, as a real client does, until [`clear`]. Off
@@ -1261,6 +1277,20 @@ pub mod testing {
     pub fn clear() {
         SEAM.with(|s| *s.borrow_mut() = None);
         PROBE_404.set(false);
+        TERM.with(|t| *t.borrow_mut() = None);
+        SETTINGS.with(|c| c.borrow_mut().clear());
+    }
+
+    /// Draw for `term` rather than a pipe in every runtime this thread builds, until [`clear`]:
+    /// for a test of what a command does on a terminal.
+    pub fn draw_for(term: Term) {
+        TERM.with(|t| *t.borrow_mut() = Some(term));
+    }
+
+    /// Set `key` to `value` in the configuration every runtime on this thread reads, until
+    /// [`clear`]: an `editor`, a `prompt = "disabled"`.
+    pub fn configure(key: &'static str, value: &str) {
+        SETTINGS.with(|c| c.borrow_mut().push((key, value.to_owned())));
     }
 
     pub(super) fn installed() -> Option<Seam> {
@@ -1277,7 +1307,11 @@ pub mod testing {
         let mut hosts = Hosts::empty_at(&nowhere.join("hosts.toml"));
         let host = hosts.add_host(BASE)?.name.clone();
         hosts.set_active(&host)?;
-        Ok((Config::empty_at(nowhere), hosts))
+        let mut config = Config::empty_at(nowhere);
+        for (key, value) in SETTINGS.with(|c| c.borrow().clone()) {
+            config.set(None, key, &value)?;
+        }
+        Ok((config, hosts))
     }
 
     /// A signed-in web session for `login`, far from expiring.
@@ -1307,13 +1341,15 @@ pub mod testing {
             Some(dry_run) => Box::new(DryRunGit::new((seam.git)(), dry_run.log(), None)),
             None => Box::new((seam.git)()),
         };
+        crate::session::ran_against(&host);
+        crate::session::adopt_host_prompt(config.prompt(Some(host.as_str())));
         Ok(Runtime {
             config,
             host: Instance::new(host, &hosts),
             hosts,
             login: Some("tester".to_owned()),
             client,
-            term: Term::piped(),
+            term: TERM.with(|t| *t.borrow()).unwrap_or_else(Term::piped),
             git,
             debug: false,
             tls: TlsPolicy::Verify,
@@ -1331,6 +1367,35 @@ pub mod testing {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: a hint naming a plain-http instance adopted from the environment as
+    /// `--host h:3000`, which a later run reads as https. Such a host is named by its address;
+    /// an https one, and a saved local one, keep their names.
+    #[test]
+    fn a_plain_http_host_is_named_by_its_address_in_every_hint() {
+        use forgejo_core::config::MapEnv;
+        use forgejo_core::error::render::command;
+        let mut hosts = Hosts::empty_at(Path::new("/nonexistent/hosts.toml"));
+        hosts.add_host("https://secure.example").unwrap();
+        hosts.add_host("http://localhost:3000").unwrap();
+        let env =
+            MapEnv::new().with("FJO_HOST", "http://plain.example:3000").with("FJO_TOKEN", "t");
+        hosts.adopt_env_host(None, &env).unwrap();
+
+        spell_hosts(&hosts);
+        assert_eq!(
+            command("repo view", Some("plain.example:3000"), None),
+            "fjo repo view --host http://plain.example:3000"
+        );
+        assert_eq!(
+            command("repo view", Some("secure.example"), None),
+            "fjo repo view --host secure.example"
+        );
+        assert_eq!(
+            command("repo view", Some("localhost:3000"), None),
+            "fjo repo view --host localhost:3000"
+        );
+    }
 
     /// Bug this prevents: the environment's last-resort instance URL being taken when nothing
     /// can authenticate to it, replacing "no host is set up" with a confusing 401 later.

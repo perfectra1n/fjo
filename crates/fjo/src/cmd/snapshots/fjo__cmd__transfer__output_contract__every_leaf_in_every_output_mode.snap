@@ -1,0 +1,123 @@
+---
+source: crates/fjo/src/cmd/transfer.rs
+expression: "t::output_report(&runs, &fake, t::checkout)"
+---
+$ fjo transfer status
+repository	o/r
+transfer	pending
+offered by	o
+offered to	acme
+next step	the recipient runs `fjo transfer accept -R o/r` (or `reject`) with their own token
+-> ok
+
+$ fjo transfer status --json full_name
+{"full_name":"o/r"}
+-> ok
+
+$ fjo transfer status --jq .repo_transfer.recipient.login
+acme
+-> ok
+
+$ fjo transfer status --json
+allow_fast_forward_only_merge
+allow_merge_commits
+allow_rebase
+allow_rebase_explicit
+allow_rebase_update
+allow_squash_merge
+archived
+archived_at
+avatar_url
+clone_url
+created_at
+default_allow_maintainer_edit
+default_branch
+default_delete_branch_after_merge
+default_merge_style
+default_update_style
+description
+empty
+external_tracker
+external_wiki
+fork
+forks_count
+full_name
+globally_editable_wiki
+has_actions
+has_issues
+has_packages
+has_projects
+has_pull_requests
+has_releases
+has_wiki
+has_wiki_contents
+html_url
+id
+ignore_whitespace_conflicts
+internal
+internal_tracker
+language
+languages_url
+link
+mirror
+mirror_interval
+mirror_updated
+name
+object_format_name
+open_issues_count
+open_pr_counter
+original_url
+owner
+parent
+permissions
+private
+release_counter
+repo_transfer
+size
+ssh_url
+stars_count
+template
+topics
+updated_at
+url
+watchers_count
+website
+wiki_branch
+wiki_clone_url
+wiki_ssh_url
+-> ok
+
+$ fjo transfer status -R o/done
+repository	acme/r
+transfer	none pending
+-> ok
+
+$ fjo transfer start acme --yes
+repository	o/r
+transfer	pending
+offered by	o
+offered to	acme
+next step	the recipient runs `fjo transfer accept -R o/r` (or `reject`) with their own token
+-> ok
+
+$ fjo transfer start acme --yes --json full_name
+{"full_name":"o/r"}
+-> ok
+
+$ fjo transfer accept --yes
+repository	acme/r
+transfer	none pending
+-> ok
+
+$ fjo transfer accept --yes --jq .full_name
+acme/r
+-> ok
+
+$ fjo transfer reject --yes
+repository	acme/r
+transfer	none pending
+-> ok
+
+$ fjo transfer reject --yes --json full_name
+{"full_name":"acme/r"}
+-> ok

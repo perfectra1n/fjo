@@ -1079,3 +1079,102 @@ fn piped_output_goldens() {
     }
     insta::assert_snapshot!(report);
 }
+
+/// What every local leaf prints in each output mode: human (piped), `--json <fields>`, `--jq`,
+/// bare `--json`, and the leaves that ignore the output flags, with the exit code.
+#[test]
+fn local_leaves_in_every_output_mode() {
+    let dir = tmp();
+    with_file_token(dir.path());
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "editor = \"hx\"\n\n[aliases]\nprs = \"pr list\"\n",
+    )
+    .expect("write config.toml");
+
+    let mut report = String::new();
+    for args in [
+        &["alias", "list"][..],
+        &["alias", "list", "--json", "name"][..],
+        &["alias", "list", "--jq", ".[].expansion"][..],
+        &["alias", "list", "--json"][..],
+        &["config", "list", "--json", "key,value"][..],
+        &["config", "list", "--jq", ".[0].key"][..],
+        &["config", "list", "--json"][..],
+        &["config", "get", "editor"][..],
+        &["config", "get", "editor", "--json", "x"][..],
+        &["auth", "status", "--json"][..],
+        &["auth", "status", "--jq", ".[].login"][..],
+        &["auth", "token", "--jq", "."][..],
+        &["auth", "switch", "--host", "localhost:1", "--login", "perf3ct"][..],
+        &["auth", "switch", "--host", "localhost:1", "--login", "perf3ct", "--json", "x"][..],
+        &["schema", "topic", "list"][..],
+        &["schema", "topic", "list", "--jq", ".commands[0].command"][..],
+        &["help", "environment", "--json", "x"][..],
+    ] {
+        let out = cmd(dir.path()).args(args).output().expect("fjo runs");
+        report.push_str(&format!("== fjo {}\n", args.join(" ")));
+        report.push_str(&String::from_utf8_lossy(&out.stdout).replace(PLANTED_TOKEN, "<token>"));
+        report.push_str(&format!("-> {:?}\n\n", out.status.code()));
+    }
+    insta::assert_snapshot!(report);
+}
+
+/// `--output` receives exactly what stdout would have, and stdout receives nothing, for every
+/// local leaf that prints something.
+#[test]
+fn local_leaves_write_to_output_what_they_would_print() {
+    let runs: &[&[&str]] = &[
+        &["alias", "list"],
+        &["alias", "list", "--json", "name"],
+        &["config", "list"],
+        &["config", "get", "editor"],
+        &["auth", "status", "--json", "host,login"],
+        &["auth", "token"],
+        &["auth", "switch", "--host", "localhost:1", "--login", "perf3ct"],
+        &["auth", "logout", "--host", "localhost:1", "--yes"],
+        &["schema"],
+        &["help", "environment"],
+        &["completion", "bash"],
+        &["man", "pr", "list"],
+    ];
+    for args in runs {
+        let setup = || {
+            let dir = tmp();
+            with_file_token(dir.path());
+            std::fs::write(
+                dir.path().join("config.toml"),
+                "editor = \"hx\"\n\n[aliases]\nprs = \"pr list\"\n",
+            )
+            .expect("write config.toml");
+            dir
+        };
+        let dir = setup();
+        let printed = cmd(dir.path()).args(*args).output().expect("fjo runs");
+        assert!(
+            printed.status.success(),
+            "fjo {}: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&printed.stderr)
+        );
+        assert!(!printed.stdout.is_empty(), "fjo {} printed nothing", args.join(" "));
+
+        let dir = setup();
+        let file = dir.path().join("out");
+        let saved =
+            cmd(dir.path()).arg("--output").arg(&file).args(*args).output().expect("fjo runs");
+        assert!(
+            saved.status.success(),
+            "fjo {} --output: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&saved.stderr)
+        );
+        assert!(saved.stdout.is_empty(), "fjo {} --output still printed", args.join(" "));
+        assert_eq!(
+            std::fs::read(&file).expect("--output was written"),
+            printed.stdout,
+            "fjo {}",
+            args.join(" ")
+        );
+    }
+}

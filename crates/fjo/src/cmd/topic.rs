@@ -50,9 +50,9 @@ use forgejo_client::forgejo_model::RepoTopicOptions;
 use forgejo_core::error::Result;
 use forgejo_core::types::RepoSlug;
 
-use crate::cmd::support::{self, Emit, Json, Window};
+use crate::args::YesArg;
+use crate::cmd::support::{self, Emit, FieldTable, Prepared, Window};
 use crate::global::GlobalOpts;
-use crate::runtime::Runtime;
 
 /// Forgejo's limit on one topic name, from its own model validation.
 pub const MAX_TOPIC_LEN: usize = 35;
@@ -93,20 +93,15 @@ pub struct Set {
     #[arg(value_name = "TOPIC", value_parser = crate::args::topic_name)]
     pub topics: Vec<String>,
 
-    /// Skip the confirmation for clearing the list
-    #[arg(long)]
-    pub yes: bool,
+    #[command(flatten)]
+    pub yes: YesArg,
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    let fields = match &args.command {
-        Cmd::List => match Json::resolve(globals, OP_LIST)? {
-            Json::Listed => return Ok(()),
-            Json::Fields(f) => f,
-        },
-        // The write routes answer 204, so there is no response to select fields from; the human
-        // output is the resulting list, which `list` can show.
-        _ => None,
+    // Every leaf prints the resulting list, so every leaf selects from the list's fields: the
+    // write routes answer 204, and what follows them is the list `list` shows.
+    let Prepared::Ready(emit) = Emit::prepare(globals, FieldTable::Op(OP_LIST))? else {
+        return Ok(());
     };
 
     // Validated before the runtime exists, so a bad name costs no request and no configuration.
@@ -125,44 +120,40 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         Cmd::List => Vec::new(),
     };
 
-    crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
-        let api = Api::new(rt.client().clone());
+    support::in_runtime(globals, emit, async |rt, emit| {
+        let api = support::api(rt);
         let slug = rt.repo(globals)?.slug.clone();
-        let mut out = support::Sink::new(globals);
-        let mut emit = Emit::new(globals, fields, rt.term(), &mut out)?;
 
         match &args.command {
             Cmd::List => {
                 let window = Window::whole(globals);
-                show(&mut emit, window, &fetch(&api, &slug, window).await?)
+                show(emit, window, &fetch(&api, &slug, window).await?)
             }
             Cmd::Add(_) => {
                 for name in &names {
                     api.repo().add_topic(&slug.owner, &slug.name, name).await?;
                 }
                 emit.done(&plural("added", &names));
-                show(&mut emit, Window::ALL, &fetch(&api, &slug, Window::ALL).await?)
+                show(emit, Window::ALL, &fetch(&api, &slug, Window::ALL).await?)
             }
             Cmd::Remove(_) => {
                 for name in &names {
                     api.repo().delete_topic(&slug.owner, &slug.name, name).await?;
                 }
                 emit.done(&plural("removed", &names));
-                show(&mut emit, Window::ALL, &fetch(&api, &slug, Window::ALL).await?)
+                show(emit, Window::ALL, &fetch(&api, &slug, Window::ALL).await?)
             }
             Cmd::Set(a) => {
                 if names.is_empty() {
-                    support::confirm_term(
-                        emit.term(),
+                    support::confirm(
                         a.yes,
-                        &format!("remove every topic from {slug}"),
+                        support::Action::Fragment(&format!("remove every topic from {slug}")),
                     )?;
                 }
                 let body = RepoTopicOptions { topics: Some(names.clone()) };
                 api.repo().update_topics(&slug.owner, &slug.name, &body).await?;
                 emit.done(&format!("{slug} now has {}", plural_count(names.len())));
-                show(&mut emit, Window::ALL, &fetch(&api, &slug, Window::ALL).await?)
+                show(emit, Window::ALL, &fetch(&api, &slug, Window::ALL).await?)
             }
         }
     })
@@ -179,12 +170,12 @@ async fn fetch(api: &Api, slug: &RepoSlug, window: Window) -> Result<Vec<String>
 
 /// Human output is one topic per line; `--json` keeps the API's `{"topics": […]}` envelope so
 /// that `--json topics` and `fjo raw repo list-topics --json topics` agree.
-fn show(emit: &mut Emit<'_>, window: Window, topics: &[String]) -> Result<()> {
+fn show(emit: &mut Emit, window: Window, topics: &[String]) -> Result<()> {
     if emit.machine() {
         return emit.json(&serde_json::json!({ "topics": topics }));
     }
     if topics.is_empty() {
-        support::note(emit.term(), &window.empty_note(None, "no topics".to_owned()));
+        return emit.empty(&window.empty_note(None, "no topics".to_owned()));
     }
     emit.value(serde_json::json!({ "topics": topics }), |table| {
         for t in topics {
@@ -359,19 +350,75 @@ mod tests {
         let slug: RepoSlug = "acme/widget".parse().unwrap();
         let topics = fetch(&api, &slug, Window::ALL).await.unwrap();
 
-        let human =
-            testing::captured(&GlobalOpts::default(), None, &crate::output::Term::piped(), |e| {
-                show(e, Window::ALL, &topics)
-            });
-        assert_eq!(human, "cli\nforgejo\nrust\n");
-
-        let g = GlobalOpts { json: Some("topics".into()), ..GlobalOpts::default() };
-        let json = testing::captured(
-            &g,
-            Some(vec!["topics".into()]),
+        let human = testing::emitted(
+            &GlobalOpts::default(),
+            crate::cmd::support::FieldTable::REPORTS,
             &crate::output::Term::piped(),
             |e| show(e, Window::ALL, &topics),
         );
+        assert_eq!(human, "cli\nforgejo\nrust\n");
+
+        let g = GlobalOpts { json: Some("topics".into()), ..GlobalOpts::default() };
+        let json =
+            testing::emitted(&g, FieldTable::Op(OP_LIST), &crate::output::Term::piped(), |e| {
+                show(e, Window::ALL, &topics)
+            });
         assert_eq!(json, "{\"topics\":[\"cli\",\"forgejo\",\"rust\"]}\n");
+    }
+}
+
+#[cfg(test)]
+mod output_contract {
+    use std::sync::Arc;
+
+    use forgejo_core::http::transport::Canned;
+
+    use crate::cmd::support::testing as t;
+
+    /// Human (piped), `--json <fields>`, `--jq`, bare `--json`, and the empty list, per leaf.
+    #[test]
+    fn every_leaf_in_every_output_mode() {
+        let topics = Canned::json(200, r#"{"topics":["cli","rust"]}"#);
+        let fake = t::on(t::transport(), "GET", "/api/v1/repos/o/r/topics", topics);
+        let fake = t::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/empty/topics",
+            Canned::json(200, r#"{"topics":[]}"#),
+        );
+        let fake = t::on(fake, "PUT", "/api/v1/repos/o/r/topics/cli", t::empty());
+        let fake = t::on(fake, "DELETE", "/api/v1/repos/o/r/topics/cli", t::empty());
+        let fake = t::on(fake, "PUT", "/api/v1/repos/o/r/topics", t::empty());
+
+        let runs: [&[&str]; 14] = [
+            &["topic", "list"],
+            &["topic", "list", "--json", "topics"],
+            &["topic", "list", "--jq", ".topics[0]"],
+            &["topic", "list", "--json"],
+            &["topic", "list", "-R", "o/empty"],
+            &["topic", "list", "-R", "o/empty", "--json", "topics"],
+            &["topic", "add", "cli"],
+            &["topic", "add", "cli", "--json", "topics"],
+            &["topic", "add", "cli", "--jq", ".topics"],
+            &["topic", "remove", "cli"],
+            &["topic", "remove", "cli", "--jq", ".topics"],
+            &["topic", "set", "cli", "rust"],
+            &["topic", "set", "cli", "rust", "--json"],
+            &["topic", "set", "cli", "rust", "--jq", ".topics | length"],
+        ];
+        let fake = Arc::new(fake);
+        insta::assert_snapshot!(t::output_report(&runs, &fake, t::checkout));
+
+        // `--output` gets what stdout would have, and stdout gets nothing.
+        let (printed, saved) = t::printed_and_saved(&["topic", "add", "cli"], &fake, t::checkout);
+        assert_eq!(printed, saved);
+        assert!(!saved.is_empty());
+
+        // Bug this prevents: a repository with no topics leaving an earlier run's topics in
+        // `--output`'s file, read by a script as this repository's.
+        assert_eq!(
+            t::saved_over_stale(&["topic", "list", "-R", "o/empty"], &fake, t::checkout),
+            ""
+        );
     }
 }

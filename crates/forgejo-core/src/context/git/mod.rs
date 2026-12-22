@@ -183,6 +183,14 @@ pub trait GitCtx {
         self.succeeds(&["rev-parse", "--verify", "--quiet", rev])
     }
 
+    /// `git rev-parse --show-prefix`: where the working directory is in the work tree, as a
+    /// path from its root ending in `/` (`docs/`), empty at the root. `None` outside a work
+    /// tree, which is not an error.
+    fn show_prefix(&self) -> Result<Option<String>> {
+        let out = self.try_run(&["rev-parse", "--show-prefix"])?;
+        Ok(out.ok.then(|| out.stdout.trim_end_matches(['\n', '\r']).to_owned()))
+    }
+
     /// Whether `ancestor` is reachable from `descendant` — "can this fast-forward".
     fn is_ancestor(&self, ancestor: &str, descendant: &str) -> Result<bool> {
         self.succeeds(&["merge-base", "--is-ancestor", ancestor, descendant])

@@ -1,7 +1,5 @@
 //! `fjo auth logout` — forget a credential, from wherever it is.
 
-use std::io::Write;
-
 use clap::Args as ClapArgs;
 use forgejo_core::Result;
 use forgejo_core::config::{Credentials, HostKey, Hosts, Origin};
@@ -9,6 +7,7 @@ use forgejo_core::config::{Credentials, HostKey, Hosts, Origin};
 use super::common::{self, Setup};
 use crate::args::YesArg;
 use crate::cmd::support;
+use crate::cmd::support::Emit;
 use crate::global::GlobalOpts;
 
 #[derive(Debug, ClapArgs)]
@@ -33,6 +32,8 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     // one of two names saved for the one instance, which any other spelling of it refuses, is
     // removed.
     let key = setup.choose(globals)?.host;
+    // No runtime here, so the host's `prompt` setting is adopted by hand.
+    crate::session::adopt_host_prompt(setup.config.prompt(Some(key.as_str())));
     // A saved host with no login (written by hand, or left by an older fjo) has nothing to log
     // out; logging out of it removes the entry, which is how every advice to remove one says to.
     // One adopted from the environment for this run was never saved: nothing is removed.
@@ -43,12 +44,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         (Some(_) | None, _) => {}
     }
     let login = setup.hosts.resolve_login(&key, globals.login.as_deref())?;
-
-    support::confirm_question(
-        support::interact::may_prompt_for(&setup.config, Some(key.as_str())),
-        args.yes.given(),
-        &format!("Log {login} out of {key}?"),
-    )?;
+    support::confirm(args.yes, support::Action::Question(&format!("Log {login} out of {key}?")))?;
 
     let mut creds = setup.credentials(&key, forgejo_core::config::EnvSecrets::default());
     // `forget` before `remove_login`, not after: the file store finds the token *through* the
@@ -72,18 +68,17 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 
     warn_if_token_exported();
 
-    let mut out = support::writer(globals)?;
+    let mut out = Emit::plain(globals);
     if removed {
-        writeln!(out, "Logged {login} out of {key}")?;
+        out.line(&format!("Logged {login} out of {key}"))?;
     } else {
         // Idempotent on purpose: `auth logout` in a teardown script must not fail because an
         // earlier run already did the job.
-        writeln!(out, "No login {login} was recorded for {key}; nothing to remove")?;
+        out.line(&format!("No login {login} was recorded for {key}; nothing to remove"))?;
     }
     if host_gone {
-        writeln!(out, "{key} had no other logins and was removed from hosts.toml")?;
+        out.line(&format!("{key} had no other logins and was removed from hosts.toml"))?;
     }
-    out.flush()?;
     Ok(())
 }
 
@@ -103,9 +98,9 @@ fn warn_if_token_exported() {
 /// for is still exported, which is what to clear.
 fn nothing_saved(globals: &GlobalOpts, key: &HostKey) -> Result<()> {
     warn_if_token_exported();
-    let mut out = support::writer(globals)?;
-    writeln!(out, "No login was saved for {key}, which the environment names; nothing to remove")?;
-    out.flush()?;
+    Emit::plain(globals).line(&format!(
+        "No login was saved for {key}, which the environment names; nothing to remove"
+    ))?;
     Ok(())
 }
 
@@ -117,20 +112,15 @@ fn remove_bare_host(
     setup: &mut Setup,
     key: &HostKey,
 ) -> Result<()> {
-    support::confirm_question(
-        support::interact::may_prompt_for(&setup.config, Some(key.as_str())),
-        args.yes.given(),
-        &format!("Remove {key}, which has no logins, from hosts.toml?"),
-    )?;
+    let question = format!("Remove {key}, which has no logins, from hosts.toml?");
+    support::confirm(args.yes, support::Action::Question(&question))?;
     let mut creds = setup.credentials(key, forgejo_core::config::EnvSecrets::default());
     forget_bare_host(&mut creds, &mut setup.hosts, key)?;
     setup.hosts.save_if_dirty()?;
     for kind in creds.take_warnings() {
         common::warn(&forgejo_core::Error::new(kind));
     }
-    let mut out = support::writer(globals)?;
-    writeln!(out, "{key} had no logins and was removed from hosts.toml")?;
-    out.flush()?;
+    Emit::plain(globals).line(&format!("{key} had no logins and was removed from hosts.toml"))?;
     Ok(())
 }
 

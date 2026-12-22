@@ -31,6 +31,8 @@ thread_local! {
 struct Session {
     dry_run: Option<DryRun>,
     no_input: bool,
+    /// `prompt = "disabled"` for the host this command talks to. See [`adopt_host_prompt`].
+    host_prompt_disabled: bool,
     /// `--cwd`: the directory git runs in, and the base a checkout path is relative to.
     work_dir: Option<PathBuf>,
     /// `--output`'s file, as given.
@@ -107,6 +109,7 @@ pub fn begin(globals: &GlobalOpts) {
         *s.borrow_mut() = Session {
             dry_run,
             no_input: globals.no_input,
+            host_prompt_disabled: false,
             work_dir,
             output: globals.output.clone(),
             output_written: false,
@@ -188,8 +191,8 @@ pub fn output_written() -> bool {
 }
 
 /// Whether stdout belongs to the dry run's JSON report alone: a dry run of a write with `--json`
-/// or `--jq`. The command's own output then goes to stderr (see `main`, and
-/// [`crate::output::open_dest`]), and nothing pages.
+/// or `--jq`. The command's own output then goes to stderr ([`crate::output::stdout`] and
+/// [`crate::output::open_dest`] route it), and nothing pages.
 pub fn report_owns_stdout() -> bool {
     CURRENT.with(|s| {
         s.borrow().dry_run.as_ref().is_some_and(|d| matches!(d.report, Report::Json { .. }))
@@ -253,6 +256,26 @@ pub fn checkout_path(path: Option<&Path>) -> Option<ResolvedPath> {
 /// a dry run, the environment, the configuration and the terminal.
 pub fn no_input() -> bool {
     CURRENT.with(|s| s.borrow().no_input)
+}
+
+/// Record whether the configuration for the host this command talks to says
+/// `prompt = "disabled"`, once that host is known ([`crate::runtime::Runtime::new`]).
+///
+/// From then on every question helper honours it, including the ones handed nothing but a
+/// terminal description: a per-host setting that only the callers holding a `Config` respected
+/// was a setting half the commands ignored.
+pub fn adopt_host_prompt(prompt: forgejo_core::config::Prompt) {
+    use forgejo_core::config::Prompt;
+    let disabled = match prompt {
+        Prompt::Enabled => false,
+        Prompt::Disabled => true,
+    };
+    CURRENT.with(|s| s.borrow_mut().host_prompt_disabled = disabled);
+}
+
+/// Whether [`adopt_host_prompt`] recorded `prompt = "disabled"` for this command's host.
+pub fn host_prompt_disabled() -> bool {
+    CURRENT.with(|s| s.borrow().host_prompt_disabled)
 }
 
 #[cfg(test)]

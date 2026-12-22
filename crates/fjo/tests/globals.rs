@@ -5,6 +5,8 @@
 //! nothing listens on: a dry run must never connect for a write, and the fallbacks are proven by
 //! the error naming the host they selected.
 
+use std::path::Path;
+
 use assert_cmd::Command;
 use predicates::prelude::PredicateBooleanExt;
 use predicates::str::contains;
@@ -944,6 +946,55 @@ fn the_local_lists_take_the_flags_of_every_list() {
     }
 }
 
+/// Bug this prevents: a list asked for a page past its end printing the header of a table that has
+/// no rows there. Every list says which page is empty, and prints nothing.
+#[test]
+fn a_page_past_the_end_prints_no_header() {
+    const PR: &str = r#"{"id":50,"number":5,"title":"t","state":"open","user":{"login":"a"},"head":{"ref":"f","sha":"abc"},"base":{"ref":"main","sha":"def"}}"#;
+    const ISSUE: &str = r#"{"id":50,"number":5,"title":"t","state":"open"}"#;
+    let host = stub(&[
+        ("/api/v1/repos/o/r", r#"{"id":1,"name":"r","full_name":"o/r","owner":{"login":"o"}}"#),
+        ("/api/v1/repos/o/r/pulls", "[]"),
+        ("/api/v1/repos/o/r/pulls/5", PR),
+        ("/api/v1/repos/o/r/pulls/5/files", "[]"),
+        ("/api/v1/repos/o/r/issues", "[]"),
+        ("/api/v1/repos/o/r/issues/5", ISSUE),
+        ("/api/v1/repos/o/r/issues/5/dependencies", "[]"),
+        ("/api/v1/repos/o/r/issues/5/blocks", "[]"),
+        ("/api/v1/repos/o/r/labels", "[]"),
+        ("/api/v1/repos/o/r/milestones", "[]"),
+        ("/api/v1/repos/o/r/releases", "[]"),
+        ("/api/v1/repos/o/r/topics", r#"{"topics":[]}"#),
+        ("/api/v1/user/repos", "[]"),
+    ]);
+    let dir = tmp();
+    cmd(dir.path()).args(["alias", "set", "a", "issue list"]).assert().success();
+    for list in [
+        &["alias", "list"][..],
+        &["config", "list"],
+        &["repo", "list"],
+        &["pr", "list", "-R", "o/r"],
+        &["pr", "files", "5", "-R", "o/r"],
+        &["issue", "list", "-R", "o/r"],
+        &["issue", "depends", "list", "5", "-R", "o/r"],
+        &["label", "list", "-R", "o/r"],
+        &["milestone", "list", "-R", "o/r"],
+        &["release", "list", "-R", "o/r"],
+        &["topic", "list", "-R", "o/r"],
+    ] {
+        cmd(dir.path())
+            .env("FJO_HOST", &host)
+            .env("FJO_TOKEN", "t")
+            .env("FJO_FORCE_TTY", "100")
+            .args(list)
+            .args(["--page", "9"])
+            .assert()
+            .success()
+            .stdout("")
+            .stderr(contains("page 9 is empty"));
+    }
+}
+
 /// Bug this prevents: `webhook list --output FILE` (and every command built the same way)
 /// printing to stdout and leaving FILE alone, and a failed one emptying FILE.
 #[test]
@@ -1399,8 +1450,261 @@ fn a_bad_output_flag_on_a_web_write_sends_nothing() {
     assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 0, "nothing was sent");
 }
 
+/// Bug this prevents: `fjo raw repo delete o r --jq .` deleting and printing nothing. An operation
+/// that answers with no JSON refuses the output flags before it is sent, as does the search.
+#[test]
+fn an_output_flag_on_a_raw_operation_without_json_sends_nothing() {
+    let (host, seen) = counting_host();
+    let dir = tmp();
+    for (words, answer) in [
+        (&["raw", "repo", "delete", "o", "r"][..], "answers with nothing, not JSON"),
+        (&["raw", "repo", "get-archive", "o", "r", "main.zip"], "answers with a byte stream"),
+        (&["raw", "misc", "render-markdown"], "answers with HTML, not JSON"),
+        (&["raw", "search", "delete"], "`raw search` prints"),
+    ] {
+        for flags in [&["--json"][..], &["--json", "id"], &["--jq", "."], &["-t", "x"]] {
+            cmd(dir.path())
+                .env("FJO_HOST", &host)
+                .env("FJO_TOKEN", "t")
+                .args(words)
+                .args(flags)
+                .write_stdin("{}")
+                .assert()
+                .code(2)
+                .stderr(contains(answer).and(contains("; drop --")));
+        }
+    }
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 0, "nothing was sent");
+}
+
+/// Bug this prevents: `fjo issue create --output /no/such/dir/x` creating the issue, exiting 1 and
+/// never printing its address. A file that could not be written is refused before anything is
+/// sent, by every layer, and the check leaves no file behind.
+#[test]
+fn an_output_that_cannot_be_written_is_refused_before_anything_is_sent() {
+    let (host, seen) = counting_host();
+    let dir = tmp();
+    let file = dir.path().join("file");
+    std::fs::write(&file, "yesterday").expect("a file");
+    let mut bad = vec![
+        dir.path().to_path_buf(),
+        dir.path().join("missing").join("out"),
+        dir.path().join("missing").join(""),
+        dir.path().join("missing/."),
+        dir.path().join("missing/.."),
+        file.join("out"),
+    ];
+    #[cfg(unix)]
+    let to_nothing = {
+        let links = dir.path().join("links");
+        std::fs::create_dir(&links).expect("a directory");
+        let link = |name: &str, target: &str| {
+            let at = links.join(name);
+            std::os::unix::fs::symlink(target, &at).expect("a symlink");
+            at
+        };
+        bad.extend([
+            link("nowhere", "../missing/out"),
+            link("dotted", "../missing/."),
+            link("through", "nowhere"),
+            link("round", "about"),
+            link("about", "round"),
+        ]);
+        link("relative", "../made");
+        link("chained", "relative")
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let locked = dir.path().join("locked");
+        std::fs::create_dir(&locked).expect("a directory");
+        std::fs::write(locked.join("old"), "").expect("a file");
+        let mode = |path: &Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("chmod");
+        };
+        mode(&locked.join("old"), 0o444);
+        mode(&locked, 0o555);
+        // Root writes there all the same.
+        if std::fs::write(locked.join("probe"), "").is_err() {
+            bad.extend([locked.join("new"), locked.join("old")]);
+            let link = dir.path().join("to-locked");
+            std::os::unix::fs::symlink("locked/new", &link).expect("a symlink");
+            bad.push(link);
+        }
+    }
+    let create = ["issue", "create", "-R", "o/r", "--title", "t", "--body", "b"];
+    let api = ["api", "repos/o/r/issues", "-f", "title=t"];
+    let raw = ["raw", "repo", "delete", "o", "r"];
+    for path in &bad {
+        for words in [&create[..], &api, &raw] {
+            cmd(dir.path())
+                .env("FJO_HOST", &host)
+                .env("FJO_TOKEN", "t")
+                .args(words)
+                .arg("--output")
+                .arg(path)
+                .assert()
+                .code(2)
+                .stderr(contains(format!("cannot write --output {}: ", path.display())));
+        }
+    }
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 0, "nothing was sent");
+
+    // One that could be written is left alone until there is something to write.
+    let fresh = dir.path().join("fresh");
+    #[cfg(unix)]
+    let writable = [&fresh, &file, &to_nothing];
+    #[cfg(not(unix))]
+    let writable = [&fresh, &file];
+    for path in writable {
+        cmd(dir.path())
+            .env("FJO_HOST", NOWHERE)
+            .env("FJO_TOKEN", "t")
+            .args(["--max-retries", "0"])
+            .args(create)
+            .arg("--output")
+            .arg(path)
+            .assert()
+            .failure()
+            .stderr(contains("--output").not());
+    }
+    assert!(!fresh.exists());
+    assert!(!dir.path().join("made").exists());
+    assert_eq!(std::fs::read_to_string(&file).expect("still there"), "yesterday");
+}
+
+/// Bug this prevents: `pr diff --output F`, or a `raw` operation that answers with a file,
+/// replacing F with the part that arrived before the connection broke.
+#[test]
+fn a_body_cut_short_leaves_the_output_file_alone() {
+    use std::io::{BufRead, BufReader, Write};
+    const PR: &str = r#"{"id":50,"number":5,"title":"t","state":"open","user":{"login":"a"},"head":{"ref":"f","sha":"abc"},"base":{"ref":"main","sha":"def"}}"#;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let host = format!("http://{}", listener.local_addr().expect("an address"));
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut lines = BufReader::new(stream.try_clone().expect("a clone")).lines();
+            let request = lines.next().and_then(Result::ok).unwrap_or_default();
+            while lines.next().and_then(Result::ok).is_some_and(|line| !line.is_empty()) {}
+            let (body, promised) =
+                if request.contains("/pulls/5 ") { (PR, PR.len()) } else { ("diff --git", 4096) };
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 X\r\nConnection: close\r\nContent-Type: application/json\r\n\
+                 Content-Length: {promised}\r\n\r\n{body}"
+            );
+        }
+    });
+    for words in [
+        &["pr", "diff", "5", "-R", "o/r"][..],
+        &["raw", "misc", "get-signing-key"],
+        &["raw", "repo", "get-raw-file", "o", "r", "f.bin"],
+    ] {
+        let dir = tmp();
+        let (old, new) = (dir.path().join("old"), dir.path().join("new"));
+        std::fs::write(&old, "yesterday").expect("a file");
+        for file in [&old, &new] {
+            cmd(dir.path())
+                .env("FJO_HOST", &host)
+                .env("FJO_TOKEN", "t")
+                .args(["--max-retries", "0"])
+                .args(words)
+                .arg("--output")
+                .arg(file)
+                .assert()
+                .failure()
+                .stderr(contains("cannot write").not());
+        }
+        assert_eq!(std::fs::read_to_string(&old).expect("still there"), "yesterday", "{words:?}");
+        assert!(!new.exists(), "{words:?}");
+    }
+}
+
+/// Bug this prevents: `pr diff --output` naming a FIFO collecting the whole diff before its reader
+/// gets any of it. Only a regular file has to wait for the end.
+#[cfg(unix)]
+#[test]
+fn a_diff_for_a_pipe_is_written_as_it_arrives() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    const PR: &str = r#"{"id":50,"number":5,"title":"t","state":"open","user":{"login":"a"},"head":{"ref":"f","sha":"abc"},"base":{"ref":"main","sha":"def"}}"#;
+    let (first_read, wait) = std::sync::mpsc::channel::<()>();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let host = format!("http://{}", listener.local_addr().expect("an address"));
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut lines = BufReader::new(stream.try_clone().expect("a clone")).lines();
+            let request = lines.next().and_then(Result::ok).unwrap_or_default();
+            while lines.next().and_then(Result::ok).is_some_and(|line| !line.is_empty()) {}
+            let head = "HTTP/1.1 200 X\r\nConnection: close\r\nContent-Type: text/plain\r\n\r\n";
+            if request.contains("/pulls/5 ") {
+                let _ = write!(stream, "{head}{PR}");
+                continue;
+            }
+            let _ = writeln!(stream, "{head}first");
+            let read = wait.recv_timeout(std::time::Duration::from_secs(60)).is_ok();
+            let _ = writeln!(stream, "{}", if read { "second" } else { "too late" });
+        }
+    });
+    let dir = tmp();
+    let pipe = dir.path().join("pipe");
+    let made = std::process::Command::new("mkfifo").arg(&pipe).status().expect("mkfifo runs");
+    assert!(made.success());
+    let mut diff = cmd(dir.path());
+    diff.env("FJO_HOST", &host).env("FJO_TOKEN", "t");
+    diff.args(["pr", "diff", "5", "-R", "o/r", "--output"]).arg(&pipe);
+    let run = std::thread::spawn(move || diff.assert().success());
+    let mut reader = BufReader::new(std::fs::File::open(&pipe).expect("the pipe"));
+    let mut text = String::new();
+    reader.read_line(&mut text).expect("a line");
+    let _ = first_read.send(());
+    reader.read_to_string(&mut text).expect("the rest");
+    run.join().expect("fjo");
+    assert_eq!(text, "first\nsecond\n");
+}
+
+/// Bug this prevents: a write whose answer could not be printed (a full disk, a `--jq` that fails
+/// on it) reading as a write that failed, so it is run again. The error says it succeeded and
+/// names what it made.
+#[test]
+fn a_write_whose_answer_cannot_be_printed_says_what_it_made() {
+    let made =
+        r#"{"id":9,"number":4,"title":"t","state":"open","html_url":"https://x/o/r/issues/4"}"#;
+    let host = stub(&[("POST /api/v1/repos/o/r/issues", made)]);
+    let dir = tmp();
+    let run = |words: &[&str]| {
+        let out = cmd(dir.path())
+            .env("FJO_HOST", &host)
+            .env("FJO_TOKEN", "t")
+            .args(words)
+            .assert()
+            .failure();
+        let said = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
+        // As one line, wherever the note was wrapped.
+        said.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    let create = ["issue", "create", "-R", "o/r", "--title", "t", "--body", "b"];
+    let api = ["api", "repos/o/r/issues", "-f", "title=t"];
+    let raw = ["raw", "issue", "create-issue", "o", "r", "--title", "t"];
+    let mut endings = vec![vec!["--jq", ".title.nope"]];
+    if Path::new("/dev/full").exists() {
+        endings.push(vec!["--output", "/dev/full"]);
+    }
+    for words in [&create[..], &api, &raw] {
+        for ending in &endings {
+            let said = run(&[words, ending].concat());
+            assert!(
+                said.contains("succeeded; only its output is lost: https://x/o/r/issues/4"),
+                "{words:?} {ending:?}: {said}"
+            );
+        }
+    }
+}
+
 /// The same rule for the porcelain that prints what it wrote: `project` checks its output flags
-/// before building anything, so a bare `--csv` on a board move sends nothing.
+/// before building anything, so a `--csv` on a board change, which prints a confirmation and no
+/// document, is refused and sends nothing.
 #[test]
 fn a_bare_csv_on_a_project_write_sends_nothing() {
     let (host, seen) = counting_host();
@@ -1411,7 +1715,7 @@ fn a_bare_csv_on_a_project_write_sends_nothing() {
         .args(["project", "close", "3", "-R", "o/r", "--csv"])
         .assert()
         .code(2)
-        .stderr(contains("name the columns"));
+        .stderr(contains("prints a confirmation, not a document").and(contains("drop --csv")));
     std::thread::sleep(std::time::Duration::from_millis(100));
     assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 0, "nothing was sent");
 }
@@ -1786,4 +2090,105 @@ fn no_fragment_comes_back(cases: &[Vec<String>], fragments: &[&str]) {
         runs.into_iter().flat_map(|run| run.join().expect("a case ran")).collect()
     });
     assert!(found.is_empty(), "the password came back:\n{}", found.join("\n"));
+}
+
+/// Bug this prevents: `--web` dropping a flag its page has no parameter for, so the address looks
+/// as if it had been carried. Said on stderr, terminal or not, with the address on stdout.
+#[test]
+fn web_names_the_flags_its_page_cannot_be_given() {
+    let base = stub(&[
+        (
+            "/api/v1/repos/o/r/issues/5",
+            r#"{"number":5,"html_url":"https://forge.test/o/r/issues/5"}"#,
+        ),
+        (
+            "/api/v1/repos/o/r/actions/runs/6",
+            r#"{"id":6,"html_url":"https://forge.test/o/r/run/6"}"#,
+        ),
+        (
+            "/api/v1/repos/o/r/issue_templates",
+            r#"[{"name":"Form","file_name":".forgejo/issue_template/form.yaml"},{"name":"Text","file_name":".forgejo/issue_template/text.md"}]"#,
+        ),
+        ("/api/v1/orgs/acme", r#"{"id":4,"username":"acme"}"#),
+    ]);
+    let compare = ["pr", "create", "--web", "-B", "main", "-H", "x"];
+    let form = ["issue", "create", "--web", "-T", "form"];
+    let runs: [(&[&str], &[&str], &str); 9] = [
+        (&["pr", "list", "--web"], &["-s", "closed"], "--state closed"),
+        (&["repo", "list", "acme", "--web"], &["--topic", "cli"], "--topic"),
+        (&form, &["-b", "text", "-l", "bug"], "--label, --body"),
+        (&form, &["-F", "Cargo.toml"], "--body-file"),
+        (&compare, &["--title", "t", "-b", "b", "--draft"], "--title, --body, --draft"),
+        (&["pr", "list", "--web"], &["-s", "merged", "-B", "main"], "--state merged, --base"),
+        (&["issue", "create", "--web"], &["-l", "bug", "-a", "@me"], "--label, --assignee"),
+        (&["issue", "comment", "5", "--web"], &["-b", "text"], "--body"),
+        (&["run", "view", "6", "--web"], &["--log"], "--log"),
+    ];
+    for (argv, extra, named) in runs {
+        let dir = tmp();
+        let out = cmd(dir.path())
+            .args(["--host", &base, "-R", "o/r"])
+            .args(argv)
+            .args(extra)
+            .env("FJO_TOKEN", "t")
+            .assert()
+            .success();
+        let stderr = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
+        assert!(stderr.contains(&format!("cannot be given {named};")), "{argv:?}: {stderr}");
+        let stdout = String::from_utf8_lossy(&out.get_output().stdout).into_owned();
+        assert!(stdout.starts_with("http") && !stdout.contains("body="), "{argv:?}: {stdout}");
+    }
+    // A user's page has a search for topics.
+    cmd(tmp().path())
+        .args(["--host", &base, "repo", "list", "alice", "--web", "--topic", "cli"])
+        .env("FJO_TOKEN", "t")
+        .assert()
+        .success()
+        .stdout(contains("topic=true&q=cli"))
+        .stderr(contains("cannot be given").not());
+    // A template that is text is filled in like a blank issue.
+    cmd(tmp().path())
+        .args(["--host", &base, "-R", "o/r", "issue", "create", "--web", "-T", "text", "-b", "b"])
+        .env("FJO_TOKEN", "t")
+        .assert()
+        .success()
+        .stdout(contains("body=b"))
+        .stderr(contains("cannot be given").not());
+}
+
+/// Bug this prevents: a repository with a workflow said to have no workflow files, because the
+/// page asked for is past the end or none of them can be dispatched; and a cut list that does not
+/// say how many it left out.
+#[test]
+fn an_empty_workflow_list_says_why_it_is_empty() {
+    let dir = r#"[{"name":"a.yml","path":".forgejo/workflows/a.yml","type":"file"},
+                  {"name":"b.yml","path":".forgejo/workflows/b.yml","type":"file"}]"#;
+    let push = "on: push\njobs:\n  build:\n    runs-on: docker\n";
+    let base = stub(&[
+        ("/api/v1/repos/o/r/contents/.forgejo/workflows", dir),
+        ("/api/v1/repos/o/r/raw/.forgejo/workflows/a.yml", push),
+        ("/api/v1/repos/o/r/raw/.forgejo/workflows/b.yml", push),
+        ("/api/v1/repos/o/none/contents/.forgejo/workflows", "[]"),
+    ]);
+    let absent = "no workflow files in";
+    for (repo, flags, said) in [
+        ("o/r", &["--page", "3"][..], "page 3 is empty (2 total)"),
+        ("o/r", &["--dispatchable"], "no dispatchable workflows found"),
+        ("o/r", &["-L", "1"], "Showing 1 of 2 workflows"),
+        ("o/none", &[], absent),
+    ] {
+        let out = cmd(tmp().path())
+            .args(["--host", &base, "-R", repo, "workflow", "list"])
+            .args(flags)
+            .env("FJO_TOKEN", "t")
+            .env("FJO_FORCE_TTY", "80")
+            .env("PAGER", "cat")
+            .output()
+            .unwrap();
+        let all =
+            [out.stdout, out.stderr].map(|b| String::from_utf8_lossy(&b).into_owned()).concat();
+        assert!(out.status.success(), "{all}");
+        assert!(all.contains(said), "{flags:?}: {all}");
+        assert_eq!(all.contains(absent), said == absent, "{flags:?}: {all}");
+    }
 }

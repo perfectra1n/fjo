@@ -41,9 +41,8 @@ use forgejo_client::query::{OrgListBlockedUsersQuery, UserListBlockedUsersQuery}
 use forgejo_core::error::Result;
 
 use crate::args::UserArg;
-use crate::cmd::support::{self, Emit, Json, Window};
+use crate::cmd::support::{self, Emit, FieldTable, Prepared, Window};
 use crate::global::GlobalOpts;
-use crate::runtime::Runtime;
 
 const OP_LIST: &str = "userListBlockedUsers";
 
@@ -90,23 +89,18 @@ pub struct Who {
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    let fields = match &args.command {
-        Cmd::List(_) => match Json::resolve(globals, OP_LIST)? {
-            Json::Listed => return Ok(()),
-            Json::Fields(f) => f,
-        },
+    let table = match &args.command {
+        Cmd::List(_) => FieldTable::Op(OP_LIST),
         // Blocking and unblocking answer 204.
-        _ => None,
+        Cmd::Add(_) | Cmd::Remove(_) => FieldTable::REPORTS,
     };
+    let Prepared::Ready(emit) = Emit::prepare(globals, table)? else { return Ok(()) };
 
-    crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
-        let api = Api::new(rt.client().clone());
-        let mut out = support::Sink::new(globals);
-        let mut emit = Emit::new(globals, fields, rt.term(), &mut out)?;
+    support::in_runtime(globals, emit, async |rt, emit| {
+        let api = support::api(rt);
 
         match &args.command {
-            Cmd::List(scope) => list(&api, scope.org.as_deref(), globals, &mut emit).await,
+            Cmd::List(scope) => list(&api, scope.org.as_deref(), globals, emit).await,
             Cmd::Add(w) => {
                 let user = w.user.resolve(&api).await?;
                 match &w.scope.org {
@@ -129,54 +123,44 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     })
 }
 
-async fn list(
-    api: &Api,
-    org: Option<&str>,
-    globals: &GlobalOpts,
-    emit: &mut Emit<'_>,
-) -> Result<()> {
+async fn list(api: &Api, org: Option<&str>, globals: &GlobalOpts, emit: &mut Emit) -> Result<()> {
     use futures::StreamExt;
 
     let window = Window::new(globals);
-    let user_query = UserListBlockedUsersQuery::default();
-    let org_query = OrgListBlockedUsersQuery::default();
-    let user_api = api.user();
-    let org_api = api.org();
     let blocked = match org {
-        Some(org) => window.drain(org_api.list_blocked_users(org, &org_query)).await?,
-        None => window.drain(user_api.list_blocked_users(&user_query)).await?,
+        Some(org) => {
+            let q = OrgListBlockedUsersQuery::default();
+            let ops = api.org();
+            support::fetch(globals, window, ops.list_blocked_users(org, &q), |p| {
+                ops.list_blocked_users_page(org, &q, p)
+            })
+            .await?
+        }
+        None => {
+            let q = UserListBlockedUsersQuery::default();
+            let ops = api.user();
+            support::fetch(globals, window, ops.list_blocked_users(&q), |p| {
+                ops.list_blocked_users_page(&q, p)
+            })
+            .await?
+        }
     };
 
     // Under `--json`/`--jq`/`--template` the API's own shape is what the caller asked for, and
     // resolving names would neither be visible nor honest.
     if emit.machine() {
-        return emit.json(&blocked);
+        return emit.json(&blocked.items);
     }
-    let total = match org {
-        Some(org) => {
-            support::total_if_truncated(blocked.len(), window, |p| {
-                org_api.list_blocked_users_page(org, &org_query, p)
-            })
-            .await
-        }
-        None => {
-            support::total_if_truncated(blocked.len(), window, |p| {
-                user_api.list_blocked_users_page(&user_query, p)
-            })
-            .await
-        }
-    };
-
     // `buffered`, never `buffer_unordered`: the rows are consumed positionally just below, so the
     // printed order is the order the server listed the blocklist in. `buffer_unordered` would hand
     // back whichever lookup answered first, which turns a stable list into one that shuffles
     // itself between invocations depending on how the server felt.
-    let rows: Vec<(String, String)> = futures::stream::iter(&blocked)
+    let rows: Vec<(String, String)> = futures::stream::iter(&blocked.items)
         .map(|b| async move { (login_of(api, b).await, created(b)) })
         .buffered(LOOKUPS_AT_ONCE)
         .collect()
         .await;
-    emit.many(&blocked, total, window, "blocked accounts", |table, _| {
+    emit.list(&blocked.items, blocked.counted("blocked accounts"), |table| {
         table.headers(["USER", "SINCE"]);
         for (login, since) in &rows {
             table.row([login.clone(), since.clone()]);
@@ -214,9 +198,15 @@ fn whose(org: Option<&str>) -> String {
 mod tests {
     use super::*;
     use crate::cmd::support::testing;
+    use crate::output::Term;
+    use crate::output::capture::Buffer;
     use forgejo_core::http::FakeTransport;
     use forgejo_core::http::transport::Canned;
     use std::sync::Arc;
+
+    fn buffered(globals: &GlobalOpts) -> (Emit, Buffer) {
+        testing::buffered(globals, FieldTable::Op(OP_LIST), &Term::piped())
+    }
 
     const BLOCKED: &str = r#"[{"block_id":4,"created_at":"2024-03-01T09:00:00Z"},
                               {"block_id":9,"created_at":"2024-03-02T09:00:00Z"}]"#;
@@ -275,14 +265,10 @@ mod tests {
         let fake = Arc::new(resolver(fake));
         let api = testing::api(fake);
         let globals = GlobalOpts::default();
-        let mut buf: Vec<u8> = Vec::new();
-        {
-            let mut emit =
-                Emit::new(&globals, None, &crate::output::Term::piped(), &mut buf).unwrap();
-            list(&api, None, &globals, &mut emit).await.unwrap();
-        }
+        let (mut emit, buf) = buffered(&globals);
+        list(&api, None, &globals, &mut emit).await.unwrap();
         // The deleted account keeps its id rather than vanishing from the list.
-        insta::assert_snapshot!(String::from_utf8(buf).unwrap());
+        insta::assert_snapshot!(buf.text());
     }
 
     /// Bug this prevents: the concurrent id lookups deciding the row order.
@@ -328,13 +314,9 @@ mod tests {
         }));
         let api = testing::api(fake.clone());
         let globals = GlobalOpts::default();
-        let mut buf: Vec<u8> = Vec::new();
-        {
-            let mut emit =
-                Emit::new(&globals, None, &crate::output::Term::piped(), &mut buf).unwrap();
-            list(&api, None, &globals, &mut emit).await.unwrap();
-        }
-        let out = String::from_utf8(buf).unwrap();
+        let (mut emit, buf) = buffered(&globals);
+        list(&api, None, &globals, &mut emit).await.unwrap();
+        let out = buf.text();
         let printed: Vec<&str> = out.lines().filter_map(|l| l.split('\t').next()).collect();
         let expected: Vec<String> = UIDS.iter().copied().map(login_for).collect();
         assert_eq!(printed, expected, "rows must follow the listing, not the lookups:\n{out}");
@@ -356,18 +338,9 @@ mod tests {
         ));
         let api = testing::api(fake.clone());
         let globals = GlobalOpts { json: Some("block_id".to_owned()), ..GlobalOpts::default() };
-        let mut buf: Vec<u8> = Vec::new();
-        {
-            let mut emit = Emit::new(
-                &globals,
-                Some(vec!["block_id".to_owned()]),
-                &crate::output::Term::piped(),
-                &mut buf,
-            )
-            .unwrap();
-            list(&api, None, &globals, &mut emit).await.unwrap();
-        }
-        assert_eq!(String::from_utf8(buf).unwrap(), "[{\"block_id\":4},{\"block_id\":9}]\n");
+        let (mut emit, buf) = buffered(&globals);
+        list(&api, None, &globals, &mut emit).await.unwrap();
+        assert_eq!(buf.text(), "[{\"block_id\":4},{\"block_id\":9}]\n");
         let lookups = testing::calls(&fake, "GET", "/api/v1/users/search");
         assert!(lookups.is_empty(), "no id lookups under --json: {lookups:?}");
         assert_eq!(testing::calls(&fake, "GET", "/api/v1/user/list_blocked").len(), 1);
@@ -393,14 +366,55 @@ mod tests {
                 testing::one_page(BLOCKED),
             ));
             let globals = globals(page);
-            let mut buf: Vec<u8> = Vec::new();
-            {
-                let fields = Some(vec!["block_id".to_owned()]);
-                let term = crate::output::Term::piped();
-                let mut emit = Emit::new(&globals, fields, &term, &mut buf).unwrap();
-                list(&testing::api(fake), None, &globals, &mut emit).await.unwrap();
-            }
-            assert_eq!(String::from_utf8(buf).unwrap(), expected, "page {page}");
+            let (mut emit, buf) = buffered(&globals);
+            list(&testing::api(fake), None, &globals, &mut emit).await.unwrap();
+            assert_eq!(buf.text(), expected, "page {page}");
         }
+    }
+}
+
+#[cfg(test)]
+mod output_contract {
+    use std::sync::Arc;
+
+    use forgejo_core::http::transport::Canned;
+
+    use crate::cmd::support::testing as t;
+
+    const BLOCKED: &str = r#"[{"block_id":7,"created_at":"2024-03-01T09:00:00Z"}]"#;
+
+    /// Human (piped), `--json <fields>`, `--jq`, bare `--json`, and the empty list, per leaf.
+    #[test]
+    fn every_leaf_in_every_output_mode() {
+        let fake = t::on(t::transport(), "GET", "/api/v1/user/list_blocked", t::one_page(BLOCKED));
+        let fake = t::on(fake, "GET", "/api/v1/orgs/acme/list_blocked", t::one_page("[]"));
+        let fake = t::on(
+            fake,
+            "GET",
+            "/api/v1/users/search",
+            Canned::json(200, r#"{"ok":true,"data":[{"login":"mallory"}]}"#),
+        );
+        let fake = t::on(fake, "PUT", "/api/v1/user/block/mallory", t::empty());
+        let fake = t::on(fake, "PUT", "/api/v1/user/unblock/mallory", t::empty());
+
+        let runs: [&[&str]; 10] = [
+            &["block", "list"],
+            &["block", "list", "--json", "block_id"],
+            &["block", "list", "--jq", ".[].block_id"],
+            &["block", "list", "--json"],
+            &["block", "list", "--org", "acme"],
+            &["block", "list", "--org", "acme", "--json", "block_id"],
+            &["block", "add", "mallory"],
+            &["block", "add", "mallory", "--json", "block_id"],
+            &["block", "remove", "mallory"],
+            &["block", "remove", "mallory", "--jq", "."],
+        ];
+        let fake = Arc::new(fake);
+        insta::assert_snapshot!(t::output_report(&runs, &fake, t::checkout));
+
+        // `--output` gets what stdout would have, and stdout gets nothing.
+        let (printed, saved) = t::printed_and_saved(&["block", "list"], &fake, t::checkout);
+        assert_eq!(printed, saved);
+        assert!(!saved.is_empty());
     }
 }

@@ -18,6 +18,8 @@
 
 use std::io::IsTerminal;
 
+use super::Stream;
+
 /// Fallback terminal width. 80 is what `gh`, `git`, and `less` assume, and matching them
 /// means a golden test of piped-with-forced-TTY output does not depend on the developer's
 /// window size.
@@ -58,23 +60,42 @@ impl Default for Term {
     }
 }
 
-/// Whether stdout really is a terminal, ignoring `FJO_FORCE_TTY` — for a decision about where a
-/// secret may be written, where a request for terminal *rendering* must not count.
+/// Whether the stream a command's output reaches ([`super::stdout`]: stdout, or stderr while a
+/// dry run's JSON report owns stdout) really is a terminal, ignoring `FJO_FORCE_TTY` — for a
+/// decision about where a secret may be written, where a request for terminal *rendering* must
+/// not count.
 pub fn stdout_is_terminal() -> bool {
-    super::raw_stdout().is_terminal()
+    is_terminal(Stream::current())
 }
 
 /// Whether stderr really is a terminal.
 pub fn stderr_is_terminal() -> bool {
-    super::raw_stderr().is_terminal()
+    is_terminal(Stream::Stderr)
+}
+
+fn is_terminal(stream: Stream) -> bool {
+    match stream {
+        Stream::Stdout => super::raw_stdout().is_terminal(),
+        Stream::Stderr => super::raw_stderr().is_terminal(),
+    }
 }
 
 impl Term {
-    /// Detect from the real process: stdout's TTY-ness, the real window size, and the real
-    /// environment, with the session's say on colour ([`crate::session::color`]) on top.
+    /// Detect from the real process, for the stream a command's output reaches (see
+    /// [`stdout_is_terminal`]): its TTY-ness, the real window size, and the real environment, with
+    /// the session's say on colour ([`crate::session::color`]) on top.
     pub fn detect() -> Self {
-        let real_tty = stdout_is_terminal();
-        let term = Self::detect_with(&crate::env::PROCESS, real_tty, real_width());
+        Self::detect_for(Stream::current())
+    }
+
+    /// [`Term::detect`] for the process's own stdout, whoever else is printing: the dry-run
+    /// report's terminal, written there after the command.
+    pub fn detect_stdout() -> Self {
+        Self::detect_for(Stream::Stdout)
+    }
+
+    fn detect_for(stream: Stream) -> Self {
+        let term = Self::detect_with(&crate::env::PROCESS, is_terminal(stream), real_width(stream));
         Self { color: crate::session::color().unwrap_or(term.color), ..term }
     }
 
@@ -194,8 +215,14 @@ fn columns_env(env: &dyn Env) -> Option<usize> {
     env.get("COLUMNS")?.trim().parse().ok().filter(|w| *w > 0)
 }
 
-fn real_width() -> Option<usize> {
-    terminal_size::terminal_size().map(|(terminal_size::Width(w), _)| w as usize)
+fn real_width(stream: Stream) -> Option<usize> {
+    let size = match stream {
+        Stream::Stdout => terminal_size::terminal_size(),
+        // `terminal_size`'s own order with stdout skipped: stderr, then stdin.
+        Stream::Stderr => terminal_size::terminal_size_of(super::raw_stderr())
+            .or_else(|| terminal_size::terminal_size_of(std::io::stdin())),
+    };
+    size.map(|(terminal_size::Width(w), _)| w as usize)
 }
 
 #[cfg(test)]

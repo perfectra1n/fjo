@@ -36,15 +36,15 @@ use std::io::Write;
 use clap::Args as ClapArgs;
 use forgejo_core::Result;
 use forgejo_core::http::{Client, Request};
-use forgejo_core::types::RepoSlug;
+use forgejo_core::types::{RepoSlug, Timestamp};
 use serde_json::{Value, json};
 
 use crate::api::paginate;
 use crate::args::{Refusal, StateFilter, UserArg};
 use crate::cmd::support;
-use crate::cmd::support::machine::Triad;
+use crate::cmd::support::render::{self, Blank};
+use crate::cmd::support::{Emit, FieldTable, Prepared};
 use crate::global::GlobalOpts;
-use crate::output::template::funcs::timeago;
 use crate::output::{Table, Term, project::FieldKind, project::FieldSpec};
 
 /// `--json` selects whole sections, because that is what the top-level keys are.
@@ -149,30 +149,27 @@ impl Dashboard {
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     // Field discovery answers before any request.
-    let Some(machine) = Triad::for_local_table(globals, FIELDS)? else { return Ok(()) };
+    let Prepared::Ready(emit) = Emit::prepare(globals, FieldTable::Local(FIELDS))? else {
+        return Ok(());
+    };
     let limit = globals.limit.unwrap_or(DEFAULT_LIMIT);
 
     let mut board = Dashboard::empty();
     let mut term = Term::detect();
 
-    // `board` and `term` are filled by reference: `runtime::block_on` is typed
-    // `Future<Output = Result<()>>` and borrows nothing, so an out-parameter is the whole
-    // adaptation needed.
-    crate::runtime::block_on(async {
-        let rt = crate::runtime::Runtime::new(globals)?;
+    // `board` and `term` are filled by reference, as a verb answers nothing but its failure.
+    support::with_runtime(globals, async |rt| {
         term = *rt.term();
-        let org = UserArg::resolve_opt(args.org.as_ref(), &support::api(&rt)).await?;
+        let org = UserArg::resolve_opt(args.org.as_ref(), &support::api(rt)).await?;
         board = fetch(rt.client(), org.as_deref(), limit).await?;
         Ok(())
     })?;
 
     board.exclude(&args.exclude);
 
-    let mut out = support::writer(globals)?;
-    if machine.is_explicit() {
-        machine.pipeline().render(board.to_json(), &term, &mut out)?;
-        out.flush()?;
-        return Ok(());
+    let mut emit = emit.bind(&term);
+    if emit.machine() {
+        return emit.json(&board.to_json());
     }
 
     // Emptiness is success. A clear inbox is the good outcome, and exiting non-zero for it would
@@ -183,9 +180,8 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             "no assigned issues, pull requests, review requests, or unread notifications",
         );
     }
-    write_human(&board, &term, &mut *out)?;
-    out.flush()?;
-    Ok(())
+    let drawn = *emit.term();
+    emit.render_text(|out| write_human(&board, &drawn, out))
 }
 
 /// All four sections, concurrently.
@@ -314,8 +310,19 @@ fn issue_row(item: &Value) -> [String; 3] {
     [
         format!("{repo}#{number}"),
         item["title"].as_str().unwrap_or_default().to_owned(),
-        timeago(item["updated_at"].as_str().unwrap_or_default()),
+        updated(item),
     ]
+}
+
+/// How long ago `updated_at` was, or empty when it is missing, unparsable or unset.
+///
+/// Parsed here because these rows are untyped JSON (see the module docs).
+fn updated(item: &Value) -> String {
+    let ts = item["updated_at"]
+        .as_str()
+        .and_then(|s| s.trim().parse::<jiff::Timestamp>().ok())
+        .map(Timestamp::from_jiff);
+    render::ago(ts.as_ref(), Blank::Empty)
 }
 
 /// A notification thread. The subject's *type* is shown next to the repository because `issue` and
@@ -331,7 +338,7 @@ fn activity_row(item: &Value) -> [String; 3] {
             (false, false) => format!("{repo} ({kind})"),
         },
         title.to_owned(),
-        timeago(item["updated_at"].as_str().unwrap_or_default()),
+        updated(item),
     ]
 }
 

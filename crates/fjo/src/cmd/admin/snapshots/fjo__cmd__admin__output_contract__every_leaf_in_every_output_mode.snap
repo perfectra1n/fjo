@@ -1,0 +1,173 @@
+---
+source: crates/fjo/src/cmd/admin/mod.rs
+expression: "t::output_report(&runs, &fake, t::checkout)"
+---
+$ fjo admin user list
+ada	ada@forge.test	user	ok	
+-> ok
+
+$ fjo admin user list --json login
+[{"login":"ada"}]
+-> ok
+
+$ fjo admin user list --jq .[].email
+ada@forge.test
+-> ok
+
+$ fjo admin user list --json
+active
+avatar_url
+created
+description
+email
+followers_count
+following_count
+full_name
+html_url
+id
+is_admin
+language
+last_login
+location
+login
+login_name
+prohibit_login
+pronouns
+restricted
+source_id
+starred_repos_count
+visibility
+website
+-> ok
+
+$ fjo admin user create ada --email ada@forge.test --password pw
+login	ada
+id	5
+email	ada@forge.test
+full_name	Ada L
+site_admin	false
+state	ok
+visibility	public
+-> ok
+
+$ fjo admin user create ada --email a@f.test --password pw --json id
+{"id":5}
+-> ok
+
+$ fjo admin user edit ada --email ada@forge.test
+login	ada
+id	5
+email	ada@forge.test
+full_name	Ada L
+site_admin	false
+state	ok
+visibility	public
+-> ok
+
+$ fjo admin user edit ada --email ada@forge.test --jq .login
+ada
+-> ok
+
+$ fjo admin user delete ada --yes
+-> ok
+
+$ fjo admin user delete ada --yes --json id
+-> exit 2: this command reports what it changed on stderr and prints no document, so there are no --json fields to select; drop --json
+
+$ fjo admin org list
+acme	Acme	public	
+-> ok
+
+$ fjo admin org list --json username
+[{"username":"acme"}]
+-> ok
+
+$ fjo admin org create acme --owner ada
+name	acme
+id	6
+full_name	Acme
+visibility	public
+-> ok
+
+$ fjo admin org create acme --owner ada --jq .id
+6
+-> ok
+
+$ fjo admin repo list
+acme/widget	public	0	
+-> ok
+
+$ fjo admin repo list --json full_name
+[{"full_name":"acme/widget"}]
+-> ok
+
+$ fjo admin repo create widget --owner acme
+repository	acme/widget
+id	7
+visibility	public
+default_branch	
+clone_url	
+ssh_url	
+-> ok
+
+$ fjo admin repo create widget --owner acme --json id
+{"id":7}
+-> ok
+
+$ fjo admin cron list
+update_mirrors	@every 10m	3	2026-01-01T00:00:00Z	2026-01-01T00:10:00Z
+-> ok
+
+$ fjo admin cron list --jq .[].name
+update_mirrors
+-> ok
+
+$ fjo admin cron run update_mirrors --yes
+-> ok
+
+$ fjo admin cron run update_mirrors --yes --json x
+-> exit 2: this command reports what it changed on stderr and prints no document, so there are no --json fields to select; drop --json
+
+$ fjo admin runner list
+2	r1	online	instance	ubuntu	9.0.0
+-> ok
+
+$ fjo admin runner list --json id,name
+[{"id":2,"name":"r1"}]
+-> ok
+
+$ fjo admin runner delete 2 --yes
+-> ok
+
+$ fjo admin email search
+ada@forge.test	ada	true	true
+-> ok
+
+$ fjo admin email search --json email
+[{"email":"ada@forge.test"}]
+-> ok
+
+$ fjo admin email search ada
+ada@forge.test	ada	true	true
+-> ok
+
+$ fjo admin adopt list
+ada/restored
+acme/leftover
+-> ok
+
+$ fjo admin adopt list --jq .[0]
+ada/restored
+-> ok
+
+$ fjo admin adopt list --json x
+-> exit 2: no selectable --json fields for `adminUnadoptedList`. Use --jq to filter the response.
+
+$ fjo admin adopt list --json
+-> exit 2: no selectable --json fields for `adminUnadoptedList`. Use --jq to filter the response.
+
+$ fjo admin adopt adopt ada/restored --yes
+-> ok
+
+$ fjo admin adopt delete ada/restored --yes
+-> ok

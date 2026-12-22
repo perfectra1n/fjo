@@ -1,0 +1,128 @@
+---
+source: crates/fjo/src/cmd/run.rs
+expression: "t::output_report(&runs, &Arc::new(fake), t::checkout)"
+---
+$ fjo run list
+success	Add a thing	ci.yml	main	push	7	3	
+-> ok
+
+$ fjo run list --json id,status
+[{"id":7,"status":"success"}]
+-> ok
+
+$ fjo run list --jq .[].title
+Add a thing
+-> ok
+
+$ fjo run list --json
+ScheduleID
+approved_by
+commit_sha
+created
+duration
+event
+event_payload
+html_url
+id
+index_in_repo
+is_fork_pull_request
+is_ref_deleted
+need_approval
+prettyref
+repository
+started
+status
+stopped
+title
+trigger_event
+trigger_user
+updated
+workflow_id
+-> ok
+
+$ fjo run list -R o/empty
+-> ok
+
+$ fjo run list -R o/empty --json id
+[]
+-> ok
+
+$ fjo run view 7
+title	Add a thing
+status	success
+workflow	ci.yml
+event	push
+ref	main
+commit	abc123
+triggered by	
+started	
+duration	
+id	7
+index	3
+url	https://forge.test/o/r/actions/runs/3
+job build	success (id 11, runs-on ubuntu-latest)
+job test	success (id 12, runs-on ubuntu-latest)
+-> ok
+
+$ fjo run view 7 --json id,status
+{"id":7,"status":"success"}
+-> ok
+
+$ fjo run view 7 --log
+==> build (job 11, success)
+building
+==> test (job 12, success)
+testing
+-> ok
+
+$ fjo run view 7 --log --json id
+-> exit 2: job logs are text, not a JSON document, so there are no --json fields to select; drop --json
+
+$ fjo run logs 7
+==> build (job 11, success)
+building
+==> test (job 12, success)
+testing
+-> ok
+
+$ fjo run logs 7 --job 11
+==> build (job 11, success)
+building
+-> ok
+
+$ fjo run logs 7 --jq .
+-> exit 2: job logs are text, not a JSON document, so --jq has nothing to work on; drop --jq
+
+$ fjo run logs 7 --json
+-> exit 2: job logs are text, not a JSON document, so there are no --json fields to select; drop --json
+
+$ fjo run jobs 7
+11	build	success	ubuntu-latest	1	
+12	test	success	ubuntu-latest	1	build
+-> ok
+
+$ fjo run jobs 7 --json id,name
+[{"id":11,"name":"build"},{"id":12,"name":"test"}]
+-> ok
+
+$ fjo run artifacts
+5	dist	2.0 KiB	7		
+-> ok
+
+$ fjo run artifacts --jq .[].name
+dist
+-> ok
+
+$ fjo run runners
+2	r1	online	ubuntu-latest	9.0.0	repo 4
+-> ok
+
+$ fjo run runners --json name,status
+[{"name":"r1","status":"online"}]
+-> ok
+
+$ fjo run delete 7 --yes --json
+-> exit 2: this command reports on stderr and prints no document, so there are no --json fields to select; drop --json
+
+$ fjo run watch 7 --jq .
+-> exit 2: this command reports on stderr and prints no document, so --jq has nothing to work on; drop --jq

@@ -37,12 +37,12 @@ use futures::StreamExt;
 
 use crate::args::{YesArg, duration};
 use crate::cmd::support::usage;
-use crate::cmd::times::porcelain::{self, Fields, Machine};
+use crate::cmd::support::{self, Emit, FieldTable, Prepared, Shown};
 use crate::global::GlobalOpts;
 use crate::output::Term;
 use crate::runtime::Runtime;
 
-const STOPWATCH_FIELDS: Fields = Fields::Generated(forgejo_client::fields::FIELDS_STOP_WATCH);
+const STOPWATCH_FIELDS: FieldTable = FieldTable::Model(forgejo_client::fields::FIELDS_STOP_WATCH);
 
 const LONG_ABOUT: &str = "\
 Time work on an issue. Only one timer can run per user on a server.
@@ -112,49 +112,50 @@ pub struct CancelArgs {
 }
 
 impl Cmd {
-    fn fields(&self) -> Option<Fields> {
+    fn fields(&self) -> FieldTable {
         match self {
             // `start` re-reads the timer it created, and `stop` reports the timer as it stood
             // when it was stopped, so all three answer with a StopWatch document.
-            Self::Start(_) | Self::Stop(_) | Self::Cancel(_) | Self::Status => {
-                Some(STOPWATCH_FIELDS)
-            }
+            Self::Start(_) | Self::Stop(_) | Self::Cancel(_) | Self::Status => STOPWATCH_FIELDS,
         }
     }
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    if let Some(fields) = args.command.fields()
-        && porcelain::discovery(globals, fields)?
-    {
+    let Prepared::Ready(emit) = Emit::prepare(globals, args.command.fields())? else {
         return Ok(());
-    }
-    crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
-        let api = Api::new(rt.client().clone());
+    };
+    support::in_runtime(globals, emit, async |rt, emit| {
+        let api = support::api(rt);
         match &args.command {
-            Cmd::Start(a) => start(&rt, &api, globals, a).await,
-            Cmd::Stop(a) => stop(&rt, &api, globals, a).await,
-            Cmd::Cancel(a) => cancel(&rt, &api, globals, a).await,
-            Cmd::Status => status(&rt, &api, globals).await,
+            Cmd::Start(a) => start(rt, &api, globals, a, emit).await,
+            Cmd::Stop(a) => stop(rt, &api, globals, a, emit).await,
+            Cmd::Cancel(a) => cancel(rt, &api, globals, a, emit).await,
+            Cmd::Status => status(&api, emit).await,
         }
     })
 }
 
 // ------------------------------------------------------------------------------------- start
 
-async fn start(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &StartArgs) -> Result<()> {
+async fn start(
+    rt: &Runtime,
+    api: &Api,
+    globals: &GlobalOpts,
+    args: &StartArgs,
+    emit: &mut Emit,
+) -> Result<()> {
     let slug = rt.repo(globals)?.slug.clone();
 
     // Read before writing. The server would refuse anyway, but its refusal does not say which
     // issue is holding the timer, and that is the only fact the user needs.
     if let Some(running) = running(api).await? {
         if is_same(&running, &slug, args.issue) {
-            porcelain::note(
+            support::note(
                 rt.term(),
                 &format!("Already timing {} ({})", label(&running), elapsed(&running)),
             );
-            return report(rt, globals, &running);
+            return report(emit, &running);
         }
         return Err(already_running(&running));
     }
@@ -163,14 +164,14 @@ async fn start(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &StartArgs) 
         .start_stop_watch(&slug.owner, &slug.name, args.issue.get())
         .await
         .map_err(|e| explain(e, &slug))?;
-    porcelain::note(rt.term(), &format!("Timing {slug}#{}", args.issue));
+    support::note(rt.term(), &format!("Timing {slug}#{}", args.issue));
 
     // Only re-read when someone is going to look at the document; the note above is the whole
     // answer for a human, and a second round trip for it would be waste.
-    if globals.wants_machine_output()
+    if emit.machine()
         && let Some(started) = running(api).await?
     {
-        return report(rt, globals, &started);
+        return report(emit, &started);
     }
     Ok(())
 }
@@ -197,7 +198,13 @@ fn already_running(running: &StopWatch) -> Error {
 
 // -------------------------------------------------------------------------------- stop/cancel
 
-async fn stop(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &StopArgs) -> Result<()> {
+async fn stop(
+    rt: &Runtime,
+    api: &Api,
+    globals: &GlobalOpts,
+    args: &StopArgs,
+    emit: &mut Emit,
+) -> Result<()> {
     let target = target(rt, api, globals, args.issue).await?;
     api.issue()
         .stop_stop_watch(&target.slug.owner, &target.slug.name, target.issue.get())
@@ -209,7 +216,7 @@ async fn stop(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &StopArgs) ->
         // from the read that preceded it — which is also why `stop` is worth a porcelain
         // command: the API's 204 tells you nothing about what was recorded.
         Some(w) => {
-            porcelain::note(
+            support::note(
                 rt.term(),
                 &format!(
                     "Stopped {} and recorded {}. View with `fjo times list {}`.",
@@ -218,22 +225,28 @@ async fn stop(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &StopArgs) ->
                     w.issue_index
                 ),
             );
-            report(rt, globals, w)
+            report(emit, w)
         }
         None => {
-            porcelain::note(rt.term(), &format!("Stopped the timer on {}", target.describe()));
+            support::note(rt.term(), &format!("Stopped the timer on {}", target.describe()));
             Ok(())
         }
     }
 }
 
-async fn cancel(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &CancelArgs) -> Result<()> {
+async fn cancel(
+    rt: &Runtime,
+    api: &Api,
+    globals: &GlobalOpts,
+    args: &CancelArgs,
+    emit: &mut Emit,
+) -> Result<()> {
     let target = target(rt, api, globals, args.issue).await?;
     let question = match &target.watch {
         Some(w) => format!("Discard {} of untimed work on {}?", elapsed(w), label(w)),
         None => format!("Discard the running timer on {}?", target.describe()),
     };
-    porcelain::confirm(rt, &question, args.yes.given())?;
+    support::confirm(args.yes, support::Action::Question(&question))?;
 
     api.issue()
         .delete_stop_watch(&target.slug.owner, &target.slug.name, target.issue.get())
@@ -241,14 +254,14 @@ async fn cancel(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &CancelArgs
         .map_err(|e| explain(e, &target.slug))?;
     match &target.watch {
         Some(w) => {
-            porcelain::note(
+            support::note(
                 rt.term(),
                 &format!("Discarded {} on {}. No time recorded.", elapsed(w), label(w)),
             );
-            report(rt, globals, w)
+            report(emit, w)
         }
         None => {
-            porcelain::note(rt.term(), &format!("Discarded the timer on {}", target.describe()));
+            support::note(rt.term(), &format!("Discarded the timer on {}", target.describe()));
             Ok(())
         }
     }
@@ -256,23 +269,16 @@ async fn cancel(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &CancelArgs
 
 // ------------------------------------------------------------------------------------ status
 
-async fn status(rt: &Runtime, api: &Api, globals: &GlobalOpts) -> Result<()> {
-    let machine = Machine::compile(globals, STOPWATCH_FIELDS)?;
+async fn status(api: &Api, emit: &mut Emit) -> Result<()> {
     let Some(w) = running(api).await? else {
-        // Nothing running is not an error — the same rule as an empty list. A shell script
-        // asking "am I timing anything?" should read the output, not the exit code.
-        return porcelain::empty(
-            globals,
-            rt.term(),
-            machine.as_ref(),
-            "No timer running. `fjo stopwatch start <issue>` starts one.",
-        );
+        // Nothing running is not an error — the same rule as an empty list, and printed as one:
+        // `[]` for a machine, a note for a human. A shell script asking "am I timing anything?"
+        // should read the output, not the exit code.
+        let none = Shown::counted("timers")
+            .when_empty("No timer running. `fjo stopwatch start <issue>` starts one.");
+        return emit.list::<StopWatch>(&[], none, |_| {});
     };
-    if let Some(m) = machine {
-        return m.write(globals, rt.term(), porcelain::json_of(&w)?);
-    }
-
-    porcelain::print(globals, &render_status(rt.term(), &w))
+    emit.one_text(&w, |term| render_status(term, &w))
 }
 
 /// The `status` view.
@@ -286,9 +292,9 @@ pub(crate) fn render_status(term: &Term, w: &StopWatch) -> String {
     use std::fmt::Write as _;
     let mut o = String::new();
     if term.tty {
-        let _ = writeln!(o, "{}  {}", label(w), porcelain::dash(&w.issue_title));
+        let _ = writeln!(o, "{}  {}", label(w), support::render::dash(&w.issue_title));
         let _ = writeln!(o, "elapsed  {}", elapsed(w));
-        let _ = writeln!(o, "started  {}", porcelain::when(w.created));
+        let _ = writeln!(o, "started  {}", support::render::when(w.created));
         let _ = writeln!(o, "\nNot yet recorded. Save with `fjo stopwatch stop`.");
     } else {
         let _ = writeln!(o, "{}\t{}\t{}", label(w), w.seconds, w.issue_title);
@@ -343,7 +349,7 @@ async fn target(
             issue: IssueIndex::new(w.issue_index),
             watch: Some(w),
         }),
-        (None, None) => Err(porcelain::usage(
+        (None, None) => Err(support::usage(
             "no stopwatch is running. Start one with `fjo stopwatch start <issue>`.",
         )),
         (Some(index), w) => {
@@ -373,12 +379,9 @@ fn elapsed(w: &StopWatch) -> String {
     duration::format(w.seconds)
 }
 
-/// Emit the stopwatch document when machine output was asked for.
-fn report(rt: &Runtime, globals: &GlobalOpts, w: &StopWatch) -> Result<()> {
-    match Machine::compile(globals, STOPWATCH_FIELDS)? {
-        Some(m) => m.write(globals, rt.term(), porcelain::json_of(w)?),
-        None => Ok(()),
-    }
+/// Emit the stopwatch document when machine output was asked for; a human already has the note.
+fn report(emit: &mut Emit, w: &StopWatch) -> Result<()> {
+    if emit.machine() { emit.json(w) } else { Ok(()) }
 }
 
 /// A 404 from a stopwatch endpoint is usually time tracking being switched off, not a missing
@@ -390,7 +393,7 @@ fn explain(e: Error, slug: &RepoSlug) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cmd::times::porcelain::testing;
+    use crate::cmd::support::testing::example as testing;
     use forgejo_core::http::transport::{Canned, FakeTransport};
     use std::sync::Arc;
 
@@ -496,7 +499,7 @@ mod tests {
             testing::as_json(
                 STOPWATCH_FIELDS,
                 "issue_index,issue_title,repo_name,repo_owner_name,seconds",
-                porcelain::json_of(&w).unwrap()
+                &w
             )
         );
     }
@@ -508,5 +511,59 @@ mod tests {
         let w = watch("them", "proj", 42, 5_100);
         assert_eq!(elapsed(&w), "1h 25m");
         assert_ne!(elapsed(&w), w.duration);
+    }
+}
+
+/// The whole output contract of every leaf, as the binary runs it.
+#[cfg(test)]
+mod output_contract {
+    use std::sync::Arc;
+
+    use crate::cmd::support::testing as t;
+
+    const RUNNING: &str = r#"[{"issue_index":42,"issue_title":"Make it faster",
+      "repo_name":"proj","repo_owner_name":"them","seconds":5100,"duration":"1h25m0s",
+      "created":null}]"#;
+
+    /// Human (piped), `--json <fields>`, `--jq`, bare `--json`, and nothing running, per leaf.
+    #[test]
+    fn every_leaf_in_every_output_mode() {
+        let running =
+            t::on(t::transport(), "GET", "/api/v1/user/stopwatches", t::one_page(RUNNING));
+        let running =
+            t::on(running, "POST", "/api/v1/repos/them/proj/issues/42/stopwatch/stop", t::empty());
+        let running = t::on(
+            running,
+            "DELETE",
+            "/api/v1/repos/them/proj/issues/42/stopwatch/delete",
+            t::empty(),
+        );
+        let idle = t::on(t::transport(), "GET", "/api/v1/user/stopwatches", t::one_page("[]"));
+        let git = forgejo_core::context::git::FakeGit::not_a_repo;
+        let mut report = t::output_report(
+            &[
+                &["stopwatch", "status"],
+                &["stopwatch", "status", "--json", "issue_index,seconds"],
+                &["stopwatch", "status", "--jq", ".seconds"],
+                &["stopwatch", "status", "--json"],
+                &["stopwatch", "start", "42", "-R", "them/proj"],
+                &["stopwatch", "start", "42", "-R", "them/proj", "--json", "seconds"],
+                &["stopwatch", "stop"],
+                &["stopwatch", "stop", "--json", "issue_index"],
+                &["stopwatch", "cancel", "--yes", "--jq", ".duration"],
+            ],
+            &Arc::new(running),
+            git,
+        );
+        report.push_str(&t::output_report(
+            &[
+                &["stopwatch", "status"],
+                &["stopwatch", "status", "--json", "seconds"],
+                &["stopwatch", "status", "--jq", "length"],
+            ],
+            &Arc::new(idle),
+            git,
+        ));
+        insta::assert_snapshot!(report);
     }
 }

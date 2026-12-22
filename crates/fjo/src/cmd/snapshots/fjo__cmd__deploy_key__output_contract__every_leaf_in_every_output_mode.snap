@@ -1,0 +1,67 @@
+---
+source: crates/fjo/src/cmd/deploy_key.rs
+expression: "report.replace(&file, \"ci.pub\")"
+---
+$ fjo deploy-key list
+3	ci	read-only	SHA256:abc
+-> ok
+
+$ fjo deploy-key list --json id,title
+[{"id":3,"title":"ci"}]
+-> ok
+
+$ fjo deploy-key list --jq .[].fingerprint
+SHA256:abc
+-> ok
+
+$ fjo deploy-key list --json
+created_at
+fingerprint
+id
+key
+key_id
+read_only
+repository
+title
+url
+-> ok
+
+$ fjo deploy-key list -R o/empty
+-> ok
+
+$ fjo deploy-key list -R o/empty --json id
+[]
+-> ok
+
+$ fjo deploy-key view 3
+id	3
+title	ci
+access	read-only
+fingerprint	SHA256:abc
+key	ssh-ed25519 AAAA ci
+-> ok
+
+$ fjo deploy-key view 3 --json title
+{"title":"ci"}
+-> ok
+
+$ fjo deploy-key add ci.pub
+id	3
+title	ci
+access	read-only
+fingerprint	SHA256:abc
+key	ssh-ed25519 AAAA ci
+-> ok
+
+$ fjo deploy-key add ci.pub --jq .id
+3
+-> ok
+
+$ fjo deploy-key delete 3 --yes
+-> ok
+
+$ fjo deploy-key delete 3 --yes --json id
+-> exit 2: this command reports what it changed on stderr and prints no document, so there are no --json fields to select; drop --json
+
+$ fjo deploy-key delete 3 --json
+-> exit 2: this command reports what it changed on stderr and prints no document, so there are no --json fields to select; drop --json

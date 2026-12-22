@@ -10,6 +10,7 @@ use forgejo_core::types::Scope;
 use super::common::{self, Setup};
 use super::{web_login, web_password};
 use crate::cmd::support;
+use crate::cmd::support::Emit;
 use crate::global::GlobalOpts;
 use crate::output::Term;
 
@@ -131,6 +132,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             );
         }
         return web_password::run(
+            globals,
             setup,
             web_password::Ctx {
                 key,
@@ -217,11 +219,9 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             common::warn(&forgejo_core::Error::new(kind));
         }
 
-        let mut out = support::writer(globals)?;
-        writeln!(out, "Logged in to {key} as {}", me.login)?;
-        writeln!(out, "Token stored in {}", common::stored_in(&source))?;
-        out.flush()?;
-        Ok(())
+        let mut out = Emit::plain(globals);
+        out.line(&format!("Logged in to {key} as {}", me.login))?;
+        out.line(&format!("Token stored in {}", common::stored_in(&source)))
     })
 }
 

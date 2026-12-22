@@ -52,8 +52,8 @@ use forgejo_core::types::ids::{JobId, RunId};
 use forgejo_model::{ActionRun, ActionRunJob, ActionRunner, ActionRunnerStatus};
 use futures::{StreamExt, TryStreamExt};
 
+use crate::cmd::support::render::{Blank, YesNo};
 use crate::global::GlobalOpts;
-use crate::output::color;
 use crate::runtime::Runtime;
 
 use crate::cmd::ci::target::Target;
@@ -61,7 +61,7 @@ use crate::cmd::run_ref::{Fallback, JobRef, RunRef, job_at, repo_of, resolve_job
 
 use crate::args::{ActionsOutcome, OwnerScope, RunStatusFilter, Verdict, YesArg};
 use crate::cmd::support;
-use crate::cmd::support::listing::{self as emit, Fields, Listing};
+use crate::cmd::support::{Emit, FieldTable, Prepared, Shown};
 
 /// How many job logs [`print_logs`] fetches at once.
 ///
@@ -71,8 +71,10 @@ use crate::cmd::support::listing::{self as emit, Fields, Listing};
 pub(crate) const LOG_CONCURRENCY: usize = 6;
 
 /// The field tables `--json` validates against, shared with `fjo ci`.
-pub(crate) const RUN_FIELDS: Fields = Fields::Op("ActionRun");
-pub(crate) const JOB_FIELDS: Fields = Fields::Op("ListActionRunJobs");
+pub(crate) const RUN_FIELDS: FieldTable = FieldTable::Op("ActionRun");
+pub(crate) const JOB_FIELDS: FieldTable = FieldTable::Op("ListActionRunJobs");
+/// Why a log pump has no `--json` fields.
+pub(crate) const LOGS_ARE_TEXT: &str = "job logs are text, not a JSON document";
 
 #[derive(Debug, ClapArgs)]
 pub struct Args {
@@ -237,39 +239,40 @@ pub struct RunnersArgs {
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     // Before the runtime, so `fjo run list --json` needs no host, no token and no network.
-    if emit::discover(globals, fields_for(&args.command))? {
+    let Prepared::Ready(emit) = Emit::prepare(globals, fields_for(&args.command))? else {
         return Ok(());
-    }
-    crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
+    };
+    support::in_runtime(globals, emit, async |rt, emit| {
         let api = Api::new(rt.client().clone());
         match &args.command {
-            Cmd::List(a) => list(&rt, globals, &api, a).await,
-            Cmd::View(a) => view(&rt, globals, &api, a).await,
-            Cmd::Rerun(a) => rerun(&rt, globals, &api, a).await,
-            Cmd::Cancel(a) => cancel(&rt, globals, &api, a).await,
-            Cmd::Delete(a) => delete(&rt, globals, &api, a).await,
-            Cmd::Logs(a) => logs(&rt, globals, &api, a).await,
-            Cmd::Watch(a) => watch(&rt, globals, &api, a).await,
-            Cmd::Jobs(a) => jobs(&rt, globals, &api, a).await,
-            Cmd::Artifacts(a) => artifacts(&rt, globals, &api, a).await,
-            Cmd::Runners(a) => runners(&rt, globals, &api, a).await,
+            Cmd::List(a) => list(rt, emit, globals, &api, a).await,
+            Cmd::View(a) => view(rt, emit, globals, &api, a).await,
+            Cmd::Rerun(a) => rerun(rt, globals, &api, a).await,
+            Cmd::Cancel(a) => cancel(rt, globals, &api, a).await,
+            Cmd::Delete(a) => delete(rt, globals, &api, a).await,
+            Cmd::Logs(a) => logs(rt, emit, globals, &api, a).await,
+            Cmd::Watch(a) => watch(rt, globals, &api, a).await,
+            Cmd::Jobs(a) => jobs(rt, emit, globals, &api, a).await,
+            Cmd::Artifacts(a) => artifacts(rt, emit, globals, &api, a).await,
+            Cmd::Runners(a) => runners(rt, emit, globals, &api, a).await,
         }
     })
 }
 
 /// Which generated field table `--json` validates against, per subcommand.
-fn fields_for(cmd: &Cmd) -> Fields {
+fn fields_for(cmd: &Cmd) -> FieldTable {
     match cmd {
         Cmd::List(_) => RUN_FIELDS,
-        // `--log` turns the command into a text pump, and `--json` cannot apply to it.
-        Cmd::View(a) if a.log || a.log_failed => Fields::None,
+        // `--log` turns the command into a text pump, which no output flag can apply to: refused
+        // before the logs are downloaded rather than after.
+        Cmd::View(a) if a.log || a.log_failed => FieldTable::Prose(LOGS_ARE_TEXT),
         Cmd::View(_) => RUN_FIELDS,
         Cmd::Jobs(_) => JOB_FIELDS,
-        Cmd::Artifacts(_) => Fields::Op("ListActionRunArtifacts"),
-        Cmd::Runners(_) => Fields::Op("getRepoRunners"),
-        Cmd::Rerun(_) | Cmd::Cancel(_) | Cmd::Delete(_) | Cmd::Logs(_) | Cmd::Watch(_) => {
-            Fields::None
+        Cmd::Artifacts(_) => FieldTable::Op("ListActionRunArtifacts"),
+        Cmd::Runners(_) => FieldTable::Op("getRepoRunners"),
+        Cmd::Logs(_) => FieldTable::Prose(LOGS_ARE_TEXT),
+        Cmd::Rerun(_) | Cmd::Cancel(_) | Cmd::Delete(_) | Cmd::Watch(_) => {
+            FieldTable::Prose("this command reports on stderr and prints no document")
         }
     }
 }
@@ -285,7 +288,13 @@ fn here<'a>(rt: &'a Runtime, globals: &GlobalOpts) -> Result<&'a RepoContext> {
 
 // ------------------------------------------------------------------------------------- list
 
-async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) -> Result<()> {
+async fn list(
+    rt: &Runtime,
+    emit: &mut Emit,
+    globals: &GlobalOpts,
+    api: &Api,
+    args: &ListArgs,
+) -> Result<()> {
     let slug = slug(rt, globals)?;
     super::workflow::note_other_directory(args.workflow.as_deref());
     let window = support::Window::new(globals);
@@ -307,26 +316,20 @@ async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) ->
         );
     }
 
-    let listing = Listing {
-        fields: RUN_FIELDS,
-        value: support::to_value(&runs)?,
-        count: runs.len(),
-        total: total.and_then(|t| i64::try_from(t).ok()),
-        window,
-        noun: "runs",
-    };
-    emit::list(rt, globals, listing, |t| {
+    let drawn = *emit.term();
+    let shown = Shown::truncated("runs").total(total).window(window);
+    emit.list_value(support::to_value(&runs)?, runs.len(), shown, |t| {
         t.headers(["STATUS", "TITLE", "WORKFLOW", "REF", "EVENT", "ID", "INDEX", "AGE"]);
         for r in &runs {
             t.row([
-                color::autocolor(rt.term(), &r.status),
+                support::render::state_cell(&drawn, &r.status),
                 r.title.clone(),
                 r.workflow_id.clone(),
                 r.prettyref.clone(),
                 r.event.clone(),
                 r.id.to_string(),
                 r.index_in_repo.to_string(),
-                support::ago(r.updated.as_ref().or(r.created.as_ref())),
+                support::render::ago(r.updated.as_ref().or(r.created.as_ref()), Blank::Empty),
             ]);
         }
     })
@@ -355,10 +358,11 @@ fn empty_ref_note(args: &ListArgs, here: &RepoContext) -> Option<String> {
     };
     let by_commit = match branch.parse::<Target>() {
         Ok(Target::Branch(_)) => {
-            format!("`{}` finds them by commit", here.command(&format!("ci {}", word(branch))))
+            format!("`{}` finds them by commit", here.command_with("ci", &[branch]))
         }
         Ok(Target::Pr(_) | Target::Commit(_)) | Err(_) => {
-            let prs = here.command(&format!("pr list --head {} --state all", word(branch)));
+            let prs =
+                here.command_with("pr list", &[]).flag_value("--head", branch).flag("--state all");
             format!(
                 "fjo ci finds them by commit, given the branch's pull request number, which \
                  `{prs}` shows"
@@ -398,7 +402,13 @@ async fn fetch_runs(
 
 // ------------------------------------------------------------------------------------- view
 
-async fn view(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ViewArgs) -> Result<()> {
+async fn view(
+    rt: &Runtime,
+    emit: &mut Emit,
+    globals: &GlobalOpts,
+    api: &Api,
+    args: &ViewArgs,
+) -> Result<()> {
     let here = &repo_of(rt, globals, &args.run)?;
     let slug = &here.slug;
 
@@ -406,8 +416,17 @@ async fn view(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ViewArgs) ->
     // else: opening a browser tab should not also cost a job listing that is never read. Same
     // discipline `repo view` applies to its README.
     if args.web {
+        support::left_behind(
+            "run page",
+            &[
+                ("--log", args.log),
+                ("--log-failed", args.log_failed),
+                ("--job", args.job.is_some()),
+                ("--exit-status", args.exit_status),
+            ],
+        );
         let run = resolve_run(api, here, &args.run, Fallback::ToNumber).await?;
-        return open_url(rt, &run.html_url);
+        return support::Interact::of(rt).open(&support::WebUrl::from_server(&run.html_url));
     }
 
     // Every remaining path needs both.
@@ -415,13 +434,14 @@ async fn view(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ViewArgs) ->
 
     if args.log || args.log_failed {
         let only = chosen_job(here, &jobs, &args.run, args.job.as_ref())?;
-        print_logs(rt, globals, api, slug, &jobs, only, args.log_failed).await?;
+        print_logs(emit, api, slug, &jobs, only, args.log_failed).await?;
         return exit_status(args.exit_status, here, &run, &jobs);
     }
 
+    let drawn = *emit.term();
     let mut rows = vec![
         ("title".to_owned(), run.title.clone()),
-        ("status".to_owned(), color::autocolor(rt.term(), &run.status)),
+        ("status".to_owned(), support::render::state_cell(&drawn, &run.status)),
         ("workflow".to_owned(), run.workflow_id.clone()),
         ("event".to_owned(), run.event.clone()),
         ("ref".to_owned(), run.prettyref.clone()),
@@ -430,7 +450,7 @@ async fn view(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ViewArgs) ->
             "triggered by".to_owned(),
             run.trigger_user.as_ref().map(|u| u.login.clone()).unwrap_or_default(),
         ),
-        ("started".to_owned(), support::ago(run.started.as_ref())),
+        ("started".to_owned(), support::render::ago(run.started.as_ref(), Blank::Empty)),
         ("duration".to_owned(), duration(run.duration)),
         ("id".to_owned(), run.id.to_string()),
         ("index".to_owned(), run.index_in_repo.to_string()),
@@ -449,7 +469,7 @@ async fn view(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ViewArgs) ->
         ));
     }
 
-    emit::detail(rt, globals, RUN_FIELDS, support::to_value(&run)?, rows)?;
+    emit.detail(support::to_value(&run)?, rows)?;
 
     // Only when something is actually stuck, because it costs a request.
     if jobs.iter().any(|j| j.run_status().is_queued()) {
@@ -476,10 +496,10 @@ fn exit_status(
         Verdict::Passed => Ok(()),
         Verdict::Pending => Err(support::usage(format!(
             "run {} has not finished yet (status {}); --exit-status reports how it ended, so \
-             either wait for it with `{} --exit-status` or drop the flag",
+             either wait for it with `{}` or drop the flag",
             run.id,
             run.status,
-            here.command(&format!("run watch {}", run.id))
+            here.command_with(&format!("run watch {}", run.id), &[]).flag("--exit-status")
         ))),
         Verdict::Failed => Err(Error::new(ErrorKind::RunFailed {
             repo: Some(here.repo_ref()),
@@ -697,7 +717,7 @@ async fn cancel_run(api: &Api, here: &RepoContext, r: &RunRef) -> Result<ActionR
 
 async fn delete(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &DeleteArgs) -> Result<()> {
     let run = delete_run(api, &repo_of(rt, globals, &args.run)?, &args.run, |prompt| {
-        support::confirm_runtime(rt, args.yes.given(), prompt)
+        support::confirm(args.yes, support::Action::Fragment(prompt))
     })
     .await?;
     support::note(rt.term(), &format!("deleted run {} (#{})", run.id, run.index_in_repo));
@@ -750,11 +770,17 @@ fn chosen_job(
 
 // ------------------------------------------------------------------------------------- logs
 
-async fn logs(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &LogsArgs) -> Result<()> {
+async fn logs(
+    rt: &Runtime,
+    emit: &mut Emit,
+    globals: &GlobalOpts,
+    api: &Api,
+    args: &LogsArgs,
+) -> Result<()> {
     let here = &repo_of(rt, globals, &args.run)?;
     let (_, jobs) = fetch_view(api, here, &args.run).await?;
     let only = chosen_job(here, &jobs, &args.run, args.job.as_ref())?;
-    print_logs(rt, globals, api, &here.slug, &jobs, only, args.failed).await
+    print_logs(emit, api, &here.slug, &jobs, only, args.failed).await
 }
 
 /// Concatenate the per-job plaintext logs.
@@ -764,8 +790,7 @@ async fn logs(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &LogsArgs) ->
 /// and produces something you can pipe into `grep -n`, which is the whole reason a porcelain
 /// command exists here rather than `fjo raw repo get-action-run-logs`.
 pub(crate) async fn print_logs(
-    rt: &Runtime,
-    globals: &GlobalOpts,
+    emit: &mut Emit,
     api: &Api,
     slug: &RepoSlug,
     jobs: &[ActionRunJob],
@@ -783,7 +808,7 @@ pub(crate) async fn print_logs(
         let run = jobs.first().map(|j| j.run_id).unwrap_or_default();
         let list = forgejo_core::error::render::command(
             &format!("run jobs {run}"),
-            Some(&rt.host().to_string()),
+            crate::session::instance().as_deref(),
             Some(slug),
         );
         return Err(support::usage(format!("{why}; `{list}` lists the jobs and their ids")));
@@ -798,7 +823,7 @@ pub(crate) async fn print_logs(
         .iter()
         .zip(&logs)
         .map(|(job, text)| (headed.then(|| job_header(job)), text.as_str()));
-    emit::text(rt, globals, &concat_logs(sections))
+    emit.text(&concat_logs(sections))
 }
 
 /// The jobs whose logs `run logs` prints: `only` that one, and with `failed_only` just the ones
@@ -961,29 +986,28 @@ async fn watch(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &WatchArgs) 
 
 // ------------------------------------------------------------------------------------- jobs
 
-async fn jobs(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &OneArgs) -> Result<()> {
+async fn jobs(
+    rt: &Runtime,
+    emit: &mut Emit,
+    globals: &GlobalOpts,
+    api: &Api,
+    args: &OneArgs,
+) -> Result<()> {
     let here = &repo_of(rt, globals, &args.run)?;
     let slug = &here.slug;
-    let (_, mut jobs) = fetch_view(api, here, &args.run).await?;
-    let total = i64::try_from(jobs.len()).ok();
+    let (_, jobs) = fetch_view(api, here, &args.run).await?;
     // A run's jobs arrive whole.
-    let window = support::Window::whole(globals);
-    window.apply_vec(&mut jobs);
-    let listing = Listing {
-        fields: JOB_FIELDS,
-        value: support::to_value(&jobs)?,
-        count: jobs.len(),
-        total,
-        window,
-        noun: "jobs",
-    };
-    emit::list(rt, globals, listing, |t| {
+    let jobs = support::Window::whole(globals).of_whole(jobs);
+    let shown = Shown::truncated("jobs").total(jobs.total).window(jobs.window);
+    let jobs = jobs.items;
+    let drawn = *emit.term();
+    emit.list_value(support::to_value(&jobs)?, jobs.len(), shown, |t| {
         t.headers(["ID", "NAME", "STATUS", "RUNS-ON", "ATTEMPT", "NEEDS"]);
         for j in &jobs {
             t.row([
                 j.id.to_string(),
                 j.name.clone(),
-                color::autocolor(rt.term(), &j.status),
+                support::render::state_cell(&drawn, &j.status),
                 labels(&j.runs_on),
                 j.attempt.to_string(),
                 j.needs.join(", "),
@@ -1002,6 +1026,7 @@ async fn jobs(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &OneArgs) -> 
 
 async fn artifacts(
     rt: &Runtime,
+    emit: &mut Emit,
     globals: &GlobalOpts,
     api: &Api,
     args: &ArtifactsArgs,
@@ -1028,15 +1053,8 @@ async fn artifacts(
         }
     };
 
-    let listing = Listing {
-        fields: Fields::Op("ListActionRunArtifacts"),
-        value: support::to_value(&items)?,
-        count: items.len(),
-        total: None,
-        window,
-        noun: "artifacts",
-    };
-    emit::list(rt, globals, listing, |t| {
+    let shown = Shown::truncated("artifacts").window(window);
+    emit.list_value(support::to_value(&items)?, items.len(), shown, |t| {
         t.headers(["ID", "NAME", "SIZE", "RUN", "EXPIRED", "AGE"]);
         for a in &items {
             t.row([
@@ -1044,8 +1062,8 @@ async fn artifacts(
                 a.name.clone(),
                 crate::args::bytes::human(a.size_in_bytes),
                 a.run_id.to_string(),
-                if a.expired { "yes".to_owned() } else { String::new() },
-                support::ago(a.created_at.as_ref()),
+                support::render::yes_no(a.expired, YesNo::YesBlank).to_owned(),
+                support::render::ago(a.created_at.as_ref(), Blank::Empty),
             ]);
         }
     })
@@ -1053,7 +1071,13 @@ async fn artifacts(
 
 // ---------------------------------------------------------------------------------- runners
 
-async fn runners(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &RunnersArgs) -> Result<()> {
+async fn runners(
+    rt: &Runtime,
+    emit: &mut Emit,
+    globals: &GlobalOpts,
+    api: &Api,
+    args: &RunnersArgs,
+) -> Result<()> {
     let window = support::Window::new(globals);
     // `visible` is the interesting part: a repository's jobs can be picked up by runners
     // registered against the organization or the whole instance, and a listing that hid those
@@ -1082,21 +1106,15 @@ async fn runners(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &RunnersAr
         }
     };
 
-    let listing = Listing {
-        fields: Fields::Op("getRepoRunners"),
-        value: support::to_value(&items)?,
-        count: items.len(),
-        total: None,
-        window,
-        noun: "runners",
-    };
-    emit::list(rt, globals, listing, |t| {
+    let drawn = *emit.term();
+    let shown = Shown::truncated("runners").window(window);
+    emit.list_value(support::to_value(&items)?, items.len(), shown, |t| {
         t.headers(["ID", "NAME", "STATUS", "LABELS", "VERSION", "SCOPE"]);
         for r in &items {
             t.row([
                 r.id.to_string(),
                 r.name.clone(),
-                color::autocolor(rt.term(), r.status.as_str()),
+                support::render::state_cell(&drawn, r.status.as_str()),
                 labels(&r.labels),
                 r.version.clone(),
                 runner_scope(r),
@@ -1230,10 +1248,6 @@ pub(crate) fn duration(nanos: i64) -> String {
     }
     let (m, s) = (seconds / 60, seconds % 60);
     if m == 0 { format!("{s}s") } else { format!("{m}m{s:02}s") }
-}
-
-fn open_url(rt: &Runtime, url: &str) -> Result<()> {
-    crate::cmd::browse::open_or_print(rt, url, false)
 }
 
 #[cfg(test)]
@@ -1799,10 +1813,24 @@ mod tests {
             assert!(!note.contains(&format!("ci {branch}")), "{branch}: {note}");
             assert!(!note.contains("ci '"), "{branch}: {note}");
             let pr_list = format!(
-                "`fjo pr list --head {} --state all --host git.example.org -R o/r`",
+                "`fjo pr list --host git.example.org -R o/r --head {} --state all`",
                 forgejo_core::dry_run::shell_word(branch)
             );
             assert!(note.contains(&pr_list), "{branch}: {note}");
+        }
+    }
+
+    /// Bug this prevents: a hint whose flag value starts with `-` (`--head -x`) or holds a blank
+    /// pasting as something else. Built with `flag_value`, each pastes back to the value given.
+    #[test]
+    fn a_hints_flag_values_parse_back_as_given() {
+        use crate::cmd::support::testing::{leaf_values, parse_back};
+        for head in ["feature", "-x", "-x y", "a b", "it's", "--state"] {
+            let line =
+                here().command_with("pr list", &[]).flag_value("--head", head).flag("--state all");
+            let m = parse_back(&line.to_string()).unwrap_or_else(|e| panic!("{line}: {e}"));
+            assert_eq!(leaf_values(&m, &["pr", "list"], "head"), [head], "{line}");
+            assert_eq!(leaf_values(&m, &["pr", "list"], "state"), ["all"], "{line}");
         }
     }
 
@@ -1951,32 +1979,35 @@ mod tests {
                 GlobalOpts { json: Some("id,status,workflow_id".into()), ..Default::default() },
             ),
         ] {
-            let listing = Listing {
-                fields: Fields::Op("ActionRun"),
-                value: serde_json::to_value(&runs).unwrap(),
-                count: runs.len(),
-                total: Some(7),
-                window: support::Window::ALL,
-                noun: "runs",
-            };
-            let mut buf = Vec::new();
-            emit::list_to(&mut buf, &term, &globals, listing, |t| {
-                t.headers(["STATUS", "TITLE", "WORKFLOW", "REF", "EVENT", "ID", "INDEX", "AGE"]);
-                for r in &runs {
-                    t.row([
-                        r.status.clone(),
-                        r.title.clone(),
-                        r.workflow_id.clone(),
-                        r.prettyref.clone(),
-                        r.event.clone(),
-                        r.id.to_string(),
-                        r.index_in_repo.to_string(),
-                        String::new(),
-                    ]);
-                }
-            })
-            .unwrap();
-            report.push_str(&format!("== {label}\n{}", String::from_utf8(buf).unwrap()));
+            let out = crate::cmd::support::testing::emitted(&globals, RUN_FIELDS, &term, |e| {
+                e.list_value(
+                    serde_json::to_value(&runs).unwrap(),
+                    runs.len(),
+                    Shown::truncated("runs").total(Some(7)),
+                    |t| {
+                        t.headers([
+                            "STATUS", "TITLE", "WORKFLOW", "REF", "EVENT", "ID", "INDEX", "AGE",
+                        ]);
+                        for r in &runs {
+                            t.row([
+                                r.status.clone(),
+                                r.title.clone(),
+                                r.workflow_id.clone(),
+                                r.prettyref.clone(),
+                                r.event.clone(),
+                                r.id.to_string(),
+                                r.index_in_repo.to_string(),
+                                String::new(),
+                            ]);
+                        }
+                    },
+                )
+            });
+            report.push_str(&format!(
+                "== {label}
+{}",
+                out
+            ));
         }
         insta::assert_snapshot!(report);
     }
@@ -2152,5 +2183,142 @@ mod tests {
         );
         let paths: Vec<String> = fake.calls().into_iter().map(|c| c.path).collect();
         assert_eq!(paths, [format!("{BASE}/runs/6442/rerun"), format!("{BASE}/jobs/11/rerun")]);
+    }
+}
+
+#[cfg(test)]
+mod output_contract {
+    use std::sync::Arc;
+
+    use forgejo_core::http::transport::Canned;
+
+    use crate::cmd::support::testing as t;
+
+    const RUN: &str = r#"{"id":7,"index_in_repo":3,"title":"Add a thing","status":"success","workflow_id":"ci.yml","event":"push","prettyref":"main","commit_sha":"abc123","html_url":"https://forge.test/o/r/actions/runs/3"}"#;
+    const JOBS: &str = r#"[{"id":11,"run_id":7,"name":"build","status":"success","runs_on":["ubuntu-latest"],"attempt":1},{"id":12,"run_id":7,"name":"test","status":"success","runs_on":["ubuntu-latest"],"attempt":1,"needs":["build"]}]"#;
+    const ARTIFACTS: &str =
+        r#"[{"id":5,"name":"dist","size_in_bytes":2048,"expired":false,"run_id":7}]"#;
+    const RUNNERS: &str = r#"[{"id":2,"name":"r1","status":"online","labels":["ubuntu-latest"],"version":"9.0.0","repo_id":4}]"#;
+
+    /// Human (piped), `--json <fields>`, `--jq`, bare `--json`, the empty list, the log text,
+    /// and the leaves that print no document.
+    #[test]
+    fn every_leaf_in_every_output_mode() {
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/repos/o/r/actions/runs",
+            Canned::json(200, format!(r#"{{"total_count":1,"workflow_runs":[{RUN}]}}"#)),
+        );
+        let fake = t::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/empty/actions/runs",
+            Canned::json(200, r#"{"total_count":0,"workflow_runs":[]}"#),
+        );
+        let fake = t::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/empty",
+            Canned::json(200, r#"{"id":2,"full_name":"o/empty","has_actions":true}"#),
+        );
+        let fake = t::on(fake, "GET", "/api/v1/repos/o/r/actions/runs/7", Canned::json(200, RUN));
+        let fake =
+            t::on(fake, "GET", "/api/v1/repos/o/r/actions/runs/7/jobs", Canned::json(200, JOBS));
+        let fake = t::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/actions/jobs/11/logs",
+            Canned::text(200, "building\n"),
+        );
+        let fake = t::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/actions/jobs/12/logs",
+            Canned::text(200, "testing\n"),
+        );
+        let fake = t::on(fake, "DELETE", "/api/v1/repos/o/r/actions/runs/7", t::empty());
+        let fake =
+            t::on(fake, "GET", "/api/v1/repos/o/r/actions/artifacts", t::one_page(ARTIFACTS));
+        let fake = t::on(fake, "GET", "/api/v1/repos/o/r/actions/runners", t::one_page(RUNNERS));
+
+        let runs: [&[&str]; 22] = [
+            &["run", "list"],
+            &["run", "list", "--json", "id,status"],
+            &["run", "list", "--jq", ".[].title"],
+            &["run", "list", "--json"],
+            &["run", "list", "-R", "o/empty"],
+            &["run", "list", "-R", "o/empty", "--json", "id"],
+            &["run", "view", "7"],
+            &["run", "view", "7", "--json", "id,status"],
+            &["run", "view", "7", "--log"],
+            &["run", "view", "7", "--log", "--json", "id"],
+            &["run", "logs", "7"],
+            &["run", "logs", "7", "--job", "11"],
+            &["run", "logs", "7", "--jq", "."],
+            &["run", "logs", "7", "--json"],
+            &["run", "jobs", "7"],
+            &["run", "jobs", "7", "--json", "id,name"],
+            &["run", "artifacts"],
+            &["run", "artifacts", "--jq", ".[].name"],
+            &["run", "runners"],
+            &["run", "runners", "--json", "name,status"],
+            &["run", "delete", "7", "--yes", "--json"],
+            &["run", "watch", "7", "--jq", "."],
+        ];
+        insta::assert_snapshot!(t::output_report(&runs, &Arc::new(fake), t::checkout));
+    }
+
+    /// Bug this prevents: `run artifacts` and `run runners` making one request and cutting its
+    /// answer, so `--paginate` and a `--limit` past Forgejo's first page showed that page alone.
+    #[test]
+    fn artifacts_and_runners_walk_every_page() {
+        fn two_pages(call: &forgejo_core::http::transport::RecordedCall) -> Canned {
+            let page: i64 = call.query_param("page").and_then(|p| p.parse().ok()).unwrap_or(1);
+            let items = match page {
+                1 => r#"{"id":1,"name":"a"},{"id":2,"name":"b"}"#,
+                2 => r#"{"id":3,"name":"c"},{"id":4,"name":"d"}"#,
+                _ => "",
+            };
+            Canned::json(200, format!("[{items}]"))
+        }
+        for (argv, path) in [
+            (&["run", "artifacts"][..], "/api/v1/repos/o/r/actions/artifacts"),
+            (&["run", "runners"][..], "/api/v1/repos/o/r/actions/runners"),
+        ] {
+            let fake = Arc::new(t::on_fn(t::transport(), "GET", path, two_pages));
+            let mut all = argv.to_vec();
+            all.extend(["--paginate", "--jq", ".[].id"]);
+            let (result, out) = t::run_captured(&all, Arc::clone(&fake), t::checkout);
+            result.unwrap_or_else(|e| panic!("{all:?}: {e}"));
+            assert_eq!(out, "1\n2\n3\n4\n", "{all:?}");
+
+            let fake = Arc::new(t::on_fn(t::transport(), "GET", path, two_pages));
+            let mut three = argv.to_vec();
+            three.extend(["--limit", "3", "--jq", ".[].id"]);
+            let (result, out) = t::run_captured(&three, Arc::clone(&fake), t::checkout);
+            result.unwrap_or_else(|e| panic!("{three:?}: {e}"));
+            assert_eq!(out, "1\n2\n3\n", "{three:?}");
+        }
+    }
+
+    /// Bug this prevents: `run logs 7 --jq .` downloading every job's log and only then refusing a
+    /// filter that could never apply to text.
+    #[test]
+    fn the_log_leaves_refuse_machine_flags_before_any_request() {
+        let runs: [&[&str]; 6] = [
+            &["run", "logs", "7", "--jq", "."],
+            &["run", "logs", "7", "--template", "{{.}}"],
+            &["run", "view", "7", "--log", "--jq", "."],
+            &["run", "view", "7", "--log-failed", "--template", "{{.}}"],
+            &["ci", "logs", "--jq", "."],
+            &["ci", "logs", "--template", "{{.}}"],
+        ];
+        for argv in runs {
+            let fake = Arc::new(t::transport());
+            let result = t::run_argv(argv, Arc::clone(&fake), t::checkout);
+            assert_eq!(result.err().map(|e| e.exit_code()), Some(2), "{argv:?}");
+            assert!(fake.calls().is_empty(), "{argv:?} sent {:?}", fake.calls());
+        }
     }
 }

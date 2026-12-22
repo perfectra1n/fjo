@@ -1,0 +1,39 @@
+---
+source: crates/fjo/src/cmd/block.rs
+expression: "t::output_report(&runs, &fake, t::checkout)"
+---
+$ fjo block list
+mallory	2024-03-01T09:00:00Z
+-> ok
+
+$ fjo block list --json block_id
+[{"block_id":7}]
+-> ok
+
+$ fjo block list --jq .[].block_id
+7
+-> ok
+
+$ fjo block list --json
+block_id
+created_at
+-> ok
+
+$ fjo block list --org acme
+-> ok
+
+$ fjo block list --org acme --json block_id
+[]
+-> ok
+
+$ fjo block add mallory
+-> ok
+
+$ fjo block add mallory --json block_id
+-> exit 2: this command reports what it changed on stderr and prints no document, so there are no --json fields to select; drop --json
+
+$ fjo block remove mallory
+-> ok
+
+$ fjo block remove mallory --jq .
+-> exit 2: this command reports what it changed on stderr and prints no document, so --jq has nothing to work on; drop --jq

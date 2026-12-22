@@ -32,6 +32,7 @@
 //! note says so, because "CI is green" about a commit that is not the one on screen is how
 //! unpushed work gets merged untested.
 
+use std::ops::ControlFlow;
 use std::str::FromStr;
 
 use forgejo_client::{Api, query};
@@ -165,7 +166,7 @@ pub(crate) async fn resolve_target(
             // A number is handed back as the number; a URL as the URL, because it may name a
             // repository other than the one `-R`/the checkout resolves to.
             let selector = match sel.named() {
-                PrRef::Url(_) => pr_page(rt.client().web_base(), &found.slug, found.index()),
+                PrRef::Url(_) => pr_page(rt.client().web_base(), &found.slug, found.index())?,
                 PrRef::Number(_) | PrRef::Branch(_) => found.index().to_string(),
             };
             from_pr(found.slug, &found.pr, Some(selector))
@@ -201,9 +202,12 @@ pub(crate) async fn resolve_target(
 /// checked against, rebuilt from that instance and the pull request. The URL as typed may carry
 /// credentials (kept only masked, so a command naming it would not run) and a query; neither has
 /// any place in a command meant to be pasted.
-fn pr_page(web_base: &str, slug: &RepoSlug, index: i64) -> String {
-    let base = redact::without_credentials(web_base);
-    format!("{}/{}/{}/pulls/{index}", base.trim_end_matches('/'), slug.owner, slug.name)
+fn pr_page(web_base: &str, slug: &RepoSlug, index: i64) -> Result<String> {
+    support::WebUrl::from_server(&redact::without_credentials(web_base))
+        .repo(slug)?
+        .segment("pulls")?
+        .segment(&index.to_string())
+        .map(String::from)
 }
 
 /// A pull request's head commit.
@@ -312,10 +316,8 @@ async fn resolve_commit(
 
 /// A short SHA as a full one: local `git` first (when given), the server second.
 ///
-/// `<sha>^{commit}` rather than the bare SHA, because `git rev-parse --verify` succeeds for any
-/// well-formed 40-hex string whether or not the object exists, and for a short one it would
-/// happily resolve a tree or a blob. A local miss is not final — the commit may simply not have
-/// been fetched — so it falls through to the server rather than failing.
+/// A local miss is not final — the commit may simply not have been fetched — so it falls through
+/// to the server rather than failing.
 ///
 /// Both answers must **start with what was typed**. `rev-parse` (and the server's commit lookup)
 /// resolve ref names too, so a hex-looking branch `deadbeef` would otherwise come back as that
@@ -330,23 +332,12 @@ async fn expand_sha(
     let expands =
         |full: &str| full.parse::<CommitSha>().ok().filter(|full| short.is_prefix_of(full));
     if let Some(git) = git
-        && git.git_dir()?.is_some()
+        && let Some(found) = support::resolve::local_commit(git, short.as_str())?
+        && let Some(full) = expands(found.as_str())
     {
-        let out = git.try_run(&["rev-parse", "--verify", &format!("{short}^{{commit}}")])?;
-        if out.ok
-            && let Some(full) = expands(&out.stdout)
-        {
-            return Ok(full);
-        }
+        return Ok(full);
     }
-    // Only the SHA is wanted, so skip the parts of the answer that cost the server most.
-    let q = query::RepoGetSingleCommitQuery {
-        files: Some(false),
-        stat: Some(false),
-        verification: Some(false),
-    };
-    let commit = api.repo().get_single_commit(&slug.owner, &slug.name, short.as_str(), &q).await?;
-    expands(&commit.sha)
+    expands(&support::resolve::server_commit(api, slug, short.as_str()).await?)
         .ok_or_else(|| support::not_found(forgejo_core::error::Resource::Commit, short, slug))
 }
 
@@ -442,29 +433,33 @@ struct RunScan {
 /// in the common case of a recent commit); [`RUNS_SCAN_PAGES`] pages, reported as `capped`.
 async fn scan_runs_for_sha(api: &Api, slug: &RepoSlug, sha: &CommitSha) -> Result<RunScan> {
     let mut runs: Vec<ActionRun> = Vec::new();
-    let mut listed: i64 = 0;
-    for page in 1..=RUNS_SCAN_PAGES {
-        let q = query::ListActionRunsQuery {
-            head_sha: Some(sha.to_string()),
-            page: Some(page),
-            limit: Some(RUNS_PAGE_SIZE),
-            ..Default::default()
-        };
-        let resp = api.run().list(&slug.owner, &slug.name, &q).await?;
-        let got = resp.workflow_runs.len();
-        listed += got as i64;
-        let before = runs.len();
-        runs.extend(
-            resp.workflow_runs
-                .into_iter()
-                .filter(|r| r.commit_sha.eq_ignore_ascii_case(sha.as_str())),
-        );
-        let matched_here = runs.len() > before;
-        if got == 0 || listed >= resp.total_count || (before > 0 && !matched_here) {
-            return Ok(RunScan { runs, capped: false });
-        }
-    }
-    Ok(RunScan { runs, capped: true })
+    let walked = support::envelope(
+        Some(RUNS_SCAN_PAGES),
+        async |page| {
+            let q = query::ListActionRunsQuery {
+                head_sha: Some(sha.to_string()),
+                page: Some(page),
+                limit: Some(RUNS_PAGE_SIZE),
+                ..Default::default()
+            };
+            let resp = api.run().list(&slug.owner, &slug.name, &q).await?;
+            Ok((resp.workflow_runs, resp.total_count))
+        },
+        |page| {
+            let before = runs.len();
+            runs.extend(
+                page.into_iter().filter(|r| r.commit_sha.eq_ignore_ascii_case(sha.as_str())),
+            );
+            let matched_here = runs.len() > before;
+            if before > 0 && !matched_here {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        },
+    )
+    .await?;
+    Ok(RunScan { runs, capped: walked == support::Walked::Capped })
 }
 
 /// The newest run of each workflow, failed first.
@@ -565,8 +560,11 @@ mod tests {
     #[test]
     fn a_pull_request_url_is_named_by_its_page_on_the_checked_instance() {
         let slug = RepoSlug::new("o", "r");
-        assert_eq!(pr_page("https://h:3000/sub", &slug, 7), "https://h:3000/sub/o/r/pulls/7");
-        assert_eq!(pr_page("https://u:p@h/", &slug, 7), "https://h/o/r/pulls/7");
+        let page = |base: &str, slug: &RepoSlug| pr_page(base, slug, 7).unwrap();
+        assert_eq!(page("https://h:3000/sub", &slug), "https://h:3000/sub/o/r/pulls/7");
+        assert_eq!(page("https://u:p@h/", &slug), "https://h/o/r/pulls/7");
+        // Built as every other page is, so a name cannot end the path early.
+        assert_eq!(page("https://h", &RepoSlug::new("o", "r#x")), "https://h/o/r%23x/pulls/7");
     }
 
     /// Bug this prevents: a URL that names no pull request looked up as a branch of that name,
@@ -963,7 +961,11 @@ mod tests {
         ));
         let runs = runs_for_sha(&testing::api(fake.clone()), &slug(), &full(SHA)).await.unwrap();
         assert_eq!(runs.iter().map(|r| r.id.get()).collect::<Vec<_>>(), [3, 1]);
-        assert_eq!(fake.call_count(), 2);
+        assert_eq!(
+            testing::page_requests(&fake, "/api/v1/repos/o/r/actions/runs"),
+            ["page=1 limit=50", "page=2 limit=50"],
+            "until total_count runs were listed"
+        );
         assert!(fake.calls()[0].query.contains(&format!("head_sha={SHA}")), "{:?}", fake.calls());
     }
 
@@ -988,7 +990,9 @@ mod tests {
             scan_runs_for_sha(&testing::api(fake.clone()), &slug(), &full(SHA)).await.unwrap();
         assert!(scan.capped);
         assert!(scan.runs.is_empty());
-        assert_eq!(fake.call_count(), RUNS_SCAN_PAGES as usize);
+        let pages: Vec<String> =
+            (1..=RUNS_SCAN_PAGES).map(|p| format!("page={p} limit=50")).collect();
+        assert_eq!(testing::page_requests(&fake, "/api/v1/repos/o/r/actions/runs"), pages);
     }
 
     /// Runs are newest first, so once a commit's runs have been seen, a page without any means
@@ -1014,7 +1018,10 @@ mod tests {
             scan_runs_for_sha(&testing::api(fake.clone()), &slug(), &full(SHA)).await.unwrap();
         assert!(!scan.capped);
         assert_eq!(scan.runs.iter().map(|r| r.id.get()).collect::<Vec<_>>(), [9]);
-        assert_eq!(fake.call_count(), 2);
+        assert_eq!(
+            testing::page_requests(&fake, "/api/v1/repos/o/r/actions/runs"),
+            ["page=1 limit=50", "page=2 limit=50"]
+        );
     }
 
     /// Bug this prevents: a cancelled duplicate or a superseded failure being reported next to

@@ -30,8 +30,9 @@ use forgejo_model::{CreateOrgOption, EditOrgOption, Organization, User, Visibili
 
 use crate::args::{UserArg, YesArg, known_enum};
 use crate::cmd::support;
-use crate::cmd::support::listing::{self as emit, Fields, Listing};
+use crate::cmd::support::render::YesNo;
 use crate::cmd::support::usage;
+use crate::cmd::support::{Emit, FieldTable, Prepared, Shown};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -180,37 +181,38 @@ pub struct MemberRemoveArgs {
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    if emit::discover(globals, fields_for(&args.command))? {
+    let Prepared::Ready(emit) = Emit::prepare(globals, fields_for(&args.command))? else {
         return Ok(());
-    }
-    crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
+    };
+    support::in_runtime(globals, emit, async |rt, emit| {
         let api = Api::new(rt.client().clone());
         match &args.command {
-            Cmd::List(a) => list(&rt, globals, &api, a).await,
-            Cmd::View(a) => view(&rt, globals, &api, a).await,
-            Cmd::Create(a) => create(&rt, globals, &api, a).await,
-            Cmd::Edit(a) => edit(&rt, globals, &api, a).await,
-            Cmd::Delete(a) => delete(&rt, &api, a).await,
-            Cmd::Member(MemberCmd::List(a)) => member_list(&rt, globals, &api, a).await,
-            Cmd::Member(MemberCmd::Add(a)) => member_add(&rt, &api, a).await,
-            Cmd::Member(MemberCmd::Remove(a)) => member_remove(&rt, &api, a).await,
+            Cmd::List(a) => list(emit, globals, &api, a).await,
+            Cmd::View(a) => view(emit, &api, a).await,
+            Cmd::Create(a) => create(rt, emit, &api, a).await,
+            Cmd::Edit(a) => edit(emit, &api, a).await,
+            Cmd::Delete(a) => delete(rt, &api, a).await,
+            Cmd::Member(MemberCmd::List(a)) => member_list(emit, globals, &api, a).await,
+            Cmd::Member(MemberCmd::Add(a)) => member_add(rt, &api, a).await,
+            Cmd::Member(MemberCmd::Remove(a)) => member_remove(rt, &api, a).await,
         }
     })
 }
 
-fn fields_for(cmd: &Cmd) -> Fields {
+fn fields_for(cmd: &Cmd) -> FieldTable {
     match cmd {
-        Cmd::List(_) => Fields::Op("orgGetAll"),
-        Cmd::View(_) | Cmd::Create(_) | Cmd::Edit(_) => Fields::Op("orgGet"),
-        Cmd::Member(MemberCmd::List(_)) => Fields::Op("orgListMembers"),
-        Cmd::Delete(_) | Cmd::Member(_) => Fields::None,
+        Cmd::List(_) => FieldTable::Op("orgGetAll"),
+        Cmd::View(_) | Cmd::Create(_) | Cmd::Edit(_) => FieldTable::Op("orgGet"),
+        Cmd::Member(MemberCmd::List(_)) => FieldTable::Op("orgListMembers"),
+        Cmd::Delete(_) | Cmd::Member(MemberCmd::Add(_) | MemberCmd::Remove(_)) => {
+            FieldTable::REPORTS
+        }
     }
 }
 
 // ------------------------------------------------------------------------------------- list
 
-async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) -> Result<()> {
+async fn list(emit: &mut Emit, globals: &GlobalOpts, api: &Api, args: &ListArgs) -> Result<()> {
     let window = support::Window::new(globals);
     let orgs: Vec<Organization> = if args.all {
         let q = query::OrgGetAllQuery::default();
@@ -225,15 +227,8 @@ async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) ->
         window.drain(api.org().list_current_user_orgs(&q)).await?
     };
 
-    let listing = Listing {
-        fields: Fields::Op("orgGetAll"),
-        value: support::to_value(&orgs)?,
-        count: orgs.len(),
-        total: None,
-        window,
-        noun: "organizations",
-    };
-    emit::list(rt, globals, listing, |t| {
+    let shown = Shown::truncated("organizations").window(window);
+    emit.list_value(support::to_value(&orgs)?, orgs.len(), shown, |t| {
         t.headers(["NAME", "FULL NAME", "VISIBILITY", "DESCRIPTION"]);
         for o in &orgs {
             t.row([
@@ -246,16 +241,13 @@ async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) ->
     })
 }
 
-async fn view(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ViewArgs) -> Result<()> {
+async fn view(emit: &mut Emit, api: &Api, args: &ViewArgs) -> Result<()> {
     let org = api.org().get(&args.org).await?;
-    detail(rt, globals, &org)
+    detail(emit, &org)
 }
 
-fn detail(rt: &Runtime, globals: &GlobalOpts, org: &Organization) -> Result<()> {
-    emit::detail(
-        rt,
-        globals,
-        Fields::Op("orgGet"),
+fn detail(emit: &mut Emit, org: &Organization) -> Result<()> {
+    emit.detail(
         support::to_value(&org)?,
         vec![
             ("name".to_owned(), org.username.clone()),
@@ -272,7 +264,7 @@ fn detail(rt: &Runtime, globals: &GlobalOpts, org: &Organization) -> Result<()> 
 
 // ------------------------------------------------------------------------------ create / edit
 
-async fn create(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &CreateArgs) -> Result<()> {
+async fn create(rt: &Runtime, emit: &mut Emit, api: &Api, args: &CreateArgs) -> Result<()> {
     let body = CreateOrgOption {
         username: args.name.clone(),
         full_name: args.full_name.clone(),
@@ -287,7 +279,7 @@ async fn create(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &CreateArgs
     };
     let org = api.org().create(&body).await?;
     support::note(rt.term(), &format!("created {}", org.username));
-    detail(rt, globals, &org)
+    detail(emit, &org)
 }
 
 /// `edit` mutates only what was named.
@@ -296,10 +288,10 @@ async fn create(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &CreateArgs
 /// would serialise as `""` and *clear* the value. The current organization is therefore fetched
 /// first and every unnamed field is sent back unchanged — the same reason
 /// `docs/porcelain-conventions.md` insists edits never replace a whole set.
-async fn edit(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &EditArgs) -> Result<()> {
+async fn edit(emit: &mut Emit, api: &Api, args: &EditArgs) -> Result<()> {
     let current = api.org().get(&args.org).await?;
     let org = api.org().edit(&args.org, &merge_edit(args, &current)).await?;
-    detail(rt, globals, &org)
+    detail(emit, &org)
 }
 
 /// The named changes on top of what the organization already is.
@@ -320,10 +312,12 @@ fn merge_edit(args: &EditArgs, current: &Organization) -> EditOrgOption {
 }
 
 async fn delete(rt: &Runtime, api: &Api, args: &DeleteArgs) -> Result<()> {
-    support::confirm_runtime(
-        rt,
-        args.yes.given(),
-        &format!("delete the organization {} and every repository in it", args.org),
+    support::confirm(
+        args.yes,
+        support::Action::Fragment(&format!(
+            "delete the organization {} and every repository in it",
+            args.org
+        )),
     )?;
     api.org().delete(&args.org).await?;
     support::note(rt.term(), &format!("deleted {}", args.org));
@@ -333,7 +327,7 @@ async fn delete(rt: &Runtime, api: &Api, args: &DeleteArgs) -> Result<()> {
 // ----------------------------------------------------------------------------------- members
 
 async fn member_list(
-    rt: &Runtime,
+    emit: &mut Emit,
     globals: &GlobalOpts,
     api: &Api,
     args: &MemberListArgs,
@@ -347,22 +341,15 @@ async fn member_list(
         window.drain(api.org().list_members(&args.org, &q)).await?
     };
 
-    let listing = Listing {
-        fields: Fields::Op("orgListMembers"),
-        value: support::to_value(&members)?,
-        count: members.len(),
-        total: None,
-        window,
-        noun: "members",
-    };
-    emit::list(rt, globals, listing, |t| {
+    let shown = Shown::truncated("members").window(window);
+    emit.list_value(support::to_value(&members)?, members.len(), shown, |t| {
         t.headers(["LOGIN", "NAME", "EMAIL", "ADMIN"]);
         for u in &members {
             t.row([
                 u.login.clone(),
                 u.full_name.clone(),
                 u.email.clone(),
-                if u.is_admin { "yes".to_owned() } else { String::new() },
+                support::render::yes_no(u.is_admin, YesNo::YesBlank).to_owned(),
             ]);
         }
     })
@@ -393,10 +380,12 @@ async fn member_add(rt: &Runtime, api: &Api, args: &MemberAddArgs) -> Result<()>
 
 async fn member_remove(rt: &Runtime, api: &Api, args: &MemberRemoveArgs) -> Result<()> {
     let user = args.user.resolve(api).await?;
-    support::confirm_runtime(
-        rt,
-        args.yes.given(),
-        &format!("remove {user} from {} (and from every team in it)", args.org),
+    support::confirm(
+        args.yes,
+        support::Action::Fragment(&format!(
+            "remove {user} from {} (and from every team in it)",
+            args.org
+        )),
     )?;
     api.org().delete_member(&args.org, &user).await?;
     support::note(rt.term(), &format!("removed {user} from {}", args.org));
@@ -559,29 +548,101 @@ mod tests {
                 GlobalOpts { json: Some("username,visibility".into()), ..Default::default() },
             ),
         ] {
-            let listing = Listing {
-                fields: Fields::Op("orgGetAll"),
-                value: serde_json::to_value(&orgs).unwrap(),
-                count: orgs.len(),
-                total: None,
-                window: support::Window::ALL,
-                noun: "organizations",
-            };
-            let mut buf = Vec::new();
-            emit::list_to(&mut buf, &term, &globals, listing, |t| {
-                t.headers(["NAME", "FULL NAME", "VISIBILITY", "DESCRIPTION"]);
-                for o in &orgs {
-                    t.row([
-                        o.username.clone(),
-                        o.full_name.clone(),
-                        o.visibility.clone(),
-                        o.description.clone(),
-                    ]);
-                }
-            })
-            .unwrap();
-            report.push_str(&format!("== {label}\n{}", String::from_utf8(buf).unwrap()));
+            let out = crate::cmd::support::testing::emitted(
+                &globals,
+                FieldTable::Op("orgGetAll"),
+                &term,
+                |e| {
+                    e.list_value(
+                        serde_json::to_value(&orgs).unwrap(),
+                        orgs.len(),
+                        Shown::truncated("organizations"),
+                        |t| {
+                            t.headers(["NAME", "FULL NAME", "VISIBILITY", "DESCRIPTION"]);
+                            for o in &orgs {
+                                t.row([
+                                    o.username.clone(),
+                                    o.full_name.clone(),
+                                    o.visibility.clone(),
+                                    o.description.clone(),
+                                ]);
+                            }
+                        },
+                    )
+                },
+            );
+            report.push_str(&format!("== {label}\n{}", out));
         }
         insta::assert_snapshot!(report);
+    }
+}
+
+#[cfg(test)]
+mod output_contract {
+    use std::sync::Arc;
+
+    use forgejo_core::http::transport::Canned;
+
+    use crate::cmd::support::testing as t;
+
+    const ACME: &str = r#"{"id":7,"username":"acme","full_name":"Acme Inc","description":"Anvils","visibility":"public","website":"https://acme.test","location":"Desert","email":"ops@acme.test","repo_admin_change_team_access":false}"#;
+    const MEMBERS: &str =
+        r#"[{"id":1,"login":"ada","full_name":"Ada L","email":"ada@acme.test","is_admin":true}]"#;
+
+    /// Human (piped), `--json <fields>`, `--jq`, bare `--json`, the empty list, and the leaves
+    /// that print no document.
+    #[test]
+    fn every_leaf_in_every_output_mode() {
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/settings/api",
+            Canned::json(200, r#"{"max_response_items":50}"#),
+        );
+        let fake = t::on(fake, "GET", "/api/v1/user/orgs", t::one_page(&format!("[{ACME}]")));
+        let fake = t::on(fake, "GET", "/api/v1/users/nobody/orgs", t::one_page("[]"));
+        let fake = t::on(fake, "GET", "/api/v1/orgs/acme", Canned::json(200, ACME));
+        let fake = t::on(fake, "POST", "/api/v1/orgs", Canned::json(201, ACME));
+        let fake = t::on(fake, "PATCH", "/api/v1/orgs/acme", Canned::json(200, ACME));
+        let fake = t::on(fake, "DELETE", "/api/v1/orgs/acme", t::empty());
+        let fake = t::on(fake, "GET", "/api/v1/orgs/acme/members", t::one_page(MEMBERS));
+        let fake = t::on(fake, "GET", "/api/v1/orgs/acme/public_members", t::one_page("[]"));
+        let fake = t::on(fake, "DELETE", "/api/v1/orgs/acme/members/ada", t::empty());
+
+        let runs: [&[&str]; 18] = [
+            &["org", "list"],
+            &["org", "list", "--json", "username,visibility"],
+            &["org", "list", "--jq", ".[].username"],
+            &["org", "list", "--json"],
+            &["org", "list", "--user", "nobody"],
+            &["org", "list", "--user", "nobody", "--json", "id"],
+            &["org", "view", "acme"],
+            &["org", "view", "acme", "--json", "username,email"],
+            &["org", "view", "acme", "--jq", ".website"],
+            &["org", "create", "acme"],
+            &["org", "create", "acme", "--json", "id"],
+            &["org", "edit", "acme", "-d", "Anvils"],
+            &["org", "delete", "acme", "--yes"],
+            &["org", "delete", "acme", "--yes", "--json", "id"],
+            &["org", "member", "list", "acme"],
+            &["org", "member", "list", "acme", "--json", "login"],
+            &["org", "member", "list", "acme", "--public"],
+            &["org", "member", "remove", "acme", "ada", "--yes", "--jq", "."],
+        ];
+        insta::assert_snapshot!(t::output_report(&runs, &Arc::new(fake), t::checkout));
+    }
+
+    /// Bug this prevents: `--page` past the end leaving an earlier run's organizations or
+    /// members in `--output`'s file, read by a script as this page's.
+    #[test]
+    fn a_page_past_the_end_replaces_an_old_output_file() {
+        let fake = t::on(t::transport(), "GET", "/api/v1/user/orgs", t::one_page("[]"));
+        let fake = t::on(fake, "GET", "/api/v1/orgs/acme/members", t::one_page("[]"));
+        let fake = Arc::new(fake);
+        for argv in
+            [&["org", "list", "--page", "3"][..], &["org", "member", "list", "acme", "--page", "2"]]
+        {
+            assert_eq!(t::saved_over_stale(argv, &fake, t::checkout), "", "{argv:?}");
+        }
     }
 }

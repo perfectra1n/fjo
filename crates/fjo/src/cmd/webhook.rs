@@ -44,7 +44,7 @@ use forgejo_core::types::RepoSlug;
 use forgejo_core::types::ids::HookId;
 
 use crate::args::{HookContentType, OwnerScope, YesArg, open_enum};
-use crate::cmd::support::{self, Compare, Emit, Json, SetEdit};
+use crate::cmd::support::{self, Compare, Emit, FieldTable, Prepared, SetEdit};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -225,20 +225,13 @@ impl Scope {
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    let op = match &args.command {
-        Cmd::List(_) => OP_LIST,
-        Cmd::View(_) | Cmd::Create(_) | Cmd::Edit(_) => OP_ONE,
+    let table = match &args.command {
+        Cmd::List(_) => FieldTable::Op(OP_LIST),
+        Cmd::View(_) | Cmd::Create(_) | Cmd::Edit(_) => FieldTable::Op(OP_ONE),
         // `delete` and `test` answer 204, so there is nothing to select.
-        Cmd::Delete(_) | Cmd::Test(_) => "",
+        Cmd::Delete(_) | Cmd::Test(_) => FieldTable::REPORTS,
     };
-    let fields = if op.is_empty() {
-        None
-    } else {
-        match Json::resolve(globals, op)? {
-            Json::Listed => return Ok(()),
-            Json::Fields(f) => f,
-        }
-    };
+    let Prepared::Ready(emit) = Emit::prepare(globals, table)? else { return Ok(()) };
 
     // Parsed before the runtime exists, so `-f nonsense` or a contradictory `--add-event` /
     // `--remove-event` pair is a usage error rather than "no Forgejo host is set up yet".
@@ -251,36 +244,32 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         _ => BTreeMap::new(),
     };
 
-    crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
-        let api = Api::new(rt.client().clone());
-        let mut out = support::Sink::new(globals);
-        let mut emit = Emit::new(globals, fields, rt.term(), &mut out)?;
+    support::in_runtime(globals, emit, async |rt, emit| {
+        let api = support::api(rt);
 
         match &args.command {
             Cmd::List(a) => {
-                let target = a.scope.resolve(&rt, globals)?;
-                list(&api, &target, globals, &mut emit).await
+                let target = a.scope.resolve(rt, globals)?;
+                list(&api, &target, globals, emit).await
             }
             Cmd::View(a) => {
-                let target = a.scope.resolve(&rt, globals)?;
+                let target = a.scope.resolve(rt, globals)?;
                 let hook = get(&api, &target, a.id).await?;
                 emit.one(&hook, |t| detail(t, &hook))
             }
             Cmd::Create(a) => {
-                let target = a.scope.resolve(&rt, globals)?;
-                create(&api, &target, a, config, &mut emit).await
+                let target = a.scope.resolve(rt, globals)?;
+                create(&api, &target, a, config, emit).await
             }
             Cmd::Edit(a) => {
-                let target = a.scope.resolve(&rt, globals)?;
-                edit(&api, &target, a, config, &mut emit).await
+                let target = a.scope.resolve(rt, globals)?;
+                edit(&api, &target, a, config, emit).await
             }
             Cmd::Delete(a) => {
-                let target = a.scope.resolve(&rt, globals)?;
-                support::confirm_term(
-                    emit.term(),
-                    a.yes.given(),
-                    &format!("delete webhook {} on {}", a.id, target),
+                let target = a.scope.resolve(rt, globals)?;
+                support::confirm(
+                    a.yes,
+                    support::Action::Fragment(&format!("delete webhook {} on {}", a.id, target)),
                 )?;
                 delete(&api, &target, a.id).await?;
                 emit.done(&format!("deleted webhook {}", a.id));
@@ -305,38 +294,36 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 
 // --------------------------------------------------------------------------------- the calls
 
-async fn list(
-    api: &Api,
-    target: &OwnerScope,
-    globals: &GlobalOpts,
-    emit: &mut Emit<'_>,
-) -> Result<()> {
+async fn list(api: &Api, target: &OwnerScope, globals: &GlobalOpts, emit: &mut Emit) -> Result<()> {
     let window = support::Window::new(globals);
-    let machine = emit.machine();
-    let (hooks, total) = match target {
+    let hooks = match target {
         OwnerScope::Repo(RepoSlug { owner, name }) => {
             let (q, ops) = (query::RepoListHooksQuery::default(), api.repo());
             let probe = |p| ops.list_hooks_page(owner, name, &q, p);
-            window.counted(ops.list_hooks(owner, name, &q), machine, probe).await?
+            support::fetch(globals, window, ops.list_hooks(owner, name, &q), probe).await?
         }
         OwnerScope::Org(org) => {
             let (q, ops) = (query::OrgListHooksQuery::default(), api.org());
             let probe = |p| ops.list_hooks_page(org, &q, p);
-            window.counted(ops.list_hooks(org, &q), machine, probe).await?
+            support::fetch(globals, window, ops.list_hooks(org, &q), probe).await?
         }
         OwnerScope::Me => {
             let (q, ops) = (query::UserListHooksQuery::default(), api.user());
-            window.counted(ops.list_hooks(&q), machine, |p| ops.list_hooks_page(&q, p)).await?
+            let probe = |p| ops.list_hooks_page(&q, p);
+            support::fetch(globals, window, ops.list_hooks(&q), probe).await?
         }
         OwnerScope::Global => {
             let (q, ops) = (query::AdminListHooksQuery::default(), api.admin());
-            window.counted(ops.list_hooks(&q), machine, |p| ops.list_hooks_page(&q, p)).await?
+            let probe = |p| ops.list_hooks_page(&q, p);
+            support::fetch(globals, window, ops.list_hooks(&q), probe).await?
         }
     };
 
-    emit.many(&hooks, total, window, "webhooks", |table, hooks| {
+    let shown = hooks.counted("webhooks");
+    let hooks = hooks.items;
+    emit.list(&hooks, shown, |table| {
         table.headers(["ID", "TYPE", "URL", "EVENTS", "ACTIVE"]);
-        for h in hooks {
+        for h in &hooks {
             table.row([
                 h.id.to_string(),
                 h.r#type.clone(),
@@ -375,7 +362,7 @@ async fn create(
     target: &OwnerScope,
     args: &Create,
     mut config: BTreeMap<String, String>,
-    emit: &mut Emit<'_>,
+    emit: &mut Emit,
 ) -> Result<()> {
     // `-f url=…` loses to `--url`, and both are recorded in the same map, because the server
     // reads exactly one `url` key and silently ignoring the flag would be worse.
@@ -426,7 +413,7 @@ async fn edit(
     target: &OwnerScope,
     args: &Edit,
     config: BTreeMap<String, String>,
-    emit: &mut Emit<'_>,
+    emit: &mut Emit,
 ) -> Result<()> {
     let current = get(api, target, args.id).await?;
 
@@ -581,13 +568,17 @@ mod tests {
             ));
             let api = testing::api(fake.clone());
             let globals = GlobalOpts::default();
-            let mut buf: Vec<u8> = Vec::new();
-            let mut emit =
-                Emit::new(&globals, None, &crate::output::Term::piped(), &mut buf).unwrap();
+            let buf = crate::output::capture::Buffer::default();
+            let mut emit = testing::emit_into(
+                &globals,
+                crate::cmd::support::FieldTable::REPORTS,
+                &crate::output::Term::piped(),
+                &buf,
+            );
             list(&api, &target, &globals, &mut emit).await.unwrap();
             assert_eq!(testing::calls(&fake, "GET", path).len(), 1, "{target:?}");
             assert_eq!(
-                String::from_utf8(buf).unwrap(),
+                buf.text(),
                 "4\tforgejo\thttps://ci.example/hook\tpush,pull_request\tactive\n"
             );
         }
@@ -616,8 +607,13 @@ mod tests {
             scope: scope(None, false, false),
         };
         let globals = GlobalOpts::default();
-        let mut buf: Vec<u8> = Vec::new();
-        let mut emit = Emit::new(&globals, None, &crate::output::Term::piped(), &mut buf).unwrap();
+        let buf = crate::output::capture::Buffer::default();
+        let mut emit = testing::emit_into(
+            &globals,
+            crate::cmd::support::FieldTable::REPORTS,
+            &crate::output::Term::piped(),
+            &buf,
+        );
         create(&api, &repo_target(), &args, BTreeMap::new(), &mut emit).await.unwrap();
 
         let body: serde_json::Value =
@@ -652,8 +648,13 @@ mod tests {
             scope: scope(None, true, false),
         };
         let globals = GlobalOpts::default();
-        let mut buf: Vec<u8> = Vec::new();
-        let mut emit = Emit::new(&globals, None, &crate::output::Term::piped(), &mut buf).unwrap();
+        let buf = crate::output::capture::Buffer::default();
+        let mut emit = testing::emit_into(
+            &globals,
+            crate::cmd::support::FieldTable::REPORTS,
+            &crate::output::Term::piped(),
+            &buf,
+        );
         let config = config_from(&args.field).unwrap();
         create(&api, &OwnerScope::Me, &args, config, &mut emit).await.unwrap();
 
@@ -703,8 +704,13 @@ mod tests {
             scope: scope(None, false, false),
         };
         let globals = GlobalOpts::default();
-        let mut buf: Vec<u8> = Vec::new();
-        let mut emit = Emit::new(&globals, None, &crate::output::Term::piped(), &mut buf).unwrap();
+        let buf = crate::output::capture::Buffer::default();
+        let mut emit = testing::emit_into(
+            &globals,
+            crate::cmd::support::FieldTable::REPORTS,
+            &crate::output::Term::piped(),
+            &buf,
+        );
         edit(&api, &repo_target(), &args, BTreeMap::new(), &mut emit).await.unwrap();
 
         let patch = fake.calls_to_patch();
@@ -786,5 +792,54 @@ mod tests {
             "{err}"
         );
         assert_eq!(fake.call_count(), 0, "sent {:?}", fake.calls());
+    }
+}
+
+#[cfg(test)]
+mod output_contract {
+    use std::sync::Arc;
+
+    use forgejo_core::http::transport::Canned;
+
+    use crate::cmd::support::testing as t;
+
+    const HOOK: &str = r#"{"id":4,"type":"forgejo","url":"https://ci.test/hook","content_type":"json","config":{"url":"https://ci.test/hook","content_type":"json"},"events":["push"],"active":true}"#;
+
+    /// Human (piped), `--json <fields>`, `--jq`, bare `--json`, and the empty list, per leaf.
+    #[test]
+    fn every_leaf_in_every_output_mode() {
+        let list = format!("[{HOOK}]");
+        let fake = t::on(t::transport(), "GET", "/api/v1/repos/o/r/hooks", t::one_page(&list));
+        let fake = t::on(fake, "GET", "/api/v1/orgs/acme/hooks", t::one_page("[]"));
+        let fake = t::on(fake, "GET", "/api/v1/repos/o/r/hooks/4", Canned::json(200, HOOK));
+        let fake = t::on(fake, "POST", "/api/v1/repos/o/r/hooks", Canned::json(201, HOOK));
+        let fake = t::on(fake, "PATCH", "/api/v1/repos/o/r/hooks/4", Canned::json(200, HOOK));
+        let fake = t::on(fake, "DELETE", "/api/v1/repos/o/r/hooks/4", t::empty());
+        let fake = t::on(fake, "POST", "/api/v1/repos/o/r/hooks/4/tests", t::empty());
+
+        let runs: [&[&str]; 15] = [
+            &["webhook", "list"],
+            &["webhook", "list", "--json", "id,active"],
+            &["webhook", "list", "--jq", ".[].config.url"],
+            &["webhook", "list", "--json"],
+            &["webhook", "list", "--org", "acme"],
+            &["webhook", "list", "--org", "acme", "--json", "id"],
+            &["webhook", "view", "4"],
+            &["webhook", "view", "4", "--json", "events"],
+            &["webhook", "create", "--url", "https://ci.test/hook"],
+            &["webhook", "create", "--url", "https://ci.test/hook", "--jq", ".id"],
+            &["webhook", "edit", "4", "--url", "https://ci.test/hook"],
+            &["webhook", "edit", "4", "--inactive", "--json", "id"],
+            &["webhook", "delete", "4", "--yes"],
+            &["webhook", "delete", "4", "--yes", "--json", "id"],
+            &["webhook", "test", "4", "--jq", "."],
+        ];
+        let fake = Arc::new(fake);
+        insta::assert_snapshot!(t::output_report(&runs, &fake, t::checkout));
+
+        // `--output` gets what stdout would have, and stdout gets nothing.
+        let (printed, saved) = t::printed_and_saved(&["webhook", "view", "4"], &fake, t::checkout);
+        assert_eq!(printed, saved);
+        assert!(!saved.is_empty());
     }
 }

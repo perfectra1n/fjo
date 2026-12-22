@@ -68,23 +68,19 @@ pub struct Args {
     pub worktree: Option<String>,
 }
 
-pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
-        forgejo_core::context::require_git_repo(rt.git())?;
-        let api = support::api(&rt);
-        let found = common::find(&rt, globals, &api, args.pr.as_ref()).await?;
-        let remote =
-            crate::cmd::repo::remote_for(&rt, &found.slug).ok().flatten().ok_or_else(|| {
-                usage(format!(
-                    "no git remote in this checkout points at {}, and that is where \
-                     refs/pull/{}/head lives; add one with `git remote add upstream <url>`",
-                    found.slug,
-                    found.index()
-                ))
-            })?;
-        checkout(&rt, args, &remote, &found.slug, &found.pr)
-    })
+pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args) -> Result<()> {
+    forgejo_core::context::require_git_repo(rt.git())?;
+    let api = support::api(rt);
+    let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
+    let remote = crate::cmd::repo::remote_for(rt, &found.slug).ok().flatten().ok_or_else(|| {
+        usage(format!(
+            "no git remote in this checkout points at {}, and that is where \
+                 refs/pull/{}/head lives; add one with `git remote add upstream <url>`",
+            found.slug,
+            found.index()
+        ))
+    })?;
+    checkout(rt, args, &remote, &found.slug, &found.pr)
 }
 
 fn checkout(

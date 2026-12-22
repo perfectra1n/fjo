@@ -1,0 +1,114 @@
+---
+source: crates/fjo/src/cmd/browse.rs
+expression: "t::output_report(WEB_RUNS, &web_routes(), t::checkout)"
+---
+$ fjo browse --settings
+https://forge.test/o/r/settings
+-> ok
+
+$ fjo browse src/main.rs:12 --branch feat/a b
+https://forge.test/o/r/src/branch/feat%2Fa%20b/src/main.rs#L12
+-> ok
+
+$ fjo browse src/a b#c.rs --commit abc123
+https://forge.test/o/r/src/commit/abc123/src/a%20b%23c.rs
+-> ok
+
+$ fjo issue create --web --title a title & more -b x#y
+https://forge.test/o/r/issues/new?title=a%20title%20%26%20more&body=x%23y
+-> ok
+
+$ fjo issue create --web
+https://forge.test/o/r/issues/new
+-> ok
+
+$ fjo issue create --web -T bug -m v1 --title t
+https://forge.test/o/r/issues/new?template=.forgejo%2Fissue_template%2Fbug.md&title=t&milestone=21
+-> ok
+
+$ fjo issue view 5 --web
+https://forge.test/o/r/issues/5
+-> ok
+
+$ fjo issue comment 5 --web
+https://forge.test/o/r/issues/5
+-> ok
+
+$ fjo issue list --web -s closed
+https://forge.test/o/r/issues?state=closed
+-> ok
+
+$ fjo issue list --web -S a b -l bug -m v1 -A @me
+https://forge.test/o/r/issues?state=open&q=a%20b&labels=11&milestone=21&poster=3
+-> ok
+
+$ fjo issue list --web -a alice -l bug -l docs
+https://forge.test/o/r/issues?state=open&labels=11%2C12&assignee=7
+-> ok
+
+$ fjo pr list --web -s merged
+https://forge.test/o/r/pulls?state=closed
+-> ok
+
+$ fjo pr list --web -S a b -l docs -A alice -a @me
+https://forge.test/o/r/pulls?state=open&q=a%20b&labels=12&poster=7&assignee=3
+-> ok
+
+$ fjo pr list --web -l nope
+-> exit 2: o/r has no label named "nope"; it has: bug, docs
+
+$ fjo pr create --web -B main -H feat/x --title t -b b
+https://forge.test/o/r/compare/main...feat/x
+-> ok
+
+$ fjo pr create --web -B main -H feat/x
+https://forge.test/o/r/compare/main...feat/x
+-> ok
+
+$ fjo pr view 5 --web
+https://forge.test/o/r/pulls/5
+-> ok
+
+$ fjo pr checks 5 --web
+https://forge.test/o/r/pulls/5
+-> ok
+
+$ fjo repo view --web
+https://forge.test/o/r
+-> ok
+
+$ fjo repo view --web --ref feat/a b
+https://forge.test/o/r/src/feat%2Fa%20b
+-> ok
+
+$ fjo repo view --web --ref 20240115
+https://forge.test/o/r/src/commit/2222
+-> ok
+
+$ fjo repo view --web --ref branch/x
+https://forge.test/o/r/src/commit/3333
+-> ok
+
+$ fjo repo view --web --ref 1111111111111111111111111111111111111111
+https://forge.test/o/r/src/commit/1111111111111111111111111111111111111111
+-> ok
+
+$ fjo repo list acme --web
+https://forge.test/acme?tab=repositories
+-> ok
+
+$ fjo repo list --web
+https://forge.test/me?tab=repositories
+-> ok
+
+$ fjo repo list --web --source --archived --public
+https://forge.test/me?tab=repositories&fork=false&archived=true&private=false
+-> ok
+
+$ fjo repo list acme --web --fork --no-archived --private --topic c++
+https://forge.test/acme?tab=repositories&fork=true&archived=false&private=true&topic=true&q=c%2B%2B
+-> ok
+
+$ fjo search code c++ & go --web
+https://forge.test/explore/code?q=c%2B%2B%20%26%20go
+-> ok

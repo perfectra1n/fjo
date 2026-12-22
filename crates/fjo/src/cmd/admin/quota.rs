@@ -34,7 +34,7 @@ use forgejo_core::http::{Request, encode};
 use serde_json::{Map, Value};
 
 use crate::args::{ByteLimit, UserArg, YesArg, bytes};
-use crate::cmd::support::{self, Emit, Window};
+use crate::cmd::support::{self, Emit, FieldTable, Window};
 use crate::global::GlobalOpts;
 use crate::output::Table;
 
@@ -172,13 +172,12 @@ pub struct GroupUser {
     pub username: UserArg,
 }
 
-pub fn op(cmd: &Cmd) -> &'static str {
+pub fn fields(cmd: &Cmd) -> FieldTable {
     match cmd {
-        Cmd::Rule(Rule::List | Rule::Create(_) | Rule::Edit(_)) => OP_RULE,
-        Cmd::Rule(Rule::Delete(_)) => "",
-        Cmd::Group(Group::List | Group::Create(_)) => OP_GROUP,
-        Cmd::Group(Group::Users(_)) => "adminSearchUsers",
-        Cmd::Group(_) => "",
+        Cmd::Rule(Rule::List | Rule::Create(_) | Rule::Edit(_)) => FieldTable::Op(OP_RULE),
+        Cmd::Group(Group::List | Group::Create(_)) => FieldTable::Op(OP_GROUP),
+        Cmd::Group(Group::Users(_)) => FieldTable::Op("adminSearchUsers"),
+        Cmd::Rule(Rule::Delete(_)) | Cmd::Group(_) => FieldTable::REPORTS,
     }
 }
 
@@ -186,7 +185,7 @@ pub fn writes(cmd: &Cmd) -> bool {
     !matches!(cmd, Cmd::Rule(Rule::List) | Cmd::Group(Group::List | Group::Users(_)))
 }
 
-pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Cmd) -> Result<()> {
+pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit, cmd: &Cmd) -> Result<()> {
     match cmd {
         Cmd::Rule(r) => rule(api, globals, emit, r).await.map_err(crate::cmd::quota::explain),
         Cmd::Group(g) => group(api, globals, emit, g).await.map_err(crate::cmd::quota::explain),
@@ -198,18 +197,17 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Cmd
 /// Emit a listing the API answers whole, narrowed to `--limit` and `--page`.
 fn emit_whole<T: serde::Serialize>(
     globals: &GlobalOpts,
-    emit: &mut Emit<'_>,
-    mut items: Vec<T>,
+    emit: &mut Emit,
+    items: Vec<T>,
     noun: &str,
     human: impl FnOnce(&mut Table, &[T]),
 ) -> Result<()> {
-    let window = Window::whole(globals);
-    let total = items.len() as u64;
-    window.apply_vec(&mut items);
-    emit.many(&items, Some(total), window, noun, human)
+    let found = Window::whole(globals).of_whole(items);
+    let shown = found.counted(noun);
+    emit.list(&found.items, shown, |table| human(table, &found.items))
 }
 
-async fn rule(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Rule) -> Result<()> {
+async fn rule(api: &Api, globals: &GlobalOpts, emit: &mut Emit, cmd: &Rule) -> Result<()> {
     match cmd {
         Rule::List => {
             // Not paginated by the API: one request returns every rule.
@@ -263,13 +261,12 @@ async fn rule(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Rule) 
         }
 
         Rule::Delete(a) => {
-            support::confirm_term(
-                emit.term(),
-                a.yes.given(),
-                &format!(
+            support::confirm(
+                a.yes,
+                support::Action::Fragment(&format!(
                     "delete quota rule {} and remove it from every group that uses it",
                     a.name
-                ),
+                )),
             )?;
             api.admin().delete_quota_rule(&a.name).await?;
             emit.done(&format!("deleted quota rule {}", a.name));
@@ -280,7 +277,7 @@ async fn rule(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Rule) 
 
 // ---------------------------------------------------------------------------------- groups
 
-async fn group(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Group) -> Result<()> {
+async fn group(api: &Api, globals: &GlobalOpts, emit: &mut Emit, cmd: &Group) -> Result<()> {
     match cmd {
         Group::List => {
             let groups = api.admin().list_quota_groups().await?;
@@ -314,17 +311,19 @@ async fn group(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Group
             };
             let created = api.admin().create_quota_group(&body).await?;
             if created.rules.is_empty() {
-                support::note(emit.term(), &no_rules_yet(&created.name));
+                emit.done(&no_rules_yet(&created.name));
             }
             emit.done(&format!("created quota group {}", created.name));
             emit.one(&created, |t| group_detail(t, &created))
         }
 
         Group::Delete(a) => {
-            support::confirm_term(
-                emit.term(),
-                a.yes.given(),
-                &format!("delete quota group {} — its members lose the quota it applied", a.name),
+            support::confirm(
+                a.yes,
+                support::Action::Fragment(&format!(
+                    "delete quota group {} — its members lose the quota it applied",
+                    a.name
+                )),
             )?;
             api.admin().delete_quota_group(&a.name).await?;
             emit.done(&format!("deleted quota group {}", a.name));
@@ -408,6 +407,8 @@ fn no_rules_yet(group: &str) -> String {
 mod tests {
     use super::*;
     use crate::cmd::support::testing;
+    use crate::output::Term;
+    use crate::output::capture::Buffer;
     use forgejo_client::forgejo_model::EditQuotaRuleOptions;
     use forgejo_core::http::FakeTransport;
     use forgejo_core::http::transport::Canned;
@@ -418,8 +419,8 @@ mod tests {
         assert!(no_rules_yet("free tier").contains("add-rule 'free tier' <RULE>`"));
     }
 
-    fn emit_to<'a>(buf: &'a mut Vec<u8>, globals: &GlobalOpts) -> Emit<'a> {
-        Emit::new(globals, None, &crate::output::Term::piped(), buf).unwrap()
+    fn emit_to(term: Term, buf: &Buffer, globals: &GlobalOpts) -> Emit {
+        testing::emit_into(globals, FieldTable::REPORTS, &term, buf)
     }
 
     /// The bug this exists to prevent: `EditQuotaRuleOptions` has no `Option` fields, so handing
@@ -435,9 +436,9 @@ mod tests {
         ));
         let api = testing::api(fake.clone());
         let globals = GlobalOpts::default();
-        let mut buf: Vec<u8> = Vec::new();
+        let buf = Buffer::default();
         {
-            let mut emit = emit_to(&mut buf, &globals);
+            let mut emit = emit_to(Term::piped(), &buf, &globals);
             let args = RuleEdit {
                 name: "tight".into(),
                 limit: None,
@@ -480,8 +481,8 @@ mod tests {
     async fn rule_edit_with_nothing_named_is_a_usage_error() {
         let api = testing::api(Arc::new(FakeTransport::new()));
         let globals = GlobalOpts::default();
-        let mut buf: Vec<u8> = Vec::new();
-        let mut emit = emit_to(&mut buf, &globals);
+        let buf = Buffer::default();
+        let mut emit = emit_to(Term::piped(), &buf, &globals);
         let args = RuleEdit { name: "tight".into(), limit: None, subject: Vec::new() };
         let e = rule(&api, &globals, &mut emit, &Rule::Edit(args)).await.unwrap_err();
         assert_eq!(e.exit_code(), 2);
@@ -529,8 +530,8 @@ mod tests {
         ));
         let api = testing::api(fake.clone());
         let globals = GlobalOpts::default();
-        let mut buf: Vec<u8> = Vec::new();
-        let mut emit = emit_to(&mut buf, &globals);
+        let buf = Buffer::default();
+        let mut emit = emit_to(Term::piped(), &buf, &globals);
 
         let gr = || GroupRule { group: "small".into(), rule: "tight".into() };
         let gu = || GroupUser { group: "small".into(), username: UserArg::Login("ada".into()) };
@@ -560,12 +561,11 @@ mod tests {
         ));
         let api = testing::api(fake);
         let globals = GlobalOpts::default();
-        let mut buf: Vec<u8> = Vec::new();
+        let buf = Buffer::default();
         {
-            let mut emit =
-                Emit::new(&globals, None, &crate::output::Term::tty(80), &mut buf).unwrap();
+            let mut emit = emit_to(Term::tty(80), &buf, &globals);
             group(&api, &globals, &mut emit, &Group::List).await.unwrap();
         }
-        insta::assert_snapshot!(String::from_utf8(buf).unwrap());
+        insta::assert_snapshot!(buf.text());
     }
 }

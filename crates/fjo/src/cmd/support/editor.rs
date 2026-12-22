@@ -26,6 +26,7 @@ use forgejo_core::error::Result;
 
 use crate::runtime::Runtime;
 
+use super::interact::{Ext, Interact};
 use super::usage;
 
 /// A title and a body, however they were supplied.
@@ -36,17 +37,6 @@ pub struct TitleBody {
 }
 
 impl TitleBody {
-    /// The whole text, for a comment: something with a body and no title.
-    ///
-    /// An editor session always splits off a first line as the title, and dropping it would lose
-    /// the first line of what was written.
-    pub fn into_text(self) -> Option<String> {
-        match (self.title, self.body) {
-            (Some(t), Some(b)) => Some(format!("{t}\n\n{b}")),
-            (t, b) => t.or(b),
-        }
-    }
-
     /// The pair as plain strings, with an absent half becoming `""`.
     ///
     /// For the call sites that go straight into a request body where the API treats an empty
@@ -54,6 +44,30 @@ impl TitleBody {
     pub fn parts(self) -> (String, String) {
         (self.title.unwrap_or_default(), self.body.unwrap_or_default())
     }
+
+    /// The pair an editor session left for an edit whose buffer holds the title and the body:
+    /// the title, and the body with a deleted one as `""` so that deleting it clears it.
+    ///
+    /// The buffer is the only thing that could have supplied the title, so an empty first line,
+    /// an emptied buffer included, is refused as a usage error before anything is sent.
+    pub fn edited(self) -> Result<(String, String)> {
+        match self.title {
+            Some(title) => Ok((title, self.body.unwrap_or_default())),
+            None => {
+                Err(usage("the first line of the editor buffer is the title, and it was empty"))
+            }
+        }
+    }
+}
+
+/// The text of an editor session, without what an editor adds that nobody typed: the byte order
+/// mark and the carriage returns of Windows editors, and the newline (or blank lines) at the end.
+/// For posts only: a file kept in git (a wiki page, a hook) is sent as it was saved.
+///
+/// Nothing else goes: a line starting with `#` is a Markdown heading, not a comment.
+pub fn prose(saved: &str) -> String {
+    let text = saved.trim_start_matches('\u{feff}').replace("\r\n", "\n");
+    text.trim_end().to_owned()
 }
 
 /// Split what an editor session produced: **first line is the title, the rest is the body.**
@@ -62,13 +76,10 @@ impl TitleBody {
 /// produce a body that starts with a newline. An abandoned session — saved empty, or all
 /// whitespace — yields [`TitleBody::default`] rather than an object titled `""`.
 pub fn split_editor_text(text: &str) -> TitleBody {
-    let text = text.trim_start_matches('\u{feff}');
-    let mut lines = text.lines();
-    let title = lines.next().unwrap_or_default().trim();
-    // `lines()` rather than `split_once('\n')`: it strips the `\r` of a CRLF file, so a body
-    // written on Windows does not reach the server with a carriage return on every line.
-    let rest = lines.collect::<Vec<_>>().join("\n");
-    let body = rest.trim_matches('\n').trim_end();
+    let text = prose(text);
+    let (title, rest) = text.split_once('\n').unwrap_or((&text, ""));
+    let title = title.trim();
+    let body = rest.trim_start_matches('\n');
     TitleBody {
         title: (!title.is_empty()).then(|| title.to_owned()),
         body: (!body.is_empty()).then(|| body.to_owned()),
@@ -103,6 +114,10 @@ pub fn read_flagged(flag: &str, path: &str, stdin: &mut dyn Read) -> Result<Stri
     std::fs::read_to_string(path).map_err(|e| usage(format!("{flag} {path}: {e}")))
 }
 
+/// `-e`'s help on a command with no title, whose editor buffer is the body whole (a comment, a
+/// review, a reply): [`BodyOpts`]' own help says the first line becomes a title.
+pub const WHOLE_BUFFER_HELP: &str = "Open the editor; the whole buffer is the body";
+
 /// `-b/--body`, `-F/--body-file`, `-e/--editor` — the three ways to supply prose.
 #[derive(Debug, Clone, Default, clap::Args)]
 pub struct BodyOpts {
@@ -121,171 +136,100 @@ pub struct BodyOpts {
 }
 
 impl BodyOpts {
+    /// Whether any of the three was given.
+    pub fn given(&self) -> bool {
+        self.body.is_some() || self.body_file.is_some() || self.editor
+    }
+
     /// Resolve to a title/body pair. `template` seeds an editor session.
     ///
     /// Only `--editor` can produce a title, and it always may: that is the documented contract of
     /// the flag, and it is why this returns a pair rather than just a body.
     pub fn resolve(&self, rt: &Runtime, template: &str) -> Result<TitleBody> {
-        if let Some(b) = &self.body {
-            return Ok(TitleBody { title: None, body: Some(b.clone()) });
-        }
-        if let Some(path) = &self.body_file {
-            let body = read_flagged("--body-file", path, &mut std::io::stdin())?;
-            return Ok(TitleBody { title: None, body: Some(body) });
+        Ok(match self.text(rt, template, Ext::Markdown)? {
+            Some(Text::Given(body)) => TitleBody { title: None, body: Some(body) },
+            Some(Text::Edited(text)) => split_editor_text(&text),
+            None => TitleBody::default(),
+        })
+    }
+
+    /// The body alone, or `None` when no source was named: for a command whose title is not in
+    /// the editor buffer (`wiki edit`, a comment, a review, a reply), which gets the buffer whole.
+    /// [`BodyOpts::resolve`] would split its first line off as a title and lose it. `seed` starts
+    /// the editor session, which is what makes `wiki edit -e` an edit rather than a retype; `ext`
+    /// is the buffer's kind, which decides whether it is tidied ([`prose`]) or kept as saved.
+    pub fn read(&self, rt: &Runtime, seed: &str, ext: Ext) -> Result<Option<String>> {
+        Ok(self.text(rt, seed, ext)?.map(Text::whole))
+    }
+
+    fn text(&self, rt: &Runtime, seed: &str, ext: Ext) -> Result<Option<Text>> {
+        let given = BodySource {
+            text: self.body.as_deref(),
+            file: self.body_file.as_deref(),
+            names: BodyNames { text: "--body", file: "--body-file", what: "body" },
+        };
+        if let Some(text) = given.read(&mut std::io::stdin())? {
+            return Ok(Some(Text::Given(text)));
         }
         if self.editor {
-            let text = edit(rt, template)?;
-            return Ok(split_editor_text(&text));
+            return Ok(Some(Text::Edited(Interact::of(rt).edit(seed, ext)?)));
         }
-        Ok(TitleBody::default())
+        Ok(None)
     }
 }
 
-/// Open the configured editor on `seed` (a markdown body) and return what came back.
-pub fn edit(rt: &Runtime, seed: &str) -> Result<String> {
-    super::interact::edit_text(&command(rt)?, seed, "md")
+/// Where a body came from: the command line, or an editor session.
+enum Text {
+    Given(String),
+    Edited(String),
 }
 
-/// The editor to run, by the one order every editor in fjo uses: fjo's own settings, then git's
-/// documented order (`git help var`, `GIT_EDITOR`):
-///
-/// `FJO_EDITOR` → `fjo config get editor` → `GIT_EDITOR` → `git config core.editor` → `VISUAL`
-/// → `EDITOR` → `vi` (`notepad` on Windows).
-pub fn command(rt: &Runtime) -> Result<Editor> {
-    EditorChoice::of(rt).resolve(rt.git())
-}
-
-/// Where the editor command came from, one link of the chain on [`command`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EditorSource {
-    FjoEditor,
-    /// `editor` in `config.toml`.
-    Config,
-    GitEditor,
-    /// `git config core.editor`.
-    CoreEditor,
-    Visual,
-    Editor,
-    /// Nothing named one: `vi`, or `notepad` on Windows.
-    PlatformDefault,
-}
-
-impl EditorSource {
-    /// Whether someone chose this editor for fjo or for git, deliberately enough to run it with
-    /// no terminal at all (it may be `code --wait`).
-    ///
-    /// `FJO_EDITOR`, `editor` in config.toml and `GIT_EDITOR` are each set for this purpose.
-    /// `core.editor` counts too: it lives in a git config file someone wrote by hand or with
-    /// `git config`, for exactly this job, and CI images do not ship one. `VISUAL` and `EDITOR`
-    /// do not count: they are exported wholesale by shell profiles and CI images, usually naming
-    /// a terminal editor, so finding them says nothing about whether a terminal-less run is
-    /// wanted. The platform default never counts: `vi` with no terminal can only hang or fail
-    /// obscurely.
-    pub fn is_chosen(self) -> bool {
+impl Text {
+    /// The whole text, first line and all.
+    fn whole(self) -> String {
         match self {
-            Self::FjoEditor | Self::Config | Self::GitEditor | Self::CoreEditor => true,
-            Self::Visual | Self::Editor | Self::PlatformDefault => false,
+            Self::Given(text) | Self::Edited(text) => text,
         }
     }
 }
 
-/// An editor to open: the command, where it came from, and whether the host's configuration
-/// turned prompting off — which stops an editor as it stops a prompt
-/// ([`super::interact::editor_allowed`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Editor {
-    command: String,
-    source: EditorSource,
-    prompt_disabled: bool,
+/// How a pair of text flags is named in an error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BodyNames {
+    /// The inline flag, as the reader typed it: `-b/--body`.
+    pub text: &'static str,
+    /// The file flag: `-F/--body-file`.
+    pub file: &'static str,
+    /// What the two supply, for a sentence: `body`, `notes`.
+    pub what: &'static str,
 }
 
-impl Editor {
-    pub fn command(&self) -> &str {
-        &self.command
-    }
+/// `-b/--body` and `-F/--body-file`, for an issue or a comment.
+pub const BODY: BodyNames = BodyNames { text: "-b/--body", file: "-F/--body-file", what: "body" };
 
-    pub fn source(&self) -> EditorSource {
-        self.source
-    }
-
-    pub fn prompt_disabled(&self) -> bool {
-        self.prompt_disabled
-    }
-
-    /// A chosen editor with no configuration behind it, for tests.
-    #[cfg(test)]
-    pub fn plain(command: &str) -> Self {
-        Self {
-            command: command.to_owned(),
-            source: EditorSource::FjoEditor,
-            prompt_disabled: false,
-        }
-    }
+/// Text given inline or in a file (`-` reads stdin), for the commands whose flags are not
+/// [`BodyOpts`]' (`issue`'s own `-b`/`-F`, `release`'s `--notes`/`--notes-file`). The editor is
+/// the caller's, because what it is seeded with differs per command.
+#[derive(Debug, Clone, Copy)]
+pub struct BodySource<'a> {
+    pub text: Option<&'a str>,
+    pub file: Option<&'a str>,
+    pub names: BodyNames,
 }
 
-/// The editor resolution, split so the `git` half runs only when an editor is really opened:
-/// building one costs no subprocess, which matters to a command (`issue list`) that carries one
-/// in case it needs it and almost never does.
-///
-/// `core.editor` is consulted here rather than in `forgejo_core::config` because it is the one link
-/// in the chain that needs a `GitCtx`, and `Config` deliberately does not depend on git.
-#[derive(Debug, Clone)]
-pub struct EditorChoice {
-    /// `FJO_EDITOR`, the configured editor, `GIT_EDITOR`: what outranks `core.editor`.
-    explicit: Option<(String, EditorSource)>,
-    /// `VISUAL` → `EDITOR` → the platform default: what `core.editor` outranks.
-    fallback: (String, EditorSource),
-    /// The host's `prompt = "disabled"`.
-    prompt_disabled: bool,
-}
-
-impl EditorChoice {
-    pub fn of(rt: &Runtime) -> Self {
-        let host = Some(rt.host().as_str());
-        Self {
-            prompt_disabled: rt.config().prompt(host) == forgejo_core::config::Prompt::Disabled,
-            ..Self::from(&crate::env::PROCESS, rt.config().editor(host))
+impl BodySource<'_> {
+    /// The text, or `None` when neither flag was given. Both at once is a usage error: one of
+    /// them would silently lose. The reader is a parameter so a test needs no real stdin.
+    pub fn read(&self, stdin: &mut dyn Read) -> Result<Option<String>> {
+        let BodyNames { text, file, what } = self.names;
+        match (self.text, self.file) {
+            (Some(_), Some(_)) => {
+                Err(usage(format!("{text} and {file} both set the {what}; use one of them")))
+            }
+            (Some(t), None) => Ok(Some(t.to_owned())),
+            (None, Some(path)) => read_flagged(file, path, stdin).map(Some),
+            (None, None) => Ok(None),
         }
-    }
-
-    /// The chain from an environment and the configured editor, minus the `core.editor` link
-    /// [`EditorChoice::resolve`] adds.
-    fn from(env: &dyn forgejo_core::config::Env, configured: Option<String>) -> Self {
-        let set = |name: &str, source| {
-            env.get(name).filter(|e| !e.trim().is_empty()).map(|e| (e, source))
-        };
-        let explicit = set("FJO_EDITOR", EditorSource::FjoEditor)
-            .or(configured.filter(|e| !e.trim().is_empty()).map(|e| (e, EditorSource::Config)))
-            .or_else(|| set("GIT_EDITOR", EditorSource::GitEditor));
-        let fallback = set("VISUAL", EditorSource::Visual)
-            .or_else(|| set("EDITOR", EditorSource::Editor))
-            .unwrap_or_else(|| {
-                let default = if cfg!(windows) { "notepad" } else { "vi" };
-                (default.to_owned(), EditorSource::PlatformDefault)
-            });
-        Self { explicit, fallback, prompt_disabled: false }
-    }
-
-    /// A fixed editor, for tests.
-    #[cfg(test)]
-    pub fn fixed(command: &str) -> Self {
-        Self {
-            explicit: Some((command.to_owned(), EditorSource::FjoEditor)),
-            fallback: (command.to_owned(), EditorSource::FjoEditor),
-            prompt_disabled: false,
-        }
-    }
-
-    /// The command to run, reading `core.editor` from `git` only if nothing outranks it.
-    pub fn resolve(&self, git: &dyn forgejo_core::context::GitCtx) -> Result<Editor> {
-        let (command, source) = match &self.explicit {
-            Some(e) => e.clone(),
-            None => match git.config_get("core.editor")? {
-                Some(e) if !e.trim().is_empty() => (e, EditorSource::CoreEditor),
-                _ => self.fallback.clone(),
-            },
-        };
-        Ok(Editor { command, source, prompt_disabled: self.prompt_disabled })
     }
 }
 
@@ -293,60 +237,22 @@ impl EditorChoice {
 mod tests {
     use super::*;
 
-    /// Bug this prevents: every command that might edit spawning `git config core.editor` up
-    /// front. The git half of the resolution runs only when an editor is opened, and not at all
-    /// when `FJO_EDITOR` or the configuration already decided.
+    /// Bug this prevents: `-e` losing the first line of a comment or a reply, which an editor
+    /// session splits off as a title that a comment has nowhere to put.
     #[test]
-    fn the_editor_asks_git_only_when_it_must() {
-        use forgejo_core::context::git::FakeGit;
-        let git = FakeGit::repo().with_config("core.editor", "hx");
-        let explicit = EditorChoice {
-            explicit: Some(("nano".into(), EditorSource::FjoEditor)),
-            fallback: ("vi".into(), EditorSource::PlatformDefault),
-            prompt_disabled: false,
-        };
-        assert_eq!(explicit.resolve(&git).unwrap().command(), "nano");
-        let open = EditorChoice {
-            explicit: None,
-            fallback: ("vi".into(), EditorSource::PlatformDefault),
-            prompt_disabled: false,
-        };
-        assert_eq!(open.resolve(&git).unwrap().command(), "hx");
-        assert_eq!(open.resolve(&git).unwrap().source(), EditorSource::CoreEditor);
-        let default = open.resolve(&FakeGit::repo()).unwrap();
-        assert_eq!((default.command(), default.source()), ("vi", EditorSource::PlatformDefault));
-        assert!(!default.source().is_chosen(), "the default is nobody's choice");
+    fn a_body_with_no_title_keeps_the_editors_first_line() {
+        let buffer = "Good catch.\n\nFixed in 4f2e1c9.\n";
+        assert_eq!(Text::Edited(buffer.to_owned()).whole(), buffer);
     }
 
-    /// The documented order, link by link: each source wins over everything after it.
+    /// Bug this prevents: a comment sent with a byte order mark in front, a carriage return on
+    /// every line, or the newline every editor saves at the end; and a heading taken for one of
+    /// git's comment lines.
     #[test]
-    fn the_editor_order_is_fjo_then_git_then_the_environment() {
-        use forgejo_core::config::MapEnv;
-        use forgejo_core::context::git::FakeGit;
-        let git = FakeGit::repo().with_config("core.editor", "core");
-        let all = MapEnv::new()
-            .with("FJO_EDITOR", "fjo-env")
-            .with("GIT_EDITOR", "git-env")
-            .with("VISUAL", "visual")
-            .with("EDITOR", "editor");
-        let pick = |env: &MapEnv, configured: Option<&str>, git: &FakeGit| {
-            EditorChoice::from(env, configured.map(str::to_owned))
-                .resolve(git)
-                .unwrap()
-                .command()
-                .to_owned()
-        };
-        assert_eq!(pick(&all, Some("config"), &git), "fjo-env");
-        let no_fjo = all.clone().with("FJO_EDITOR", "");
-        assert_eq!(pick(&no_fjo, Some("config"), &git), "config");
-        assert_eq!(pick(&no_fjo, None, &git), "git-env");
-        let no_git_env = no_fjo.clone().with("GIT_EDITOR", "");
-        assert_eq!(pick(&no_git_env, None, &git), "core");
-        assert_eq!(pick(&no_git_env, None, &FakeGit::repo()), "visual");
-        let no_visual = no_git_env.clone().with("VISUAL", "");
-        assert_eq!(pick(&no_visual, None, &FakeGit::repo()), "editor");
-        let platform = if cfg!(windows) { "notepad" } else { "vi" };
-        assert_eq!(pick(&MapEnv::new(), None, &FakeGit::repo()), platform);
+    fn an_edited_text_is_what_was_typed() {
+        assert_eq!(prose("\u{feff}# Why\r\n\r\n  indented\r\n\r\n"), "# Why\n\n  indented");
+        assert_eq!(prose("one\ntwo\n"), "one\ntwo");
+        assert_eq!(prose(" \n\n"), "");
     }
 
     /// Bug this prevents: treating the whole editor buffer as the title, or as the body. The
@@ -392,6 +298,24 @@ mod tests {
         let tb = split_editor_text("Title\r\n\r\nfirst\r\nsecond\r\n");
         assert_eq!(tb.title.as_deref(), Some("Title"));
         assert_eq!(tb.body.as_deref(), Some("first\nsecond"));
+    }
+
+    #[test]
+    fn a_body_file_of_dash_reads_stdin_and_two_sources_are_refused() {
+        let piped = BodySource { text: None, file: Some("-"), names: BODY };
+        let mut stdin: &[u8] = b"from a pipe";
+        assert_eq!(piped.read(&mut stdin).unwrap().as_deref(), Some("from a pipe"));
+
+        let both = BodySource { text: Some("x"), file: Some("y"), names: BODY };
+        let e = both.read(&mut std::io::empty()).unwrap_err();
+        assert_eq!(e.exit_code(), 2);
+        assert_eq!(
+            e.to_string(),
+            "-b/--body and -F/--body-file both set the body; use one of them"
+        );
+
+        let none = BodySource { text: None, file: None, names: BODY };
+        assert_eq!(none.read(&mut std::io::empty()).unwrap(), None);
     }
 
     #[test]

@@ -41,7 +41,7 @@ use forgejo_core::http::{Request, encode};
 use serde_json::{Map, Value};
 
 use crate::args::{UserArg, UserSort, YesArg, open_enum};
-use crate::cmd::support::{self, Emit};
+use crate::cmd::support::{self, Emit, FieldTable};
 use crate::global::GlobalOpts;
 use crate::output::Table;
 
@@ -249,10 +249,10 @@ pub struct Delete {
     pub yes: YesArg,
 }
 
-pub fn op(cmd: &Cmd) -> &'static str {
+pub fn fields(cmd: &Cmd) -> FieldTable {
     match cmd {
-        Cmd::List(_) | Cmd::Create(_) | Cmd::Edit(_) => OP_USER,
-        Cmd::Delete(_) => "",
+        Cmd::List(_) | Cmd::Create(_) | Cmd::Edit(_) => FieldTable::Op(OP_USER),
+        Cmd::Delete(_) => FieldTable::REPORTS,
     }
 }
 
@@ -260,7 +260,7 @@ pub fn writes(cmd: &Cmd) -> bool {
     !matches!(cmd, Cmd::List(_))
 }
 
-pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Cmd) -> Result<()> {
+pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit, cmd: &Cmd) -> Result<()> {
     match cmd {
         Cmd::List(a) => list(api, globals, emit, a).await,
         Cmd::Create(a) => create(api, emit, a).await,
@@ -269,7 +269,7 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Cmd
     }
 }
 
-async fn list(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, args: &List) -> Result<()> {
+async fn list(api: &Api, globals: &GlobalOpts, emit: &mut Emit, args: &List) -> Result<()> {
     let mut q = forgejo_client::query::AdminSearchUsersQuery::default();
     if let Some(n) = &args.login_name {
         q = q.with_login_name(n);
@@ -284,21 +284,22 @@ async fn list(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, args: &List)
         q = q.with_sort(s.as_str());
     }
 
-    let window = support::Window::new(globals);
     let ops = api.admin();
-    let (users, total) = window
-        .counted(ops.search_users(&q), emit.machine(), |p| ops.search_users_page(&q, p))
-        .await?;
-
-    emit.many(&users, total, window, "accounts", |table, users| {
+    let users = support::fetch(globals, support::Window::new(globals), ops.search_users(&q), |p| {
+        ops.search_users_page(&q, p)
+    })
+    .await?;
+    let shown = users.counted("accounts");
+    let users = users.items;
+    emit.list(&users, shown, |table| {
         table.headers(["LOGIN", "EMAIL", "ROLE", "STATE", "LAST LOGIN"]);
-        for u in users {
+        for u in &users {
             table.row([
                 u.login.clone(),
                 u.email.clone(),
                 if u.is_admin { "admin" } else { "user" }.to_owned(),
                 state_of(u),
-                u.last_login.as_ref().map(ToString::to_string).unwrap_or_default(),
+                support::render::rfc3339(u.last_login.as_ref()),
             ]);
         }
     })
@@ -310,7 +311,7 @@ async fn list(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, args: &List)
 /// here rather than making the operator run two commands is the whole point of the porcelain
 /// layer, and the ordering is the safe one: an account that exists but was not promoted is easy to
 /// fix, while the reverse is not expressible.
-async fn create(api: &Api, emit: &mut Emit<'_>, args: &Create) -> Result<()> {
+async fn create(api: &Api, emit: &mut Emit, args: &Create) -> Result<()> {
     let password = match &args.password {
         Some(p) => p.clone(),
         None => prompt_password(emit)?,
@@ -345,7 +346,7 @@ async fn create(api: &Api, emit: &mut Emit<'_>, args: &Create) -> Result<()> {
     emit.one(&user, |t| detail(t, &user))
 }
 
-async fn edit(api: &Api, emit: &mut Emit<'_>, args: &Edit) -> Result<()> {
+async fn edit(api: &Api, emit: &mut Emit, args: &Edit) -> Result<()> {
     let patch = patch_from(args);
     if patch.is_empty() {
         return Err(support::usage(format!(
@@ -360,14 +361,14 @@ async fn edit(api: &Api, emit: &mut Emit<'_>, args: &Edit) -> Result<()> {
     emit.one(&user, |t| detail(t, &user))
 }
 
-async fn delete(api: &Api, emit: &mut Emit<'_>, args: &Delete) -> Result<()> {
+async fn delete(api: &Api, emit: &mut Emit, args: &Delete) -> Result<()> {
     let username = args.username.resolve(api).await?;
     let what = if args.purge {
         format!("delete {username} and everything it owns — there is no undo")
     } else {
         format!("delete the account {username}")
     };
-    support::confirm_term(emit.term(), args.yes.given(), &what)?;
+    support::confirm(args.yes, support::Action::Fragment(&what))?;
 
     let q = forgejo_client::query::AdminDeleteUserQuery::default().with_purge(args.purge);
     api.admin().delete_user(&username, &q).await?;
@@ -426,13 +427,13 @@ async fn send_patch(api: &Api, username: &str, patch: Map<String, Value>) -> Res
 
 // -------------------------------------------------------------------------------- presentation
 
-fn prompt_password(emit: &Emit<'_>) -> Result<String> {
+fn prompt_password(emit: &Emit) -> Result<String> {
     // The account a dry run would create is withheld, so the password it would carry is never
     // sent; asking for one would make the preview cost a secret, as with `user token create`.
     if crate::session::previews_writes() {
         return Ok(forgejo_core::http::redact::MASK.to_owned());
     }
-    if !emit.term().tty || !support::may_prompt() {
+    if !emit.console().tty || !support::may_prompt() {
         return Err(support::usage(format!(
             "creating an account needs a password, and fjo cannot ask for one ({}); pass \
              --password",
@@ -631,9 +632,14 @@ mod tests {
     #[tokio::test]
     async fn edit_with_nothing_to_change_is_a_usage_error() {
         let api = testing::api(Arc::new(FakeTransport::new()));
-        let mut buf: Vec<u8> = Vec::new();
+        let buf = crate::output::capture::Buffer::default();
         let globals = GlobalOpts::default();
-        let mut emit = Emit::new(&globals, None, &crate::output::Term::piped(), &mut buf).unwrap();
+        let mut emit = testing::emit_into(
+            &globals,
+            crate::cmd::support::FieldTable::REPORTS,
+            &crate::output::Term::piped(),
+            &buf,
+        );
         let e = edit(&api, &mut emit, &blank_edit("ada")).await.unwrap_err();
         assert_eq!(e.exit_code(), 2);
         assert!(e.to_string().contains("--admin"), "{e}");
@@ -671,10 +677,14 @@ mod tests {
             login_name: None,
         };
         let globals = GlobalOpts::default();
-        let mut buf: Vec<u8> = Vec::new();
+        let buf = crate::output::capture::Buffer::default();
         {
-            let mut emit =
-                Emit::new(&globals, None, &crate::output::Term::piped(), &mut buf).unwrap();
+            let mut emit = testing::emit_into(
+                &globals,
+                crate::cmd::support::FieldTable::REPORTS,
+                &crate::output::Term::piped(),
+                &buf,
+            );
             create(&api, &mut emit, &args).await.unwrap();
         }
 
@@ -694,9 +704,14 @@ mod tests {
     /// Bug this prevents: prompting for a password in CI and hanging the job.
     #[test]
     fn a_missing_password_off_a_terminal_names_the_flag() {
-        let mut buf: Vec<u8> = Vec::new();
+        let buf = crate::output::capture::Buffer::default();
         let globals = GlobalOpts::default();
-        let emit = Emit::new(&globals, None, &crate::output::Term::piped(), &mut buf).unwrap();
+        let emit = testing::emit_into(
+            &globals,
+            crate::cmd::support::FieldTable::REPORTS,
+            &crate::output::Term::piped(),
+            &buf,
+        );
         let e = prompt_password(&emit).unwrap_err();
         assert!(e.to_string().contains("--password"), "{e}");
     }
@@ -706,9 +721,14 @@ mod tests {
     #[test]
     fn a_dry_run_needs_no_password() {
         crate::session::begin(&GlobalOpts { dry_run: true, ..GlobalOpts::default() });
-        let mut buf: Vec<u8> = Vec::new();
+        let buf = crate::output::capture::Buffer::default();
         let globals = GlobalOpts::default();
-        let emit = Emit::new(&globals, None, &crate::output::Term::piped(), &mut buf).unwrap();
+        let emit = testing::emit_into(
+            &globals,
+            crate::cmd::support::FieldTable::REPORTS,
+            &crate::output::Term::piped(),
+            &buf,
+        );
         assert!(prompt_password(&emit).is_ok());
         crate::session::begin(&GlobalOpts::default());
     }
@@ -722,16 +742,17 @@ mod tests {
                  "restricted":true}]"#,
         )
         .unwrap();
-        let out =
-            testing::captured(&GlobalOpts::default(), None, &crate::output::Term::tty(90), |e| {
-                e.many(
+        let out = testing::emitted(
+            &GlobalOpts::default(),
+            crate::cmd::support::FieldTable::REPORTS,
+            &crate::output::Term::tty(90),
+            |e| {
+                e.list(
                     &users,
-                    Some(3),
-                    crate::cmd::support::Window::ALL,
-                    "accounts",
-                    |table, users| {
+                    crate::cmd::support::Shown::counted("accounts").total(Some(3)),
+                    |table| {
                         table.headers(["LOGIN", "EMAIL", "ROLE", "STATE", "LAST LOGIN"]);
-                        for u in users {
+                        for u in &users {
                             table.row([
                                 u.login.clone(),
                                 u.email.clone(),
@@ -742,7 +763,8 @@ mod tests {
                         }
                     },
                 )
-            });
+            },
+        );
         insta::assert_snapshot!(out);
     }
 }

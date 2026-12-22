@@ -640,6 +640,41 @@ pub async fn current_or_default_branch(
     default_branch(api, &repo.slug).await
 }
 
+// ------------------------------------------------------------------------------------ commits
+
+/// The full id of the commit `rev` names in `git`'s checkout, `None` when it names none there or
+/// there is no checkout.
+///
+/// `<rev>^{commit}` rather than `rev` alone, because `git rev-parse --verify` succeeds for any
+/// well-formed 40-hex string whether or not the object exists, and for a short one it would
+/// happily resolve a tree or a blob. A `rev` git would read as an option is not asked about.
+pub fn local_commit(git: &dyn GitCtx, rev: &str) -> Result<Option<CommitSha>> {
+    if rev.starts_with('-') || git.git_dir()?.is_none() {
+        return Ok(None);
+    }
+    let out = git.try_run(&["rev-parse", "--verify", &format!("{rev}^{{commit}}")])?;
+    Ok(out.stdout.parse().ok().filter(|_| out.ok))
+}
+
+/// The full id of the commit `rev` names in `slug`, by the server's own lookup: it takes a
+/// commit, a branch or a tag, so a caller that means a commit checks what came back. Only the id
+/// is wanted, so the parts of the answer that cost the server most are not asked for.
+pub async fn server_commit(api: &Api, slug: &RepoSlug, rev: &str) -> Result<String> {
+    let only_the_id = forgejo_client::query::RepoGetSingleCommitQuery {
+        files: Some(false),
+        stat: Some(false),
+        verification: Some(false),
+    };
+    Ok(api.repo().get_single_commit(&slug.owner, &slug.name, rev, &only_the_id).await?.sha)
+}
+
+/// [`server_commit`] for a `rev` the user named, saying which commit is missing when there is none.
+pub async fn named_commit(api: &Api, slug: &RepoSlug, rev: &str) -> Result<String> {
+    server_commit(api, slug, rev).await.map_err(|e| {
+        if e.answered_not_found() { super::not_found(Resource::Commit, rev, slug) } else { e }
+    })
+}
+
 // --------------------------------------------------------------------- a branch's pull request
 
 /// How [`prs_for_branch`] looks for a branch's pull requests.

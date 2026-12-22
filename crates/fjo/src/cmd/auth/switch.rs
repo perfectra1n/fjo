@@ -1,13 +1,12 @@
 //! `fjo auth switch` — change which host and login every other command defaults to.
 
-use std::io::Write;
-
 use clap::Args as ClapArgs;
 use forgejo_core::Result;
 use forgejo_core::config::HostKey;
 
 use super::common::{self, Setup};
 use crate::cmd::support;
+use crate::cmd::support::Emit;
 use crate::global::GlobalOpts;
 
 #[derive(Debug, ClapArgs)]
@@ -75,10 +74,7 @@ pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
     setup.hosts.select_login(&key, &login)?;
     setup.hosts.save_if_dirty()?;
 
-    let mut out = support::writer(globals)?;
-    writeln!(out, "Active account is now {login} on {key}")?;
-    out.flush()?;
-    Ok(())
+    Emit::plain(globals).line(&format!("Active account is now {login} on {key}"))
 }
 
 /// The host behind a label of the picker: the one of `hosts` it was made from. Read back from the

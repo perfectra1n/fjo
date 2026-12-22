@@ -24,20 +24,21 @@
 //! per-command flag to keep in step with it.
 
 use std::borrow::Cow;
-use std::io::Write;
 
 use clap::Args as ClapArgs;
 use forgejo_core::Result;
 use forgejo_core::http::{Accept, Request, encode};
+use std::io::Write as _;
+
 use futures::StreamExt;
 
 use super::common;
 use crate::args::PrSelector;
-use crate::cmd::support;
+use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
+use crate::output::Term;
 use crate::output::color::{paint, style_by_name};
 use crate::output::escape;
-use crate::output::{Dest, Term};
 use crate::runtime::Runtime;
 
 #[derive(Debug, ClapArgs)]
@@ -75,64 +76,59 @@ pub struct Args {
     pub allow_escape_sequences: bool,
 }
 
-pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
+pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emit) -> Result<()> {
     if args.allow_escape_sequences {
         crate::session::allow_escapes();
     }
-    crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
-        let api = support::api(&rt);
-        let found = common::find(&rt, globals, &api, args.pr.as_ref()).await?;
-        let look = Look::new(rt.term(), args.allow_escape_sequences);
-
-        if args.name_only {
-            let query = forgejo_client::query::RepoGetPullRequestFilesQuery::default();
-            let mut stream = api.repo().get_pull_request_files(
-                &found.slug.owner,
-                &found.slug.name,
-                found.index(),
-                &query,
-            );
-            let mut out = support::Sink::new(globals);
-            while let Some(item) = stream.next().await {
-                let file = item?;
-                // Sanitised as well: a *filename* can carry an escape sequence just as a hunk can,
-                // and this is the path that would otherwise print it raw.
-                writeln!(out, "{}", look.text(&file.filename))?;
-            }
-            out.flush()?;
-            return Ok(());
-        }
-
-        let mut query = forgejo_client::query::RepoDownloadPullDiffOrPatchQuery::default();
-        if args.binary {
-            query = query.with_binary(true);
-        }
-        let kind = if args.patch { "patch" } else { "diff" };
-        // Not the generated method, which answers with a `String`: a diff is bytes.
-        let path = format!(
-            "/repos/{}/{}/pulls/{}.{kind}",
-            encode::seg(&found.slug.owner)?,
-            encode::seg(&found.slug.name)?,
+    let api = support::api(rt);
+    let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
+    let look = Look::new(emit.term(), args.allow_escape_sequences);
+    if args.name_only {
+        let query = forgejo_client::query::RepoGetPullRequestFilesQuery::default();
+        let mut stream = api.repo().get_pull_request_files(
+            &found.slug.owner,
+            &found.slug.name,
             found.index(),
+            &query,
         );
-        let request = Request::get(path).scope("read:repository").accept(Accept::Text);
-        let (_, mut body) = rt.client().bytes(query.apply(request)).await?;
-
-        let mut out = support::Sink::new(globals);
-        if look.is_exact() {
-            while let Some(chunk) = body.next().await {
-                out.write_all(&chunk?)?;
-            }
-        } else {
-            let mut diff = Vec::new();
-            while let Some(chunk) = body.next().await {
-                diff.extend_from_slice(&chunk?);
-            }
-            out.write_all(render(&String::from_utf8_lossy(&diff), look).as_bytes())?;
+        let mut out = emit.whole()?;
+        while let Some(item) = stream.next().await {
+            // Sanitised as well: a *filename* can carry an escape sequence just as a hunk can,
+            // and this is the path that would otherwise print it raw.
+            let file = item?;
+            writeln!(out, "{}", look.text(&file.filename))?;
+            out.flush()?;
         }
-        Ok(out.flush()?)
-    })
+        return Ok(out.finish()?);
+    }
+
+    let mut query = forgejo_client::query::RepoDownloadPullDiffOrPatchQuery::default();
+    if args.binary {
+        query = query.with_binary(true);
+    }
+    let kind = if args.patch { "patch" } else { "diff" };
+    // Not the generated method, which answers with a `String`: a diff is bytes.
+    let path = format!(
+        "/repos/{}/{}/pulls/{}.{kind}",
+        encode::seg(&found.slug.owner)?,
+        encode::seg(&found.slug.name)?,
+        found.index(),
+    );
+    let request = Request::get(path).scope("read:repository").accept(Accept::Text);
+    let (_, mut body) = rt.client().bytes(query.apply(request)).await?;
+
+    if look.is_exact() {
+        let mut out = emit.whole()?;
+        while let Some(chunk) = body.next().await {
+            out.write_all(&chunk?)?;
+        }
+        return Ok(out.finish()?);
+    }
+    let mut diff = Vec::new();
+    while let Some(chunk) = body.next().await {
+        diff.extend_from_slice(&chunk?);
+    }
+    emit.text(&render(&String::from_utf8_lossy(&diff), look))
 }
 
 /// How text from a pull request is written: for eyes, or as it is.
@@ -145,13 +141,11 @@ pub(crate) struct Look {
 
 impl Look {
     /// For a terminal or in colour, control characters are made visible unless the user allowed
-    /// them. `--output`'s file is coloured only when colour was asked for, not because the command
-    /// was typed at a terminal.
+    /// them. `term` is what the output is drawn for ([`Emit::term`]), so a file counts as coloured
+    /// only when colour was asked for.
     pub(crate) fn new(term: &Term, allow_escapes: bool) -> Self {
-        let to_file = crate::session::dest() != Dest::Stdout;
-        let color = if to_file { crate::session::color() == Some(true) } else { term.color };
-        let term = Term { color, ..*term };
-        Self { visible: !allow_escapes && (color || escape::guarded(&term)), term }
+        let visible = !allow_escapes && (term.color || escape::guarded(term));
+        Self { visible, term: *term }
     }
 
     /// Whether what is written is what was received, byte for byte.

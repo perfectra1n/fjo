@@ -41,7 +41,6 @@ use std::path::Path;
 
 use clap::{Args as ClapArgs, Subcommand};
 use forgejo_client::{Api, query};
-use forgejo_core::dry_run::shell_word;
 use forgejo_core::error::{Error, ErrorKind, NotFound, Resource, Result};
 use forgejo_core::http::{Method, redact};
 use forgejo_core::types::{CommitSha, RepoSlug};
@@ -52,7 +51,8 @@ use serde_json::Value;
 
 use crate::api::fields::{self, Typing};
 use crate::cmd::support;
-use crate::cmd::support::listing::{self as emit, Fields, Listing};
+use crate::cmd::support::render::YesNo;
+use crate::cmd::support::{Emit, FieldTable, Prepared, Shown};
 use crate::global::GlobalOpts;
 use crate::output::Term;
 use crate::output::project::{FieldKind, FieldSpec};
@@ -160,41 +160,49 @@ pub struct ToggleArgs {
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    if emit::discover(globals, fields_for(&args.command))? {
+    let Prepared::Ready(emit) = Emit::prepare(globals, fields_for(&args.command))? else {
         return Ok(());
-    }
-    crate::runtime::block_on(async move {
-        let mut rt = Runtime::new(globals)?;
+    };
+    support::in_runtime(globals, emit, async |rt, emit| {
         let api = Api::new(rt.client().clone());
         match &args.command {
-            Cmd::List(a) => list(&rt, globals, &api, a).await,
-            Cmd::View(a) => view(&rt, globals, &api, a).await,
-            Cmd::Run(a) => dispatch(&rt, globals, &api, a).await,
-            Cmd::Enable(a) => toggle(&mut rt, globals, &api, a, true).await,
-            Cmd::Disable(a) => toggle(&mut rt, globals, &api, a, false).await,
+            Cmd::List(a) => list(rt, emit, globals, &api, a).await,
+            Cmd::View(a) => view(rt, emit, globals, &api, a).await,
+            Cmd::Run(a) => dispatch(rt, emit, globals, &api, a).await,
+            Cmd::Enable(a) => toggle(rt, globals, &api, a, true).await,
+            Cmd::Disable(a) => toggle(rt, globals, &api, a, false).await,
         }
     })
 }
 
-fn fields_for(cmd: &Cmd) -> Fields {
+fn fields_for(cmd: &Cmd) -> FieldTable {
     match cmd {
-        Cmd::List(_) => Fields::Custom(WORKFLOW_FIELDS),
-        Cmd::View(a) if a.yaml => Fields::None,
-        Cmd::View(_) => Fields::Custom(WORKFLOW_FIELDS),
-        Cmd::Run(_) => Fields::Op("DispatchWorkflow"),
-        Cmd::Enable(_) | Cmd::Disable(_) => Fields::None,
+        Cmd::List(_) => FieldTable::Local(WORKFLOW_FIELDS),
+        Cmd::View(a) if a.yaml => {
+            FieldTable::Prose("`--yaml` prints the workflow file, not a JSON document")
+        }
+        Cmd::View(_) => FieldTable::Local(WORKFLOW_FIELDS),
+        Cmd::Run(_) => FieldTable::Op("DispatchWorkflow"),
+        Cmd::Enable(_) | Cmd::Disable(_) => FieldTable::REPORTS,
     }
 }
 
 // ------------------------------------------------------------------------------------- list
 
-async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) -> Result<()> {
+async fn list(
+    rt: &Runtime,
+    emit: &mut Emit,
+    globals: &GlobalOpts,
+    api: &Api,
+    args: &ListArgs,
+) -> Result<()> {
     let slug = rt.repo(globals)?.slug.clone();
     let files = discover(api, &slug, args.git_ref.as_deref()).await?;
     let window = support::Window::new(globals);
 
     // Before any fetching, so that `--limit` caps the requests and not only the rows printed.
     // With `--dispatchable` the files have to be read to know which ones count towards it.
+    let mut total = files.len();
     let mut entries: Vec<ContentsResponse> = files;
     if !args.dispatchable {
         window.apply_vec(&mut entries);
@@ -202,7 +210,7 @@ async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) ->
     // One request per file. That is the price of the columns that matter: without reading the
     // file there is no way to know whether it can be dispatched or which labels it needs, and
     // a repository has a handful of workflows, not hundreds. They are read [`READ_CONCURRENCY`]
-    // at a time rather than one after another: nothing is printed until `emit::list` below, so
+    // at a time rather than one after another: nothing is printed until `emit.list_value` below, so
     // the serial version was N round trips for a table that could not appear until the last one
     // came back anyway.
     let parsed = read_all(api, &slug, &entries, args.git_ref.as_deref()).await?;
@@ -212,33 +220,31 @@ async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) ->
         .zip(parsed)
         .filter(|(_, p)| !args.dispatchable || p.dispatchable())
         .collect();
+    let noun = if args.dispatchable { "dispatchable workflows" } else { "workflows" };
+    let no_files = total == 0;
     if args.dispatchable {
+        total = rows.len();
         window.apply_vec(&mut rows);
     }
 
     let value = Value::Array(rows.iter().map(|(e, p)| as_json(e, p)).collect());
-    let listing = Listing {
-        fields: Fields::Custom(WORKFLOW_FIELDS),
-        value,
-        count: rows.len(),
-        total: None,
-        window,
-        noun: "workflows",
-    };
-    emit::list(rt, globals, listing, |t| {
+    let shown = Shown::truncated(noun).total(Some(total as u64)).window(window);
+    emit.list_value(value, rows.len(), shown, |t| {
         t.headers(["NAME", "FILE", "DISPATCH", "RUNS-ON", "EVENTS", "JOBS"]);
         for (entry, parsed) in &rows {
             t.row([
                 parsed.display_name(&entry.path),
                 entry.name.clone(),
-                if parsed.dispatchable() { "yes".to_owned() } else { String::new() },
+                support::render::yes_no(parsed.dispatchable(), YesNo::YesBlank).to_owned(),
                 join(&parsed.runs_on),
                 join(&parsed.events),
                 join(&parsed.jobs),
             ]);
         }
     })?;
-    if rows.is_empty() {
+    // Only of the repository: a page past the end, or no file that can be dispatched, says so
+    // itself.
+    if no_files {
         support::note(
             rt.term(),
             &format!(
@@ -252,13 +258,19 @@ async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) ->
 
 // ------------------------------------------------------------------------------------- view
 
-async fn view(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ViewArgs) -> Result<()> {
+async fn view(
+    rt: &Runtime,
+    emit: &mut Emit,
+    globals: &GlobalOpts,
+    api: &Api,
+    args: &ViewArgs,
+) -> Result<()> {
     let slug = rt.repo(globals)?.slug.clone();
     let entry = resolve_file(api, &slug, &args.file, args.git_ref.as_deref()).await?;
     let source = read_source(api, &slug, &entry.path, args.git_ref.as_deref()).await?;
 
     if args.yaml {
-        return emit::text(rt, globals, &source);
+        return emit.text(&source);
     }
 
     let parsed = yaml::parse(&source);
@@ -271,10 +283,7 @@ async fn view(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ViewArgs) ->
         (
             "dispatch".to_owned(),
             if parsed.dispatchable() {
-                format!(
-                    "yes: `{}`",
-                    rt.repo(globals)?.command(&format!("workflow run {}", shell_word(&entry.name)))
-                )
+                format!("yes: `{}`", rt.repo(globals)?.command_with("workflow run", &[&entry.name]))
             } else {
                 "no (the file declares no workflow_dispatch trigger)".to_owned()
             },
@@ -297,12 +306,18 @@ async fn view(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ViewArgs) ->
     }
     rows.push(("url".to_owned(), entry.html_url.clone()));
 
-    emit::detail(rt, globals, Fields::Custom(WORKFLOW_FIELDS), as_json(&entry, &parsed), rows)
+    emit.detail(as_json(&entry, &parsed), rows)
 }
 
 // --------------------------------------------------------------------------------- dispatch
 
-async fn dispatch(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &RunArgs) -> Result<()> {
+async fn dispatch(
+    rt: &Runtime,
+    emit: &mut Emit,
+    globals: &GlobalOpts,
+    api: &Api,
+    args: &RunArgs,
+) -> Result<()> {
     let slug = rt.repo(globals)?.slug.clone();
     let inputs = collect_inputs(args)?;
 
@@ -346,10 +361,7 @@ async fn dispatch(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &RunArgs)
     };
     let started = api.workflow().dispatch(&slug.owner, &slug.name, &filename, &body).await?;
 
-    emit::detail(
-        rt,
-        globals,
-        Fields::Op("DispatchWorkflow"),
+    emit.detail(
         support::to_value(&started)?,
         vec![
             ("workflow".to_owned(), filename.clone()),
@@ -1412,29 +1424,97 @@ mod tests {
                 GlobalOpts { json: Some("path,dispatch,runs_on".into()), ..Default::default() },
             ),
         ] {
-            let listing = Listing {
-                fields: Fields::Custom(WORKFLOW_FIELDS),
-                value: Value::Array(vec![as_json(&entry, &parsed)]),
-                count: 1,
-                total: None,
-                window: support::Window::ALL,
-                noun: "workflows",
-            };
-            let mut buf = Vec::new();
-            emit::list_to(&mut buf, &term, &globals, listing, |t| {
-                t.headers(["NAME", "FILE", "DISPATCH", "RUNS-ON", "EVENTS", "JOBS"]);
-                t.row([
-                    parsed.display_name(&entry.path),
-                    entry.name.clone(),
-                    "yes".to_owned(),
-                    join(&parsed.runs_on),
-                    join(&parsed.events),
-                    join(&parsed.jobs),
-                ]);
-            })
-            .unwrap();
-            report.push_str(&format!("== {label}\n{}", String::from_utf8(buf).unwrap()));
+            let out = crate::cmd::support::testing::emitted(
+                &globals,
+                FieldTable::Local(WORKFLOW_FIELDS),
+                &term,
+                |e| {
+                    e.list_value(
+                        Value::Array(vec![as_json(&entry, &parsed)]),
+                        1,
+                        Shown::truncated("workflows"),
+                        |t| {
+                            t.headers(["NAME", "FILE", "DISPATCH", "RUNS-ON", "EVENTS", "JOBS"]);
+                            t.row([
+                                parsed.display_name(&entry.path),
+                                entry.name.clone(),
+                                "yes".to_owned(),
+                                join(&parsed.runs_on),
+                                join(&parsed.events),
+                                join(&parsed.jobs),
+                            ]);
+                        },
+                    )
+                },
+            );
+            report.push_str(&format!("== {label}\n{}", out));
         }
         insta::assert_snapshot!(report);
+    }
+}
+
+#[cfg(test)]
+mod output_contract {
+    use std::sync::Arc;
+
+    use forgejo_core::http::transport::Canned;
+
+    use crate::cmd::support::testing as t;
+
+    const DIR: &str = r#"[{"name":"ci.yml","path":".forgejo/workflows/ci.yml","type":"file","html_url":"https://forge.test/o/r/src/branch/main/.forgejo/workflows/ci.yml"}]"#;
+    const CI: &str = "name: CI\non:\n  push:\n  workflow_dispatch:\n    inputs:\n      env:\n        type: choice\n        options: [staging, prod]\njobs:\n  build:\n    runs-on: ubuntu-latest\n";
+
+    /// Human (piped), `--json <fields>`, `--jq`, bare `--json`, the empty list, the text view,
+    /// and the leaves that print no document.
+    #[test]
+    fn every_leaf_in_every_output_mode() {
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/repos/o/r/contents/.forgejo/workflows",
+            Canned::json(200, DIR),
+        );
+        let fake = t::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/contents/.github/workflows",
+            Canned::json(404, r#"{"message":"not found"}"#),
+        );
+        let fake = t::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/raw/.forgejo/workflows/ci.yml",
+            Canned::text(200, CI),
+        );
+        let fake = t::on(fake, "POST", "/o/r/actions/disable", t::empty());
+        let fake = t::on(
+            fake,
+            "POST",
+            "/api/v1/repos/o/r/actions/workflows/ci.yml/dispatches",
+            Canned::json(200, r#"{"id":77,"run_number":12,"jobs":["build"]}"#),
+        );
+        let fake = [".forgejo", ".gitea", ".github"].into_iter().fold(fake, |fake, dir| {
+            let path = format!("/api/v1/repos/o/none/contents/{dir}/workflows");
+            t::on(fake, "GET", &path, Canned::json(200, "[]"))
+        });
+
+        let runs: [&[&str]; 15] = [
+            &["workflow", "list"],
+            &["workflow", "list", "--json", "name,dispatch"],
+            &["workflow", "list", "--jq", ".[].path"],
+            &["workflow", "list", "--json"],
+            &["workflow", "list", "-R", "o/none"],
+            &["workflow", "list", "-R", "o/none", "--json", "name"],
+            &["workflow", "view", "ci.yml"],
+            &["workflow", "view", "ci.yml", "--json", "name,dispatch"],
+            &["workflow", "view", "ci.yml", "--yaml"],
+            &["workflow", "view", "ci.yml", "--yaml", "--json"],
+            &["workflow", "view", "ci.yml", "--yaml", "--jq", "."],
+            &["workflow", "run", "ci.yml", "--ref", "main", "-f", "env=prod", "--json", "id"],
+            &["workflow", "disable", "ci.yml"],
+            &["workflow", "disable", "ci.yml", "--json"],
+            &["workflow", "disable", "ci.yml", "--jq", "."],
+        ];
+        insta::assert_snapshot!(t::output_report(&runs, &Arc::new(fake), t::checkout));
     }
 }

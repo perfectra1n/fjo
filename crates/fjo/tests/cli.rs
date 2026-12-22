@@ -788,7 +788,9 @@ const TYPED_LEAVES: &[&[&str]] = &[
     &["webhook", "list"],
     &["webhook", "test"],
     &["webhook", "view"],
+    &["wiki", "create"],
     &["wiki", "delete"],
+    &["wiki", "edit"],
 ];
 
 /// Bug this prevents: retyping a flag changing what `--help` says about it.
@@ -1139,11 +1141,11 @@ fn a_missing_token_links_to_the_hosts_own_token_page() {
         let hosts = dir.path().join("hosts.toml");
         let text = std::fs::read_to_string(&hosts).unwrap() + more;
         std::fs::write(&hosts, text).unwrap();
-        for command in ["token", "status"] {
-            let out = cmd(dir.path()).args(["auth", command]).assert().code(4);
+        for command in [&["token"][..], &["status"], &["status", "--login", "ghost"]] {
+            let out = cmd(dir.path()).arg("auth").args(command).assert().code(4);
             let said = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
             let page = "http://127.0.0.1:1/forge/user/settings/applications";
-            assert!(said.contains(page), "{command} {more}: {said}");
+            assert!(said.contains(page), "{command:?} {more}: {said}");
         }
     }
 }

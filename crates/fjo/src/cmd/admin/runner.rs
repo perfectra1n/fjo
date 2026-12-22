@@ -16,7 +16,7 @@ use forgejo_core::error::Result;
 use futures::TryStreamExt;
 
 use crate::args::{YesArg, open_enum};
-use crate::cmd::support::{self, Emit};
+use crate::cmd::support::{self, Emit, FieldTable};
 use crate::global::GlobalOpts;
 
 pub const OP_RUNNER: &str = "getAdminRunners";
@@ -54,10 +54,10 @@ pub struct Delete {
     pub yes: YesArg,
 }
 
-pub fn op(cmd: &Cmd) -> &'static str {
+pub fn fields(cmd: &Cmd) -> FieldTable {
     match cmd {
-        Cmd::List(_) => OP_RUNNER,
-        Cmd::Delete(_) => "",
+        Cmd::List(_) => FieldTable::Op(OP_RUNNER),
+        Cmd::Delete(_) => FieldTable::REPORTS,
     }
 }
 
@@ -65,7 +65,7 @@ pub fn writes(cmd: &Cmd) -> bool {
     matches!(cmd, Cmd::Delete(_))
 }
 
-pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Cmd) -> Result<()> {
+pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit, cmd: &Cmd) -> Result<()> {
     match cmd {
         Cmd::List(a) => {
             // `visible=false` is the API's way of saying "only what the instance owns directly",
@@ -74,26 +74,26 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Cmd
                 .with_visible(!a.instance_only);
             let window = support::Window::new(globals);
             let ops = api.admin();
-            let (runners, total) = match &a.status {
+            let stream = ops.get_admin_runners(&q);
+            let runners = match &a.status {
                 // Filtered before the window, which counts the runners shown. How many there are
                 // with that status is known only when the walk reached the end.
                 Some(want) => {
-                    let wanted = ops.get_admin_runners(&q).try_filter(|r| {
+                    let wanted = stream.try_filter(|r| {
                         std::future::ready(r.status.as_str().eq_ignore_ascii_case(want.as_str()))
                     });
-                    (window.drain(wanted).await?, None)
+                    support::Fetched { items: window.drain(wanted).await?, total: None, window }
                 }
                 None => {
-                    window
-                        .counted(ops.get_admin_runners(&q), emit.machine(), |p| {
-                            ops.get_admin_runners_page(&q, p)
-                        })
-                        .await?
+                    let probe = |p| ops.get_admin_runners_page(&q, p);
+                    support::fetch(globals, window, stream, probe).await?
                 }
             };
-            emit.many(&runners, total, window, "runners", |table, runners| {
+            let shown = runners.counted("runners");
+            let runners = runners.items;
+            emit.list(&runners, shown, |table| {
                 table.headers(["ID", "NAME", "STATUS", "OWNERSHIP", "LABELS", "VERSION"]);
-                for r in runners {
+                for r in &runners {
                     table.row([
                         r.id.to_string(),
                         r.name.clone(),
@@ -107,10 +107,12 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Cmd
         }
 
         Cmd::Delete(a) => {
-            support::confirm_term(
-                emit.term(),
-                a.yes.given(),
-                &format!("unregister runner {} from this instance", a.id),
+            support::confirm(
+                a.yes,
+                support::Action::Fragment(&format!(
+                    "unregister runner {} from this instance",
+                    a.id
+                )),
             )?;
             api.admin().delete_admin_runner(&a.id).await?;
             emit.done(&format!(
@@ -171,17 +173,21 @@ mod tests {
         let api = testing::api(fake.clone());
         let globals = GlobalOpts::default();
         let args = List { instance_only: false, status: None };
-        let mut buf: Vec<u8> = Vec::new();
+        let buf = crate::output::capture::Buffer::default();
         {
-            let mut emit =
-                Emit::new(&globals, None, &crate::output::Term::tty(100), &mut buf).unwrap();
+            let mut emit = testing::emit_into(
+                &globals,
+                crate::cmd::support::FieldTable::REPORTS,
+                &crate::output::Term::tty(100),
+                &buf,
+            );
             run(&api, &globals, &mut emit, &Cmd::List(args)).await.unwrap();
         }
         assert_eq!(
             testing::calls(&fake, "GET", "/api/v1/admin/actions/runners")[0].query_param("visible"),
             Some("true")
         );
-        insta::assert_snapshot!(String::from_utf8(buf).unwrap());
+        insta::assert_snapshot!(buf.text());
     }
 
     /// Bug this prevents: `--instance-only` sending `visible=true`. The parameter reads backwards
@@ -197,16 +203,63 @@ mod tests {
         let api = testing::api(fake.clone());
         let globals = GlobalOpts::default();
         let args = List { instance_only: true, status: None };
-        let mut buf: Vec<u8> = Vec::new();
+        let buf = crate::output::capture::Buffer::default();
         {
-            let mut emit =
-                Emit::new(&globals, None, &crate::output::Term::piped(), &mut buf).unwrap();
+            let mut emit = testing::emit_into(
+                &globals,
+                crate::cmd::support::FieldTable::REPORTS,
+                &crate::output::Term::piped(),
+                &buf,
+            );
             run(&api, &globals, &mut emit, &Cmd::List(args)).await.unwrap();
         }
         assert_eq!(
             testing::calls(&fake, "GET", "/api/v1/admin/actions/runners")[0].query_param("visible"),
             Some("false")
         );
+    }
+
+    /// Bug this prevents: one request, cut to `-L` and only then filtered by `--status`, so
+    /// `--paginate` showed Forgejo's first page alone and `--status online -L 2` could show no
+    /// runner at all when the first two were offline.
+    #[tokio::test]
+    async fn the_list_walks_every_page_and_filters_before_the_limit() {
+        let fake = Arc::new(testing::on_fn(
+            FakeTransport::new(),
+            "GET",
+            "/api/v1/admin/actions/runners",
+            |call| {
+                let page: i64 = call.query_param("page").and_then(|p| p.parse().ok()).unwrap_or(1);
+                let runners = match page {
+                    1 => {
+                        r#"{"id":1,"name":"a","status":"offline"},{"id":2,"name":"b","status":"offline"}"#
+                    }
+                    2 => {
+                        r#"{"id":3,"name":"c","status":"online"},{"id":4,"name":"d","status":"online"}"#
+                    }
+                    _ => "",
+                };
+                Canned::json(200, format!("[{runners}]"))
+            },
+        ));
+        let api = testing::api(fake.clone());
+        async fn listed(api: &Api, globals: GlobalOpts, status: Option<&str>) -> Vec<String> {
+            let args = List { instance_only: false, status: status.map(Into::into) };
+            let buf = crate::output::capture::Buffer::default();
+            let mut emit = testing::emit_into(
+                &globals,
+                crate::cmd::support::FieldTable::REPORTS,
+                &crate::output::Term::piped(),
+                &buf,
+            );
+            run(api, &globals, &mut emit, &Cmd::List(args)).await.unwrap();
+            buf.text().lines().filter_map(|l| l.split('\t').nth(1).map(str::to_owned)).collect()
+        }
+
+        let all = GlobalOpts { paginate: true, ..GlobalOpts::default() };
+        assert_eq!(listed(&api, all, None).await, ["a", "b", "c", "d"]);
+        let two = GlobalOpts { limit: Some(2), ..GlobalOpts::default() };
+        assert_eq!(listed(&api, two, Some("online")).await, ["c", "d"]);
     }
 
     #[tokio::test]
@@ -220,13 +273,17 @@ mod tests {
         let api = testing::api(fake);
         let globals = GlobalOpts::default();
         let args = List { instance_only: false, status: Some("OFFLINE".into()) };
-        let mut buf: Vec<u8> = Vec::new();
+        let buf = crate::output::capture::Buffer::default();
         {
-            let mut emit =
-                Emit::new(&globals, None, &crate::output::Term::piped(), &mut buf).unwrap();
+            let mut emit = testing::emit_into(
+                &globals,
+                crate::cmd::support::FieldTable::REPORTS,
+                &crate::output::Term::piped(),
+                &buf,
+            );
             run(&api, &globals, &mut emit, &Cmd::List(args)).await.unwrap();
         }
-        let out = String::from_utf8(buf).unwrap();
+        let out = buf.text();
         assert!(out.contains("repo-local"), "{out}");
         assert!(!out.contains("builder"), "{out}");
     }

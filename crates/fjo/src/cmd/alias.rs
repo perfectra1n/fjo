@@ -23,7 +23,6 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::io::Write;
 
 use clap::{Args as ClapArgs, Subcommand};
 use forgejo_core::config::Config;
@@ -32,9 +31,9 @@ use serde_json::{Value, json};
 
 use super::auth::common::{self};
 use crate::cmd::support;
-use crate::cmd::support::machine::Triad;
+use crate::cmd::support::{Emit, FieldTable, Prepared};
 use crate::global::GlobalOpts;
-use crate::output::{Table, Term, project::FieldKind, project::FieldSpec};
+use crate::output::{Term, project::FieldKind, project::FieldSpec};
 
 /// `--json` selectable fields for `alias list`.
 pub(crate) const FIELDS: &[FieldSpec] = &[
@@ -135,6 +134,9 @@ pub struct ImportArgs {
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
+    if !matches!(args.command, Cmd::List(_)) {
+        support::no_document(globals, support::emit::REPORTS)?;
+    }
     match &args.command {
         Cmd::Set(a) => set(globals, a),
         Cmd::List(a) => list(globals, a),
@@ -247,47 +249,41 @@ fn find_cycle(start: &str, table: &BTreeMap<String, String>) -> Option<Vec<Strin
 // ----------------------------------------------------------------------------------- list
 
 fn list(globals: &GlobalOpts, _args: &ListArgs) -> Result<()> {
-    let Some(machine) = Triad::for_local_table(globals, FIELDS)? else { return Ok(()) };
+    let Prepared::Ready(emit) = Emit::prepare(globals, FieldTable::Local(FIELDS))? else {
+        return Ok(());
+    };
     let config = Config::load(common::env())?;
     let mut aliases: Vec<_> = config.aliases().into_iter().collect();
     let window = support::Window::whole(globals);
     let total = aliases.len() as u64;
     window.apply_vec(&mut aliases);
     let term = Term::detect();
-    let mut out = support::writer(globals)?;
-
-    if machine.is_explicit() {
-        let payload = Value::Array(
-            aliases
-                .iter()
-                .map(|(name, expansion)| json!({ "name": name, "expansion": expansion }))
-                .collect(),
-        );
-        machine.pipeline().render(payload, &term, &mut out)?;
-        out.flush()?;
-        return Ok(());
-    }
+    let mut emit = emit.bind(&term);
+    let payload = Value::Array(
+        aliases
+            .iter()
+            .map(|(name, expansion)| json!({ "name": name, "expansion": expansion }))
+            .collect(),
+    );
 
     // Emptiness is not an error, and the note goes to stderr so `fjo alias list | wc -l` stays
     // honest.
-    if aliases.is_empty() {
-        support::note(
-            &term,
-            &window.empty_note(
-                Some(total),
-                "no aliases configured. Add one with `fjo alias set <name> '<command>'`."
-                    .to_owned(),
-            ),
+    if aliases.is_empty() && !emit.machine() {
+        let note = window.empty_note(
+            Some(total),
+            "no aliases configured. Add one with `fjo alias set <name> '<command>'`.".to_owned(),
         );
+        if window.skips() {
+            return emit.empty(&note);
+        }
+        support::note(&term, &note);
     }
-    let mut table = Table::new(&term);
-    table.headers(["NAME", "EXPANSION"]);
-    for (name, expansion) in &aliases {
-        table.row([name.as_str(), expansion.as_str()]);
-    }
-    table.render(&mut out)?;
-    out.flush()?;
-    Ok(())
+    emit.value(payload, |table| {
+        table.headers(["NAME", "EXPANSION"]);
+        for (name, expansion) in &aliases {
+            table.row([name.as_str(), expansion.as_str()]);
+        }
+    })
 }
 
 // --------------------------------------------------------------------------------- delete

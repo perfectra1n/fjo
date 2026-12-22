@@ -1,0 +1,85 @@
+---
+source: crates/fjo/src/cmd/webhook.rs
+expression: "t::output_report(&runs, &fake, t::checkout)"
+---
+$ fjo webhook list
+4	forgejo	https://ci.test/hook	push	active
+-> ok
+
+$ fjo webhook list --json id,active
+[{"id":4,"active":true}]
+-> ok
+
+$ fjo webhook list --jq .[].config.url
+https://ci.test/hook
+-> ok
+
+$ fjo webhook list --json
+active
+authorization_header
+branch_filter
+config
+content_type
+created_at
+events
+id
+metadata
+type
+updated_at
+url
+-> ok
+
+$ fjo webhook list --org acme
+-> ok
+
+$ fjo webhook list --org acme --json id
+[]
+-> ok
+
+$ fjo webhook view 4
+id	4
+type	forgejo
+url	https://ci.test/hook
+content_type	json
+active	true
+events	push
+-> ok
+
+$ fjo webhook view 4 --json events
+{"events":["push"]}
+-> ok
+
+$ fjo webhook create --url https://ci.test/hook
+id	4
+type	forgejo
+url	https://ci.test/hook
+content_type	json
+active	true
+events	push
+-> ok
+
+$ fjo webhook create --url https://ci.test/hook --jq .id
+4
+-> ok
+
+$ fjo webhook edit 4 --url https://ci.test/hook
+id	4
+type	forgejo
+url	https://ci.test/hook
+content_type	json
+active	true
+events	push
+-> ok
+
+$ fjo webhook edit 4 --inactive --json id
+{"id":4}
+-> ok
+
+$ fjo webhook delete 4 --yes
+-> ok
+
+$ fjo webhook delete 4 --yes --json id
+-> exit 2: this command reports what it changed on stderr and prints no document, so there are no --json fields to select; drop --json
+
+$ fjo webhook test 4 --jq .
+-> exit 2: this command reports what it changed on stderr and prints no document, so --jq has nothing to work on; drop --jq

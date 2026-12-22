@@ -1,0 +1,45 @@
+---
+source: crates/fjo/src/cmd/reaction.rs
+expression: "t::output_report(&runs, &fake, t::checkout)"
+---
+$ fjo reaction list --issue 4
++1	ada	
+heart	bo	
+-> ok
+
+$ fjo reaction list --issue 4 --json content
+[{"content":"+1"},{"content":"heart"}]
+-> ok
+
+$ fjo reaction list --issue 4 --jq .[].content
++1
+heart
+-> ok
+
+$ fjo reaction list --issue 4 --json
+content
+created_at
+user
+-> ok
+
+$ fjo reaction list --comment 9
+-> ok
+
+$ fjo reaction list --comment 9 --json content
+[]
+-> ok
+
+$ fjo reaction add +1 --issue 4
+reaction	+1
+user	ada
+-> ok
+
+$ fjo reaction add +1 --issue 4 --json content
+{"content":"+1"}
+-> ok
+
+$ fjo reaction remove +1 --issue 4
+-> ok
+
+$ fjo reaction remove +1 --issue 4 --json content
+-> exit 2: this command reports what it changed on stderr and prints no document, so there are no --json fields to select; drop --json

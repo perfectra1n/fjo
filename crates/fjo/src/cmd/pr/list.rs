@@ -22,8 +22,8 @@ use futures::{StreamExt, TryStreamExt};
 
 use super::common;
 use crate::args::{PrState, PrStateFilter, UserArg};
-use crate::cmd::support;
 use crate::cmd::support::resolve::same_name_ci;
+use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
 use crate::output::Term;
 use crate::output::table::Table;
@@ -82,44 +82,52 @@ pub struct Args {
     pub web: bool,
 }
 
-pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    let wanted = support::machine::plan(globals, forgejo_client::fields::FIELDS_PULL_REQUEST)?;
-    if matches!(wanted, support::machine::Wanted::Listed) {
-        return Ok(());
+pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emit) -> Result<()> {
+    let api = support::api(rt);
+    let slug = rt.repo(globals)?.slug.clone();
+
+    if args.web {
+        // The page has no `merged` tab, and its `closed` one shows the merged ones as well.
+        support::left_behind(
+            "pull request list",
+            &[
+                ("--state merged", args.state == PrStateFilter::Merged),
+                ("--state closed", args.state == PrStateFilter::Closed),
+                ("--base", args.base.is_some()),
+                ("--head", args.head.is_some()),
+            ],
+        );
+        let filters = support::ListPage {
+            state: args.state.server_state().as_query(),
+            search: args.search.as_deref(),
+            labels: &args.label,
+            milestone: None,
+            author: args.author.as_ref(),
+            assignee: args.assignee.as_ref(),
+        };
+        let url = support::WebUrl::root(rt)
+            .repo(&slug)?
+            .segment("pulls")?
+            .query(&filters.query(&api, &slug).await?);
+        return support::Interact::of(rt).open(&url);
     }
-    crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
-        let api = support::api(&rt);
-        let slug = rt.repo(globals)?.slug.clone();
 
-        if args.web {
-            let url = format!(
-                "{}/{slug}/pulls?state={}",
-                rt.client().web_base().trim_end_matches('/'),
-                // The web UI has no `merged` tab either; `closed` is where merged ones live.
-                args.state.server_state().as_query()
-            );
-            return support::open_web(&rt, &url);
+    let window = support::Window::new(globals);
+    let prs = fetch(&api, &slug, args, window).await?;
+
+    if emit.machine() {
+        return emit.json(&prs);
+    }
+    if prs.is_empty() {
+        let otherwise = format!("no {} pull requests", args.state);
+        let note = window.empty_note(None, otherwise);
+        if window.skips() {
+            return emit.empty(&note);
         }
-
-        let window = support::Window::new(globals);
-        let prs = fetch(&api, &slug, args, window).await?;
-
-        match &wanted {
-            support::machine::Wanted::Machine(m) => {
-                support::machine::emit(&rt, globals, m, support::to_value(&prs)?)
-            }
-            _ => {
-                if prs.is_empty() {
-                    let otherwise = format!("no {} pull requests", args.state);
-                    support::note(rt.term(), &window.empty_note(None, otherwise));
-                }
-                let mut out = support::writer(globals)?;
-                out.write_all(table(&prs, rt.term()).as_bytes())?;
-                Ok(out.flush()?)
-            }
-        }
-    })
+        support::note(rt.term(), &note);
+    }
+    let drawn = *emit.term();
+    emit.text(&table(&prs, &drawn))
 }
 
 async fn fetch(
@@ -285,6 +293,55 @@ mod tests {
         report.push_str("== piped\n");
         report.push_str(&table(&prs, &Term::piped()));
         insta::assert_snapshot!(report);
+    }
+
+    /// A repository of 60 pull requests where the even-numbered ones carry `wip` in the title.
+    fn sixty_prs() -> std::sync::Arc<forgejo_core::http::FakeTransport> {
+        use crate::cmd::support::testing;
+        let fake = testing::on_fn(testing::transport(), "GET", "/api/v1/repos/o/r/pulls", |call| {
+            let page: i64 = call.query_param("page").and_then(|p| p.parse().ok()).unwrap_or(1);
+            let prs: Vec<String> = (page * 50 - 49..=page * 50)
+                .filter(|n| *n <= 60)
+                .map(|n| {
+                    let wip = if n % 2 == 0 { "wip " } else { "" };
+                    format!(r#"{{"number":{n},"title":"{wip}change {n}","state":"open"}}"#)
+                })
+                .collect();
+            forgejo_core::http::transport::Canned::json(200, format!("[{}]", prs.join(",")))
+        });
+        std::sync::Arc::new(fake)
+    }
+
+    async fn numbers(words: &[&str], globals: GlobalOpts) -> Vec<i64> {
+        let fake = sixty_prs();
+        let api = crate::cmd::support::testing::api(fake);
+        let args = args(words);
+        let window = support::Window::new(&globals);
+        let prs = fetch(&api, &RepoSlug::new("o", "r"), &args, window).await.unwrap();
+        prs.iter().map(|p| p.number.get()).collect()
+    }
+
+    /// `--page` counts the rows that match, so page 1 is what the list shows without `--page`
+    /// and page 2 carries on from it, whatever the client-side filter skipped on the way.
+    #[tokio::test]
+    async fn page_two_is_the_next_slice_of_matching_pull_requests() {
+        let five = || GlobalOpts { limit: Some(5), ..GlobalOpts::default() };
+        let page = |n: &str| GlobalOpts { page: n.parse().ok(), ..five() };
+        assert_eq!(numbers(&["x"], page("2")).await, [6, 7, 8, 9, 10]);
+        assert_eq!(
+            numbers(&["x", "--search", "wip"], page("2")).await,
+            [12, 14, 16, 18, 20],
+            "the second five matches, not the matches among rows 6 to 10"
+        );
+        assert_eq!(numbers(&["x", "--search", "wip"], five()).await, [2, 4, 6, 8, 10]);
+        assert!(numbers(&["x", "--search", "wip"], page("7")).await.is_empty());
+    }
+
+    /// Bug this prevents: `pr list --paginate` stopping at 30.
+    #[tokio::test]
+    async fn paginate_lists_every_pull_request() {
+        let all = GlobalOpts { paginate: true, ..GlobalOpts::default() };
+        assert_eq!(numbers(&["x"], all).await.len(), 60);
     }
 
     #[test]

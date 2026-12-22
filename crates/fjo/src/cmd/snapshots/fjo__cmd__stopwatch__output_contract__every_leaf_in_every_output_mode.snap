@@ -1,0 +1,54 @@
+---
+source: crates/fjo/src/cmd/stopwatch.rs
+expression: report
+---
+$ fjo stopwatch status
+them/proj#42	5100	Make it faster
+-> ok
+
+$ fjo stopwatch status --json issue_index,seconds
+{"issue_index":42,"seconds":5100}
+-> ok
+
+$ fjo stopwatch status --jq .seconds
+5100
+-> ok
+
+$ fjo stopwatch status --json
+created
+duration
+issue_index
+issue_title
+repo_name
+repo_owner_name
+seconds
+-> ok
+
+$ fjo stopwatch start 42 -R them/proj
+-> ok
+
+$ fjo stopwatch start 42 -R them/proj --json seconds
+{"seconds":5100}
+-> ok
+
+$ fjo stopwatch stop
+-> ok
+
+$ fjo stopwatch stop --json issue_index
+{"issue_index":42}
+-> ok
+
+$ fjo stopwatch cancel --yes --jq .duration
+1h25m0s
+-> ok
+
+$ fjo stopwatch status
+-> ok
+
+$ fjo stopwatch status --json seconds
+[]
+-> ok
+
+$ fjo stopwatch status --jq length
+0
+-> ok

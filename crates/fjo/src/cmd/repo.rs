@@ -42,17 +42,18 @@ use forgejo_core::context::{Remote, RemoteOn};
 use forgejo_core::types::RepoSlug;
 
 use crate::args::{DefaultOwner, RepoArg};
+use crate::cmd::support::{Emit, FieldTable, Prepared, in_runtime};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
 #[derive(Debug, ClapArgs)]
 pub struct Args {
     #[command(subcommand)]
-    pub cmd: Sub,
+    pub command: Cmd,
 }
 
 #[derive(Debug, Subcommand)]
-pub enum Sub {
+pub enum Cmd {
     /// Create a new repository
     Create(create::Args),
     /// Clone a repository locally, wiring up `upstream` for a fork
@@ -80,20 +81,66 @@ pub enum Sub {
     SetDefault(set_default::Args),
 }
 
+impl Cmd {
+    /// What the verb's `--json` selects from, answered before anything is built.
+    fn fields(&self) -> FieldTable {
+        match self {
+            Self::Create(_) | Self::Fork(_) | Self::View(_) | Self::List(_) | Self::Edit(_) => {
+                FieldTable::Model(forgejo_client::fields::FIELDS_REPOSITORY)
+            }
+            Self::Clone(_)
+            | Self::Delete(_)
+            | Self::Archive(_)
+            | Self::Unarchive(_)
+            | Self::Sync(_) => FieldTable::REPORTS,
+            // The new address, and the name recorded.
+            Self::Rename(_) | Self::SetDefault(_) => FieldTable::MESSAGE,
+        }
+    }
+}
+
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    match &args.cmd {
-        Sub::Create(a) => create::run(globals, a),
-        Sub::Clone(a) => clone::run(globals, a),
-        Sub::Fork(a) => fork::run(globals, a),
-        Sub::View(a) => view::run(globals, a),
-        Sub::List(a) => list::run(globals, a),
-        Sub::Delete(a) => archive::run_delete(globals, a),
-        Sub::Rename(a) => edit::run_rename(globals, a),
-        Sub::Edit(a) => edit::run(globals, a),
-        Sub::Archive(a) => archive::run(globals, a, true),
-        Sub::Unarchive(a) => archive::run(globals, a, false),
-        Sub::Sync(a) => sync::run(globals, a),
-        Sub::SetDefault(a) => set_default::run(globals, a),
+    // Before the runtime, so a bad `--json` or `--jq` is a usage error rather than a
+    // configuration complaint, and bare `--json` needs neither token nor network.
+    let Prepared::Ready(emit) = Emit::prepare(globals, args.command.fields())? else {
+        return Ok(());
+    };
+    // The checks below read only the command line, and run before the runtime exists.
+    match &args.command {
+        Cmd::Create(a) => in_runtime(globals, emit, async |rt, out| create::run(rt, a, out).await),
+        Cmd::Clone(a) => in_runtime(globals, emit, async |rt, _| clone::run(rt, a).await),
+        Cmd::Fork(a) => {
+            in_runtime(globals, emit, async |rt, out| fork::run(rt, globals, a, out).await)
+        }
+        Cmd::View(a) => {
+            in_runtime(globals, emit, async |rt, out| view::run(rt, globals, a, out).await)
+        }
+        Cmd::List(a) => {
+            in_runtime(globals, emit, async |rt, out| list::run(rt, globals, a, out).await)
+        }
+        Cmd::Delete(a) => {
+            in_runtime(globals, emit, async |rt, _| archive::run_delete(rt, globals, a).await)
+        }
+        Cmd::Rename(a) => {
+            let target = edit::rename_target(a)?;
+            in_runtime(globals, emit, async |rt, out| {
+                edit::run_rename(rt, globals, target, out).await
+            })
+        }
+        Cmd::Edit(a) => {
+            let body = edit::build(a)?;
+            in_runtime(globals, emit, async |rt, out| edit::run(rt, globals, a, &body, out).await)
+        }
+        Cmd::Archive(a) => {
+            in_runtime(globals, emit, async |rt, _| archive::run(rt, globals, a, true).await)
+        }
+        Cmd::Unarchive(a) => {
+            in_runtime(globals, emit, async |rt, _| archive::run(rt, globals, a, false).await)
+        }
+        Cmd::Sync(a) => in_runtime(globals, emit, async |rt, _| sync::run(rt, globals, a).await),
+        Cmd::SetDefault(a) => {
+            in_runtime(globals, emit, async |rt, out| set_default::run(rt, globals, a, out).await)
+        }
     }
 }
 
@@ -261,5 +308,96 @@ mod tests {
             .with_branch("topic")
             .with_config("branch.topic.remote", "fork");
         assert_eq!(remote_in(&git, &host(), &slug).unwrap().as_deref(), Some("upstream"));
+    }
+}
+
+#[cfg(test)]
+mod output_contract {
+    use std::sync::Arc;
+
+    use forgejo_core::http::transport::Canned;
+
+    use crate::cmd::support::testing as t;
+
+    const REPO: &str = r#"{"id":1,"name":"r","full_name":"o/r","description":"The thing","owner":{"login":"o"},"private":false,"fork":false,"archived":false,"stars_count":3,"forks_count":1,"open_issues_count":2,"open_pr_counter":1,"default_branch":"main","html_url":"https://forge.test/o/r","clone_url":"https://forge.test/o/r.git","ssh_url":"git@forge.test:o/r.git"}"#;
+    const NEW: &str = r#"{"id":2,"name":"n","full_name":"me/n","owner":{"login":"me"},"default_branch":"main","html_url":"https://forge.test/me/n","clone_url":"https://forge.test/me/n.git"}"#;
+    const FORK: &str = r#"{"id":3,"name":"r","full_name":"me/r","owner":{"login":"me"},"fork":true,"default_branch":"main","html_url":"https://forge.test/me/r","clone_url":"https://forge.test/me/r.git"}"#;
+
+    fn fake() -> Arc<forgejo_core::http::FakeTransport> {
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/settings/api",
+            Canned::json(200, r#"{"max_response_items":50}"#),
+        );
+        let fake = t::on(fake, "GET", "/api/v1/user/repos", t::one_page(&format!("[{REPO}]")));
+        let fake = t::on(fake, "GET", "/api/v1/users/nobody/repos", t::one_page("[]"));
+        let fake = t::on(fake, "GET", "/api/v1/repos/o/r", Canned::json(200, REPO));
+        let fake = t::on(fake, "PATCH", "/api/v1/repos/o/r", Canned::json(200, REPO));
+        let fake = t::on(fake, "POST", "/api/v1/user/repos", Canned::json(201, NEW));
+        let fake = t::on(fake, "POST", "/api/v1/repos/o/r/forks", Canned::json(202, FORK));
+        let fake = t::on(fake, "DELETE", "/api/v1/repos/o/r", t::empty());
+        let fake =
+            t::on(fake, "GET", "/api/v1/user", Canned::json(200, r#"{"id":7,"login":"me"}"#));
+        Arc::new(fake)
+    }
+
+    /// Human (piped), `--json <fields>`, `--jq`, bare `--json`, and the empty list, per leaf
+    /// that prints on stdout; and that the leaves which print nothing there still print nothing.
+    #[test]
+    fn every_leaf_in_every_output_mode() {
+        let runs: &[&[&str]] = &[
+            &["repo", "list"],
+            &["repo", "list", "--json", "full_name,private"],
+            &["repo", "list", "--jq", ".[].name"],
+            &["repo", "list", "--json"],
+            &["repo", "list", "nobody"],
+            &["repo", "list", "nobody", "--json", "name"],
+            &["repo", "view", "o/r"],
+            &["repo", "view", "o/r", "--json", "full_name,stars_count"],
+            &["repo", "view", "o/r", "--jq", ".default_branch"],
+            &["repo", "view", "o/r", "--json"],
+            &["repo", "create", "n", "--private"],
+            &["repo", "create", "n", "--private", "--json", "full_name"],
+            &["repo", "create", "n", "--private", "--jq", ".clone_url"],
+            &["repo", "create", "n", "--private", "--json"],
+            &["repo", "fork", "o/r"],
+            &["repo", "fork", "o/r", "--json", "full_name,fork"],
+            &["repo", "fork", "o/r", "--jq", ".html_url"],
+            &["repo", "fork", "o/r", "--json"],
+            &["repo", "edit", "o/r", "--description", "The thing"],
+            &["repo", "edit", "o/r", "--description", "The thing", "--json", "description"],
+            &["repo", "edit", "o/r", "--description", "The thing", "--jq", ".name"],
+            &["repo", "edit", "o/r", "--json"],
+            &["repo", "rename", "o/r", "r2"],
+            &["repo", "rename", "o/r", "r2", "--json"],
+            &["repo", "set-default", "--view"],
+            &["repo", "set-default", "--view", "--json"],
+            &["repo", "archive", "o/r", "--yes"],
+            &["repo", "unarchive", "o/r", "--yes", "--json"],
+            &["repo", "delete", "o/r", "--yes"],
+        ];
+        insta::assert_snapshot!(t::output_report(runs, &fake(), t::checkout));
+    }
+
+    /// Bug this prevents: the human view landing on stdout when `--output` named a file, so
+    /// `--output` worked only for `--json`. Each leaf writes the file exactly what it would
+    /// have printed.
+    #[test]
+    fn the_human_view_honours_output() {
+        let fake = fake();
+        let runs: &[&[&str]] = &[
+            &["repo", "list"],
+            &["repo", "view", "o/r"],
+            &["repo", "create", "n", "--private"],
+            &["repo", "fork", "o/r"],
+            &["repo", "rename", "o/r", "r2"],
+            &["repo", "set-default", "--view"],
+        ];
+        for argv in runs {
+            let (printed, saved) = t::printed_and_saved(argv, &fake, t::checkout);
+            assert!(!printed.is_empty(), "{argv:?} printed nothing to compare");
+            assert_eq!(saved, printed, "{argv:?}");
+        }
     }
 }

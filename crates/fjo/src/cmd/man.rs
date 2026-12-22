@@ -4,13 +4,13 @@
 //! to work. Both come from [`clap_mangen`] over [`crate::cli::command`], so a page can never
 //! describe a flag the binary does not have.
 
-use std::io::Write;
 use std::path::PathBuf;
 
 use clap::Args as ClapArgs;
 use forgejo_core::Result;
 
 use super::support;
+use crate::cmd::support::Emit;
 use crate::global::GlobalOpts;
 
 #[derive(Debug, ClapArgs)]
@@ -36,11 +36,7 @@ Pages are named after the command: fjo.1, fjo-pr.1, fjo-pr-create.1.
 Layer-2 operations (fjo raw) are not included; `fjo raw <group> --help` covers them.";
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    if globals.wants_machine_output() {
-        return Err(support::usage(
-            "a man page is roff, not a JSON document; drop --json, --jq, --template and --csv",
-        ));
-    }
+    support::no_document(globals, "a man page is roff, not a JSON document")?;
     let mut root = crate::cli::command();
     root.build();
     if let Some(dir) = &args.dir {
@@ -59,10 +55,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         return Ok(());
     }
     let page = find(&root, &args.command)?;
-    let mut out = support::writer(globals)?;
-    clap_mangen::Man::new(page).render(&mut out)?;
-    out.flush()?;
-    Ok(())
+    Emit::plain(globals).render_text(|out| clap_mangen::Man::new(page).render(out))
 }
 
 /// The built subcommand at `path`, whose display name (`fjo-pr-create`) titles its page.
