@@ -233,6 +233,110 @@ fn a_413_while_replacing_keeps_the_old_asset() {
     }
 }
 
+/// `release upload v1 a.tgz [more] --clobber` against `v1` with `assets`: what it said, and the
+/// writes it made, each by the last part of its path.
+fn clobber(assets: &str, fake: FakeTransport) -> (forgejo_core::Result<()>, Vec<String>) {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("a.tgz");
+    std::fs::write(&file, "new").unwrap();
+    let file = file.display().to_string();
+    let v1 = format!(r#"{{"id":3,"tag_name":"v1","assets":{assets}}}"#);
+    // Before the caller's: what it serves is never this.
+    let fake = t::on(fake, "GET", &format!("{TAGS}/v1"), Canned::json(200, v1));
+    let fake = t::on(fake, "GET", "/api/v1/repos/o/r", Canned::json(200, "{}"));
+    crate::runtime::testing::probe_404();
+    let (result, _, sent) = run(&["upload", "v1", &file, "--clobber"], fake);
+    let writes = sent.iter().filter(|r| !r.starts_with("GET"));
+    (result, writes.map(|r| r.replace(ASSETS, "")).collect())
+}
+
+/// The new asset arrives as 20 and is renamed; `gone` are deleted.
+fn taking_a_replacement(gone: &[i64]) -> FakeTransport {
+    let asset = |name: &str| Canned::json(201, format!(r#"{{"id":20,"name":"{name}","size":3}}"#));
+    let fake = t::on(t::transport(), "POST", ASSETS, asset("fjo-replacing-a.tgz"));
+    let fake = t::on(fake, "PATCH", &format!("{ASSETS}/20"), asset("a.tgz"));
+    gone.iter().fold(fake, |f, id| t::on(f, "DELETE", &format!("{ASSETS}/{id}"), t::empty()))
+}
+
+/// Bug this prevents: `fjo-replacing-a.tgz`, there because the answer to an upload was lost,
+/// staying on the release for good. It goes with the old asset once the new one is safe, by its
+/// id; and it is not touched before, since it may be the only copy there is.
+#[test]
+fn what_an_earlier_replacement_left_is_replaced_too() {
+    let left = r#"{"id":15,"name":"fjo-replacing-a.tgz"}"#;
+    let old = r#"{"id":11,"name":"a.tgz"},{"id":12,"name":"a.tgz"},{"id":13,"name":"A.tgz"}"#;
+    for (assets, gone) in
+        [(format!("[{left},{old}]"), &[11, 12, 15][..]), (format!("[{left}]"), &[15])]
+    {
+        let (result, writes) = clobber(&assets, taking_a_replacement(gone));
+        result.expect("it is replaced");
+        let deletes = gone.iter().map(|id| format!("DELETE /{id}"));
+        let all = std::iter::once("POST ".to_owned()).chain(deletes);
+        assert_eq!(writes, all.chain(["PATCH /20".to_owned()]).collect::<Vec<_>>());
+
+        let refused = t::on(t::transport(), "POST", ASSETS, Canned::json(403, NO));
+        let (result, writes) = clobber(&assets, refused);
+        result.expect_err("nothing was uploaded");
+        assert_eq!(writes, ["POST "], "nothing is deleted for an upload that failed");
+    }
+}
+
+/// Without `--clobber` nothing is deleted, whatever its name.
+#[test]
+fn an_upload_that_replaces_nothing_leaves_what_an_earlier_one_left() {
+    let left = r#"{"id":3,"tag_name":"v1","assets":[{"id":15,"name":"fjo-replacing-Cargo.toml"}]}"#;
+    let fake = t::on(t::transport(), "GET", &format!("{TAGS}/v1"), Canned::json(200, left));
+    let fake = t::on(fake, "POST", ASSETS, Canned::json(201, r#"{"id":20,"name":"Cargo.toml"}"#));
+    let (result, _, sent) = run(&["upload", "v1", "Cargo.toml"], fake);
+    result.expect("it is uploaded");
+    assert_eq!(sent[1..], [format!("POST {ASSETS}")]);
+}
+
+/// Bug this prevents: an upload whose answer was lost saying nothing of the asset it may have
+/// made.
+#[test]
+fn a_replacement_with_no_answer_names_what_it_may_have_left() {
+    let old = r#"[{"id":11,"name":"a.tgz"}]"#;
+    let (result, writes) = clobber(old, t::on(t::transport(), "POST", ASSETS, Canned::lost()));
+    let e = result.expect_err("no answer");
+    let hint = e.ctx.hint.as_deref().unwrap_or_default();
+    assert!(hint.contains("it is the asset fjo-replacing-a.tgz"), "{hint}");
+    assert_eq!(writes, ["POST "]);
+
+    // Lost while renaming: the asset may have either name, and only another upload fits both.
+    let lost = t::on(t::transport(), "PATCH", &format!("{ASSETS}/20"), Canned::lost());
+    let interim = Canned::json(201, r#"{"id":20,"name":"fjo-replacing-a.tgz"}"#);
+    let lost = t::on(lost, "POST", ASSETS, interim);
+    let lost = t::on(lost, "DELETE", &format!("{ASSETS}/11"), t::empty());
+    let e = clobber(old, lost).0.expect_err("no answer");
+    let ErrorKind::PartlyDone { failed, retry, .. } = e.kind() else { panic!("{e:?}") };
+    let hint = failed[0].1.hint.as_deref().unwrap_or_default();
+    assert!(hint.contains("the new file is the asset fjo-replacing-a.tgz"), "{hint}");
+    assert_eq!(retry.len(), 1, "{retry:?}");
+    let retry = retry[0].to_string();
+    assert!(
+        retry.starts_with("fjo release upload v1 /") && retry.ends_with(" --clobber"),
+        "{retry}"
+    );
+}
+
+/// Someone else deleted the old asset first: that is as good. A 404 that is not about the asset
+/// (a page from a proxy) is a failure, and the rename does not go ahead as though it were gone.
+#[test]
+fn an_old_asset_that_is_gone_already_does_not_stop_a_replacement() {
+    let old = r#"[{"id":11,"name":"a.tgz"}]"#;
+    let answered =
+        |answer| t::on(taking_a_replacement(&[]), "DELETE", &format!("{ASSETS}/11"), answer);
+    let (result, writes) = clobber(old, answered(Canned::json(404, r#"{"message":"not found"}"#)));
+    result.expect("it is replaced");
+    assert_eq!(writes, ["POST ", "DELETE /11", "PATCH /20"]);
+
+    let (result, writes) = clobber(old, answered(Canned::html(404, "<html>nothing here</html>")));
+    let e = result.expect_err("the old asset may still be there");
+    assert!(matches!(e.kind(), ErrorKind::PartlyDone { .. }), "{e:?}");
+    assert_eq!(writes, ["POST ", "DELETE /11"]);
+}
+
 #[test]
 fn an_asset_is_renamed_by_its_name() {
     let renamed = Canned::json(201, r#"{"id":11,"name":"A.tgz"}"#);

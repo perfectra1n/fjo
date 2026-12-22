@@ -169,11 +169,14 @@ impl Upload<'_> {
         }
     }
 
-    /// The assets the one called `name` replaces, which only `--clobber` asks for. Forgejo accepts
-    /// several of one name.
+    /// The assets the one called `name` replaces, which only `--clobber` asks for: those of its
+    /// name, since Forgejo accepts several, then what an earlier replacement of it left behind.
     fn replaces(&self, name: &str) -> Vec<&Attachment> {
-        let old = |a: &&Attachment| self.clobber && a.name == name;
-        self.release.assets.iter().filter(old).collect()
+        let called = |name: String| self.release.assets.iter().filter(move |a| a.name == name);
+        if !self.clobber {
+            return Vec::new();
+        }
+        called(name.to_owned()).chain(called(interim_name(name))).collect()
     }
 
     /// Refuse `path` when the release has an asset of its name, which only `--clobber` replaces.
@@ -262,7 +265,8 @@ pub(super) async fn upload_all(
 
 /// `path` in the place of `old`, in the order that never leaves the release without the asset: it
 /// is uploaded under another name, then `old` is deleted, then it is renamed. A failed upload
-/// loses nothing.
+/// loses nothing, not even when all that is left of the asset is what an earlier replacement did
+/// not get to rename.
 async fn replace(
     cx: &Cx,
     to: &Upload<'_>,
@@ -271,15 +275,21 @@ async fn replace(
     old: &[&Attachment],
     steps: &mut Steps,
 ) -> std::result::Result<Attachment, Stopped> {
-    let interim = interim_name(name, &to.release.assets);
+    let interim = interim_name(name);
     let stopped =
         |step: String, error: Error, finish: Option<Vec<Carried>>| Stopped { step, error, finish };
     let new = send(cx, to, path, &interim).await;
     let new = match new {
         Ok(new) => Ok(new),
         Err(e) if withheld(&e) => Err(e),
-        Err(e) => {
-            let e = with_room_made(cx, to.release, old, e);
+        Err(mut e) => {
+            e = with_room_made(cx, to.release, old, e);
+            if e.may_have_arrived() {
+                e = e.with_hint(format!(
+                    "if the new file did arrive, it is the asset {interim}, and uploading {name} \
+                     again with --clobber replaces that too"
+                ));
+            }
             return Err(stopped(format!("upload {}", path.display()), e, None));
         }
     };
@@ -291,21 +301,27 @@ async fn replace(
         .operand(&to.release.tag_name)
         .operand(&interim)
         .flag_value("--name", name);
+    // Without an answer nobody knows which of the assets are there, and these commands would be
+    // about the wrong ones; another upload with --clobber is right about any of them.
+    let finish = |e: &Error, commands: Vec<Carried>| (!e.may_have_arrived()).then_some(commands);
     for (i, one) in old.iter().enumerate() {
         match delete_one(cx, to.release, one).await {
-            Ok(()) => steps.done(format!("the old {name} was deleted")),
+            Ok(()) => steps.done(format!("the old {} was deleted", one.name)),
             Err(e) if withheld(&e) || e.not_found() == Some(NotFound::Object) => {}
             Err(e) => {
-                let mut finish = delete_by_id(cx, to.release, &old[i..]);
-                finish.push(renaming.into());
-                return Err(stopped(format!("delete the old {name}"), e, Some(finish)));
+                let mut rest = delete_by_id(cx, to.release, &old[i..]);
+                rest.push(renaming.into());
+                let finish = finish(&e, rest);
+                return Err(stopped(format!("delete the old {}", one.name), e, finish));
             }
         }
     }
     // Only a dry run comes this far without the new asset, and there is nothing to rename yet.
     let new = new.map_err(|e| stopped(String::new(), e, None))?;
     let renamed = rename(cx, to.release, &new, name).await.map_err(|e| {
-        stopped(format!("rename {interim} to {name}"), e, Some(Vec::from([renaming.into()])))
+        let e = e.with_hint(format!("until it is renamed, the new file is the asset {interim}"));
+        let finish = finish(&e, Vec::from([renaming.into()]));
+        stopped(format!("rename {interim} to {name}"), e, finish)
     })?;
     steps.done(format!("{interim} was renamed to {name}"));
     Ok(renamed)
@@ -339,12 +355,9 @@ fn with_room_made(cx: &Cx, release: &Release, old: &[&Attachment], e: Error) -> 
 
 /// The name the new asset has while the old `name` is still there. A prefix, not a suffix:
 /// Forgejo checks the extension of an upload against `[repository.release] ALLOWED_TYPES`.
-fn interim_name(name: &str, taken: &[Attachment]) -> String {
-    let mut interim = format!("fjo-replacing-{name}");
-    while taken.iter().any(|a| a.name == interim) {
-        interim = format!("fjo-replacing-{interim}");
-    }
-    interim
+/// Always the same, so that what a lost answer left behind is known for that the next time.
+fn interim_name(name: &str) -> String {
+    format!("fjo-replacing-{name}")
 }
 
 /// Upload `path` as `name`. Its error is returned untouched: a 413 is
