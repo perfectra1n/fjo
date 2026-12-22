@@ -1568,6 +1568,7 @@ fn list_command(
         Resource::Release => "release list",
         Resource::Label => "label list",
         Resource::Branch => "branch list",
+        Resource::BranchProtection => "branch protection list",
         Resource::Commit => "commit list",
         Resource::Milestone => "milestone list",
         Resource::WorkflowRun => "run list",
@@ -1585,7 +1586,6 @@ fn list_command(
         // No porcelain lists these on its own, so point at what does exist.
         Resource::Asset
         | Resource::Attachment
-        | Resource::BranchProtection
         | Resource::Collaborator
         | Resource::Comment
         | Resource::File

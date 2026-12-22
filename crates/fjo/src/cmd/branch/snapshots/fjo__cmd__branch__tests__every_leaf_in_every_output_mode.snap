@@ -1,6 +1,6 @@
 ---
 source: crates/fjo/src/cmd/branch/tests.rs
-assertion_line: 248
+assertion_line: 674
 expression: "t::output_report(runs, &fake, t::checkout)"
 ---
 $ fjo branch list
@@ -87,3 +87,108 @@ $ fjo branch rename feature feature-2
 
 $ fjo branch delete feature --yes
 -> ok
+
+$ fjo branch protect feature
+rule	feature
+required approvals	1
+direct pushes	no
+status checks	not required
+block on rejected reviews	no
+dismiss stale approvals	no
+require signed commits	no
+applies to admins	no
+-> ok
+
+$ fjo branch protect main --required-approvals 2 --json rule_name
+{"rule_name":"main"}
+-> ok
+
+$ fjo branch protect --json
+apply_to_admins
+approvals_whitelist_teams
+approvals_whitelist_username
+block_on_official_review_requests
+block_on_outdated_branch
+block_on_rejected_reviews
+branch_name
+created_at
+dismiss_stale_approvals
+enable_approvals_whitelist
+enable_merge_whitelist
+enable_push
+enable_push_whitelist
+enable_status_check
+ignore_stale_approvals
+merge_whitelist_teams
+merge_whitelist_usernames
+protected_file_patterns
+push_whitelist_deploy_keys
+push_whitelist_teams
+push_whitelist_usernames
+require_signed_commits
+required_approvals
+rule_name
+status_check_contexts
+unprotected_file_patterns
+updated_at
+-> ok
+
+$ fjo branch unprotect main --yes
+-> ok
+
+$ fjo branch protection list
+main	1	no	ci/build
+release/*	2	alice, team ops	not required
+-> ok
+
+$ fjo branch protection list --json rule_name,required_approvals
+[{"rule_name":"main","required_approvals":1},{"rule_name":"release/*","required_approvals":2}]
+-> ok
+
+$ fjo branch protection list --json
+apply_to_admins
+approvals_whitelist_teams
+approvals_whitelist_username
+block_on_official_review_requests
+block_on_outdated_branch
+block_on_rejected_reviews
+branch_name
+created_at
+dismiss_stale_approvals
+enable_approvals_whitelist
+enable_merge_whitelist
+enable_push
+enable_push_whitelist
+enable_status_check
+ignore_stale_approvals
+merge_whitelist_teams
+merge_whitelist_usernames
+protected_file_patterns
+push_whitelist_deploy_keys
+push_whitelist_teams
+push_whitelist_usernames
+require_signed_commits
+required_approvals
+rule_name
+status_check_contexts
+unprotected_file_patterns
+updated_at
+-> ok
+
+$ fjo branch protection view release/*
+rule	release/*
+required approvals	2
+direct pushes	alice, team ops
+status checks	not required
+block on rejected reviews	no
+dismiss stale approvals	no
+require signed commits	no
+applies to admins	no
+-> ok
+
+$ fjo branch protection view main --jq .status_check_contexts
+["ci/build"]
+-> ok
+
+$ fjo branch protection view nope
+-> exit 2: o/r has no branch protection rule for "nope"; it has: main, release/*

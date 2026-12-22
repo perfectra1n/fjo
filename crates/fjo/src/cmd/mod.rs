@@ -49,6 +49,7 @@ pub mod package;
 pub mod policy;
 pub mod pr;
 pub mod project;
+pub mod protection;
 pub mod quota;
 pub mod reaction;
 pub mod release;
@@ -120,7 +121,7 @@ pub enum Porcelain {
     /// Releases and their assets
     #[command(name = "release")]
     Release(release::Args),
-    /// Branches on the server
+    /// Branches on the server, and the rules that protect them
     #[command(name = "branch")]
     Branch(branch::Args),
     /// Commits: list, view, diff, compare, CI status

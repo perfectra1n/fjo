@@ -341,3 +341,125 @@ fn a_branch_is_created_listed_viewed_renamed_and_deleted() {
     assert_page(inst, &repo, here, &["branch", "list", "-w"]);
     assert_page(inst, &repo, here, &["branch", "view", "main", "-w"]);
 }
+
+#[test]
+fn branch_protection_is_created_then_patched_without_losing_settings() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: [
+        "branch protect", "branch unprotect", "branch protection list", "branch protection view"
+    ]);
+    let repo = TestRepo::create_initialized(inst, "branch-protect");
+    let dir = tempfile::tempdir().expect("a scratch directory");
+    let here = dir.path();
+    let g = |args: &[&str]| fjo_r(inst, &repo, here, args);
+
+    g(&["branch", "protect", "main", "--add-status-check", "ci/build"]).assert_ok("create");
+    g(&["branch", "protect", "main", "--required-approvals", "2"]).assert_ok("patch");
+    let rule = g(&[
+        "branch",
+        "protection",
+        "view",
+        "main",
+        "--json",
+        "required_approvals,status_check_contexts",
+    ]);
+    assert_eq!(
+        rule.assert_ok("protection view").json(),
+        serde_json::json!({"required_approvals": 2, "status_check_contexts": ["ci/build"]}),
+        "a patch must not drop the status check"
+    );
+
+    // Created first: the rule allows no direct pushes, and creating a branch is one.
+    g(&["branch", "create", "release/x"]).assert_ok("a release branch");
+    g(&["branch", "protect", "--pattern", "release/*"]).assert_ok("a pattern rule");
+
+    // A rule for one branch whose name is a glob escapes it.
+    g(&["branch", "create", "feat{a,b}"]).assert_ok("a branch with glob characters");
+    g(&["branch", "protect", "feat{a,b}"]).assert_ok("protect it");
+    let list = g(&["branch", "protection", "list", "--json", "rule_name"]);
+    let rules: Vec<String> = list
+        .assert_ok("protection list")
+        .json()
+        .as_array()
+        .expect("a list")
+        .iter()
+        .filter_map(|r| r["rule_name"].as_str().map(str::to_owned))
+        .collect();
+    assert!(rules.iter().any(|r| r == r"feat\{a,b\}"), "{rules:?}");
+    g(&["branch", "protection", "list"]).assert_ok("human list");
+    // Which Forgejo reads as that branch, and not as the two the unescaped glob would match.
+    let protected = |b: &str| {
+        let view = g(&["branch", "view", b, "--jq", ".protected"]);
+        view.assert_ok("view").stdout.trim() == "true"
+    };
+    assert!(protected("feat{a,b}") && protected("release/x") && protected("main"));
+
+    // Nobody deletes a protected branch, an administrator included, so none is tried.
+    g(&["branch", "delete", "release/x", "--yes"])
+        .assert_code(2, "delete a protected branch")
+        .assert_says("branch unprotect 'release/*'");
+    let (code, body) = repo.api("DELETE", "branches/release%2Fx", None);
+    assert_eq!(code, 403, "{body}");
+
+    // The allow-list goes on, and off again when nobody is left on it.
+    let pushers = |args: &[&str]| {
+        let mut all = vec!["branch", "protect", "main"];
+        all.extend(args);
+        all.extend(["--jq", "[.enable_push, .enable_push_whitelist, .push_whitelist_usernames]"]);
+        g(&all).assert_ok("change the pushers").json()
+    };
+    let me = inst.user.as_str();
+    assert_eq!(pushers(&["--add-pusher", "@me"]), serde_json::json!([true, true, [me]]));
+    let kept = pushers(&["--add-status-check", "ci/lint"]);
+    assert_eq!(kept, serde_json::json!([true, true, [me]]));
+    assert_eq!(pushers(&["--remove-pusher", me]), serde_json::json!([false, false, []]));
+    g(&["branch", "protect", "main", "--add-pusher", "no-such-user"])
+        .assert_says("no-such-user")
+        .assert_code(1, "a user there is not");
+
+    // With a deploy key on the list, nobody else on it is no reason to close it.
+    let keyed =
+        r#"{"enable_push":true,"enable_push_whitelist":true,"push_whitelist_deploy_keys":true}"#;
+    let (code, body) = repo.api("PATCH", "branch_protections/main", Some(keyed));
+    assert_eq!(code, 200, "{body}");
+    pushers(&["--add-pusher", "@me"]);
+    assert_eq!(pushers(&["--remove-pusher", "@me"]), serde_json::json!([true, true, []]));
+
+    // A branch covered only by the pattern rule is refused, naming the rule.
+    g(&["branch", "unprotect", "release/x", "--yes"])
+        .assert_code(2, "covered by a pattern")
+        .assert_says("release/*");
+
+    g(&["branch", "unprotect", "main", "release/*", "feat{a,b}", "--yes"]).assert_ok("unprotect");
+    let left = g(&["branch", "protection", "list", "--json", "rule_name"]);
+    assert_eq!(left.assert_ok("emptied").json(), serde_json::json!([]));
+
+    g(&["branch", "protect", "main", "--add-pusher", "someorg/team"])
+        .assert_code(2, "a team on a user's repository");
+    let still = g(&["branch", "protection", "list", "--json", "rule_name"]);
+    assert_eq!(still.assert_ok("nothing written").json(), serde_json::json!([]));
+}
+
+/// The patterns `fjo` refuses are those Forgejo cannot read, and only those: a tag rule it cannot
+/// read makes it fail every tag that is then made.
+#[test]
+fn the_globs_fjo_refuses_are_the_ones_forgejo_cannot_read() {
+    let inst = instance_or_skip!();
+    let repo = TestRepo::create_initialized(inst, "globs");
+    let dir = tempfile::tempdir().expect("a scratch directory");
+    let globs = [
+        "v[", "[a", "[]", "[!]", "[z-a]", "[a-z0-9]", "[a-]", r"[\]", "{a", "a}", "a]", "[!a-z]x",
+        "[-a]", r"[\]]", r"[\!]", r"\[", "a\\", "**", "{a,b}",
+    ];
+    for (n, glob) in globs.iter().enumerate() {
+        let body = serde_json::json!({"name_pattern": glob, "whitelist_usernames": [inst.user]});
+        let (code, said) = repo.api("POST", "tag_protections", Some(&body.to_string()));
+        assert_eq!(code, 201, "{glob}: {said}");
+        let id = serde_json::from_str::<serde_json::Value>(&said).expect("JSON")["id"].clone();
+        let (made, _) = repo.api("POST", "tags", Some(&format!(r#"{{"tag_name":"t{n}"}}"#)));
+        let argv = ["branch", "protect", "--pattern", glob, "--dry-run"];
+        let refused = fjo_r(inst, &repo, dir.path(), &argv).code == Some(2);
+        assert_eq!(refused, made == 500, "{glob}: making a tag answered {made}");
+        repo.api("DELETE", &format!("tag_protections/{id}"), None);
+    }
+}

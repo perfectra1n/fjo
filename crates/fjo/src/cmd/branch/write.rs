@@ -6,6 +6,7 @@ use forgejo_core::dry_run::shell_word;
 use forgejo_core::error::{ErrorKind, Resource, Result};
 use forgejo_model::{Branch, CreateBranchRepoOption, UpdateBranchRepoOption};
 
+use super::protection_hint;
 use super::read::branch_rows;
 use crate::args::{RefName, RevArg, YesArg};
 use crate::cmd::support::branch::{Deleted, delete_branch};
@@ -52,7 +53,7 @@ pub struct RenameArgs {
 #[derive(Debug, ClapArgs)]
 #[command(long_about = "\
 Delete branches on the server. Every branch is checked before any is deleted, and the default
-branch is refused.
+branch and protected ones are refused.
 
   fjo branch delete old-feature
   fjo branch delete old-a old-b --yes")]
@@ -155,7 +156,8 @@ pub async fn delete(
     a: &DeleteArgs,
     emit: &mut Emit,
 ) -> Result<()> {
-    let slug = &rt.repo(globals)?.slug;
+    let ctx = rt.repo(globals)?;
+    let slug = &ctx.slug;
     let api = support::api(rt);
     let default = resolve::default_branch(&api, slug).await?;
     let plan = Plan::resolve(
@@ -167,9 +169,20 @@ pub async fn delete(
                      one the default first (repo edit, --default-branch)"
                 )));
             }
-            api.repo().get_branch(&slug.owner, &slug.name, b.as_str()).await.map_err(|e| {
-                if e.answered_not_found() { not_found(Resource::Branch, b, slug) } else { e }
-            })
+            let ops = api.repo();
+            let branch =
+                ops.get_branch(&slug.owner, &slug.name, b.as_str()).await.map_err(|e| {
+                    if e.answered_not_found() { not_found(Resource::Branch, b, slug) } else { e }
+                })?;
+            // Forgejo deletes no protected branch, whoever asks.
+            if branch.protected {
+                let e = usage(format!("{b} of {slug} is protected, so it cannot be deleted"));
+                return Err(match protection_hint(ctx, &branch) {
+                    Some(hint) => e.with_hint(hint),
+                    None => e,
+                });
+            }
+            Ok(branch)
         },
         |b: &Branch| b.name.clone(),
     )

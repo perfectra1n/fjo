@@ -18,6 +18,9 @@ fn branch(name: &str, protected: bool) -> String {
     )
 }
 
+const MAIN_RULE: &str = r#"{"rule_name":"main","required_approvals":1,"enable_push":false,"enable_status_check":true,"status_check_contexts":["ci/build"],"push_whitelist_usernames":[],"push_whitelist_teams":[]}"#;
+const RELEASE_RULE: &str = r#"{"rule_name":"release/*","required_approvals":2,"enable_push":true,"enable_push_whitelist":true,"push_whitelist_usernames":["alice"],"push_whitelist_teams":["ops"],"status_check_contexts":[]}"#;
+
 /// A server whose `o/r` has `main` (default, protected by its own rule), `feature`, and
 /// `release/1` (protected only by `release/*`).
 fn server() -> FakeTransport {
@@ -86,7 +89,27 @@ fn server_from(fake: FakeTransport) -> FakeTransport {
         Canned::json(201, branch("topic", false)),
     );
     let fake = t::on(fake, "PATCH", "/api/v1/repos/o/r/branches/feature", t::empty());
-    t::on(fake, "DELETE", "/api/v1/repos/o/r/branches/feature", t::empty())
+    let fake = t::on(fake, "DELETE", "/api/v1/repos/o/r/branches/feature", t::empty());
+    let fake = t::on(fake, "DELETE", "/api/v1/repos/o/r/branch_protections/main", t::empty());
+    let fake = t::on(
+        fake,
+        "POST",
+        "/api/v1/repos/o/r/branch_protections",
+        Canned::json(201, r#"{"rule_name":"feature","required_approvals":1,"enable_push":false}"#),
+    );
+    let fake = t::on(
+        fake,
+        "PATCH",
+        "/api/v1/repos/o/r/branch_protections/main",
+        Canned::json(200, MAIN_RULE),
+    );
+    let fake = t::on(
+        fake,
+        "GET",
+        "/api/v1/repos/o/r/branch_protections",
+        Canned::json(200, format!("[{MAIN_RULE},{RELEASE_RULE}]")),
+    );
+    t::on(fake, "GET", "/api/v1/user", Canned::json(200, r#"{"id":1,"login":"tester"}"#))
 }
 
 fn fake() -> Arc<FakeTransport> {
@@ -180,8 +203,8 @@ fn delete_refuses_the_default_branch_before_any_delete() {
 }
 
 #[test]
-fn delete_three_with_one_missing_deletes_nothing_and_exits_as_the_miss() {
-    let (result, _, fake) = run(&["branch", "delete", "feature", "nope", "release/1", "--yes"]);
+fn delete_two_with_one_missing_deletes_nothing_and_exits_as_the_miss() {
+    let (result, _, fake) = run(&["branch", "delete", "feature", "nope", "--yes"]);
     let err = result.unwrap_err();
     // The failures share one code (a missing branch, 5), so the command exits with it.
     assert_eq!(err.exit_code(), 5);
@@ -225,6 +248,400 @@ fn create_from_a_missing_source_names_the_source() {
     assert!(err.to_string().contains("ref nope"), "{err}");
 }
 
+#[test]
+fn a_new_rule_requires_a_review_and_allows_no_pushes() {
+    let (result, _, fake) = run(&["branch", "protect", "feature"]);
+    result.unwrap();
+    insta::assert_json_snapshot!(t::body(&fake, "POST", "/api/v1/repos/o/r/branch_protections"), @r#"
+    {
+      "enable_push": false,
+      "enable_push_whitelist": false,
+      "enable_status_check": false,
+      "required_approvals": 1,
+      "rule_name": "feature"
+    }
+    "#);
+}
+
+/// A rule is a pattern
+/// Forgejo applies to whatever branch is later pushed with that name, so a release branch can be
+/// protected before it is cut.
+#[test]
+fn protect_a_branch_that_does_not_exist_yet() {
+    let (result, _, fake) = run(&["branch", "protect", "nope"]);
+    result.unwrap();
+    assert_eq!(
+        t::body(&fake, "POST", "/api/v1/repos/o/r/branch_protections")["rule_name"],
+        json!("nope")
+    );
+}
+
+/// On an existing rule only the named field is sent.
+#[test]
+fn protect_existing_rule_patches_only_named_fields() {
+    let (result, _, fake) = run(&["branch", "protect", "main", "--required-approvals", "2"]);
+    result.unwrap();
+    assert_eq!(
+        t::body(&fake, "PATCH", "/api/v1/repos/o/r/branch_protections/main"),
+        json!({"required_approvals": 2})
+    );
+}
+
+#[test]
+fn add_and_remove_status_check_apply_to_the_current_set() {
+    let (result, _, fake) = run(&[
+        "branch",
+        "protect",
+        "main",
+        "--add-status-check",
+        "ci/test",
+        "--remove-status-check",
+        "ci/build",
+    ]);
+    result.unwrap();
+    assert_eq!(
+        t::body(&fake, "PATCH", "/api/v1/repos/o/r/branch_protections/main"),
+        json!({"enable_status_check": true, "status_check_contexts": ["ci/test"]})
+    );
+}
+
+#[test]
+fn adding_a_pusher_turns_on_the_allow_list_with_me_resolved() {
+    let (result, _, fake) = run(&["branch", "protect", "main", "--add-pusher", "@me"]);
+    result.unwrap();
+    assert_eq!(
+        t::body(&fake, "PATCH", "/api/v1/repos/o/r/branch_protections/main"),
+        json!({
+            "enable_push": true,
+            "enable_push_whitelist": true,
+            "push_whitelist_usernames": ["tester"],
+            "push_whitelist_teams": [],
+        })
+    );
+}
+
+#[test]
+fn same_value_added_and_removed_is_refused_before_runtime() {
+    let (result, _, fake) =
+        run(&["branch", "protect", "main", "--add-pusher", "Alice", "--remove-pusher", "alice"]);
+    assert_eq!(result.unwrap_err().exit_code(), 2);
+    assert_eq!(fake.call_count(), 0);
+}
+
+/// A branch name with glob characters gets a rule for exactly that name.
+#[test]
+fn protect_branch_rule_name_escapes_globs() {
+    let fake = Arc::new(t::on(
+        server(),
+        "GET",
+        "/api/v1/repos/o/r/branches/feat%7Ba%2Cb%7D",
+        Canned::json(200, branch("feat{a,b}", false)),
+    ));
+    let (result, _) =
+        t::run_captured(&["branch", "protect", "feat{a,b}"], fake.clone(), t::checkout);
+    result.unwrap();
+    let body = t::body(&fake, "POST", "/api/v1/repos/o/r/branch_protections");
+    assert_eq!(body["rule_name"], r"feat\{a,b\}");
+}
+
+#[test]
+fn protect_already_protected_with_no_change_warns_and_sends_nothing() {
+    let (result, out, fake) = run(&["branch", "protect", "main"]);
+    result.unwrap();
+    assert!(writes(&fake).is_empty(), "{:?}", writes(&fake));
+    assert!(out.contains("rule\tmain"), "the rule is still shown: {out}");
+}
+
+#[test]
+fn removing_from_a_rule_that_does_not_exist_is_refused_before_any_write() {
+    let (result, _, fake) = run(&["branch", "protect", "feature", "--remove-status-check", "x"]);
+    assert_eq!(result.unwrap_err().exit_code(), 2);
+    assert!(writes(&fake).is_empty());
+}
+
+#[test]
+fn a_team_on_a_user_owned_repository_is_refused_before_any_write() {
+    let fake = t::on(
+        server(),
+        "GET",
+        "/api/v1/orgs/o",
+        Canned::json(404, r#"{"message":"org does not exist"}"#),
+    );
+    let fake =
+        Arc::new(t::on(fake, "GET", "/api/v1/users/o", Canned::json(200, r#"{"login":"o"}"#)));
+    let (result, _) = t::run_captured(
+        &["branch", "protect", "main", "--add-pusher", "o/ops"],
+        fake.clone(),
+        t::checkout,
+    );
+    assert_eq!(result.unwrap_err().exit_code(), 2);
+    assert!(writes(&fake).is_empty());
+}
+
+#[test]
+fn unprotect_pattern_covered_branch_names_the_covering_rule() {
+    let (result, _, fake) = run(&["branch", "unprotect", "release/1", "--yes"]);
+    let err = result.unwrap_err();
+    let text = forgejo_core::error::render::render(&err, forgejo_core::error::render::Color::Never);
+    // The note wraps; the command in it is whole once the lines are joined.
+    let joined = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(joined.contains("fjo branch unprotect 'release/*' --host forge.test -R o/r"), "{text}");
+    assert!(writes(&fake).is_empty());
+}
+
+#[test]
+fn unprotect_two_with_one_missing_deletes_nothing() {
+    let (result, _, fake) = run(&["branch", "unprotect", "main", "nope", "--yes"]);
+    // A rule that does not exist is a usage error (2), and the only failure, so its code is kept.
+    assert_eq!(result.unwrap_err().exit_code(), 2);
+    assert!(writes(&fake).is_empty(), "{:?}", writes(&fake));
+}
+
+#[test]
+fn unprotect_deletes_the_rule_by_its_name() {
+    let (result, _, fake) = run(&["branch", "unprotect", "main", "--yes"]);
+    result.unwrap();
+    assert_eq!(writes(&fake), ["DELETE /api/v1/repos/o/r/branch_protections/main"]);
+}
+
+/// A server where `main`'s rule is `rule` instead of the default fixture's.
+fn server_with_rule(rule: &str) -> FakeTransport {
+    server_from(t::on(
+        t::transport(),
+        "GET",
+        "/api/v1/repos/o/r/branch_protections",
+        Canned::json(200, format!("[{rule}]")),
+    ))
+}
+
+fn with_main_rule(rule: &str) -> Arc<FakeTransport> {
+    Arc::new(server_with_rule(rule))
+}
+
+const OPEN_RULE: &str = r#"{"rule_name":"main","enable_push":true,"enable_push_whitelist":false,"push_whitelist_usernames":["stale"],"push_whitelist_teams":["old"],"enable_status_check":false,"status_check_contexts":["stale/check"]}"#;
+
+/// A switched-off list holds nothing. With pushes open to anyone with write access,
+/// the names Forgejo kept in the disabled allow-list are not carried into the new one.
+#[test]
+fn adding_a_pusher_to_an_open_rule_starts_from_an_empty_list() {
+    let fake = with_main_rule(OPEN_RULE);
+    let (result, _) = t::run_captured(
+        &["branch", "protect", "main", "--add-pusher", "alice"],
+        fake.clone(),
+        t::checkout,
+    );
+    result.unwrap();
+    assert_eq!(
+        t::body(&fake, "PATCH", "/api/v1/repos/o/r/branch_protections/main"),
+        json!({
+            "enable_push": true,
+            "enable_push_whitelist": true,
+            "push_whitelist_usernames": ["alice"],
+            "push_whitelist_teams": [],
+        })
+    );
+    let (result, _) = t::run_captured(
+        &["branch", "protect", "main", "--add-status-check", "ci/x"],
+        fake.clone(),
+        t::checkout,
+    );
+    result.unwrap();
+    let patches = t::calls(&fake, "PATCH", "/api/v1/repos/o/r/branch_protections/main");
+    let body: serde_json::Value = serde_json::from_str(&patches[1].body_str()).unwrap();
+    assert_eq!(body, json!({"enable_status_check": true, "status_check_contexts": ["ci/x"]}));
+}
+
+/// Removing a pusher from a rule that lets anyone with write access push would turn "anyone"
+/// into "nobody"; removing one who is not listed changes nothing. Both are refused, unwritten.
+#[test]
+fn a_removal_that_closes_an_open_rule_or_changes_nothing_is_refused() {
+    let open = with_main_rule(OPEN_RULE);
+    let (result, _) = t::run_captured(
+        &["branch", "protect", "main", "--remove-pusher", "stale"],
+        open.clone(),
+        t::checkout,
+    );
+    let err = result.unwrap_err();
+    assert_eq!(err.exit_code(), 2);
+    assert!(err.to_string().contains("anyone with write access"), "{err}");
+    assert!(writes(&open).is_empty(), "{:?}", writes(&open));
+
+    let fake = fake();
+    let (result, _) = t::run_captured(
+        &["branch", "protect", "main", "--remove-pusher", "bob"],
+        fake.clone(),
+        t::checkout,
+    );
+    assert!(result.unwrap_err().to_string().contains("changes nothing"));
+    let (result, _) = t::run_captured(
+        &["branch", "protect", "main", "--remove-status-check", "nope"],
+        fake.clone(),
+        t::checkout,
+    );
+    assert!(result.unwrap_err().to_string().contains("changes nothing"));
+    assert!(writes(&fake).is_empty(), "{:?}", writes(&fake));
+}
+
+/// A pattern is not a branch name. `--pattern 'feat{a,b}'` is a glob for `feata`
+/// and `featb`; the rule `feat\{a,b\}` for the one branch `feat{a,b}` is another rule.
+#[test]
+fn a_pattern_never_finds_the_escaped_rule_of_a_branch() {
+    let fake = with_main_rule(r#"{"rule_name":"feat\\{a,b\\}"}"#);
+    let (result, _) = t::run_captured(
+        &["branch", "protect", "--pattern", "feat{a,b}"],
+        fake.clone(),
+        t::checkout,
+    );
+    result.unwrap();
+    assert_eq!(
+        t::body(&fake, "POST", "/api/v1/repos/o/r/branch_protections")["rule_name"],
+        "feat{a,b}"
+    );
+    assert!(
+        t::calls(&fake, "PATCH", "/api/v1/repos/o/r/branch_protections/feat%5C%7Ba%2Cb%5C%7D")
+            .is_empty()
+    );
+}
+
+/// Two names for one target act once.
+#[test]
+fn duplicate_targets_act_once() {
+    let (result, _, fake) = run(&["branch", "protect", "feature", "feature"]);
+    result.unwrap();
+    assert_eq!(writes(&fake), ["POST /api/v1/repos/o/r/branch_protections"]);
+
+    let fake = Arc::new(t::on(
+        server_with_rule(r#"{"rule_name":"feat\\{a,b\\}"}"#),
+        "DELETE",
+        "/api/v1/repos/o/r/branch_protections/feat%5C%7Ba%2Cb%5C%7D",
+        t::empty(),
+    ));
+    let (result, _) = t::run_captured(
+        &["branch", "unprotect", "feat{a,b}", r"feat\{a,b\}", "--yes"],
+        fake.clone(),
+        t::checkout,
+    );
+    result.unwrap();
+    assert_eq!(writes(&fake).len(), 1, "{:?}", writes(&fake));
+
+    let (result, _, fake) = run(&["branch", "delete", "feature", "feature", "--yes"]);
+    result.unwrap();
+    assert_eq!(writes(&fake), ["DELETE /api/v1/repos/o/r/branches/feature"]);
+}
+
+/// A protected branch is refused before any is deleted, naming the rule and that it covers more.
+#[test]
+fn delete_refuses_a_protected_branch_and_names_its_rule() {
+    let (result, _, fake) = run(&["branch", "delete", "feature", "release/1", "--yes"]);
+    let text = forgejo_core::error::render::render(
+        &result.unwrap_err(),
+        forgejo_core::error::render::Color::Never,
+    );
+    // The note wraps; the command in it is whole once the lines are joined.
+    let joined = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(joined.contains("fjo branch unprotect 'release/*' --host forge.test -R o/r"), "{text}");
+    assert!(joined.contains("not only this one"), "{text}");
+    assert!(writes(&fake).is_empty(), "{:?}", writes(&fake));
+}
+
+/// One reading of required checks. Checks switched off are "not required" in the
+/// branch view and the rule list alike, whatever contexts the server still keeps.
+#[test]
+fn switched_off_checks_read_not_required_everywhere() {
+    let fake = t::on(
+        t::transport(),
+        "GET",
+        "/api/v1/repos/o/r/branches/main",
+        Canned::json(
+            200,
+            branch("main", true).replace(
+                r#""status_check_contexts":[]"#,
+                r#""enable_status_check":false,"status_check_contexts":["stale/check"]"#,
+            ),
+        ),
+    );
+    let fake = Arc::new(server_from(t::on(
+        fake,
+        "GET",
+        "/api/v1/repos/o/r/branch_protections",
+        Canned::json(200, format!("[{OPEN_RULE}]")),
+    )));
+    for argv in [&["branch", "view", "main"][..], &["branch", "protection", "list"][..]] {
+        let (result, out) = t::run_captured(argv, fake.clone(), t::checkout);
+        result.unwrap();
+        assert!(out.contains("not required") && !out.contains("stale/check"), "{argv:?}: {out}");
+    }
+}
+
+/// A check named twice is required once.
+#[test]
+fn a_new_rule_requires_each_check_once() {
+    let (result, _, fake) = run(&[
+        "branch",
+        "protect",
+        "feature",
+        "--add-status-check",
+        "ci/x",
+        "--add-status-check",
+        "ci/x",
+    ]);
+    result.unwrap();
+    let body = t::body(&fake, "POST", "/api/v1/repos/o/r/branch_protections");
+    assert_eq!(body["status_check_contexts"], json!(["ci/x"]));
+}
+
+/// `@me` and the login it is cancel out, refused before any write.
+#[test]
+fn me_added_and_my_login_removed_is_refused() {
+    let (result, _, fake) =
+        run(&["branch", "protect", "main", "--add-pusher", "@me", "--remove-pusher", "tester"]);
+    let err = result.unwrap_err();
+    assert_eq!(err.exit_code(), 2);
+    assert!(err.to_string().contains("cancel out"), "{err}");
+    assert!(writes(&fake).is_empty());
+}
+
+/// A deploy key on the allow-list is somebody: taking the last user off it must not close the
+/// branch to the key as well.
+#[test]
+fn removing_the_last_pusher_keeps_a_deploy_key_pushing() {
+    let rule = RELEASE_RULE.replace("release/*", "main").replace(r#"["ops"]"#, "[]");
+    let keyed = rule.replace('{', r#"{"push_whitelist_deploy_keys":true,"#);
+    let sent = |rule: &str| {
+        let fake = with_main_rule(rule);
+        let argv = ["branch", "protect", "main", "--remove-pusher", "alice"];
+        t::run_captured(&argv, fake.clone(), t::checkout).0.unwrap();
+        t::body(&fake, "PATCH", "/api/v1/repos/o/r/branch_protections/main")
+    };
+    let body = |push: bool| {
+        json!({
+            "enable_push": push,
+            "enable_push_whitelist": push,
+            "push_whitelist_usernames": [],
+            "push_whitelist_teams": [],
+        })
+    };
+    assert_eq!(sent(&rule), body(false));
+    assert_eq!(sent(&keyed), body(true));
+    let (result, out) = t::run_captured(
+        &["branch", "protection", "view", "main"],
+        with_main_rule(&keyed),
+        t::checkout,
+    );
+    result.unwrap();
+    assert!(out.contains("direct pushes\talice, deploy keys\n"), "{out}");
+}
+
+/// Forgejo keeps a required check it cannot read as a pattern, and then requires nothing for it.
+#[test]
+fn a_check_forgejo_would_not_require_is_refused() {
+    for check in ["ci/[", " "] {
+        let (result, _, fake) = run(&["branch", "protect", "main", "--add-status-check", check]);
+        assert_eq!(result.unwrap_err().exit_code(), 2, "{check:?}");
+        assert_eq!(fake.call_count(), 0);
+    }
+}
+
 /// Human (piped), `--json <fields>`, `--jq`, bare `--json`, and the empty list, per leaf.
 #[test]
 fn every_leaf_in_every_output_mode() {
@@ -243,6 +660,16 @@ fn every_leaf_in_every_output_mode() {
         &["branch", "create", "topic", "--jq", ".name"],
         &["branch", "rename", "feature", "feature-2"],
         &["branch", "delete", "feature", "--yes"],
+        &["branch", "protect", "feature"],
+        &["branch", "protect", "main", "--required-approvals", "2", "--json", "rule_name"],
+        &["branch", "protect", "--json"],
+        &["branch", "unprotect", "main", "--yes"],
+        &["branch", "protection", "list"],
+        &["branch", "protection", "list", "--json", "rule_name,required_approvals"],
+        &["branch", "protection", "list", "--json"],
+        &["branch", "protection", "view", "release/*"],
+        &["branch", "protection", "view", "main", "--jq", ".status_check_contexts"],
+        &["branch", "protection", "view", "nope"],
     ];
     insta::assert_snapshot!(t::output_report(runs, &fake, t::checkout));
 }
@@ -260,12 +687,14 @@ fn a_branch_deleted_meanwhile_is_done_and_a_server_error_is_not() {
     });
     let broken = || Canned::json(500, r#"{"message":"DeleteBranch"}"#);
     let fake = t::on(fake, "DELETE", "/api/v1/repos/o/r/branches/racy", broken());
-    let fake = t::on(fake, "DELETE", "/api/v1/repos/o/r/branches/release%2F1", broken());
+    let fake = t::on(fake, "DELETE", "/api/v1/repos/o/r/branches/stuck", broken());
+    let stuck = Canned::json(200, branch("stuck", false));
+    let fake = t::on(fake, "GET", "/api/v1/repos/o/r/branches/stuck", stuck);
     let fake = Arc::new(fake);
     let delete =
         |b: &str| t::run_captured(&["branch", "delete", b, "--yes"], fake.clone(), t::checkout).0;
     delete("racy").unwrap();
-    assert_eq!(delete("release/1").unwrap_err().exit_code(), 7);
+    assert_eq!(delete("stuck").unwrap_err().exit_code(), 7);
 }
 
 /// Bug this prevents: "protected -" for a protected branch, whose rule Forgejo names to
