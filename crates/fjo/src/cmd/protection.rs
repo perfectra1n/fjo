@@ -65,7 +65,13 @@ impl RulePattern {
     /// The pattern of a rule there is, readable or not, so that any can be removed. Forgejo trims
     /// the pattern of a tag rule it creates.
     pub fn as_stored(raw: &str) -> std::result::Result<Self, Refusal> {
-        crate::args::ref_name(raw).map(|raw| Self(raw.trim().to_owned()))
+        let trimmed = raw.trim();
+        // `//` and `//v/` are regular expressions, not the URLs they look like.
+        let regex = trimmed.strip_prefix('/').is_some_and(|rest| rest.ends_with('/'));
+        if !regex {
+            crate::args::ref_name(raw)?;
+        }
+        Ok(Self(trimmed.to_owned()))
     }
 
     /// The rule for exactly this name: `*?[]{}\` escaped with `\`, so the glob matches the name

@@ -191,6 +191,31 @@ fn unprotect_resolves_pattern_to_id() {
     assert_eq!(writes(&fake), ["DELETE /api/v1/repos/o/r/tag_protections/7"]);
 }
 
+/// Bug this prevents: the regular expression `//` taken for a URL, so that no command could make
+/// the rule, or remove the one there is.
+#[test]
+fn an_expression_that_starts_with_two_slashes_is_no_url() {
+    for pattern in ["//", "//v.*/", "/a://b/"] {
+        let rule = V_RULE.replace(r#""v*""#, &format!("{pattern:?}"));
+        let rules = Canned::json(200, format!("[{rule}]"));
+        let fake = t::on(t::transport(), "GET", "/api/v1/repos/o/r/tag_protections", rules);
+        let fake = Arc::new(server_from(fake));
+        for argv in [
+            &["tag", "protect", pattern, "--add-allowed", "bob"][..],
+            &["tag", "unprotect", pattern, "--yes"],
+        ] {
+            t::run_captured(argv, fake.clone(), t::checkout)
+                .0
+                .unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+        }
+        assert_eq!(writes(&fake).len(), 2, "{:?}", writes(&fake));
+    }
+    // A URL is one still, and its password is not repeated.
+    let argv = ["fjo", "tag", "unprotect", "https://bob:hunter2@h.test/o/r"].map(Into::into);
+    let e = crate::cli::Parsed::from_argv(&argv).err().expect("a URL");
+    assert!(!format!("{e:?}").contains("hunter2"));
+}
+
 #[test]
 fn unprotect_unknown_pattern_lists_the_patterns_there_are() {
     let (result, _, fake) = run(&["tag", "unprotect", "x*", "--yes"]);
