@@ -135,7 +135,11 @@ fn own_ref(pr: &PullRequest) -> String {
 }
 
 /// The commit `refs/pull/N/head` is at, or `None` when there is no such ref.
-async fn commit_of_own_ref(api: &Api, slug: &RepoSlug, pr: &PullRequest) -> Result<Option<String>> {
+pub async fn commit_of_own_ref(
+    api: &Api,
+    slug: &RepoSlug,
+    pr: &PullRequest,
+) -> Result<Option<String>> {
     let name = own_ref(pr);
     let within = name.trim_start_matches("refs/");
     let refs = match api.repo().list_git_refs(&slug.owner, &slug.name, within).await {
@@ -154,15 +158,9 @@ async fn open_with(
     pr: &PullRequest,
     branch: &str,
 ) -> Result<Vec<String>> {
-    let into = RepoListPullRequestsQuery::default()
-        .with_state(StateFilter::Open.as_query())
-        .with_base(branch);
-    let (from, into) = futures::try_join!(
-        open_from(api, slug, slug, branch),
-        listed(api, slug, &into, |other| {
-            other.base.as_ref().is_some_and(|b| b.r#ref == branch)
-        }),
-    )?;
+    let (from, into) =
+        futures::try_join!(open_from(api, slug, slug, branch), open_into(api, slug, branch))?;
+    let into = into.into_iter().map(|n| format!("{slug}#{n}"));
     let this = format!("{slug}#{}", pr.number);
     let mut users: Vec<String> = Vec::new();
     for other in from.into_iter().chain(into) {
@@ -173,8 +171,16 @@ async fn open_with(
     Ok(users)
 }
 
-/// The open pull requests of `target` that come from `branch` of `source`.
-async fn open_from(
+/// The open pull requests of `slug` that go into `branch`.
+pub async fn open_into(api: &Api, slug: &RepoSlug, branch: &str) -> Result<Vec<i64>> {
+    let query = RepoListPullRequestsQuery::default()
+        .with_state(StateFilter::Open.as_query())
+        .with_base(branch);
+    listed(api, slug, &query, |pr| pr.base.as_ref().is_some_and(|b| b.r#ref == branch)).await
+}
+
+/// The open pull requests of `target` that come from `branch` of `source`, as `owner/name#N`.
+pub async fn open_from(
     api: &Api,
     target: &RepoSlug,
     source: &RepoSlug,
@@ -188,23 +194,23 @@ async fn open_from(
         head.r#ref == branch && repo.is_some_and(|r| source.is_full_name(&r.full_name))
     };
     // One over AGit names its topic there, and no branch.
-    listed(api, target, &query, |other| {
+    let numbers = listed(api, target, &query, |other| {
         !common::is_agit(other) && other.head.as_ref().is_some_and(here)
-    })
-    .await
+    });
+    Ok(numbers.await?.into_iter().map(|n| format!("{target}#{n}")).collect())
 }
 
-/// `owner/name#N` of each pull request of `query` that `is` one looked for: a server that does not
+/// The number of each pull request of `query` that `is` one looked for: a server that does not
 /// know a filter answers with all of them.
 async fn listed(
     api: &Api,
     slug: &RepoSlug,
     query: &RepoListPullRequestsQuery,
     is: impl Fn(&PullRequest) -> bool,
-) -> Result<Vec<String>> {
+) -> Result<Vec<i64>> {
     let found: Vec<PullRequest> =
         api.repo().list_pull_requests(&slug.owner, &slug.name, query).try_collect().await?;
-    Ok(found.iter().filter(|pr| is(pr)).map(|pr| format!("{slug}#{}", pr.number)).collect())
+    Ok(found.iter().filter(|pr| is(pr)).map(|pr| pr.number.get()).collect())
 }
 
 #[cfg(test)]

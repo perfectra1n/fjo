@@ -207,6 +207,20 @@ pub const CASES: &[Case] = &[
         git: checkout,
     },
     Case {
+        argv: &["pr", "merge", "5", "-R", "o/r", "--squash", "-d"],
+        reads: &[
+            ("/api/v1/repos/o/r/pulls/5", PR),
+            ("/api/v1/repos/o/r/branches/feature", r#"{"name":"feature"}"#),
+            ("/api/v1/repos/o/r/pulls", "[]"),
+        ],
+        git: checkout,
+    },
+    Case {
+        argv: &["pr", "merge", "5", "-R", "o/r", "--disable-auto"],
+        reads: &[("/api/v1/repos/o/r/pulls/5", PR)],
+        git: checkout,
+    },
+    Case {
         argv: &["pr", "ready", "5", "-R", "o/r"],
         reads: &[("/api/v1/repos/o/r/pulls/5", PR)],
         git: checkout,

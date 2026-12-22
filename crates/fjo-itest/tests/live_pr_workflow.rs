@@ -577,3 +577,168 @@ fn an_approval_is_dismissed_once_and_restored() {
     assert!(act(&dismiss).stderr.contains("dismissed already"));
     assert_eq!(act(&["undismiss", &n, "--review", &id]).json()["dismissed"], false);
 }
+
+// ------------------------------------------------------------------------------- pr merge ----
+
+/// `fjo <argv> -R <repo>`, in `dir`.
+fn fjo_r(inst: &Instance, repo: &TestRepo<'_>, dir: &Path, argv: &[&str]) -> fjo_itest::Run {
+    let slug = repo.slug();
+    inst.fjo_in(dir, argv.iter().copied().chain(["-R", slug.as_str()]))
+}
+
+/// What is merged is the head that was looked at, in the style asked for and with the message
+/// given; and one that is merged already is no failure.
+#[test]
+fn a_merge_is_the_one_that_was_asked_for() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["pr merge"], hits: ["repoMergePullRequest"]);
+    let repo = TestRepo::create_initialized(inst, "pr-merge");
+    let dir = tempfile::tempdir().expect("a scratch directory");
+    let clone = dir.path().join("clone");
+    let n = open_pull_request(&repo, &clone, "topic", "f.txt").to_string();
+    let merge =
+        |flags: &[&str]| fjo_r(inst, &repo, dir.path(), &[&["pr", "merge", &n], flags].concat());
+    let main = git(&clone, &["rev-parse", "main"]).trim().to_owned();
+
+    merge(&["--squash", "--match-head-commit", &main]).assert_code(1, "not the head");
+    let off = r#"{"allow_merge_commits":false,"allow_rebase_explicit":false}"#;
+    let (code, said) = inst.api("PATCH", &format!("repos/{}", repo.slug()), Some(off));
+    assert_eq!(code, 200, "{said}");
+    merge(&["--merge"]).assert_code(1, "a style that is off").assert_says("it allows -s rebase");
+    // Forgejo would take this one, and never carry it out.
+    merge(&["--merge", "--auto"]).assert_code(1, "the same, later");
+    assert_eq!(pull(&repo, 1)["merged"], false);
+
+    let head = head_sha(&repo, 1);
+    let flags = [
+        "--squash",
+        "--subject",
+        "Add a file (#1)",
+        "-b",
+        "It was missing.",
+        "--match-head-commit",
+    ];
+    merge(&[&flags[..], &[&head[..10]]].concat()).assert_ok("fjo pr merge --squash --subject");
+    git(&clone, &["fetch", "--quiet", "origin"]);
+    let message = git(&clone, &["log", "-1", "--format=%B", "origin/main"]);
+    assert_eq!(message.trim(), "Add a file (#1)\n\nIt was missing.");
+    merge(&["--squash"]).assert_ok("merged already").assert_says("is merged already");
+    merge(&["--squash", "--match-head-commit", &main]).assert_code(1, "not what was merged");
+}
+
+/// Forgejo refuses for a required check, `--admin` goes over that, and a dependency that is still
+/// open is named, which Forgejo itself hides in a 500.
+#[test]
+fn what_holds_a_merge_back_is_said_and_admin_goes_over_the_rule() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["pr merge"], hits: ["repoMergePullRequest", "issueListIssueDependencies"]);
+    let repo = TestRepo::create_initialized(inst, "pr-merge-held");
+    let dir = tempfile::tempdir().expect("a scratch directory");
+    let n = open_pull_request(&repo, &dir.path().join("clone"), "topic", "f.txt").to_string();
+    let merge =
+        |flags: &[&str]| fjo_r(inst, &repo, dir.path(), &[&["pr", "merge", &n], flags].concat());
+    let rule = r#"{"rule_name":"main","enable_status_check":true,"status_check_contexts":["ci"]}"#;
+    let (code, said) = repo.api("POST", "branch_protections", Some(rule));
+    assert_eq!(code, 201, "{said}");
+    let (code, said) = repo.api("POST", "issues", Some(r#"{"title":"first this"}"#));
+    assert_eq!(code, 201, "{said}");
+    let slug = repo.slug();
+    let (owner, name) = slug.split_once('/').expect("owner/name");
+    let on = format!(r#"{{"index":2,"owner":"{owner}","repo":"{name}"}}"#);
+    let (code, said) = repo.api("POST", &format!("issues/{n}/dependencies"), Some(&on));
+    assert_eq!(code, 201, "{said}");
+
+    merge(&["--merge"]).assert_code(1, "ci is missing").assert_says("status checks");
+    merge(&["--merge", "--admin"]).assert_code(1, "a dependency").assert_says("issues/2");
+    assert_eq!(pull(&repo, 1)["merged"], false);
+    let (code, said) = repo.api("PATCH", "issues/2", Some(r#"{"state":"closed"}"#));
+    assert_eq!(code, 201, "{said}");
+    merge(&["--merge", "--admin"]).assert_ok("fjo pr merge --admin");
+    assert_eq!(pull(&repo, 1)["merged"], true);
+}
+
+/// `-d` deletes the branch on the server and here, and lets Forgejo retarget what was stacked on
+/// it. A branch another pull request comes from, or that is protected, is kept.
+#[test]
+fn merging_with_d_keeps_a_branch_that_is_needed() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["pr merge"], hits: ["repoMergePullRequest", "repoGetBranch"]);
+    let repo = TestRepo::create_initialized(inst, "pr-merge-d");
+    let dir = tempfile::tempdir().expect("a scratch directory");
+    let clone = dir.path().join("clone");
+    let merge = |n: i64| fjo_r(inst, &repo, &clone, &["pr", "merge", &n.to_string(), "-d"]);
+    let there = |branch: &str| repo.api("GET", &format!("branches/{branch}"), None).0 == 200;
+    let here = |branch: &str| !git(&clone, &["branch", "--list", branch]).trim().is_empty();
+    let open = |body: &str| {
+        let (code, said) = repo.api("POST", "pulls", Some(body));
+        assert_eq!(code, 201, "{said}");
+        serde_json::from_str::<serde_json::Value>(&said).expect("json")["number"].as_i64()
+    };
+
+    let bottom = open_pull_request(&repo, &clone, "bottom", "a.txt");
+    commit_and_push(&clone, "top", "b.txt", "one\n", "add b.txt");
+    let top = open(r#"{"title":"top","head":"top","base":"bottom"}"#).expect("a number");
+    git(&clone, &["checkout", "--quiet", "bottom"]);
+    merge(bottom).assert_ok("fjo pr merge -d");
+    assert!(!there("bottom") && !here("bottom"), "deleted in both places");
+    assert_eq!(git(&clone, &["branch", "--show-current"]).trim(), "main");
+    let next = pull(&repo, top);
+    assert_eq!(
+        (next["base"]["ref"].as_str(), next["state"].as_str()),
+        (Some("main"), Some("open"))
+    );
+
+    // `top` is the head of two.
+    git(&clone, &["push", "--quiet", "origin", "main:refs/heads/release"]);
+    open(r#"{"title":"for the release","head":"top","base":"release"}"#);
+    merge(top).assert_ok("merged").assert_says("comes from it too");
+    assert!(there("top") && here("top"), "kept in both places");
+
+    let guarded = open_pull_request(&repo, &clone, "guarded", "c.txt");
+    let (code, said) = repo.api("POST", "branch_protections", Some(r#"{"rule_name":"guarded"}"#));
+    assert_eq!(code, 201, "{said}");
+    merge(guarded).assert_ok("merged").assert_says("a protection rule");
+    assert!(there("guarded") && here("guarded"), "kept in both places");
+    assert_eq!(pull(&repo, guarded)["merged"], true);
+}
+
+/// `--auto` says when nothing is left that would make Forgejo merge, and `--disable-auto` takes a
+/// schedule back once.
+#[test]
+fn a_scheduled_merge_says_what_it_waits_for_and_can_be_taken_back() {
+    let inst = instance_or_skip!();
+    cover!(
+        porcelain: ["pr merge"],
+        hits: ["repoMergePullRequest", "repoCancelScheduledAutoMerge"]
+    );
+    let repo = TestRepo::create_initialized(inst, "pr-merge-auto");
+    let dir = tempfile::tempdir().expect("a scratch directory");
+    let n = open_pull_request(&repo, &dir.path().join("clone"), "topic", "f.txt").to_string();
+    let merge =
+        |flags: &[&str]| fjo_r(inst, &repo, dir.path(), &[&["pr", "merge", &n], flags].concat());
+    merge(&["--disable-auto"]).assert_code(1, "nothing to take back").assert_says("is scheduled");
+    merge(&["--auto"]).assert_ok("fjo pr merge --auto").assert_says("requires no checks");
+    merge(&["--auto"]).assert_code(1, "scheduled already").assert_says("--disable-auto");
+    merge(&["--disable-auto"]).assert_ok("fjo pr merge --disable-auto");
+
+    let rule = r#"{"rule_name":"main","enable_status_check":true,"status_check_contexts":["ci"]}"#;
+    let (code, said) = repo.api("POST", "branch_protections", Some(rule));
+    assert_eq!(code, 201, "{said}");
+    let post = |context: &str| {
+        let status = format!(r#"{{"state":"success","context":"{context}"}}"#);
+        let (code, said) =
+            repo.api("POST", &format!("statuses/{}", head_sha(&repo, 1)), Some(&status));
+        assert_eq!(code, 201, "{said}");
+    };
+    post("ci");
+    // It looks for merges to do in the background, after the status is posted.
+    std::thread::sleep(Duration::from_secs(3));
+    merge(&["--auto"]).assert_ok("too late to wait").assert_says("has passed already");
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(pull(&repo, 1)["merged"], false, "nothing makes Forgejo look");
+    post("another");
+    let merged = fjo_itest::eventually(Duration::from_secs(30), || {
+        (pull(&repo, 1)["merged"] == true).then_some(())
+    });
+    assert!(merged.is_some(), "the next check makes it look");
+}

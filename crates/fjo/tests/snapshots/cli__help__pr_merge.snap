@@ -34,14 +34,29 @@ Options:
       --auto
           Merge as soon as every required check has passed
 
+      --disable-auto
+          Take back a merge that --auto scheduled
+
+      --admin
+          Merge though the base branch's protection rule is not met, as an administrator may
+
+      --match-head-commit <SHA>
+          Merge only if this commit is the head
+
   -d, --delete-branch
-          Delete the head branch afterwards
+          Delete the head branch afterwards, here too
 
       --subject <TEXT>
           Merge commit subject. There is no `-t`: that is the global `--template`
 
   -b, --body <TEXT>
-          Merge commit body
+          Body text
+
+  -F, --body-file <FILE>
+          Read the body from a file; `-` reads stdin
+
+  -e, --editor
+          Open the editor on the merge commit's message; its first line is the subject
 
       --commit <SHA>
           The commit on the base branch that already contains this pull request's changes (required

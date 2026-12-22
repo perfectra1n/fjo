@@ -762,6 +762,8 @@ pub enum Holds {
     Notes,
     /// A title on the first line, for `--title`, then a body.
     TitleAndBody,
+    /// The message of a merge: a subject on the first line, for `--subject`, then a body.
+    SubjectAndBody,
     /// The name of a wiki page on the first line, an operand, then the page as it is.
     NameAndPage,
     /// A diff with comments written on it, which no flag reads.
@@ -838,10 +840,12 @@ impl Written {
                 return Some(format!("`--comments-file {path}{flags}` in place of --in-editor"));
             }
             Holds::Body | Holds::Description | Holds::Notes => self.text,
-            Holds::TitleAndBody => {
+            Holds::TitleAndBody | Holds::SubjectAndBody => {
+                let titled =
+                    if self.holds == Holds::SubjectAndBody { "--subject" } else { "--title" };
                 let split = super::split_editor_text(&self.text);
                 if let Some(title) = split.title {
-                    flags = format!("{} ", flag_and_value("--title", &title));
+                    flags = format!("{} ", flag_and_value(titled, &title));
                 }
                 split.body.unwrap_or_default()
             }

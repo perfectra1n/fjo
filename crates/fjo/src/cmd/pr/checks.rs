@@ -359,7 +359,7 @@ async fn status_for(api: &Api, found: &common::Found, wanted: bool) -> Option<Re
 
 /// The commit the checks are attached to. A head the server reports without a well-formed id has
 /// nothing to look checks up for.
-fn head_sha(pr: &forgejo_model::PullRequest) -> Option<CommitSha> {
+pub(super) fn head_sha(pr: &PullRequest) -> Option<CommitSha> {
     pr.head.as_ref().and_then(|h| h.sha.parse().ok())
 }
 
