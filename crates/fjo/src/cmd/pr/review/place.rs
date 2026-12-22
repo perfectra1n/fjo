@@ -96,8 +96,14 @@ impl Shown {
         LineComment { path, line, body, side }: &LineComment,
     ) -> Result<CreatePullReviewComment> {
         let (n, side) = (found.pr.number, *side);
-        let new = self.files.iter().find(|f| f.new == *path);
-        let old = self.files.iter().find(|f| f.old == *path);
+        // A name can be of two files, one renamed or deleted and one added in its place: the one
+        // that has the side is meant.
+        let named = |name: fn(&Section) -> &String, without: Change| {
+            let has = || self.files.iter().filter(|f| name(f) == path);
+            has().find(|f| f.change != without).or_else(|| has().next())
+        };
+        let new = named(|f| &f.new, Change::Deleted);
+        let old = named(|f| &f.old, Change::Added);
         let file = match side {
             Side::New => new.or(old),
             Side::Old => old.or(new),
@@ -283,6 +289,25 @@ mod tests {
         ] {
             let said = placed(flag, spec).unwrap_err();
             assert!(said.contains(why), "{flag} {spec}: {said}");
+        }
+    }
+
+    /// Bug this prevents: "#42 adds a.txt, so it has no old lines" of a file that was moved away and
+    /// replaced, as the new one is first in the diff.
+    #[test]
+    fn of_two_files_of_one_name_the_one_with_that_side_is_meant() {
+        let added = "diff --git a/a b/a\nnew file mode 100644\n--- /dev/null\n+++ b/a\n\
+                     @@ -0,0 +1 @@\n+new\n";
+        let moved = "diff --git a/a b/b\nrename from a\nrename to b\n--- a/a\n+++ b/b\n\
+                     @@ -7 +7 @@\n-was\n+is\n";
+        let gone = "diff --git a/a b/a\ndeleted file mode 120000\n--- a/a\n+++ /dev/null\n\
+                    @@ -7 +0,0 @@\n-was\n";
+        for diff in [[added, moved], [moved, added], [added, gone], [gone, added]] {
+            let shown = Shown::of_diff(None, &diff.concat());
+            let on = |flag, spec| shown.place(&found(), &[comment(flag, spec)]).unwrap()[0].clone();
+            assert_eq!(on("--line", "a:1=x").new_position, Some(1));
+            let old = on("--old-line", "a:7=x");
+            assert_eq!((old.path.as_deref(), old.old_position), (Some("a"), Some(7)));
         }
     }
 
