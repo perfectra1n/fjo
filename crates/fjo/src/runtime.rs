@@ -1431,9 +1431,6 @@ pub mod testing {
         fn current_branch(&self) -> Result<Option<String>> {
             self.fake().current_branch()
         }
-        fn remote_head(&self, remote: &str) -> Result<Option<String>> {
-            self.fake().remote_head(remote)
-        }
     }
 
     pub(super) fn runtime(seam: Seam) -> Result<Runtime> {

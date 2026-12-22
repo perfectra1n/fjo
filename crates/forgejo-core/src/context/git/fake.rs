@@ -56,7 +56,6 @@ pub struct FakeGit {
     branch: Option<String>,
     /// What `git rev-parse --show-prefix` prints in a repository.
     prefix: String,
-    remote_heads: BTreeMap<String, String>,
     /// What `git ls-remote <remote> <ref>` advertises, by ref: one id per call, in order, the
     /// last repeated — so a test can stage a ref that moves between two calls.
     advertised: Rc<RefCell<BTreeMap<String, VecDeque<String>>>>,
@@ -149,12 +148,6 @@ impl FakeGit {
     #[must_use]
     pub fn with_branch(mut self, name: &str) -> Self {
         self.branch = Some(name.to_owned());
-        self
-    }
-
-    #[must_use]
-    pub fn with_remote_head(mut self, remote: &str, branch: &str) -> Self {
-        self.remote_heads.insert(remote.to_owned(), branch.to_owned());
         self
     }
 
@@ -569,10 +562,6 @@ impl GitCtx for FakeGit {
 
     fn current_branch(&self) -> Result<Option<String>> {
         Ok(self.branch.clone())
-    }
-
-    fn remote_head(&self, remote: &str) -> Result<Option<String>> {
-        Ok(self.remote_heads.get(remote).cloned())
     }
 }
 

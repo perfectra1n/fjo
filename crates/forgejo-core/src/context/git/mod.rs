@@ -185,11 +185,6 @@ pub trait GitCtx {
     /// `git branch --show-current`. `None` on a detached HEAD.
     fn current_branch(&self) -> Result<Option<String>>;
 
-    /// `git symbolic-ref refs/remotes/<remote>/HEAD`, reduced to the branch name.
-    /// `None` when the ref is absent, which is the common case until someone runs
-    /// `git remote set-head`.
-    fn remote_head(&self, remote: &str) -> Result<Option<String>>;
-
     /// The git release underneath, from `git version`; `None` when the answer does not parse.
     /// Asked only by what adapts to an older git (a dry run's `fetch` and `status`).
     fn git_version(&self) -> Option<GitVersion> {
@@ -465,39 +460,11 @@ pub trait GitCtx {
         Ok(out.ok)
     }
 
-    /// The branches checked out in any worktree of this clone, the main one included (`git
-    /// worktree list --porcelain`): what git refuses to check out a second time, and whose ref
-    /// moves a work tree when it moves.
-    fn checked_out_branches(&self) -> Result<Vec<String>> {
-        let out = self.stdout_of(&["worktree", "list", "--porcelain"])?;
-        Ok(out
-            .lines()
-            .filter_map(|l| l.strip_prefix("branch refs/heads/"))
-            .map(str::to_owned)
-            .collect())
-    }
-
-    /// The worktree of this clone `branch` is checked out in, the main one included, if any: its
-    /// path, from `git worktree list --porcelain`. What a refusal over a branch git will not check
-    /// out twice names.
-    fn worktree_of(&self, branch: &str) -> Result<Option<PathBuf>> {
-        let out = self.stdout_of(&["worktree", "list", "--porcelain"])?;
-        let mut path = None;
-        for line in out.lines() {
-            if let Some(p) = line.strip_prefix("worktree ") {
-                path = Some(PathBuf::from(p));
-            } else if line.strip_prefix("branch refs/heads/") == Some(branch) {
-                return Ok(path);
-            }
-        }
-        Ok(None)
-    }
-
     /// The worktree `branch` is in use in, if any, by git's own reckoning (`find_shared_symref`):
     /// checked out there, or the branch a rebase stopped there will move (`rebase-merge` or
     /// `rebase-apply`'s `head-name`), or the one a bisect there started from (`BISECT_START`).
-    /// A rebase or a bisect leaves `HEAD` detached, so [`GitCtx::worktree_of`] misses them, and
-    /// git still refuses to move or delete the branch. What every refusal over a branch another
+    /// A rebase or a bisect leaves `HEAD` detached, so `git worktree list` misses them,
+    /// and git still refuses to move or delete the branch. What every refusal over a branch another
     /// worktree holds asks.
     fn branch_in_use(&self, branch: &str) -> Result<Option<PathBuf>> {
         let out = self.stdout_of(&["worktree", "list", "--porcelain"])?;
@@ -541,13 +508,6 @@ pub trait GitCtx {
         }
         let dir = self.try_run(&["rev-parse", "--absolute-git-dir"])?;
         Ok(dir.ok && Path::new(dir.stdout.trim_end()).join("sequencer").is_dir())
-    }
-
-    /// `git reset --hard <target>`. Destroys uncommitted work — check [`GitCtx::is_clean`]
-    /// first, because nobody who passes a `--force` flag about *branch history* means "and
-    /// also delete the file I am editing".
-    fn reset_hard(&self, target: &str) -> Result<()> {
-        self.run(&["reset", "--hard", target]).map(|_| ())
     }
 
     /// `git worktree add [--detach] <path> <rev>`.

@@ -450,10 +450,6 @@ impl<G: GitCtx> GitCtx for DryRunGit<G> {
     fn current_branch(&self) -> Result<Option<String>> {
         self.inner.current_branch()
     }
-
-    fn remote_head(&self, remote: &str) -> Result<Option<String>> {
-        self.inner.remote_head(remote)
-    }
 }
 
 pub use crate::context::git::GitVersion;

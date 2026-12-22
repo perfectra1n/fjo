@@ -229,16 +229,6 @@ impl GitCtx for GitCli {
         let name = out.stdout.trim();
         Ok(if out.ok && !name.is_empty() { Some(name.to_owned()) } else { None })
     }
-
-    fn remote_head(&self, remote: &str) -> Result<Option<String>> {
-        let refname = format!("refs/remotes/{remote}/HEAD");
-        let out = self.try_run(&["symbolic-ref", &refname])?;
-        if !out.ok {
-            return Ok(None);
-        }
-        // refs/remotes/origin/main -> main
-        Ok(out.stdout.trim().rsplit('/').next().filter(|s| !s.is_empty()).map(str::to_owned))
-    }
 }
 
 /// `git` itself could not be started. Distinguished from "git ran and refused", because the
@@ -523,7 +513,6 @@ mod tests {
             .unwrap();
         assert!(!rebase.status.success(), "stopped on the conflict");
         let git = GitCli::in_dir(&root);
-        assert_eq!(git.worktree_of("topic").unwrap(), None, "HEAD is detached there");
         let at = git.branch_in_use("topic").unwrap().map(|p| p.canonicalize().unwrap());
         assert_eq!(at, Some(other.canonicalize().unwrap()));
         assert_eq!(
@@ -579,30 +568,6 @@ mod tests {
         assert!(git.update_ref("refs/heads/x", &b, Some(&b)).is_err(), "x is not at b");
         git.update_ref("refs/heads/x", &b, Some(&a)).expect("x is at a");
         assert_eq!(git.ref_id("refs/heads/x").unwrap().as_deref(), Some(b.as_str()));
-    }
-
-    /// Every branch checked out in any worktree of the clone, the main one included, from
-    /// `git worktree list --porcelain`; a detached worktree has none.
-    #[test]
-    fn checked_out_branches_cover_every_worktree() {
-        let repo = tempfile::tempdir().expect("a scratch directory");
-        let root = repo.path().join("main");
-        std::fs::create_dir(&root).unwrap();
-        git_ok(&root, &["init", "-q", "-b", "main"]);
-        std::fs::write(root.join("a"), "a\n").expect("a");
-        git_ok(&root, &["add", "a"]);
-        git_ok(&root, &["commit", "-q", "-m", "a"]);
-        let other = repo.path().join("other");
-        let detached = repo.path().join("detached");
-        git_ok(&root, &["worktree", "add", "-q", "-b", "feature/x", other.to_str().unwrap()]);
-        git_ok(&root, &["worktree", "add", "-q", "--detach", detached.to_str().unwrap()]);
-        let git = GitCli::in_dir(&root);
-        assert_eq!(git.checked_out_branches().unwrap(), ["main", "feature/x"]);
-        // And where each is: what a refusal names.
-        let at = |b: &str| git.worktree_of(b).unwrap().map(|p| p.canonicalize().unwrap());
-        assert_eq!(at("feature/x"), Some(other.canonicalize().unwrap()));
-        assert_eq!(at("main"), Some(root.canonicalize().unwrap()));
-        assert_eq!(at("feature"), None, "a prefix of a checked-out branch is not one");
     }
 
     #[test]
