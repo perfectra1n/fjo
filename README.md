@@ -306,6 +306,7 @@ CI also checks code-quality counts, startup time, and binary size. When a count 
 
 ## Documentation
 
+- [Upgrading](docs/upgrading.md)
 - [API layers](docs/layers.md)
 - [OAuth login](docs/oauth.md)
 - [Output and exit codes](docs/output.md)
