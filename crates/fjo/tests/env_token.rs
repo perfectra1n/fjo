@@ -657,3 +657,214 @@ fn a_pasted_repository_on_an_unknown_host_is_refused_even_with_a_token() {
     assert!(said.contains("FJO_TOKEN"), "{said}");
     assert_eq!(world.receivers(), []);
 }
+
+/// Bug this prevents: with `FJO_HOST` naming one instance and the repository another, the
+/// command reading, or deleting from, the repository of that name on the first.
+#[test]
+fn a_repository_on_another_instance_than_the_named_one_is_refused_before_any_request() {
+    let world = World::new(Layout::OwnAddress);
+    let named = format!("{}/o/r", world.other.url());
+    let commands: &[&[&str]] = &[
+        &["run", "delete", "#7", "--yes"],
+        &["issue", "view", "1"],
+        &["api", "repos/{owner}/{repo}"],
+        &["raw", "repo", "get"],
+    ];
+    let tell_git = |key: &str, value: &str| {
+        let done = std::process::Command::new("git")
+            .current_dir(world.checkout.path())
+            .args(["config", key, value])
+            .status()
+            .expect("git runs");
+        assert!(done.success());
+    };
+    let command = |args: &[&str]| {
+        let mut c =
+            world.command(&world.unreadable, Way::ActiveHost, false, Some("env"), Whose::Users);
+        c.args(args).env("FJO_HOST", world.active.url());
+        c
+    };
+    let refused = |mut c: Command, by: &str| {
+        let out = c.output().expect("runs");
+        let said = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert_eq!(out.status.code(), Some(2), "{c:?}: {said}");
+        assert!(said.contains(by) && said.contains(&world.other.name()), "{c:?}: {said}");
+        assert_eq!(world.receivers(), [], "{c:?}");
+    };
+    for args in commands {
+        for var in ["FJO_REPO", "FORGEJO_REPO"] {
+            let mut c = command(args);
+            c.env(var, &named);
+            refused(c, var);
+        }
+        let mut flag = command(args);
+        flag.args(["-R", &named]);
+        refused(flag, "-R");
+        // As `fjo repo set-default` writes it.
+        tell_git("remote.origin.fjo-resolved", &named);
+        let mut c = command(args);
+        c.current_dir(world.checkout.path());
+        refused(c, "fjo-resolved");
+    }
+    // A checkout alone, whose repository is on the other instance too.
+    tell_git("remote.origin.url", &format!("{named}.git"));
+    for pin in ["base", "p/q"] {
+        tell_git("remote.origin.fjo-resolved", pin);
+        for args in commands {
+            let mut c = command(args);
+            c.current_dir(world.checkout.path());
+            refused(c, "origin");
+        }
+    }
+    // One that needs no repository does not mind where it is run.
+    let mut c = command(&["raw", "repo", "get", "o", "r"]);
+    c.current_dir(world.checkout.path()).assert().success();
+    assert_eq!(world.receivers(), [On::Active]);
+    // Given in full, the operation does not ask which repository this is about.
+    // Nor does a preview of it, which refuses what the real run refuses and nothing else.
+    for from in ["FJO_REPO", "-R"] {
+        for (words, accepted) in [(&["o", "r"][..], true), (&[], false)] {
+            for dry_run in [false, true] {
+                let mut c = command(&["raw", "repo", "get"]);
+                c.args(words).args(dry_run.then_some("--dry-run"));
+                match from {
+                    "-R" => c.args(["-R", &named]),
+                    var => c.env(var, &named),
+                };
+                let out = c.output().expect("runs");
+                let said = String::from_utf8_lossy(&out.stderr).into_owned();
+                assert_eq!(out.status.success(), accepted, "{c:?}: {said}");
+                let asked = if accepted && !dry_run { vec![On::Active] } else { vec![] };
+                assert_eq!(world.receivers(), asked, "{c:?}");
+            }
+        }
+    }
+    let mut c = command(&["raw", "repo", "get", "o", "r"]);
+    c.env("FJO_REPO", &named).assert().success();
+    assert_eq!(world.receivers(), [On::Active]);
+}
+
+/// Bug this prevents: `repo set-default p/q --host B` in a checkout of A writing a bare `p/q`, which
+/// every later command there reads as A's repository of that name.
+#[test]
+fn a_default_is_saved_only_for_the_instance_it_is_on() {
+    let world = World::new(Layout::OwnAddress);
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(world.checkout.path())
+            .args(args)
+            .output()
+            .expect("git runs");
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+    let other = world.other.url();
+    let set_default = |on: &Instance| {
+        let mut c = world.command(&world.hosts, Way::Remote, false, Some("env"), Whose::Users);
+        c.args(["repo", "set-default", "p/q", "--host", &on.url()]);
+        let out = c.output().expect("runs");
+        let said = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert_eq!(world.receivers(), [], "nothing has to be asked");
+        let saved = git(&["config", "remote.origin.fjo-resolved"]);
+        if !saved.is_empty() {
+            let mut c = world.command(&world.hosts, Way::Remote, false, Some("env"), Whose::Users);
+            c.args(["raw", "repo", "get"]).assert().success();
+            let asked = if on.name() == world.other.name() { On::Other } else { On::Active };
+            assert_eq!(world.receivers(), [asked], "{saved} is read back where it was saved for");
+        }
+        let _ = git(&["config", "--unset", "remote.origin.fjo-resolved"]);
+        (out.status.code(), saved, said)
+    };
+    let qualified = |on: &Instance| format!("{}/p/q", on.name());
+    for (remote, on_active, on_other) in [
+        // On one of the two: a name for it, and none for the other one.
+        (format!("{other}/o/r.git"), None, Some("p/q".to_owned())),
+        // On neither: for a host fjo does not know there is no telling the repository.
+        ("https://unknown.example/o/r.git".to_owned(), None, None),
+        // An SSH alias does not say, so what is saved does.
+        (
+            "git@work-forge:o/r.git".to_owned(),
+            Some(qualified(&world.active)),
+            Some(qualified(&world.other)),
+        ),
+    ] {
+        git(&["config", "remote.origin.url", &remote]);
+        for (on, expected) in [(&world.active, &on_active), (&world.other, &on_other)] {
+            let (code, saved, said) = set_default(on);
+            assert_eq!(code, Some(if expected.is_some() { 0 } else { 2 }), "{remote}: {said}");
+            assert_eq!(&saved, expected.as_deref().unwrap_or(""), "{remote}: {said}");
+            if expected.is_none() {
+                assert!(said.contains("origin is on") && said.contains(&on.name()), "{said}");
+            }
+        }
+    }
+
+    // With a better remote on the active instance, the name alone would be read there.
+    git(&["config", "remote.origin.url", &format!("{}/o/r.git", world.active.url())]);
+    git(&["remote", "add", "backup", &format!("{other}/o/r.git")]);
+    let run = |words: &[&str]| {
+        let mut c = world.command(&world.hosts, Way::Remote, false, Some("env"), Whose::Users);
+        let out = c.args(words).output().expect("runs");
+        assert!(out.status.success(), "{words:?}: {out:?}");
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    let warned = "no remote of this checkout is";
+    assert!(run(&["repo", "set-default", "p/q", "--host", &other]).contains(warned));
+    assert_eq!(git(&["config", "remote.backup.fjo-resolved"]), qualified(&world.other));
+    run(&["raw", "repo", "get"]);
+    assert_eq!(world.receivers(), [On::Other]);
+    assert!(!run(&["repo", "set-default", "o/r", "--host", &other]).contains(warned));
+    assert_eq!(git(&["config", "remote.backup.fjo-resolved"]), "base");
+
+    // An SSH URL is on both, as they share a hostname: what is saved must say which.
+    git(&["remote", "remove", "backup"]);
+    git(&["config", "remote.origin.url", "git@127.0.0.1:o/r.git"]);
+    for (on, asked) in [(&world.active, On::Active), (&world.other, On::Other)] {
+        run(&["repo", "set-default", "o/r", "--host", &on.url()]);
+        run(&["raw", "repo", "get"]);
+        assert_eq!(world.receivers(), [asked]);
+        git(&["config", "--unset", "remote.origin.fjo-resolved"]);
+    }
+}
+
+/// Bug this prevents: a workflow that sets `FORGEJO_HOST` to the instance's public address
+/// refused in the job's own checkout, which the runner made over another. The token made for the
+/// job goes to the address the job runs on all the same.
+#[test]
+fn a_jobs_checkout_is_its_repository_under_the_instances_other_address() {
+    let world = World::new(Layout::OwnAddress);
+    let job = format!("{}/o/r", world.job.url());
+    let out = std::process::Command::new("git")
+        .current_dir(world.checkout.path())
+        .args(["config", "remote.origin.url", &job])
+        .status()
+        .expect("git runs");
+    assert!(out.success());
+    for (repository, whose, asked) in [
+        (Some("o/r"), Whose::Users, vec![On::Other]),
+        (Some("o/other"), Whose::Users, vec![]),
+        (None, Whose::Users, vec![]),
+        (Some("o/r"), Whose::TheJobs, vec![]),
+    ] {
+        let mut c = world.command(&world.hosts, Way::Remote, true, Some("env"), whose);
+        c.env("FORGEJO_HOST", world.other.url());
+        if let Some(repository) = repository {
+            c.env("GITHUB_REPOSITORY", repository);
+        }
+        let out = c.args(["raw", "repo", "get"]).output().expect("runs");
+        assert_eq!(out.status.success(), !asked.is_empty(), "{repository:?} {whose:?}: {out:?}");
+        assert_eq!(world.receivers(), asked, "{repository:?} {whose:?}");
+    }
+    // What goes by the remotes themselves reads them the same way.
+    let mut c = world.command(&world.hosts, Way::Remote, true, Some("env"), Whose::Users);
+    c.env("FORGEJO_HOST", world.other.url()).env("GITHUB_REPOSITORY", "o/r");
+    let out = c.args(["repo", "set-default", "o/r"]).output().expect("runs");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success() && !said.contains("no remote of this checkout is"), "{said}");
+    // So its branch is the repository's when `-R` names it.
+    let mut c = world.command(&world.hosts, Way::Remote, true, Some("env"), Whose::Users);
+    c.env("FORGEJO_HOST", world.other.url()).env("GITHUB_REPOSITORY", "o/r");
+    let out = c.args(["api", "repos/{owner}/{repo}/branches/{branch}", "-R", "o/r"]).output();
+    let out = out.expect("runs");
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(world.receivers(), [On::Other]);
+}

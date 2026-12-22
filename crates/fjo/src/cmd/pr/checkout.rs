@@ -19,13 +19,15 @@
 use std::path::Path;
 
 use clap::Args as ClapArgs;
+use forgejo_core::Result;
 use forgejo_core::context::git::{Checkout, FetchSpec, GitCtx};
 use forgejo_core::types::RepoSlug;
-use forgejo_core::{Error, ErrorKind, Result};
 use forgejo_model::PullRequest;
 
 use super::common;
+use crate::args::PrSelector;
 use crate::cmd::support;
+use crate::cmd::support::usage;
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -43,7 +45,7 @@ the base repository. Use -f to force checkout; --force is a separate global opti
 pub struct Args {
     /// Pull request number, URL, or branch
     #[arg(value_name = "PR")]
-    pub pr: Option<String>,
+    pub pr: Option<PrSelector>,
 
     /// Local branch name. Defaults to the pull request's head branch, or `pr/<number>`
     #[arg(short = 'b', long, value_name = "NAME")]
@@ -71,15 +73,15 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         let rt = Runtime::new(globals)?;
         forgejo_core::context::require_git_repo(rt.git())?;
         let api = support::api(&rt);
-        let found = common::find(&rt, globals, &api, args.pr.as_deref()).await?;
+        let found = common::find(&rt, globals, &api, args.pr.as_ref()).await?;
         let remote =
             crate::cmd::repo::remote_for(&rt, &found.slug).ok().flatten().ok_or_else(|| {
-                Error::new(ErrorKind::Usage(format!(
+                usage(format!(
                     "no git remote in this checkout points at {}, and that is where \
                      refs/pull/{}/head lives; add one with `git remote add upstream <url>`",
                     found.slug,
                     found.index()
-                )))
+                ))
             })?;
         checkout(&rt, args, &remote, &found.slug, &found.pr)
     })
@@ -182,11 +184,11 @@ fn fetch_head_commit(
                 return Ok(commit);
             }
         }
-        return Err(Error::new(ErrorKind::Usage(format!(
+        return Err(usage(format!(
             "could not resolve the pull request's head commit (it may have just been \
              force-pushed); retry `fjo pr checkout {}`",
             pr.number.get()
-        ))));
+        )));
     }
     let from_api = pr.head.as_ref().map(|h| h.sha.as_str()).filter(|sha| !sha.is_empty());
     if let Some(sha) = from_api {
@@ -195,11 +197,11 @@ fn fetch_head_commit(
             return Ok(commit);
         }
     }
-    Err(Error::new(ErrorKind::Usage(format!(
+    Err(usage(format!(
         "could not resolve the pull request's head commit: {remote} advertises no {pull_ref}, and \
          the commit the server reports for #{} is not in this checkout after fetching",
         pr.number.get()
-    ))))
+    )))
 }
 
 /// Fetching over an existing branch that has diverged loses commits. So the head is fetched
@@ -209,10 +211,10 @@ fn guard_existing_branch(git: &dyn GitCtx, branch: &str, head: &str, index: i64)
     if git.is_ancestor(branch, head)? {
         return Ok(());
     }
-    Err(Error::new(ErrorKind::Usage(format!(
+    Err(usage(format!(
         "local branch {branch} already exists and has commits #{index} does not; pass -f to reset \
          it to the pull request's tip, or -b <name> to check out under another name"
-    ))))
+    )))
 }
 
 fn post(rt: &Runtime, git: &dyn GitCtx, args: &Args) -> Result<()> {
@@ -309,6 +311,17 @@ mod tests {
         assert!(!common::head_in_repo(&slug, &pr("tabs", Some("alice/proj"), 0)), "a fork");
         assert!(!common::head_in_repo(&slug, &pr("tabs", None, 0)), "a deleted fork");
         assert!(!common::head_in_repo(&slug, &pr("", None, 1)), "AGit");
+    }
+
+    /// Bug this prevents: a pull request from the repository itself being taken for a fork
+    /// when `-R` (or the remote) spells the owner in another case — so no push is configured,
+    /// and the checkout says the branch came from somewhere else. Forgejo's names are
+    /// case-insensitive.
+    #[test]
+    fn the_head_repository_is_compared_ignoring_case() {
+        let slug = RepoSlug::new("Them", "Proj");
+        assert!(common::head_in_repo(&slug, &pr("tabs", Some("them/proj"), 0)));
+        assert!(!common::head_in_repo(&slug, &pr("tabs", Some("them/proj2"), 0)));
     }
 
     #[test]

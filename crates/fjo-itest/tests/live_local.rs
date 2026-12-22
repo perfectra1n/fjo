@@ -1050,13 +1050,21 @@ const RELEASED_SHA256: &str = "f44e09d3f876aa857285d001a9b801fda310723a92fe34dc3
 #[test]
 #[cfg(all(unix, debug_assertions))]
 fn upgrade_replaces_the_binary_and_keeps_the_instance_token_to_itself() {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     let inst = instance_or_skip!();
     cover!(porcelain: ["upgrade"]);
 
-    // A copy, in a directory of its own beside the build: the shared binary must survive this
-    // test, and it is too large to put in a temporary directory that may be memory.
+    // A second name for the built binary, in a directory of its own beside the build: the
+    // shared binary must survive this test, and it is too large to put in a temporary directory
+    // that may be memory. `fjo upgrade` replaces the name by a rename, so the build's own file is
+    // never written.
+    //
+    // A hard link and not a copy. Copying holds a write descriptor on the new file, and the other
+    // tests in this process are starting children all the while: one forked in that window keeps
+    // the descriptor until its own `exec`, and until then running the copy fails with "Text file
+    // busy" (ETXTBSY). Renaming a finished copy into place would not help, since the descriptor
+    // is on the file and not the name. A link opens nothing for writing, so there is no window.
     let built = fjo_itest::fjo_bin();
     let dir = built
         .parent()
@@ -1066,7 +1074,14 @@ fn upgrade_replaces_the_binary_and_keeps_the_instance_token_to_itself() {
     std::fs::create_dir_all(dir.join("bin")).expect("a scratch install directory");
     std::fs::create_dir_all(dir.join("home")).expect("a scratch home directory");
     let exe = dir.join("bin").join("fjo");
-    std::fs::copy(&built, &exe).expect("copy the built fjo");
+    std::fs::hard_link(&built, &exe).expect("link the built fjo beside it");
+    // The file as it is now: a link shares it with the build, so "unchanged" is "the same file,
+    // not written since", rather than a comparison with the build's copy.
+    let identity = |path: &std::path::Path| {
+        let meta = std::fs::metadata(path).expect("stat");
+        (meta.ino(), meta.len(), meta.modified().expect("an mtime"))
+    };
+    let original = identity(&exe);
 
     let stub = release_stub::Stub::start();
     stub.serve(
@@ -1107,11 +1122,7 @@ fn upgrade_replaces_the_binary_and_keeps_the_instance_token_to_itself() {
     assert_eq!(report["target_version"], "9.9.9", "the newest release of fjo: {report}");
     let platform = report["platform"].as_str().expect("a target triple").to_owned();
     let current = report["current_version"].as_str().expect("a version").to_owned();
-    assert_eq!(
-        std::fs::metadata(&exe).expect("stat").len(),
-        std::fs::metadata(&built).expect("stat").len(),
-        "--check changed the binary"
-    );
+    assert_eq!(identity(&exe), original, "--check changed the binary");
 
     let asset = format!("fjo-v9.9.9-{platform}");
     stub.serve(&format!("/dl/v9.9.9/{asset}"), RELEASED_BINARY);
@@ -1130,6 +1141,7 @@ fn upgrade_replaces_the_binary_and_keeps_the_instance_token_to_itself() {
         .map(|e| e.expect("an entry").file_name().to_string_lossy().into_owned())
         .collect();
     assert_eq!(left, ["fjo"], "a staging file was left beside the binary");
+    assert_eq!(identity(&built), original, "the upgrade wrote into the build's own binary");
 
     // The token is a live credential for `inst`. It was in the environment of both runs, and
     // neither it nor the host it belongs to may appear in anything sent to the release server.

@@ -9,5 +9,5 @@ error: request conflicts with the current state (HTTP 409)
 
 what to do:
   resolve the conflict described in the server message before retrying.
-  1. fjo api -X POST repos/perf3ct/fjo/pulls/12/merge  (inspect the request response)
+  1. fjo api repos/perf3ct/fjo/pulls/12  (read the current state)
   2. correct the reported conflict, then retry

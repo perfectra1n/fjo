@@ -20,8 +20,8 @@ impl super::Issue<'_> {
     ) -> Result<Vec<forgejo_model::Label>> {
         let req = Request::post(format!(
             "/repos/{}/{}/issues/{}/labels",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             index
         ))
         .scope("write:issue")
@@ -40,10 +40,10 @@ impl super::Issue<'_> {
     ) -> Result<()> {
         let req = Request::put(format!(
             "/repos/{}/{}/issues/{}/subscriptions/{}",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             index,
-            encode::seg(user)
+            encode::seg(user)?
         ))
         .scope("write:issue");
         self.client.empty(req).await
@@ -60,8 +60,8 @@ impl super::Issue<'_> {
     ) -> Result<forgejo_model::TrackedTime> {
         let req = Request::post(format!(
             "/repos/{}/{}/issues/{}/times",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             index
         ))
         .scope("write:issue")

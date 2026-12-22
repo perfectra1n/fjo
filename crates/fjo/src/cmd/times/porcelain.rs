@@ -341,10 +341,7 @@ impl BodyOpts {
 /// `-` is stdin; anything else is a path.
 pub fn read_file(path: &str) -> Result<String> {
     if path == "-" {
-        let mut buf = String::new();
-        std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf)
-            .map_err(|e| usage(format!("--body-file -: could not read stdin: {e}")))?;
-        return Ok(buf);
+        return crate::cmd::support::read_stdin("--body-file -", &mut std::io::stdin());
     }
     std::fs::read_to_string(path).map_err(|e| usage(format!("--body-file {path}: {e}")))
 }
@@ -357,29 +354,6 @@ pub fn edit(rt: &Runtime, initial: &str, ext: &str) -> Result<String> {
         initial,
         ext,
     )
-}
-
-// ---------------------------------------------------------------------------------------- @me
-
-/// Resolve `@me` to the authenticated user, leaving any other name alone.
-pub async fn resolve_user(rt: &Runtime, name: &str) -> Result<String> {
-    if name != "@me" {
-        return Ok(name.to_owned());
-    }
-    me(rt).await
-}
-
-/// The authenticated user's login, by asking the server.
-///
-/// One `GET /user` every time, on purpose. The login recorded in `hosts.toml` is *fjo's name for
-/// a credential*, not a verified identity: a rotated token, or a `$FORGEJO_TOKEN` exported against
-/// a host whose entry names somebody else, and `@me` would quietly resolve to the wrong person.
-/// `times add --user @me` writes a timesheet entry, so that is a wrong row under a real name
-/// rather than a cosmetic slip. The request is also the only thing that proves the token still
-/// works before a mutation is attempted.
-pub async fn me(rt: &Runtime) -> Result<String> {
-    let api = forgejo_client::Api::new(rt.client().clone());
-    Ok(api.user().get_current().await?.login)
 }
 
 /// Test scaffolding shared by the seven groups' unit tests.

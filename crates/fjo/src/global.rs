@@ -33,6 +33,8 @@ use forgejo_core::config::ColorPref;
 use forgejo_core::error::{Result, usage};
 use forgejo_core::types::RepoRef;
 
+use crate::args::Refusal;
+
 pub use crate::cmd::policy::Effect;
 pub use crate::session::Report;
 
@@ -132,14 +134,16 @@ impl Page {
 }
 
 impl FromStr for Page {
-    type Err = String;
+    type Err = Refusal;
 
     fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
-        s.parse::<NonZeroU32>().map(Self).map_err(|e| match e.kind() {
-            std::num::IntErrorKind::PosOverflow => {
-                format!("{s} is too large for a page number; the largest is {}", u32::MAX)
-            }
-            _ => format!("{s:?} is not a page number; pages start at 1"),
+        s.parse::<NonZeroU32>().map(Self).map_err(|e| {
+            Refusal::new(match e.kind() {
+                std::num::IntErrorKind::PosOverflow => {
+                    format!("{s} is too large for a page number; the largest is {}", u32::MAX)
+                }
+                _ => format!("{s:?} is not a page number; pages start at 1"),
+            })
         })
     }
 }
@@ -156,12 +160,12 @@ impl WorkDir {
 }
 
 impl FromStr for WorkDir {
-    type Err = String;
+    type Err = Refusal;
 
     fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
         let path = PathBuf::from(s);
         if !path.is_dir() {
-            return Err(format!("{s} is not a directory"));
+            return Err(Refusal::new(format!("{s} is not a directory")));
         }
         // `std::path::absolute`, and nothing more. Not `canonicalize`: on Windows it answers
         // with a `\\?\` verbatim path, which `git` and most programs given it as a working
@@ -172,7 +176,7 @@ impl FromStr for WorkDir {
         // to resolve, exactly as `is_dir` did; on Windows it normalises, as Windows itself does.
         // Absolute is all a working directory needs, for a relative path to be joined onto it
         // only once.
-        std::path::absolute(&path).map(Self).map_err(|e| format!("{s}: {e}"))
+        std::path::absolute(&path).map(Self).map_err(|e| Refusal::new(format!("{s}: {e}")))
     }
 }
 
@@ -425,7 +429,7 @@ pub fn args(taken: &BTreeSet<String>) -> Vec<Arg> {
         Arg::new(REPO)
             .value_name("OWNER/NAME")
             .action(ArgAction::Set)
-            .value_parser(value_parser!(RepoRef))
+            .value_parser(crate::args::refusing::<RepoRef>)
             .help("Repository to act on: owner/name, host/owner/name, or a URL"),
         "repo",
         Some('R'),
@@ -480,6 +484,7 @@ pub fn args(taken: &BTreeSet<String>) -> Vec<Arg> {
     push(named(
         Arg::new(SUDO)
             .value_name("USER")
+            .value_parser(crate::args::account_name)
             .action(ArgAction::Set)
             .help("Act as another user (admin only)"),
         "sudo",
@@ -867,7 +872,7 @@ mod tests {
         assert_eq!(page("3").items_before(30), 60);
         assert!(Page::from_str("0").is_err());
         // "pages start at 1" is no answer to a number that is simply too big.
-        let e = Page::from_str("4294967296").unwrap_err();
+        let e = Page::from_str("4294967296").unwrap_err().to_string();
         assert!(e.contains("too large") && !e.contains("start at 1"), "{e}");
     }
 

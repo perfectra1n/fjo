@@ -1,0 +1,10 @@
+---
+source: crates/fjo/tests/cli.rs
+expression: shown
+---
+exit Some(2)
+error: "nope" is not a date; write it as YYYY-MM-DD (e.g. 2026-12-31) or as a full RFC 3339 timestamp
+
+what to do:
+  1. fjo --help
+  2. fjo raw search <words>  (find the operation you want)

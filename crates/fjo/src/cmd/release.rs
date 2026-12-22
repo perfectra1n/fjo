@@ -19,19 +19,22 @@
 //! There is no API route that returns an asset's bytes:
 //! `GET /repos/{o}/{r}/releases/{id}/assets/{attachment_id}` answers with JSON metadata.
 //! Downloads therefore go to `Attachment.browser_download_url`, which is under the instance's
-//! *web* root. See [`web_get`] for how that is reached, and for what should replace it.
+//! *web* root. See [`web_get`] for how that is reached.
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use clap::{Args as ClapArgs, Subcommand};
 use forgejo_client::query::RepoCompareDiffQuery;
-use forgejo_core::error::{Error, ErrorKind, Result};
+use forgejo_core::error::{Error, Result};
 use forgejo_core::http::{Part, Progress};
 use forgejo_core::types::ids::ReleaseId;
+use forgejo_core::types::sha::abbreviate;
+use forgejo_core::types::{CommitSha, RepoSlug};
 use forgejo_model::{Attachment, AttachmentType, Release};
 use futures::StreamExt;
 
+use crate::args::YesArg;
 use crate::cmd::issue::shared::{self, BodyFlags, Cx, Out, ReleasePatch};
 use crate::cmd::support;
 use crate::global::GlobalOpts;
@@ -80,7 +83,7 @@ pub enum Cmd {
 #[derive(Debug, ClapArgs)]
 pub struct TagArgs {
     /// Tag name, e.g. v1.0.0
-    #[arg(value_name = "TAG")]
+    #[arg(value_name = "TAG", value_parser = crate::args::ref_name)]
     pub tag: String,
 }
 
@@ -98,7 +101,7 @@ pub struct ListArgs {
 #[derive(Debug, ClapArgs)]
 pub struct CreateArgs {
     /// Tag to release. Created from --target if it does not exist
-    #[arg(value_name = "TAG")]
+    #[arg(value_name = "TAG", value_parser = crate::args::ref_name)]
     pub tag: String,
 
     /// Files to attach. Shell globs work: ./dist/*
@@ -130,7 +133,7 @@ pub struct CreateArgs {
     pub prerelease: bool,
 
     /// Branch or commit the tag should point at, when the tag does not exist yet
-    #[arg(long, value_name = "REF")]
+    #[arg(long, value_name = "REF", value_parser = crate::args::ref_name)]
     pub target: Option<String>,
 
     /// Refuse to create the release unless the tag already exists
@@ -177,7 +180,7 @@ pub struct EditArgs {
     ///
     /// The field is `new_tag` so that its clap id does not collide with the positional `tag`
     /// flattened in above; clap answers two arguments with one id with a panic.
-    #[arg(long = "tag", value_name = "TAG")]
+    #[arg(long = "tag", value_name = "TAG", value_parser = crate::args::ref_name)]
     pub new_tag: Option<String>,
 }
 
@@ -190,9 +193,8 @@ pub struct DeleteArgs {
     #[arg(long)]
     pub cleanup_tag: bool,
 
-    /// Skip the confirmation
-    #[arg(long)]
-    pub yes: bool,
+    #[command(flatten)]
+    pub yes: YesArg,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -270,9 +272,8 @@ pub struct DeleteAssetArgs {
     #[arg(value_name = "NAME")]
     pub name: String,
 
-    /// Skip the confirmation
-    #[arg(long)]
-    pub yes: bool,
+    #[command(flatten)]
+    pub yes: YesArg,
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
@@ -366,6 +367,19 @@ fn kind(r: &Release) -> &'static str {
 
 // -------------------------------------------------------------------------------- create
 
+/// `--verify-tag` found no such tag: say how to get one, on the 404 itself, which stays a
+/// not-found (exit 5) with its request.
+fn unverified_tag(e: Error, slug: Option<&RepoSlug>, tag: &str) -> Error {
+    if !e.is_not_found() {
+        return e;
+    }
+    e.with_hint(format!(
+        "--verify-tag: {} has no tag {tag:?}; push the tag first, or drop --verify-tag to have \
+         Forgejo create it from --target",
+        slug.map(ToString::to_string).unwrap_or_default(),
+    ))
+}
+
 async fn create(cx: &Cx, a: &CreateArgs) -> Result<()> {
     // Every asset is checked before the release exists. Creating a release and *then* failing on
     // a mistyped path leaves a published, empty release behind, which somebody has to clean up
@@ -378,19 +392,11 @@ async fn create(cx: &Cx, a: &CreateArgs) -> Result<()> {
         // gh's `--verify-tag`: refuse rather than create the tag. Forgejo creates a tag from
         // `target_commitish` silently, which in a release pipeline is how you get `v1.0.0`
         // pointing at whatever the default branch happened to be.
-        cx.api.repo().get_tag(cx.owner()?, cx.name()?, &a.tag).await.map_err(|e| {
-            match &*e.kind {
-                ErrorKind::ResourceNotFound { .. } | ErrorKind::RouteNotFound { .. } => {
-                    support::usage(format!(
-                        "--verify-tag: {} has no tag {:?}; push the tag first, or drop \
-                         --verify-tag to have Forgejo create it from --target",
-                        cx.repo().map(|s| s.to_string()).unwrap_or_default(),
-                        a.tag
-                    ))
-                }
-                _ => e,
-            }
-        })?;
+        cx.api
+            .repo()
+            .get_tag(cx.owner()?, cx.name()?, &a.tag)
+            .await
+            .map_err(|e| unverified_tag(e, cx.repo().ok(), &a.tag))?;
     }
 
     let mut notes =
@@ -481,7 +487,7 @@ async fn generate_notes(cx: &Cx, tag: &str) -> Result<String> {
             .as_ref()
             .map(|c| c.message.lines().next().unwrap_or_default().to_owned())
             .unwrap_or_default();
-        let short: String = commit.sha.chars().take(7).collect();
+        let short = abbreviate(&commit.sha, CommitSha::SHORT);
         notes.push_str(&format!("- {subject} ({short})\n"));
     }
     if compare.commits.is_empty() {
@@ -525,7 +531,7 @@ async fn view(cx: &Cx, a: &ViewArgs) -> Result<()> {
         for asset in &release.assets {
             table.row([
                 asset.name.clone(),
-                human_size(asset.size),
+                crate::args::bytes::human(asset.size),
                 asset.download_count.to_string(),
             ]);
         }
@@ -580,7 +586,7 @@ async fn delete(cx: &Cx, a: &DeleteArgs) -> Result<()> {
             release.assets.len(),
             cx.repo()?
         ),
-        a.yes,
+        a.yes.given(),
     )?;
     cx.api.repo().delete_release(cx.owner()?, cx.name()?, release.id.get()).await?;
     if a.cleanup_tag {
@@ -598,7 +604,7 @@ async fn delete_asset(cx: &Cx, a: &DeleteAssetArgs) -> Result<()> {
     let asset = shared::asset_by_name(&release, &a.name)
         .ok_or_else(|| unknown_asset(&release, &a.name))?
         .clone();
-    cx.confirm(&format!("Delete asset {:?} from {}", asset.name, release.tag_name), a.yes)?;
+    cx.confirm(&format!("Delete asset {:?} from {}", asset.name, release.tag_name), a.yes.given())?;
     cx.api
         .repo()
         .delete_release_attachment(cx.owner()?, cx.name()?, release.id.get(), asset.id.get())
@@ -644,7 +650,11 @@ async fn upload(cx: &Cx, a: &UploadArgs) -> Result<()> {
     }
     let mut text = String::new();
     for asset in &uploaded {
-        text.push_str(&format!("Uploaded {} ({})\n", asset.name, human_size(asset.size)));
+        text.push_str(&format!(
+            "Uploaded {} ({})\n",
+            asset.name,
+            crate::args::bytes::human(asset.size)
+        ));
     }
     cx.out.text(&text)
 }
@@ -928,7 +938,7 @@ fn report_written(cx: &Cx, dest: &Dest, name: &str, bytes: u64) -> Result<()> {
         Dest::Stdout => {
             support::note(
                 &cx.term,
-                &format!("wrote {} of {name} to stdout", human_size(bytes as i64)),
+                &format!("wrote {} of {name} to stdout", crate::args::bytes::human(bytes as i64)),
             );
             Ok(())
         }
@@ -936,7 +946,11 @@ fn report_written(cx: &Cx, dest: &Dest, name: &str, bytes: u64) -> Result<()> {
             if cx.out.is_machine() {
                 return Ok(());
             }
-            cx.out.text(&format!("Downloaded {} ({})\n", path.display(), human_size(bytes as i64)))
+            cx.out.text(&format!(
+                "Downloaded {} ({})\n",
+                path.display(),
+                crate::args::bytes::human(bytes as i64)
+            ))
         }
     }
 }
@@ -1024,24 +1038,12 @@ fn glob_match(pattern: &str, name: &str) -> bool {
     p[pi..].iter().all(|c| *c == '*')
 }
 
-/// `1.4 MiB`. Binary units, because that is what every other tool prints for a file size.
-fn human_size(bytes: i64) -> String {
-    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
-    let mut value = bytes.max(0) as f64;
-    let mut unit = 0;
-    while value >= 1024.0 && unit + 1 < UNITS.len() {
-        value /= 1024.0;
-        unit += 1;
-    }
-    if unit == 0 { format!("{} B", bytes.max(0)) } else { format!("{value:.1} {}", UNITS[unit]) }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use forgejo_core::error::ErrorKind;
     use forgejo_core::http::transport::Canned;
     use forgejo_core::http::{Auth, Client, FakeTransport, RetryPolicy};
-    use forgejo_core::types::RepoSlug;
     use std::sync::{Arc, Mutex};
 
     macro_rules! method {
@@ -1104,6 +1106,62 @@ mod tests {
             .await
             .unwrap();
         insta::assert_snapshot!("view_human", text(&buf));
+    }
+
+    /// Bug this prevents: a missing tag reported without its request. Re-pointing the 404 at
+    /// the release the user named rebuilt the error from scratch, which dropped the `request:`
+    /// line and the status along with the classifier's work.
+    #[tokio::test]
+    async fn a_missing_release_names_the_tag_and_keeps_the_request() {
+        let fake = Arc::new(
+            FakeTransport::new()
+                .on(
+                    method!("GET"),
+                    "/api/v1/repos/perf3ct/fjo/releases/tags/v9",
+                    Canned::json(404, r#"{"message":"Not Found"}"#),
+                )
+                .on(method!("GET"), "/api/v1/repos/perf3ct/fjo", Canned::json(200, "{}")),
+        );
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let globals = GlobalOpts::default();
+        let cx = cx(fake, &buf, &globals, Term::piped());
+        let e = view(&cx, &ViewArgs { target: TagArgs { tag: "v9".to_owned() }, web: false })
+            .await
+            .unwrap_err();
+        assert_eq!(e.exit_code(), 5);
+        let ErrorKind::ResourceNotFound { kind, id, .. } = e.kind() else {
+            panic!("expected ResourceNotFound, got {:?}", e.kind());
+        };
+        assert_eq!((*kind, id.as_str()), (forgejo_core::error::Resource::Release, "v9"));
+        assert_eq!(e.ctx.status, Some(404));
+        assert_eq!(e.ctx.path.as_deref(), Some("/api/v1/repos/perf3ct/fjo/releases/tags/v9"));
+    }
+
+    /// Bug this prevents: `--verify-tag` turning the server's 404 into a usage error (exit 2),
+    /// so a script testing for "not found" (5) missed it, and the request line was lost.
+    #[test]
+    fn an_unverified_tag_stays_a_not_found_and_says_how_to_fix_it() {
+        let e = Error::new(ErrorKind::ResourceNotFound {
+            kind: forgejo_core::error::Resource::Tag,
+            id: "v9".into(),
+            slug: Some(RepoSlug::new("perf3ct", "fjo")),
+            org: None,
+            server_message: None,
+        })
+        .with_ctx(forgejo_core::error::RequestCtx { status: Some(404), ..Default::default() });
+        let e = unverified_tag(e, Some(&RepoSlug::new("perf3ct", "fjo")), "v9");
+        assert_eq!(e.exit_code(), 5);
+        assert_eq!(e.ctx.status, Some(404));
+        let msg =
+            forgejo_core::error::render::render(&e, forgejo_core::error::render::Color::Never);
+        assert!(msg.contains("perf3ct/fjo has no tag \"v9\"; push the tag first"), "{msg}");
+
+        let other = unverified_tag(
+            Error::new(ErrorKind::Forbidden { server_message: "no".into() }),
+            None,
+            "v9",
+        );
+        assert!(other.ctx.hint.is_none(), "only a not-found is explained");
     }
 
     #[tokio::test]
@@ -1199,6 +1257,13 @@ mod tests {
         };
         download(&cx, &globals, &args).await.unwrap();
 
+        let get = fake
+            .calls()
+            .into_iter()
+            .find(|c| c.path.ends_with("checksums.txt"))
+            .expect("the asset request");
+        // From the web root, rather than asking the API for bytes it does not serve.
+        assert_eq!(get.path, "/perf3ct/fjo/releases/download/v1.0.0/checksums.txt", "{}", get.url);
         assert_eq!(std::fs::read(dir.path().join("checksums.txt")).unwrap(), b"deadbeef");
     }
 
@@ -1219,12 +1284,20 @@ mod tests {
             assert!(call.header("authorization").is_none(), "{url}");
         }
         // One the server calls its own and whose address says otherwise is not asked for.
-        let odd = asset("https://evil.example.net/x.tar.gz", AttachmentType::Attachment);
+        // The second shares the instance's name as a prefix.
         let sent = fake.call_count();
-        // `unwrap_err` would need `Debug` on a `ByteStream`, which is a trait object.
-        let Err(e) = web_get(&cx, &odd).await else { panic!("refused") };
-        assert_eq!(e.exit_code(), 2);
-        assert!(e.to_string().contains("will not send your token"), "{e}");
+        for url in [
+            "https://evil.example.net/x.tar.gz",
+            "https://git.example.org.evil.example/x.tar.gz",
+            "http://git.example.org/x.tar.gz",
+        ] {
+            let odd = asset(url, AttachmentType::Attachment);
+            // `unwrap_err` would need `Debug` on a `ByteStream`, which is a trait object.
+            let Err(e) = web_get(&cx, &odd).await else { panic!("refused: {url}") };
+            assert_eq!(e.exit_code(), 2);
+            assert!(e.to_string().contains("is outside https://git.example.org"), "{e}");
+            assert!(e.to_string().contains("will not send your token"), "{e}");
+        }
         assert_eq!(fake.call_count(), sent, "not one byte is sent anywhere");
     }
 
@@ -1406,14 +1479,6 @@ mod tests {
         assert!(!glob_match("*.deb", "fjo.tar.gz"));
         // The pathological pattern that makes a naive recursive matcher hang.
         assert!(!glob_match("*a*a*a*a*a*a*b", &"a".repeat(40)));
-    }
-
-    #[test]
-    fn sizes_are_binary_units() {
-        assert_eq!(human_size(0), "0 B");
-        assert_eq!(human_size(512), "512 B");
-        assert_eq!(human_size(2048), "2.0 KiB");
-        assert_eq!(human_size(5 * 1024 * 1024), "5.0 MiB");
     }
 
     #[tokio::test]

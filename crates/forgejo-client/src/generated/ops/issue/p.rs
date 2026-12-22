@@ -14,8 +14,8 @@ impl super::Issue<'_> {
     pub async fn pin_issue(&self, owner: &str, repo: &str, index: i64) -> Result<()> {
         let req = Request::post(format!(
             "/repos/{}/{}/issues/{}/pin",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             index
         ))
         .scope("write:issue");
@@ -33,8 +33,8 @@ impl super::Issue<'_> {
     ) -> Result<forgejo_model::Reaction> {
         let req = Request::post(format!(
             "/repos/{}/{}/issues/comments/{}/reactions",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             id
         ))
         .scope("write:issue")
@@ -53,8 +53,8 @@ impl super::Issue<'_> {
     ) -> Result<forgejo_model::Reaction> {
         let req = Request::post(format!(
             "/repos/{}/{}/issues/{}/reactions",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             index
         ))
         .scope("write:issue")

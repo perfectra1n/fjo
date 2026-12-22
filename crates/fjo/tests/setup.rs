@@ -168,6 +168,29 @@ fn auth_status_never_prints_the_token_on_either_stream() {
     assert!(stdout.contains("Token: hidden"), "{stdout}");
 }
 
+/// Bug it prevents: a host saved, by hand, under a name written as a URL with a token in it, that
+/// name printed wherever the host is named, `auth status` first. The name is used without the
+/// credentials, and the one warning about them masks them.
+#[test]
+fn auth_status_never_prints_credentials_saved_in_a_host_name() {
+    let dir = tmp();
+    with_file_token(dir.path());
+    let path = dir.path().join("hosts.toml");
+    let named = "http://me:N4m3T0k3n@localhost:1";
+    let text =
+        std::fs::read_to_string(&path).unwrap().replace("\"localhost:1\"", &format!("\"{named}\""));
+    std::fs::write(&path, text).unwrap();
+    for args in [&["auth", "status"][..], &["auth", "status", "--json", "host,login"]] {
+        let out = tty(dir.path()).args(args).output().expect("fjo runs");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!stdout.contains("N4m3T0k3n"), "{args:?}: credentials on stdout:\n{stdout}");
+        assert!(!stderr.contains("N4m3T0k3n"), "{args:?}: credentials on stderr:\n{stderr}");
+        assert!(stdout.contains("localhost:1"), "{args:?}: {stdout}");
+        assert_eq!(stderr.matches("with credentials in its name").count(), 1, "{stderr}");
+    }
+}
+
 /// `--json` must not become a back door around the previous test.
 #[test]
 fn auth_status_json_has_no_token_field_at_all() {
@@ -187,6 +210,109 @@ fn auth_status_json_has_no_token_field_at_all() {
         .expect("fjo runs");
     let json = String::from_utf8_lossy(&out.stdout);
     assert!(!json.contains(PLANTED_TOKEN), "{json}");
+}
+
+/// Bug this prevents: a `hosts.toml` warning ending in the generic `fjo --help` remedy, which
+/// cannot clear it. Each says what does: the file to remove a saved name's credentials from, and
+/// the logouts that remove an entry whose name no longer reads as a host. A warning is never a
+/// JSON error report, so `FJO_ERROR_FORMAT=json` leaves both as they are.
+#[test]
+fn each_hosts_toml_warning_names_its_own_fix() {
+    let dir = tmp();
+    with_saved_hosts(
+        dir.path(),
+        &[
+            ("http://me:N4m3T0k3n@localhost:1", "http://localhost:1"),
+            ("not a host", "https://h.example"),
+        ],
+        None,
+    );
+    let path = dir.path().join("hosts.toml");
+    let mut seen = Vec::new();
+    for format in ["text", "json"] {
+        let out = cmd(dir.path())
+            .env("FJO_ERROR_FORMAT", format)
+            .args(["config", "get", "pager", "--host", "localhost:1"])
+            .output()
+            .expect("fjo runs");
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "{format}: {stderr}");
+        assert!(!stderr.contains("fjo --help"), "{format}: {stderr}");
+        assert!(!stderr.contains("N4m3T0k3n"), "{format}: {stderr}");
+        let credentials = format!(
+            "what to do:\n  remove the credentials from `http://<redacted>@localhost:1` in {}\n  \
+             a token belongs in fjo auth login --host localhost:1\n",
+            path.display()
+        );
+        assert!(stderr.contains(&credentials), "{format}: {stderr}");
+        let unreadable = "what to do:\n  rename or remove the entry with \
+                          fjo auth logout --host 'not a host' --login perf3ct\n";
+        assert!(stderr.contains(unreadable), "{format}: {stderr}");
+        seen.push(stderr);
+    }
+    assert_eq!(seen[0], seen[1], "a warning reads the same under FJO_ERROR_FORMAT=json");
+}
+
+/// Bug this prevents: a saved name with credentials in it that does not read as a host renamed to
+/// its masked form, which no command could select, so the logout its warning named failed. It is
+/// kept as written and printed masked everywhere (a listing, `--json`), and the logout its one
+/// warning names, carrying the masked form, removes it.
+#[test]
+fn a_masked_name_that_is_not_a_host_is_logged_out_as_printed() {
+    let dir = tmp();
+    with_saved_hosts(dir.path(), &[("https://u:Ab7k/Cd9Xy@h.example", "https://h.example")], None);
+    let out = cmd(dir.path())
+        .args(["auth", "status", "--json", "host,login"])
+        .output()
+        .expect("fjo runs");
+    let (stdout, stderr) =
+        (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(!format!("{stdout}{stderr}").contains("Cd9Xy"), "{stdout}{stderr}");
+    assert!(stdout.contains("\"https://<redacted>@h.example\""), "{stdout}");
+    let logout = "fjo auth logout --host 'https://<redacted>@h.example' --login perf3ct";
+    assert!(stderr.contains(&format!("rename or remove the entry with {logout}")), "{stderr}");
+    assert!(!stderr.contains("remove the credentials from"), "only the logout: {stderr}");
+
+    cmd(dir.path())
+        .args(["auth", "logout", "--host", "https://<redacted>@h.example", "--yes"])
+        .assert()
+        .success()
+        .stdout(contains("Logged perf3ct out of https://<redacted>@h.example"));
+    let after = std::fs::read_to_string(dir.path().join("hosts.toml")).unwrap_or_default();
+    assert!(!after.contains("h.example"), "{after}");
+}
+
+/// Bug this prevents: a saved name with credentials renamed onto another entry's name, so both
+/// answered to one name and one logout removed both. The credential name is kept, printed
+/// masked; its warning names the file and the logout that removes it alone, which does.
+#[test]
+fn a_name_with_credentials_colliding_with_another_entry_is_logged_out_alone() {
+    let dir = tmp();
+    with_saved_hosts(
+        dir.path(),
+        &[
+            ("http://me:N4m3T0k3n@localhost:1", "http://localhost:1"),
+            ("localhost:1", "http://localhost:1"),
+        ],
+        None,
+    );
+    let shown = "http://<redacted>@localhost:1";
+    let out =
+        cmd(dir.path()).args(["auth", "status", "--json", "host"]).output().expect("fjo runs");
+    let (stdout, stderr) =
+        (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(!format!("{stdout}{stderr}").contains("N4m3T0k3n"), "{stdout}{stderr}");
+    let fix = format!(
+        "what to do:\n  remove the credentials from `{shown}` in {}\n  or remove the entry with \
+         fjo auth logout --host '{shown}' --login perf3ct\n",
+        dir.path().join("hosts.toml").display()
+    );
+    assert!(stderr.contains(&fix), "{stderr}");
+
+    cmd(dir.path()).args(["auth", "logout", "--host", shown, "--yes"]).assert().success();
+    let after = std::fs::read_to_string(dir.path().join("hosts.toml")).unwrap();
+    assert!(!after.contains("N4m3T0k3n"), "{after}");
+    assert!(after.contains("name = \"localhost:1\""), "the other entry stays: {after}");
 }
 
 /// Bug this prevents: a token in a file every local account can read.
@@ -481,6 +607,35 @@ fn logout_removes_both_halves_of_the_credential() {
     assert!(!after.contains("perf3ct"), "the login survived logout:\n{after}");
 }
 
+/// Bug this prevents: `fjo auth logout` in a CI job whose host and token come from the
+/// environment alone (no `hosts.toml`) taking the host it adopted for the run for a saved one with
+/// no login, "removing" it from a file it was never in (and writing that file), and saying nothing
+/// of the token that is still exported. Nothing is saved, so nothing is removed or written, and
+/// the exported token is named.
+#[test]
+fn logout_of_a_host_from_the_environment_removes_nothing_and_names_the_token() {
+    let dir = tmp();
+    for (var, value) in
+        [("FORGEJO_SERVER_URL", "http://127.0.0.1:1"), ("FJ_FALLBACK_HOST", "http://127.0.0.1:1")]
+    {
+        let out = cmd(dir.path())
+            .env("FORGEJO_ACTIONS", "true")
+            .env(var, value)
+            .env("FORGEJO_TOKEN", PLANTED_TOKEN)
+            .args(["auth", "logout", "--yes"])
+            .output()
+            .unwrap();
+        let (stdout, stderr) =
+            (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success(), "{var}: {stderr}");
+        assert!(stdout.contains("nothing to remove"), "{var}: {stdout}");
+        assert!(!stdout.contains("removed from hosts.toml"), "{var}: {stdout}");
+        assert!(stderr.contains("a token is still exported"), "{var}: {stderr}");
+        assert!(!stderr.contains(PLANTED_TOKEN), "{var}: {stderr}");
+        assert!(!dir.path().join("hosts.toml").exists(), "{var}: hosts.toml was written");
+    }
+}
+
 /// `auth token` is the one deliberate exit for a secret, and it must be exactly the token when
 /// piped — no trailing newline, no banner — or `$(fjo auth token)` and `curl --config -` disagree.
 #[test]
@@ -576,6 +731,24 @@ fn config_set_get_honours_per_host_overrides() {
     assert!(!text.contains("token"), "{text}");
 }
 
+/// Bug this prevents: a `hosts.toml` that does not load (not TOML, or naming one instance twice)
+/// breaking `fjo config get/set/unset/list` with no `--host`, which only `config.toml` is read for.
+/// With `--host`, `hosts.toml` is read to name the host's section, and its refusal stands.
+#[test]
+fn config_without_a_host_reads_config_toml_alone() {
+    let dir = tmp();
+    std::fs::write(dir.path().join("hosts.toml"), "this is not = = toml").unwrap();
+    cmd(dir.path()).args(["config", "set", "editor", "hx"]).assert().success();
+    cmd(dir.path()).args(["config", "get", "editor"]).assert().success().stdout("hx\n");
+    cmd(dir.path()).args(["config", "list"]).assert().success().stdout(contains("hx"));
+    cmd(dir.path()).args(["config", "unset", "editor"]).assert().success();
+    cmd(dir.path())
+        .args(["config", "get", "editor", "--host", "git.example.org"])
+        .assert()
+        .code(2)
+        .stderr(contains("hosts.toml is not valid TOML"));
+}
+
 /// Bug this prevents: `config set prompt off` being accepted and silently ignored forever.
 #[test]
 fn config_set_rejects_a_value_outside_a_keys_vocabulary() {
@@ -585,6 +758,141 @@ fn config_set_rejects_a_value_outside_a_keys_vocabulary() {
         .assert()
         .code(2)
         .stderr(contains("enabled"));
+}
+
+// ------------------------------------------------------------------------------- saved hosts
+
+/// A `hosts.toml` saving each `(name, url)` as written, each with one login whose token is in the
+/// file store, and `active` as written.
+fn with_saved_hosts(dir: &Path, hosts: &[(&str, &str)], active: Option<&str>) {
+    let mut text = active.map(|a| format!("active = \"{a}\"\n\n")).unwrap_or_default();
+    for (name, url) in hosts {
+        text.push_str(&format!(
+            "[[hosts]]\nname = \"{name}\"\nurl = \"{url}\"\nactive_login = \"perf3ct\"\n\
+             credential_store = \"file\"\n\n[[hosts.logins]]\nuser = \"perf3ct\"\n\
+             token = \"{PLANTED_TOKEN}\"\n\n"
+        ));
+    }
+    let path = dir.join("hosts.toml");
+    std::fs::write(&path, text).expect("write hosts.toml");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+}
+
+fn stdout_of(dir: &Path, args: &[&str]) -> String {
+    let out = cmd(dir).args(args).output().expect("fjo runs");
+    assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+/// Bug this prevents: `fjo config set --host` writing a host saved under an earlier spelling
+/// (`bücher.example`) a second section under the spelling typed, which `unset` then missed, so
+/// one host had two sections and a setting nothing could remove. Every per-host setting is kept
+/// in the saved host's own section, however `--host` spells it.
+#[test]
+fn config_keeps_a_saved_hosts_settings_in_its_own_section() {
+    let dir = tmp();
+    with_saved_hosts(dir.path(), &[("bücher.example", "https://bücher.example")], None);
+    cmd(dir.path())
+        .args(["config", "set", "pager", "cat", "--host", "xn--bcher-kva.example"])
+        .assert()
+        .success();
+    let text = std::fs::read_to_string(dir.path().join("config.toml")).unwrap();
+    assert!(text.contains("[hosts.\"bücher.example\"]"), "{text}");
+    assert_eq!(text.matches("[hosts.").count(), 1, "{text}");
+    for spelling in ["bücher.example", "BÜCHER.example", "https://xn--bcher-kva.example/"] {
+        assert_eq!(stdout_of(dir.path(), &["config", "get", "pager", "--host", spelling]), "cat");
+    }
+
+    cmd(dir.path())
+        .args(["config", "unset", "pager", "--host", "BÜCHER.example"])
+        .assert()
+        .success();
+    assert_eq!(stdout_of(dir.path(), &["config", "get", "pager", "--host", "bücher.example"]), "");
+}
+
+/// Bug this prevents: `fjo config set --host` refusing a saved host whose name no longer reads
+/// as a host, which only that exact name selects, so its section could not be written at all.
+#[test]
+fn config_sets_and_unsets_for_a_saved_name_that_is_no_longer_a_host() {
+    let dir = tmp();
+    with_saved_hosts(dir.path(), &[("not a host", "https://h.example")], None);
+    let host = ["--host", "not a host"];
+    cmd(dir.path()).args(["config", "set", "pager", "cat"]).args(host).assert().success();
+    let text = std::fs::read_to_string(dir.path().join("config.toml")).unwrap();
+    assert!(text.contains("[hosts.\"not a host\"]"), "{text}");
+    assert_eq!(stdout_of(dir.path(), &["config", "get", "pager", "--host", "not a host"]), "cat");
+    cmd(dir.path()).args(["config", "unset", "pager"]).args(host).assert().success();
+    assert_eq!(stdout_of(dir.path(), &["config", "get", "pager", "--host", "not a host"]), "");
+}
+
+/// A host that is not saved has its section under the parser's spelling, and a hand-written one
+/// under another spelling still applies, key by key.
+#[test]
+fn config_reads_a_hand_written_section_for_a_host_that_is_not_saved() {
+    let dir = tmp();
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "[hosts.\"0x7f.1\"]\npager = \"cat\"\n[hosts.\"127.0.0.1\"]\neditor = \"ed\"\n",
+    )
+    .unwrap();
+    assert_eq!(stdout_of(dir.path(), &["config", "get", "pager", "--host", "127.0.0.1"]), "cat");
+    cmd(dir.path())
+        .args(["config", "set", "browser", "w3m", "--host", "http://0x7f.1/"])
+        .assert()
+        .success();
+    let text = std::fs::read_to_string(dir.path().join("config.toml")).unwrap();
+    let section = |name: &str| {
+        text.split("[hosts.").find(|s| s.starts_with(&format!("\"{name}\"]"))).unwrap_or_default()
+    };
+    assert!(section("127.0.0.1").contains("browser = \"w3m\""), "{text}");
+    assert_eq!(text.matches("browser").count(), 1, "{text}");
+}
+
+/// Bug this prevents: `active` written under another spelling of a saved host compared as
+/// written, so `auth status` marked no host active and logging it out left `active` naming a
+/// host that is gone.
+#[test]
+fn active_under_another_spelling_is_that_saved_host() {
+    let dir = tmp();
+    with_saved_hosts(
+        dir.path(),
+        &[("0x7f.1:1", "http://127.0.0.1:1"), ("localhost:2", "http://localhost:2")],
+        Some("127.0.0.1:1"),
+    );
+    let status = stdout_of(dir.path(), &["auth", "status", "--json", "host,active_host"]);
+    let rows: serde_json::Value = serde_json::from_str(&status).unwrap();
+    assert_eq!(
+        rows,
+        serde_json::json!([
+            { "host": "0x7f.1:1", "active_host": true },
+            { "host": "localhost:2", "active_host": false },
+        ])
+    );
+
+    cmd(dir.path()).args(["auth", "logout", "--host", "127.0.0.1:1", "--yes"]).assert().success();
+    let after = std::fs::read_to_string(dir.path().join("hosts.toml")).unwrap();
+    assert!(after.starts_with("active = \"localhost:2\""), "{after}");
+    assert!(!after.contains("0x7f.1"), "{after}");
+}
+
+/// Bug this prevents: `setup-git` taking a saved host's subpath from its name as written, so a
+/// name saved with its scheme (`https://Git.Example.Org/`) read as a subpath install and got
+/// `credential.useHttpPath`, and the helper then matched it by path.
+#[test]
+fn setup_git_reads_a_saved_hosts_subpath_as_the_host_reads() {
+    for (name, typed, subpath) in [
+        ("https://Git.Example.Org/", "git.example.org", false),
+        ("https://Bücher.Example/forgejo/", "xn--bcher-kva.example/forgejo", true),
+    ] {
+        let dir = tmp();
+        with_saved_hosts(dir.path(), &[(name, "http://localhost:1")], None);
+        let out = stdout_of(dir.path(), &["auth", "setup-git", "--host", typed, "--dry-run"]);
+        assert_eq!(out.contains("useHttpPath"), subpath, "{name}:\n{out}");
+    }
 }
 
 // ------------------------------------------------------------------------------------ alias

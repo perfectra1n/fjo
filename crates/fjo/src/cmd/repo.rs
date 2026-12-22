@@ -35,11 +35,13 @@ pub mod view;
 
 use clap::{Args as ClapArgs, Subcommand};
 use forgejo_client::Api;
+use forgejo_core::Result;
+use forgejo_core::config::Instance;
 use forgejo_core::context::git::GitCtx;
-use forgejo_core::types::{RepoRef, RepoSlug};
-use forgejo_core::{Error, ErrorKind, Result};
+use forgejo_core::context::{Remote, RemoteOn};
+use forgejo_core::types::RepoSlug;
 
-use crate::cmd::support;
+use crate::args::{DefaultOwner, RepoArg};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -106,36 +108,12 @@ pub async fn target(
     rt: &Runtime,
     globals: &GlobalOpts,
     api: &Api,
-    arg: Option<&str>,
+    arg: Option<&RepoArg>,
 ) -> Result<RepoSlug> {
-    let Some(arg) = arg else {
-        return Ok(rt.repo(globals)?.slug.clone());
-    };
-    slug_from_arg(rt, api, arg).await
-}
-
-/// Parse a positional repository argument.
-///
-/// Accepts `owner/name`, `host/owner/name`, a URL, or a bare `name`. A host that is not the one
-/// the client is pointed at is a usage error rather than a silent request to the wrong instance:
-/// one `Client` speaks to one host, and quietly using the other one is exactly the class of bug
-/// `RepoContext` exists to prevent.
-pub async fn slug_from_arg(rt: &Runtime, api: &Api, arg: &str) -> Result<RepoSlug> {
-    match arg.parse::<RepoRef>() {
-        Ok(r) => rt.slug_here(&r),
-        // No `/` at all: a bare repository name in the user's own account.
-        Err(_) if !arg.contains('/') && !arg.trim().is_empty() => {
-            Ok(RepoSlug::new(support::me(api).await?, arg.trim()))
-        }
-        Err(e) => Err(Error::new(ErrorKind::Usage(format!("{e}")))),
+    match arg {
+        Some(arg) => arg.complete(rt.host(), api, DefaultOwner::Me).await,
+        None => Ok(rt.repo(globals)?.slug.clone()),
     }
-}
-
-/// Split an `owner/name`, or return `None` for a bare name.
-pub fn split_owner(arg: &str) -> Option<(String, String)> {
-    let (owner, name) = arg.trim().split_once('/')?;
-    (!owner.is_empty() && !name.is_empty() && !name.contains('/'))
-        .then(|| (owner.to_owned(), name.trim_end_matches(".git").to_owned()))
 }
 
 /// The name of the git remote that points at `slug`, if this checkout has one.
@@ -153,28 +131,14 @@ pub fn remote_for(rt: &Runtime, slug: &RepoSlug) -> Result<Option<String>> {
 /// one `git remote -v` lists. That order is alphabetical, and an `aaa` remote fetched once and
 /// forgotten would otherwise be chosen over the `origin` the user pulls through — and its stale
 /// remote-tracking refs are what `pr create --fill` once measured "my commits" against.
-fn remote_in(
+pub(crate) fn remote_in(
     git: &dyn GitCtx,
-    host: &forgejo_core::config::HostKey,
+    host: &Instance,
     slug: &RepoSlug,
 ) -> Result<Option<String>> {
-    use forgejo_core::context::remote_url;
-    // A one-host key set: we only care whether the *path* names this repository, and which host
-    // the command is about was already settled by resolution.
-    let keys = [host.clone()];
-    let wanted = slug.to_string();
-    let names_it = |url: &str| {
-        matches!(
-            remote_url::resolve(url, &keys),
-            remote_url::Resolution::Matched { slug: found, .. } if found.to_string() == wanted
-        )
-    };
-    let matching: Vec<String> = git
-        .remotes()?
-        .into_iter()
-        .filter(|remote| remote.urls().any(names_it))
-        .map(|remote| remote.name)
-        .collect();
+    let names_it = |remote: &Remote| matches!(host.remote_on(remote), RemoteOn::This(Some(there)) if there.same_repo(slug));
+    let matching: Vec<String> =
+        git.remotes()?.into_iter().filter(names_it).map(|remote| remote.name).collect();
     if matching.len() > 1
         && let Some(branch) = git.current_branch()?
         && let Some(upstream) = git.config_get(&format!("branch.{branch}.remote"))?
@@ -185,20 +149,91 @@ fn remote_in(
     Ok(matching.into_iter().next())
 }
 
+/// Whether the checkout `git` is in is one of `repo`, so that its branches and commits are that
+/// repository's: it was resolved from the remotes, or some remote is it ([`RemoteOn::is`]), as
+/// `upstream` is in the checkout of a fork.
+pub(crate) fn is_checkout_of(
+    git: &dyn GitCtx,
+    repo: &forgejo_core::context::RepoContext,
+) -> Result<bool> {
+    Ok(repo.source.is_checkout()
+        || git.remotes()?.iter().any(|remote| repo.host.remote_on(remote).is(&repo.slug)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn owner_name_splits_and_a_bare_name_does_not() {
-        assert_eq!(split_owner("me/proj"), Some(("me".to_owned(), "proj".to_owned())));
-        assert_eq!(split_owner("me/proj.git"), Some(("me".to_owned(), "proj".to_owned())));
-        assert_eq!(split_owner("proj"), None);
-        assert_eq!(split_owner("a/b/c"), None);
+    fn host() -> Instance {
+        Instance::alone("git.example.com").unwrap()
     }
 
-    fn host() -> forgejo_core::config::HostKey {
-        forgejo_core::config::HostKey::parse("git.example.com").unwrap()
+    /// Bug this prevents: `fjo repo set-default p/q` in a checkout of o/r making the branch and
+    /// the commits here p/q's, for `browse`, `workflow run` and `ci`.
+    #[test]
+    fn a_checkout_is_of_what_its_remotes_name_not_of_what_was_saved_for_them() {
+        use forgejo_core::context::{FakeGit, RepoContext, RepoSource};
+        let pinned = |value: &str| RepoSource::GitConfig {
+            remote: "origin".to_owned(),
+            value: value.to_owned(),
+        };
+        let remote = || RepoSource::Remote { remote: "origin".to_owned(), score: 1 };
+        for (url, source, expected) in [
+            ("https://git.example.com/o/r.git", pinned("base"), true),
+            ("https://git.example.com/o/r.git", remote(), true),
+            ("https://git.example.com/O/R.git", RepoSource::Flag, true),
+            ("https://git.example.com/me/r.git", RepoSource::Flag, false),
+            ("https://git.example.com/me/r.git", pinned("o/r"), false),
+            ("https://git.example.com/o/r.git", pinned("o/r"), true),
+            // An SSH alias, which `set-default` cannot read, so it saves the name.
+            ("git@work-forge:o/r.git", pinned("o/r"), true),
+            ("git@work-forge:me/r.git", pinned("o/r"), false),
+            ("https://github.com/o/r.git", pinned("o/r"), false),
+            // Whatever named the repository, `-R` or `$FJO_REPO` as well.
+            ("git@work-forge:o/r.git", RepoSource::Flag, true),
+            ("git@work-forge:o/r.git", RepoSource::Env { var: "FJO_REPO" }, true),
+            ("git@work-forge:me/r.git", RepoSource::Flag, false),
+            ("git@github.com:o/r.git", RepoSource::Flag, true),
+            ("https://github.com/o/r.git", RepoSource::Flag, false),
+        ] {
+            let git = FakeGit::repo().with_branch("feat").with_remote("origin", url);
+            let repo = RepoContext {
+                host: forgejo_core::config::Instance::alone("git.example.com").unwrap(),
+                login: None,
+                slug: RepoSlug::new("o", "r"),
+                source: source.clone(),
+            };
+            assert_eq!(is_checkout_of(&git, &repo).unwrap(), expected, "{url} {source:?}");
+        }
+    }
+
+    /// Bug this prevents: `fjo pr merge -R x/y` in a checkout of o/r on `feature` merging x/y's
+    /// pull request for its own `feature`.
+    #[test]
+    fn a_branch_checked_out_elsewhere_selects_nothing_in_the_repository_named() {
+        use crate::cmd::support::testing;
+        use forgejo_core::http::FakeTransport;
+        use forgejo_core::http::transport::Canned;
+        use std::sync::Arc;
+        for argv in [
+            &["pr", "merge", "-R", "x/y"][..],
+            &["pr", "view", "-R", "x/y"],
+            &["pr", "create", "-R", "x/y", "--title", "t", "--body", "b"],
+            &["pr", "create", "-R", "x/y", "--web"],
+            &["ci", "status", "-R", "x/y"],
+            &["ci", "rerun", "-R", "x/y"],
+            &["api", "-X", "DELETE", "repos/{owner}/{repo}/branches/{branch}", "-R", "x/y"],
+        ] {
+            let fake = Arc::new(FakeTransport::new().fallback(Canned::json(200, "[]")));
+            let err = testing::run_argv(argv, fake.clone(), testing::checkout).unwrap_err();
+            assert_eq!(err.exit_code(), 2, "{argv:?}: {err}");
+            assert!(err.to_string().contains("not a checkout of x/y"), "{argv:?}: {err}");
+            assert_eq!(fake.call_count(), 0, "{argv:?}: {:?}", fake.calls());
+        }
+        // `-R` naming the repository checked out here is no other.
+        let fake = Arc::new(FakeTransport::new().fallback(Canned::json(200, "[]")));
+        let _ = testing::run_argv(&["pr", "view", "-R", "O/R"], fake.clone(), testing::checkout);
+        assert!(fake.call_count() > 0);
     }
 
     /// Bug this prevents (fjo#30, gea#2): two remotes on the same URL, and the alphabetically

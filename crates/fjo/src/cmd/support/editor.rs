@@ -85,9 +85,7 @@ pub fn editor_seed(title: &str, body: &str) -> String {
 /// The reader is a parameter so a test does not need a real stdin.
 pub fn read_source(path: &Path, stdin: &mut dyn Read) -> Result<String> {
     if path == Path::new("-") {
-        let mut buf = String::new();
-        stdin.read_to_string(&mut buf).map_err(|e| usage(format!("could not read stdin: {e}")))?;
-        return Ok(buf);
+        return super::read_stdin("", stdin);
     }
     std::fs::read_to_string(path)
         .map_err(|e| usage(format!("could not read {}: {e}", path.display())))
@@ -100,11 +98,7 @@ pub fn read_source(path: &Path, stdin: &mut dyn Read) -> Result<String> {
 /// "No such file or directory: -".
 pub fn read_flagged(flag: &str, path: &str, stdin: &mut dyn Read) -> Result<String> {
     if path == "-" {
-        let mut buf = String::new();
-        stdin
-            .read_to_string(&mut buf)
-            .map_err(|e| usage(format!("{flag} -: could not read stdin: {e}")))?;
-        return Ok(buf);
+        return super::read_stdin(&format!("{flag} -"), stdin);
     }
     std::fs::read_to_string(path).map_err(|e| usage(format!("{flag} {path}: {e}")))
 }

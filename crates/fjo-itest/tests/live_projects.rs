@@ -270,6 +270,21 @@ fn a_board_round_trips_through_the_porcelain() {
     run(&["project", "card", "add", "1", "--project", "Roadmap"]);
     run(&["project", "card", "move", "1", "--to", "Review"]);
 
+    // A pull request is a card too, by its number.
+    let (code, body) = repo.api(
+        "POST",
+        "/contents/card.txt",
+        Some(r#"{"content":"eA==","message":"a change","new_branch":"card"}"#),
+    );
+    assert_eq!(code, 201, "seeding a branch failed: {body}");
+    let (code, body) = repo.api(
+        "POST",
+        "/pulls",
+        Some(r#"{"title":"a pull request","head":"card","base":"main"}"#),
+    );
+    assert_eq!(code, 201, "opening a pull request failed: {body}");
+    run(&["project", "card", "add", "2", "--project", "Roadmap"]);
+
     // Read the board back through the parser, and assert on the structure rather than on a
     // substring: a parser that found nothing would still "contain" very little and pass a
     // laxer check.
@@ -285,6 +300,12 @@ fn a_board_round_trips_through_the_porcelain() {
         .find(|c| c["title"] == "Review")
         .unwrap_or_else(|| panic!("the added column should be present:\n{json}"));
     assert_eq!(review["color"], "#1f883d", "the custom colour should survive the round trip");
+
+    let on_board = |title: &str| {
+        let cards = columns.iter().filter_map(|c| c["cards"].as_array()).flatten();
+        cards.filter(|c| c["title"] == title).count()
+    };
+    assert_eq!(on_board("a pull request"), 1, "the pull request should be a card:\n{json}");
 
     let cards = review["cards"].as_array().expect("a cards array");
     assert_eq!(cards.len(), 1, "the card should have moved into Review:\n{json}");

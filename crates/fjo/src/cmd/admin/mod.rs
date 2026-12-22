@@ -156,7 +156,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             Cmd::Org(c) => org::run(&api, globals, &mut emit, c).await,
             Cmd::Repo(c) => repo::run(&api, globals, &mut emit, c).await,
             Cmd::Cron(c) => cron::run(&api, globals, &mut emit, c).await,
-            Cmd::Adopt(c) => adopt::run(&api, globals, &mut emit, c).await,
+            Cmd::Adopt(c) => adopt::run(rt.host(), &api, globals, &mut emit, c).await,
             Cmd::Runner(c) => runner::run(&api, globals, &mut emit, c).await,
             Cmd::Email(c) => email::run(&api, globals, &mut emit, c).await,
             Cmd::Quota(c) => quota::run(&api, globals, &mut emit, c).await,

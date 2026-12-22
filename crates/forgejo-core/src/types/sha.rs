@@ -12,8 +12,21 @@ use std::str::FromStr;
 pub struct CommitSha(String);
 
 impl CommitSha {
+    /// The width every table, label and message abbreviates a commit to.
+    pub const SHORT: usize = 7;
+
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+
+    /// The first [`SHORT`](Self::SHORT) digits, for labels and messages.
+    pub fn short(&self) -> &str {
+        self.abbrev(Self::SHORT)
+    }
+
+    /// The first `len` digits, or the whole id when it is shorter.
+    pub fn abbrev(&self, len: usize) -> &str {
+        abbreviate(&self.0, len)
     }
 }
 
@@ -58,6 +71,21 @@ impl AbbrevSha {
         &self.0
     }
 
+    /// Whether `s` is a commit id rather than something else a user may type in the same place:
+    /// an id, with at least one letter among its digits, so that an all-digit `1234567` stays a
+    /// number (a pull request, say) and never turns into a commit.
+    pub fn looks_like(s: &str) -> bool {
+        (7..=64).contains(&s.len()) && is_hex(s) && s.bytes().any(|b| b.is_ascii_alphabetic())
+    }
+
+    /// Whether this is already a whole id rather than an abbreviation of one.
+    ///
+    /// Only by length, so 40 digits count as whole even though they may abbreviate a SHA-256
+    /// id; ask the server when that matters, as [`AbbrevSha`] says.
+    pub fn as_full(&self) -> Option<CommitSha> {
+        self.0.parse().ok()
+    }
+
     /// Whether `full` is the commit this abbreviates. A server asked to resolve `abc1234` may
     /// answer with a branch or tag of that name; this is how such an answer is caught.
     pub fn is_prefix_of(&self, full: &CommitSha) -> bool {
@@ -84,6 +112,14 @@ impl FromStr for AbbrevSha {
     }
 }
 
+/// The first `len` characters of a commit id the server sent, or all of it when it is shorter.
+///
+/// For an id rendered as it came, unparsed: a table row must show what the server said even
+/// when that is not a well-formed id. A parsed one has [`CommitSha::abbrev`].
+pub fn abbreviate(sha: &str, len: usize) -> &str {
+    sha.char_indices().nth(len).map_or(sha, |(end, _)| &sha[..end])
+}
+
 fn is_hex(s: &str) -> bool {
     s.bytes().all(|b| b.is_ascii_hexdigit())
 }
@@ -98,7 +134,7 @@ pub struct ParseShaError {
 
 impl fmt::Display for ParseShaError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{:?} is not {}; `git rev-parse <ref>` prints one", self.input, self.wanted)
+        write!(f, "{:?} is not {}; `git rev-parse REF` prints one", self.input, self.wanted)
     }
 }
 
@@ -134,6 +170,43 @@ mod tests {
         let forty: AbbrevSha = "a".repeat(40).parse().expect("valid");
         let full: CommitSha = format!("{}{}", "a".repeat(40), "b".repeat(24)).parse().expect("64");
         assert!(forty.is_prefix_of(&full));
+    }
+
+    #[test]
+    fn a_full_id_abbreviates_to_seven_or_to_any_width() {
+        let full: CommitSha = "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".parse().expect("valid");
+        assert_eq!(full.short(), "f36d1a7");
+        assert_eq!(full.abbrev(8), "f36d1a7c");
+        assert_eq!(full.abbrev(99), full.as_str());
+    }
+
+    /// A server's id is shown as it came, cut by characters, never split inside one.
+    #[test]
+    fn an_unparsed_id_abbreviates_by_characters() {
+        assert_eq!(abbreviate("f36d1a7c0ffee", 7), "f36d1a7");
+        assert_eq!(abbreviate("abc", 7), "abc");
+        assert_eq!(abbreviate("", 7), "");
+        assert_eq!(abbreviate("ééééééééé", 7), "ééééééé");
+    }
+
+    /// Bug this prevents: a pull request number such as `1234567`, all digits and of commit
+    /// length, being taken for a commit; and a branch named `cafe` or a 65-digit string either.
+    #[test]
+    fn only_hex_with_a_letter_at_commit_length_looks_like_a_commit() {
+        for yes in ["f36d1a7", "F36D1A7", &"a".repeat(40), &"a".repeat(64)] {
+            assert!(AbbrevSha::looks_like(yes), "{yes}");
+        }
+        for no in ["1234567", "cafe", &"a".repeat(65), "main", "f36d1a7-x", " f36d1a7", ""] {
+            assert!(!AbbrevSha::looks_like(no), "{no}");
+        }
+    }
+
+    #[test]
+    fn only_a_whole_length_abbreviation_is_full() {
+        let short: AbbrevSha = "abc1234".parse().expect("valid");
+        assert_eq!(short.as_full(), None);
+        let forty: AbbrevSha = "A".repeat(40).parse().expect("valid");
+        assert_eq!(forty.as_full().map(String::from), Some("a".repeat(40)));
     }
 
     /// Bug this prevents: trusting a server that resolved `abc1234` as a branch name.

@@ -27,10 +27,14 @@ use std::io::Write;
 use clap::{ArgMatches, Args as ClapArgs};
 use forgejo_core::ErrorKind;
 use forgejo_core::dry_run::{Withheld, WithheldRequest};
-use forgejo_core::error::{Error, Result};
-use forgejo_core::http::Method;
+use forgejo_core::error::{Error, Result, Route, WebAnswer, usage};
+use forgejo_core::http::{Method, redact};
+use forgejo_core::types::RepoSlug;
+use forgejo_core::types::ids::IssueIndex;
 use forgejo_core::web::session;
-use forgejo_core::web::{Cookie, SESSION_COOKIE, WebBody, WebClient, WebCredential, WebResponse};
+use forgejo_core::web::{
+    Cookie, SESSION_COOKIE, WebBody, WebClient, WebCredential, WebResponse, flash_error,
+};
 
 use crate::api::fields::{self, Typing};
 use crate::global::GlobalOpts;
@@ -177,14 +181,14 @@ async fn execute(
     let triad = crate::cmd::support::machine::Triad::untabled(globals)?;
 
     let m: Method = method.parse().map_err(|_| usage(format!("{method} is not an HTTP method")))?;
-    let resp = request(rt, m, &path, body).await?;
+    let resp = request(rt, m.clone(), &path, body).await?;
     // The body is written first even on a failure when `-i` asked for it, so the user sees what
     // the server said rather than only that it said no.
     let shown = args.include || resp.status.is_success() || resp.status.is_redirection();
     if shown {
         write_response(rt, globals, args, &triad, &resp)?;
     }
-    classify(&resp, &path)
+    classify(rt, &m, &path, &resp)
 }
 
 /// One authenticated web request, with the whole session lifecycle around it.
@@ -232,6 +236,148 @@ pub(crate) async fn request(
     // Exactly one retry. See the module comment.
     let cred = renew(rt, &client, cred).await?;
     send(&client, method, path, body, &cred).await
+}
+
+/// [`request`] for a write whose answer holds nothing to read. Only a 2xx is success: these
+/// routes answer one when they have done what was asked, and a redirect when they have not (the
+/// repository was renamed, or the account must change its password first).
+pub(crate) async fn submit(
+    rt: &mut Runtime,
+    method: Method,
+    path: &str,
+    body: WebBody,
+) -> Result<()> {
+    let resp = request(rt, method.clone(), path, body).await?;
+    if resp.status.is_success() {
+        return Ok(());
+    }
+    Err(refused(rt, &method, path, &resp))
+}
+
+/// [`submit`] for an HTML form that answers a success by sending the browser on to `landing`, a
+/// path on the instance, and shows itself again, as a 200, when it did not like what it got.
+pub(crate) async fn submit_form(
+    rt: &mut Runtime,
+    path: &str,
+    form: Vec<(String, String)>,
+    landing: &str,
+) -> Result<()> {
+    let resp = request(rt, Method::POST, path, WebBody::Form(form)).await?;
+    let landed = resp.status.is_redirection()
+        && resp
+            .location()
+            .and_then(|to| on_instance(rt.client().web_base(), to))
+            // The server spells the owner as it was registered, not as it was typed.
+            .is_some_and(|to| to.eq_ignore_ascii_case(landing));
+    if landed { Ok(()) } else { Err(refused(rt, &Method::POST, path, &resp)) }
+}
+
+/// The page at `path`. Anything but the page is an error: a redirect or a "not found" read as
+/// one would be a page with nothing on it.
+pub(crate) async fn page(rt: &mut Runtime, path: &str) -> Result<WebResponse> {
+    let resp = request(rt, Method::GET, path, WebBody::None).await?;
+    if resp.status.is_success() {
+        return Ok(resp);
+    }
+    Err(refused(rt, &Method::GET, path, &resp))
+}
+
+/// The page of issue `number`, or of the pull request with that number: Forgejo answers a pull
+/// request's `/issues/N` with a redirect to its `/pulls/N`. That one redirect is followed, and
+/// no other.
+pub(crate) async fn issue_page(
+    rt: &mut Runtime,
+    slug: &RepoSlug,
+    number: IssueIndex,
+) -> Result<WebResponse> {
+    let path = format!("{slug}/issues/{number}");
+    let resp = request(rt, Method::GET, &path, WebBody::None).await?;
+    if resp.status.is_success() {
+        return Ok(resp);
+    }
+    let pull = format!("{slug}/pulls/{number}");
+    let is_pull = resp.status.is_redirection()
+        && resp
+            .location()
+            .and_then(|to| on_instance(rt.client().web_base(), to))
+            .is_some_and(|to| to.eq_ignore_ascii_case(&pull));
+    if is_pull { page(rt, &pull).await } else { Err(refused(rt, &Method::GET, &path, &resp)) }
+}
+
+/// What `resp` says about a request for `path` that was not carried out, in the server's words
+/// where it gave any.
+fn refused(rt: &Runtime, method: &Method, path: &str, resp: &WebResponse) -> Error {
+    // `request` has signed in again by now, so this account cannot be signed in from here.
+    if resp.redirects_to_login() {
+        return Error::new(ErrorKind::WebSessionExpired { host: rt.host().to_string() });
+    }
+    let path = path.split('?').next().unwrap_or(path);
+    let answer = match resp.location().filter(|_| resp.status.is_redirection()) {
+        Some(to) => {
+            let landing = on_instance(rt.client().web_base(), to);
+            landing.and_then(|to| moved(path, to, rt.repo_was_named_by_url())).unwrap_or_else(
+                || WebAnswer::Redirected {
+                    to: redact::url(to).into_owned(),
+                    account: landing.is_some_and(|to| to.starts_with("user/")),
+                },
+            )
+        }
+        None => said(resp).map_or(WebAnswer::Silent, WebAnswer::Said),
+    };
+    let status = resp.status.as_u16();
+    let mut e = Error::new(ErrorKind::WebRefused { path: path.to_owned(), status, answer });
+    e.ctx.method = Some(method.to_string());
+    e.ctx.path = Some(path.to_owned());
+    e.ctx.status = Some(status);
+    e.ctx.route = Route::Web;
+    e.ctx.web_root = Some(redact::url(rt.client().web_base()).into_owned());
+    e
+}
+
+/// The server's words for a refusal: `{"message": …}` from the routes its scripts call, and the
+/// message a form shows itself again with.
+fn said(resp: &WebResponse) -> Option<String> {
+    let json = serde_json::from_slice::<serde_json::Value>(&resp.body).ok();
+    json.and_then(|v| v["message"].as_str().filter(|m| !m.is_empty()).map(str::to_owned))
+        .or_else(|| flash_error(&resp.text()))
+}
+
+/// The path on the instance at `base` that a `Location` names, without its query; `None` for
+/// one elsewhere. A server under a prefix puts the prefix in it, and a proxy may add the host.
+fn on_instance<'a>(base: &str, to: &'a str) -> Option<&'a str> {
+    let base = base.trim_end_matches('/');
+    let origin = base.find("://").and_then(|at| {
+        let host = at + "://".len();
+        base[host..].find('/').map(|slash| host + slash)
+    });
+    let (origin, prefix) = base.split_at(origin.unwrap_or(base.len()));
+    let after = |text: &'a str, lead: &str| {
+        let head = text.get(..lead.len())?;
+        head.eq_ignore_ascii_case(lead).then(|| &text[lead.len()..])
+    };
+    let path = if to.starts_with('/') { to } else { after(to, origin)? };
+    let path = after(path, prefix)?.strip_prefix('/')?;
+    // `//elsewhere/x` names a host.
+    (!path.starts_with('/')).then(|| path.split(['?', '#']).next().unwrap_or(path))
+}
+
+/// The rename behind a redirect from `path` to the same route under another owner or name.
+fn moved(path: &str, to: &str, by_url: bool) -> Option<WebAnswer> {
+    let split = |p: &str| {
+        let mut parts = p.trim_matches('/').splitn(3, '/').map(str::to_owned);
+        Some((parts.next()?, parts.next()?, parts.next()?))
+    };
+    let ((owner, name, route), (new_owner, new_name, landed)) = (split(path)?, split(to)?);
+    if route != landed || (&owner, &name) == (&new_owner, &new_name) {
+        return None;
+    }
+    // `{owner}/-/projects` is the owner's own page.
+    Some(if name == "-" {
+        WebAnswer::Moved { from: owner, to: new_owner, by_url }
+    } else {
+        let (from, to) = (format!("{owner}/{name}"), format!("{new_owner}/{new_name}"));
+        WebAnswer::Moved { from, to, by_url }
+    })
 }
 
 /// Whether a response is worth one retry with a fresh session.
@@ -321,10 +467,7 @@ fn body_for(args: &WebArgs, parsed: &[fields::Field], method: &str) -> Result<We
 
 fn read_input(source: &str, stdin: &mut dyn std::io::Read) -> Result<Vec<u8>> {
     if source == "-" {
-        let mut buf = Vec::new();
-        std::io::Read::read_to_end(stdin, &mut buf)
-            .map_err(|e| usage(format!("could not read stdin: {e}")))?;
-        return Ok(buf);
+        return crate::cmd::support::read_stdin_bytes("", stdin);
     }
     std::fs::read(source).map_err(|e| usage(format!("could not read {source}: {e}")))
 }
@@ -388,27 +531,17 @@ fn write_head(resp: &WebResponse, out: &mut impl Write) -> Result<()> {
     Ok(writeln!(out)?)
 }
 
-/// Turn a non-success status into a failure, the way `fjo api` does.
+/// Turn a non-success status into a failure, the way `fjo api` does. A redirect is what the
+/// route answered, and is shown as such: what it means is the caller's to know.
 ///
 /// Without this `fjo web` exits 0 on a 404 or a 403, so a script cannot tell a refused write
 /// from a successful one — and neither could this command's own integration tests, which is how
 /// it was found.
-fn classify(resp: &WebResponse, path: &str) -> Result<()> {
+fn classify(rt: &Runtime, method: &Method, path: &str, resp: &WebResponse) -> Result<()> {
     if resp.status.is_success() || resp.status.is_redirection() {
         return Ok(());
     }
-    // Forgejo answers a refused web write with a JSON `{"message": …}`; prefer its words.
-    let said = serde_json::from_slice::<serde_json::Value>(&resp.body)
-        .ok()
-        .and_then(|v| v["message"].as_str().map(str::to_owned));
-    Err(usage(match said {
-        Some(m) => format!("{} {path}: {m}", resp.status.as_u16()),
-        None => format!("{} {path}", resp.status),
-    }))
-}
-
-fn usage(msg: impl Into<String>) -> Error {
-    Error::new(ErrorKind::Usage(msg.into()))
+    Err(refused(rt, method, path, resp))
 }
 
 #[cfg(test)]
@@ -499,5 +632,44 @@ mod tests {
         let mut a = args(&["o/r/x"]);
         a.input = Some("-".to_owned());
         assert_eq!(method_for(&a, None, false).expect("post"), "POST");
+    }
+
+    /// Bug this prevents: a `Location` compared as text, so an instance under a prefix, or one
+    /// behind a proxy that adds the host, never had a form's landing page recognised.
+    #[test]
+    fn a_location_is_read_as_a_path_on_the_instance() {
+        for (base, to, path) in [
+            ("https://h.test", "/o/r/projects", Some("o/r/projects")),
+            ("https://h.test/", "/o/r/projects?a=/b#c", Some("o/r/projects")),
+            ("https://h.test/f1", "/f1/o/r", Some("o/r")),
+            ("https://h.test/f1", "https://H.test/f1/o/r", Some("o/r")),
+            ("https://h.test:3000", "https://h.test:3000/o/r", Some("o/r")),
+            // Another application on the host, and other hosts.
+            ("https://h.test/f1", "/f10/o/r", None),
+            ("https://h.test/f1", "/o/r", None),
+            ("https://h.test", "https://h.test.evil.example/o/r", None),
+            ("https://h.test", "//evil.example/o/r", None),
+            ("https://h.test", "\u{e9}/o/r", None),
+        ] {
+            assert_eq!(on_instance(base, to), path, "{to} on {base}");
+        }
+    }
+
+    #[test]
+    fn a_rename_is_the_same_route_under_another_name() {
+        let named = |from: &str, to: &str| {
+            Some(WebAnswer::Moved { from: from.to_owned(), to: to.to_owned(), by_url: false })
+        };
+        for (from, to, answer) in [
+            ("o/r/actions/disable", "n/m/actions/disable", named("o/r", "n/m")),
+            ("o/r/projects/3", "o/m/projects/3", named("o/r", "o/m")),
+            ("o/-/projects/new", "n/-/projects/new", named("o", "n")),
+            // The same place, another route, and no route at all.
+            ("o/r/projects/3", "o/r/projects/3", None),
+            ("o/r/projects/3", "user/settings/change_password", None),
+            ("o/r/projects", "user/login", None),
+        ] {
+            assert_eq!(moved(from, to, false), answer, "{from} -> {to}");
+        }
     }
 }

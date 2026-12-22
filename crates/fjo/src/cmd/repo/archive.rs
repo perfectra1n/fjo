@@ -12,6 +12,7 @@ use forgejo_core::Result;
 use forgejo_core::types::RepoSlug;
 
 use super::edit::patch_repo;
+use crate::args::RepoArg;
 use crate::cmd::support;
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
@@ -27,7 +28,7 @@ Archived repositories are read-only.
 pub struct Args {
     /// `owner/name`, a bare name in your own account, or a URL
     #[arg(value_name = "REPOSITORY")]
-    pub repo: Option<String>,
+    pub repo: Option<RepoArg>,
 
     /// Do not ask for confirmation
     #[arg(long)]
@@ -44,7 +45,7 @@ You will be asked to confirm. Without a terminal, --yes is required.
 pub struct DeleteArgs {
     /// `owner/name`, a bare name in your own account, or a URL
     #[arg(value_name = "REPOSITORY")]
-    pub repo: Option<String>,
+    pub repo: Option<RepoArg>,
 
     /// Do not ask for confirmation
     #[arg(long)]
@@ -55,7 +56,7 @@ pub fn run(globals: &GlobalOpts, args: &Args, archived: bool) -> Result<()> {
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
         let api = support::api(&rt);
-        let slug = super::target(&rt, globals, &api, args.repo.as_deref()).await?;
+        let slug = super::target(&rt, globals, &api, args.repo.as_ref()).await?;
 
         let (verb, question) = if archived {
             ("Archived", format!("Archive {slug}? It becomes read-only."))
@@ -80,7 +81,7 @@ pub fn run_delete(globals: &GlobalOpts, args: &DeleteArgs) -> Result<()> {
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
         let api = support::api(&rt);
-        let slug = super::target(&rt, globals, &api, args.repo.as_deref()).await?;
+        let slug = super::target(&rt, globals, &api, args.repo.as_ref()).await?;
         confirm_delete(&rt, &slug, args.yes)?;
         api.repo().delete(&slug.owner, &slug.name).await?;
         support::note(rt.term(), &format!("Deleted {slug}"));

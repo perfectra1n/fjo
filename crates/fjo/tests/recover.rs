@@ -1,0 +1,192 @@
+//! The command a failed create prints to retry it, run as printed.
+#![cfg(unix)]
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use assert_cmd::Command;
+
+/// A Forgejo that refuses the first thing it is asked to create, and keeps every body it was sent.
+struct Server {
+    url: String,
+    created: Arc<Mutex<Vec<(String, String)>>>,
+}
+
+impl Server {
+    fn start() -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let url = format!("http://{}", listener.local_addr().expect("an address"));
+        let created = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&created);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut reader = BufReader::new(stream);
+                let mut head = String::new();
+                while reader.read_line(&mut head).is_ok_and(|n| n > 2) {}
+                let length = head
+                    .lines()
+                    .filter_map(|l| l.split_once(':'))
+                    .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                    .and_then(|(_, n)| n.trim().parse().ok())
+                    .unwrap_or(0);
+                let mut body = vec![0; length];
+                let _ = reader.read_exact(&mut body);
+                let mut words = head.split_whitespace();
+                let method = words.next().unwrap_or_default();
+                let path = words.next().unwrap_or_default().to_owned();
+                let (status, answer) = if method == "POST" {
+                    let mut log = log.lock().expect("the log");
+                    log.push((path, String::from_utf8_lossy(&body).into_owned()));
+                    if log.len() == 1 {
+                        ("500 Internal Server Error", r#"{"message":"try later"}"#)
+                    } else {
+                        ("201 Created", r#"{"number":4,"html_url":"https://h.test/4"}"#)
+                    }
+                } else if path.contains("/labels") {
+                    ("200 OK", r#"[{"id":7,"name":"it's a bug"}]"#)
+                } else {
+                    ("200 OK", r#"{"login":"me","full_name":"o/r"}"#)
+                };
+                let _ = write!(
+                    reader.get_mut(),
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\nx-total-count: 1\r\n\
+                     content-length: {}\r\nconnection: close\r\n\r\n{answer}",
+                    answer.len()
+                );
+            }
+        });
+        Self { url, created }
+    }
+}
+
+/// `fjo` in a directory that is no checkout, with its files in `home`, whose name a shell splits.
+fn hermetic(mut c: Command, home: &Path) -> Command {
+    for (var, _) in std::env::vars_os() {
+        let name = var.to_string_lossy();
+        if ["FJO_", "FJ_", "FORGEJO_", "GITHUB_", "GIT_"].iter().any(|p| name.starts_with(p)) {
+            c.env_remove(&var);
+        }
+    }
+    c.env("FJO_CONFIG_DIR", home.join("config")).env("TMPDIR", home).env("FORGEJO_TOKEN", "t");
+    c.current_dir(home);
+    c
+}
+
+/// A home, with two hosts of which the server is not the active one.
+fn home(server: &Server) -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let home = dir.path().join("my dir's");
+    std::fs::create_dir_all(home.join("config")).expect("the config directory");
+    let name = server.url.trim_start_matches("http://");
+    let hosts = format!(
+        "active = \"127.0.0.1:1\"\n\n[[hosts]]\nname = \"127.0.0.1:1\"\nurl = \"http://127.0.0.1:1\"\n\n\
+         [[hosts]]\nname = \"{name}\"\nurl = \"{}\"\n",
+        server.url
+    );
+    let file = home.join("config/hosts.toml");
+    std::fs::write(&file, hosts).expect("write hosts.toml");
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+    (dir, home)
+}
+
+fn fjo() -> Command {
+    Command::cargo_bin("fjo").expect("the fjo binary is built for its own tests")
+}
+
+/// Bug this prevents: a retry command that is refused as printed, because it names no repository
+/// and no instance, or because the shell splits the draft's path.
+#[test]
+fn the_retry_a_failed_create_prints_works_as_printed() {
+    for (create, posted) in [
+        (&["issue", "create", "--label", "it's a bug"][..], "/api/v1/repos/o/r/issues"),
+        (
+            &["pr", "create", "--head", "fix it", "--base", "main", "--label", "it's a bug"][..],
+            "/api/v1/repos/o/r/pulls",
+        ),
+    ] {
+        let server = Server::start();
+        let (_dir, home) = home(&server);
+        let failed = hermetic(fjo(), &home)
+            .args(create)
+            .args(["--title", "My title", "--body", "words", "--no-retry"])
+            .args(["--host", &server.url, "-R", "o/r"])
+            .env("FORGEJO_HOST", &server.url)
+            .assert()
+            .failure();
+        let stderr = String::from_utf8_lossy(&failed.get_output().stderr).into_owned();
+        let retry = stderr
+            .split('`')
+            .find(|s| s.starts_with("fjo ") && s.contains("--recover"))
+            .unwrap_or_else(|| panic!("no retry in {stderr}"));
+
+        let bin = assert_cmd::cargo::cargo_bin("fjo");
+        let path = std::env::join_paths(
+            std::iter::once(bin.parent().expect("a directory").to_owned())
+                .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())),
+        )
+        .expect("a PATH");
+        let mut shell = Command::new("sh");
+        shell.args(["-c", retry]).env("PATH", path);
+        // The token is for the instance the environment names, as in the first run.
+        hermetic(shell, &home).env("FORGEJO_HOST", &server.url).assert().success();
+
+        let created = server.created.lock().expect("the log");
+        let [first, second] = created.as_slice() else { panic!("{retry}: {created:?}") };
+        assert_eq!(first, second, "{retry}");
+        assert_eq!(second.0, posted);
+        assert!(second.1.contains("My title") && second.1.contains("[7]"), "{second:?}");
+    }
+}
+
+/// Bug this prevents: a retry that leaves out the branch the checkout supplied, so it is refused
+/// anywhere else, and from another branch opens another pull request.
+#[test]
+fn the_retry_from_a_checkout_names_its_branch() {
+    let server = Server::start();
+    let (_dir, home) = home(&server);
+    let checkout = home.join("checkout");
+    // An SSH alias, whose repository is taken from its path.
+    for args in [
+        &["init", "-q", "-b", "fix-it", "checkout"][..],
+        &["-C", "checkout", "remote", "add", "origin", "git@work-forge:o/r.git"],
+    ] {
+        let mut git = std::process::Command::new("git");
+        assert!(git.current_dir(&home).args(args).status().expect("git runs").success());
+    }
+    let failed = hermetic(fjo(), &home)
+        .current_dir(&checkout)
+        .args(["pr", "create", "--base", "main", "--title", "t", "--body", "b", "--no-retry"])
+        .args(["--host", &server.url, "-R", "o/r"])
+        .env("FORGEJO_HOST", &server.url)
+        .assert()
+        .failure();
+    let stderr = String::from_utf8_lossy(&failed.get_output().stderr).into_owned();
+    assert!(stderr.contains("pr create --recover --base=main --head=fix-it"), "{stderr}");
+    assert_eq!(server.created.lock().expect("the log").len(), 1);
+}
+
+/// Bug this prevents: a draft an older fjo saved said not to be there, or posted to a repository
+/// it was not written for.
+#[test]
+fn a_draft_an_older_fjo_saved_is_named_and_not_used() {
+    let server = Server::start();
+    let (_dir, home) = home(&server);
+    let old = home.join("config/recover/pr-create-a-b-c.json");
+    std::fs::create_dir_all(old.parent().expect("a directory")).expect("mkdir");
+    std::fs::write(&old, r#"{"title":"private","body":"text"}"#).expect("the draft");
+    for (repo, named) in [("a-b/c", true), ("a/b-c", true), ("o/r", false)] {
+        let refused = hermetic(fjo(), &home)
+            .args(["pr", "create", "--recover", "--head", "x", "--base", "main"])
+            .args(["--host", &server.url, "-R", repo])
+            .env("FORGEJO_HOST", &server.url)
+            .assert()
+            .code(2);
+        // Wrapped for the terminal, and the path may be broken at its space.
+        let said = String::from_utf8_lossy(&refused.get_output().stderr).replace(['\n', ' '], "");
+        assert_eq!(said.contains("pr-create-a-b-c.json"), named, "{repo}: {said}");
+        assert!(!said.contains("private"), "{said}");
+    }
+    assert!(server.created.lock().expect("the log").is_empty());
+}

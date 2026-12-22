@@ -27,7 +27,8 @@ use forgejo_model::{CreatePullReviewComment, CreatePullReviewOptions, ReviewStat
 use futures::StreamExt;
 
 use super::common;
-use crate::cmd::support::{self, BodyOpts};
+use crate::args::{PrSelector, Refusal};
+use crate::cmd::support::{self, BodyOpts, usage};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -51,7 +52,7 @@ Both can be repeated. With inline comments and no verdict, the review is a comme
 pub struct Args {
     /// Pull request number, URL, or branch. Defaults to the branch you are on
     #[arg(value_name = "PR")]
-    pub pr: Option<String>,
+    pub pr: Option<PrSelector>,
 
     /// Approve it
     #[arg(short = 'a', long, conflicts_with_all = ["comment", "request_changes"])]
@@ -89,16 +90,20 @@ pub struct LineComment {
 ///
 /// That order is what lets the text contain both characters freely, which review prose does; the
 /// cost is a path containing `=`, which nobody has.
-fn parse_line_comment(raw: &str) -> std::result::Result<LineComment, String> {
-    let shape = || format!("{raw:?} is not PATH:LINE=TEXT");
+fn parse_line_comment(raw: &str) -> std::result::Result<LineComment, Refusal> {
+    let shape = || Refusal::new(format!("{raw:?} is not PATH:LINE=TEXT"));
     let (spec, body) = raw.split_once('=').ok_or_else(shape)?;
     let (path, line) = spec.rsplit_once(':').ok_or_else(shape)?;
     let line: i64 = line.trim().parse().map_err(|_| shape())?;
     if path.is_empty() || line < 1 {
-        return Err(format!("{raw:?}: the path must be non-empty and the line at least 1"));
+        return Err(Refusal::new(format!(
+            "{raw:?}: the path must be non-empty and the line at least 1"
+        )));
     }
     if body.trim().is_empty() {
-        return Err(format!("{raw:?}: an inline comment needs some text after the ="));
+        return Err(Refusal::new(format!(
+            "{raw:?}: an inline comment needs some text after the ="
+        )));
     }
     Ok(LineComment { path: path.to_owned(), line, body: body.to_owned() })
 }
@@ -112,7 +117,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         let rt = Runtime::new(globals)?;
         let api = support::api(&rt);
         let event = event_of(args)?;
-        let found = common::find(&rt, globals, &api, args.pr.as_deref()).await?;
+        let found = common::find(&rt, globals, &api, args.pr.as_ref()).await?;
         let comments = inline_comments(&api, &found, args).await?;
         let needs_body = needs_body(&event, !comments.is_empty());
 
@@ -126,11 +131,11 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 None,
             )?,
             None => {
-                return Err(Error::new(ErrorKind::Usage(format!(
+                return Err(usage(format!(
                     "Forgejo requires a body for a {} review; pass -b/--body, -F/--body-file, or \
                      -e/--editor",
                     event.as_str()
-                ))));
+                )));
             }
         };
         if needs_body && body.trim().is_empty() {
@@ -224,10 +229,10 @@ pub(crate) fn event_of(args: &Args) -> Result<ReviewStateType> {
         (true, _, _) => Ok(ReviewStateType::Approved),
         (_, true, _) => Ok(ReviewStateType::Comment),
         (_, _, true) => Ok(ReviewStateType::RequestChanges),
-        _ => Err(Error::new(ErrorKind::Usage(
+        _ => Err(usage(
             "say what the review is: -a/--approve, -c/--comment, or -r/--request-changes"
                 .to_owned(),
-        ))),
+        )),
     }
 }
 
@@ -360,7 +365,7 @@ mod tests {
         );
     }
 
-    /// Bug this prevents — measured on Gitea 28.1: a comment on a path outside the diff is accepted
+    /// Bug this prevents — a comment on a path outside the diff is accepted
     /// with a 200 and shown nowhere. The typo has to fail here, before the review is sent.
     #[tokio::test]
     async fn a_path_the_pull_request_does_not_change_is_refused_before_sending() {

@@ -112,20 +112,7 @@ fn write_text(entry: &Withheld, out: &mut impl Write) -> std::io::Result<()> {
     match entry {
         Withheld::Request(r) => {
             writeln!(out, "Dry run: would send {} {}", r.method, r.url)?;
-            match &r.body {
-                WithheldBody::None => Ok(()),
-                WithheldBody::Json(v) => {
-                    let pretty = serde_json::to_string_pretty(v).map_err(std::io::Error::other)?;
-                    pretty.lines().try_for_each(|line| writeln!(out, "  {line}"))
-                }
-                WithheldBody::Form(pairs) => {
-                    pairs.iter().try_for_each(|(k, v)| writeln!(out, "  {k}={v}"))
-                }
-                WithheldBody::Described(text) => writeln!(out, "  ({text})"),
-                // `WithheldBody` is `#[non_exhaustive]`: a form this build does not know is
-                // still announced rather than dropped.
-                other => writeln!(out, "  ({other:?})"),
-            }
+            r.body.lines().iter().try_for_each(|line| writeln!(out, "  {line}"))
         }
         Withheld::Command(c) => writeln!(out, "Dry run: would run {c}"),
         other => writeln!(out, "Dry run: would {other}"),

@@ -11,10 +11,14 @@
 
 pub mod classify;
 pub mod compat;
+mod read_back;
 pub mod render;
 
+use std::borrow::Cow;
 use std::fmt;
 use std::path::PathBuf;
+
+use crate::types::{CommitSha, RepoRef, RepoSlug};
 use std::time::Duration;
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -40,9 +44,93 @@ impl Error {
     }
 
     /// Attach request context. Called by the transport as an error propagates outward.
+    ///
+    /// A hint, an instance or a withheld body already attached survives, unless the new context
+    /// brings its own.
     pub fn with_ctx(mut self, ctx: RequestCtx) -> Self {
-        self.ctx = Box::new(ctx);
+        let hint = ctx.hint.or_else(|| self.ctx.hint.take());
+        let instance = ctx.instance.or_else(|| self.ctx.instance.take());
+        let withheld_body = ctx.withheld_body.or_else(|| self.ctx.withheld_body.take());
+        self.ctx = Box::new(RequestCtx { hint, instance, withheld_body, ..ctx });
         self
+    }
+
+    /// Attach the command's own explanation of this failure, without changing its kind.
+    ///
+    /// For a failure the command knows more about than the taxonomy does: an instance with time
+    /// tracking switched off answers 404 exactly like a missing issue. Rewriting that into a
+    /// different kind would change the exit code a script tests for and drop the request; a hint
+    /// keeps both, and is rendered as a `note:` under "what to do". Like [`usage`]'s message it may
+    /// quote what was typed, and is masked the same way.
+    pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
+        self.ctx.hint = Some(crate::http::redact::urls_in_text(&hint.into()).into_owned());
+        self
+    }
+
+    /// Record the saved name of the instance the command ran against, unless one is already
+    /// recorded. Done once, as the error leaves the command, by whatever knows the host it chose.
+    pub fn on_instance(mut self, instance: impl Into<String>) -> Self {
+        if self.ctx.instance.is_none() {
+            self.ctx.instance = Some(instance.into());
+        }
+        self
+    }
+
+    /// Re-point a 404 at the thing the user named, keeping the request and the server's words.
+    ///
+    /// The classifier only knows the path: it cannot know that `/releases/tags/v9` was a tag the
+    /// user typed. A [`ErrorKind::ResourceNotFound`] or [`ErrorKind::RouteNotFound`] becomes a
+    /// `ResourceNotFound` for `kind` and `id`, with its request context and any server message
+    /// intact; every other error, a missing repository included, passes through unchanged.
+    pub fn retarget_not_found(
+        mut self,
+        kind: Resource,
+        id: impl fmt::Display,
+        slug: Option<&RepoSlug>,
+    ) -> Self {
+        let server_message = match &mut *self.kind {
+            ErrorKind::ResourceNotFound { server_message, .. } => server_message.take(),
+            ErrorKind::RouteNotFound { .. } => None,
+            _ => return self,
+        };
+        *self.kind = ErrorKind::ResourceNotFound {
+            kind,
+            id: crate::http::redact::name(&id.to_string()).into_owned(),
+            slug: slug.cloned(),
+            org: None,
+            server_message,
+        };
+        self
+    }
+
+    /// What a 404 said is not there, or `None` for any other error: the one place a command
+    /// reads "the server answered not found", matching on the [`NotFound`] cases it means.
+    pub fn not_found(&self) -> Option<NotFound> {
+        match *self.kind {
+            ErrorKind::ResourceNotFound { .. } => Some(NotFound::Object),
+            ErrorKind::RepoNotFound { probed: false, .. } => Some(NotFound::Unprobed),
+            ErrorKind::RepoNotFound { probed: true, .. } => Some(NotFound::Repository),
+            ErrorKind::RouteNotFound { .. } => Some(NotFound::Route),
+            _ => None,
+        }
+    }
+
+    /// Whether the server answered that the thing asked for, or its endpoint, is not there:
+    /// [`NotFound::Object`] or [`NotFound::Route`].
+    ///
+    /// A missing *repository* is not included: an explanation written for a missing object
+    /// would hide that the repository itself could not be reached.
+    pub fn is_not_found(&self) -> bool {
+        matches!(self.not_found(), Some(NotFound::Object | NotFound::Route))
+    }
+
+    /// Whether the server answered 404 for the thing asked about, in either shape
+    /// [`classify`] gives one: [`NotFound::Object`], or [`NotFound::Unprobed`] when nothing
+    /// checked the repository. Not a repository the probe found missing (nothing in it will be
+    /// found either), nor a missing route (the server cannot answer the question, which is not
+    /// the same as answering "none").
+    pub fn answered_not_found(&self) -> bool {
+        matches!(self.not_found(), Some(NotFound::Object | NotFound::Unprobed))
     }
 
     pub fn kind(&self) -> &ErrorKind {
@@ -64,17 +152,101 @@ impl fmt::Display for Error {
     /// The single-line summary. For the full three-part diagnostic, use
     /// [`render::render`], which is what the binary prints.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&render::headline(&self.kind))
+        f.write_str(&render::error_headline(self))
     }
 }
 
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        use ErrorKind::*;
         match &*self.kind {
-            ErrorKind::Io(e) => Some(e),
-            _ => None,
+            // The one variant that wraps another error rather than describing one.
+            Io(e) => Some(e),
+            // Every other variant carries its cause as text (a server message, git's stderr, a
+            // decoder's complaint), already rendered into the advice; there is no error value
+            // behind it to chain to. Listed, not wildcarded, so a variant that does gain one is
+            // wired here when it is added.
+            Dns { .. }
+            | Connect { .. }
+            | Tls { .. }
+            | Timeout { .. }
+            | Proxy { .. }
+            | NoHostConfigured
+            | UnknownHost { .. }
+            | NotAuthenticated { .. }
+            | JobTokenElsewhere { .. }
+            | WebSessionMissing { .. }
+            | WebSessionExpired { .. }
+            | WebRefused { .. }
+            | WebLoginFailed { .. }
+            | WebAuthnRequired { .. }
+            | TokenRejected { .. }
+            | InsufficientScope { .. }
+            | TwoFactorRequired { .. }
+            | KeyringUnavailable { .. }
+            | CredFilePermissions { .. }
+            | SavedHostName { .. }
+            | TlsVerificationDisabled
+            | InsecureRedirectRefused { .. }
+            | RedirectedBodyRefused { .. }
+            | RedirectRefused { .. }
+            | OauthNotSupported { .. }
+            | OauthAuthorizationDenied { .. }
+            | OauthStateMismatch { .. }
+            | OauthCallbackUnavailable { .. }
+            | OauthTokenExchangeFailed { .. }
+            | OauthEntropyUnavailable { .. }
+            | OauthRefreshFailed { .. }
+            | NotAGitRepo
+            | RepoNotResolved { .. }
+            | AmbiguousRemote { .. }
+            | RemoteHostUnknown { .. }
+            | RepoNotFound { .. }
+            | ResourceNotFound { .. }
+            | RouteNotFound { .. }
+            | Conflict { .. }
+            | Validation { .. }
+            | QuotaExceeded { .. }
+            | Archived { .. }
+            | StateConflict { .. }
+            | ChecksPending { .. }
+            | ChecksFailed { .. }
+            | RunFailed { .. }
+            | CiFailed { .. }
+            | CiPending { .. }
+            | PaginationDidNotTerminate { .. }
+            | RateLimited { .. }
+            | Forbidden { .. }
+            | ServerError { .. }
+            | UnexpectedStatus { .. }
+            | Decode { .. }
+            | Usage(_)
+            | UnknownJsonField { .. }
+            | JqCompile { .. }
+            | Template { .. }
+            | GitFailed { .. }
+            | AgitRefused { .. }
+            | UpdateAvailable { .. }
+            | Upgrade(_)
+            | Cancelled
+            | DryRunWithheld { .. } => None,
         }
     }
+}
+
+/// What a 404 said is not there, as [`Error::not_found`] reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotFound {
+    /// The object asked for: the repository was found, the thing in it was not
+    /// ([`ErrorKind::ResourceNotFound`]).
+    Object,
+    /// A repository-scoped 404 nothing checked the repository for (`RepoNotFound { probed:
+    /// false }`): most often the object, but the repository may be missing too.
+    Unprobed,
+    /// The repository itself, confirmed by the probe (`RepoNotFound { probed: true }`).
+    Repository,
+    /// The endpoint: this server has no such route ([`ErrorKind::RouteNotFound`]).
+    Route,
 }
 
 /// What we know about the request that failed. Every field is optional because errors can
@@ -82,6 +254,8 @@ impl std::error::Error for Error {
 #[derive(Debug, Default, Clone)]
 pub struct RequestCtx {
     pub host: Option<String>,
+    /// The instance's web address, with the scheme and any subpath it is served under.
+    pub web_root: Option<String>,
     pub login: Option<String>,
     pub method: Option<String>,
     pub path: Option<String>,
@@ -93,6 +267,31 @@ pub struct RequestCtx {
     /// What kind of credential it was. Decides whether a 401 advises creating a new token or
     /// logging in again.
     pub credential_kind: Option<CredentialKind>,
+    /// The saved name of the instance the command ran against, from [`Error::on_instance`]. A
+    /// remedy that names a repository with `-R` names this host with it, so the command reaches
+    /// the same instance from wherever it is pasted.
+    pub instance: Option<String>,
+    /// The command's explanation of the failure, from [`Error::with_hint`]. Kept here rather
+    /// than on [`Error`] so that `Error` stays two pointers wide.
+    pub hint: Option<String>,
+    /// The body of a write a dry run withheld, masked as the dry run shows it: what lets the
+    /// remedy show the whole request as the report does. `None` for every other error.
+    pub withheld_body: Option<crate::dry_run::WithheldBody>,
+    /// Which root the request was sent under: what decides whether a remedy can name a
+    /// `fjo api` command for it.
+    pub route: Route,
+}
+
+/// The root a request is sent under.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum Route {
+    /// The API root, `/api/v1`: what `fjo api` sends to. Every request built from a
+    /// [`Request`](crate::http::Request) path, and the default for a context built by hand.
+    #[default]
+    Api,
+    /// The web root: a release asset, a raw file, an OAuth or OpenID endpoint. `fjo api` cannot
+    /// send it, whatever its path says.
+    Web,
 }
 
 /// What kind of credential was presented, as distinct from [`TokenSource`]'s *where it came
@@ -117,6 +316,24 @@ pub enum TokenSource {
     Flag,
 }
 
+/// What a web route answered instead of doing what it was asked ([`ErrorKind::WebRefused`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WebAnswer {
+    /// The server's own words.
+    Said(String),
+    /// A page or an empty body, with no words to pass on.
+    Silent,
+    /// A redirect to the same route under a new name: the repository, or its owner, was renamed
+    /// or transferred. Nothing was done. A repository's names are `owner/name`, an owner's are
+    /// the owner's alone. `by_url` is whether the command line named it with the URL of a page in
+    /// it, which `-R` cannot contradict.
+    Moved { from: String, to: String, by_url: bool },
+    /// A redirect elsewhere, masked. `account` is whether it is to a page of the user's own
+    /// (`/user/…`), which has to be dealt with first: a password change, or setting up two-factor
+    /// authentication.
+    Redirected { to: String, account: bool },
+}
+
 /// Why the OAuth redirect never arrived. Two shapes, one variant, because the facts differ
 /// but the remedy converges on the same two commands.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -125,6 +342,37 @@ pub enum CallbackFailure {
     Bind(String),
     /// Bound fine, but nothing came back within this many seconds.
     Timeout(u64),
+}
+
+/// What went wrong in a TLS connection that never got as far as a request. Each has its own
+/// remedy, and none goes differently on a second attempt, so none is retried.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TlsProblem {
+    /// The certificate is signed by a CA this machine does not trust: the corporate or
+    /// self-hosted case, whose remedy is the trust store.
+    UntrustedIssuer,
+    /// Any other certificate failure: expired, or for another host name.
+    Certificate,
+    /// The server wants a client certificate (mutual TLS), which fjo does not present: its
+    /// `CertificateRequired` or `BadCertificate` alert. The remedy is this end's certificate,
+    /// not the server's.
+    ClientCertificate,
+    /// The server answered the handshake in plain HTTP: the port is right, and `https://` is
+    /// what is wrong.
+    Plaintext,
+    /// The two ends could not agree on a handshake: no common protocol version or cipher, or a
+    /// reply that is not TLS at all.
+    Handshake,
+}
+
+/// Why a redirect chain was not followed ([`ErrorKind::RedirectRefused`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RedirectRefusal {
+    /// More than `limit` redirects in a row: a loop, most often.
+    TooMany { limit: usize },
+    /// A redirect to a `scheme:` URL. fjo follows only `http` and `https`: another scheme could
+    /// read a local file or hand the request to another program.
+    NotHttp { scheme: String },
 }
 
 /// Which phase of a request timed out. Distinguishing these matters: a connect timeout is
@@ -145,6 +393,28 @@ pub enum KeyringCause {
     Denied,
     Timeout,
     Other(String),
+}
+
+/// What clears an [`ErrorKind::SavedHostName`] warning.
+///
+/// The warning carries its own remedy, rendered as its `what to do`, because the generic one
+/// (`fjo --help`) cannot clear a problem in a file: only editing that file, or the command that
+/// rewrites the entry, does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SavedNameFix {
+    /// The name carries credentials: remove them from the name, shown `masked`, in the file at
+    /// `path`. A token for `host`, the name as fjo uses it, is saved by `fjo auth login`.
+    RemoveCredentials { masked: String, host: String, path: PathBuf },
+    /// The name does not read as a host: the `fjo auth logout` commands that remove the entry,
+    /// one per login and the last taking the entry with it, or the one that removes an entry
+    /// with no login.
+    LogOut(Vec<String>),
+    /// The name carries credentials and is kept as written (without them it names an instance
+    /// another entry is saved for, or it does not read as a host): remove them from the name,
+    /// shown `masked`, in the file at `path`, or remove the entry with the `fjo auth logout`
+    /// commands in `logout` (as [`SavedNameFix::LogOut`]'s). `logout` is empty when another
+    /// entry is printed alike, so no command can select this one.
+    RemoveCredentialsOrEntry { masked: String, path: PathBuf, logout: Vec<String> },
 }
 
 /// A single field-level complaint from a 422 response.
@@ -202,7 +472,7 @@ impl FailedCheck {
 #[non_exhaustive]
 pub struct FailedRun {
     /// The run's database id, which is what `fjo run view` and the API path take.
-    pub id: i64,
+    pub id: crate::types::ids::RunId,
     /// The workflow file, `ci.yml` — the run's `workflow_id`, which Forgejo sets to the file name.
     pub workflow: String,
     /// How the run ended: `failure` or `cancelled`. Forgejo has no separate conclusion — a run's
@@ -219,14 +489,14 @@ impl FailedRun {
     /// A failed run. A blank `url` is stored as `None`, for the same reason as
     /// [`FailedCheck::new`]: the renderer decides whether to print a URL on exactly that.
     pub fn new(
-        id: i64,
+        id: impl Into<crate::types::ids::RunId>,
         workflow: impl Into<String>,
         conclusion: impl Into<String>,
         failed_jobs: Vec<String>,
         url: Option<String>,
     ) -> Self {
         Self {
-            id,
+            id: id.into(),
             workflow: workflow.into(),
             conclusion: conclusion.into(),
             failed_jobs,
@@ -336,6 +606,112 @@ pub enum UpgradeProblem {
     Replace { path: PathBuf, cause: String },
 }
 
+/// What a [`ErrorKind::ResourceNotFound`] was about.
+///
+/// The renderer chooses its remedy from this — `fjo pr list` for a pull request, `fjo label list`
+/// for a label — so it is an enum rather than the display string, which a typo would have turned
+/// into the generic advice without a word of complaint.
+///
+/// `#[non_exhaustive]` for the same reason as [`ErrorKind`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Resource {
+    Asset,
+    Attachment,
+    Branch,
+    BranchProtection,
+    Collaborator,
+    Comment,
+    Commit,
+    /// A path in the repository's tree.
+    File,
+    GpgKey,
+    Issue,
+    /// A job of a workflow run.
+    Job,
+    /// An SSH or deploy key.
+    Key,
+    Label,
+    Member,
+    Milestone,
+    Org,
+    Package,
+    PullRequest,
+    PushMirror,
+    /// A git reference, `refs/heads/main`.
+    Ref,
+    Release,
+    Review,
+    ReviewComment,
+    Runner,
+    Secret,
+    Tag,
+    Team,
+    /// An access token.
+    Token,
+    Topic,
+    TrackedTime,
+    User,
+    Variable,
+    Webhook,
+    WikiPage,
+    Workflow,
+    WorkflowRun,
+    /// Anything else, by the name the message should use.
+    Other(&'static str),
+}
+
+impl Resource {
+    /// The name a message uses: `pull request`, `release asset`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Asset => "release asset",
+            Self::Attachment => "attachment",
+            Self::Branch => "branch",
+            Self::BranchProtection => "branch protection rule",
+            Self::Collaborator => "collaborator",
+            Self::Comment => "comment",
+            Self::Commit => "commit",
+            Self::File => "file",
+            Self::GpgKey => "GPG key",
+            Self::Issue => "issue",
+            Self::Job => "workflow job",
+            Self::Key => "key",
+            Self::Label => "label",
+            Self::Member => "member",
+            Self::Milestone => "milestone",
+            Self::Org => "organization",
+            Self::Package => "package",
+            Self::PullRequest => "pull request",
+            Self::PushMirror => "push mirror",
+            Self::Ref => "ref",
+            Self::Release => "release",
+            Self::Review => "review",
+            Self::ReviewComment => "review comment",
+            Self::Runner => "runner",
+            Self::Secret => "secret",
+            Self::Tag => "tag",
+            Self::Team => "team",
+            Self::Token => "token",
+            Self::Topic => "topic",
+            Self::TrackedTime => "tracked time",
+            Self::User => "user",
+            Self::Variable => "variable",
+            Self::Webhook => "webhook",
+            Self::WikiPage => "wiki page",
+            Self::Workflow => "workflow",
+            Self::WorkflowRun => "workflow run",
+            Self::Other(name) => name,
+        }
+    }
+}
+
+impl fmt::Display for Resource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
 /// `#[non_exhaustive]` because this crate is published: adding a variant on a spec bump
 /// must not be a breaking change for downstream matches.
 #[derive(Debug)]
@@ -356,23 +732,17 @@ pub enum ErrorKind {
         /// matters most: a plain-HTTP instance on a private address whose connection was
         /// refused would be told to try `https://<host>` and to re-login with a bare
         /// `<host>:3000`. A bare host makes `config::hosts::scheme_for` guess https for
-        /// anything non-loopback, so following that advice lands the reader in the
-        /// `looks_like_plaintext` branch below — the renderer walking someone out of one
-        /// connect failure and into the other.
+        /// anything non-loopback, so following that advice lands the reader in
+        /// [`TlsProblem::Plaintext`] — the renderer walking someone out of one failure and
+        /// into another.
         scheme: String,
-        /// The TLS layer read the reply as a handshake and found HTTP.
-        ///
-        /// Set when the failure carries rustls' signature for exactly that. It matters because
-        /// the ordinary advice for a failed connect — check the port — is precisely wrong here:
-        /// the port is right, and it is the scheme that is not. `scheme_for` guesses `https` for
-        /// anything that is not loopback, so a plain-HTTP instance on a private address lands
-        /// here every time.
-        looks_like_plaintext: bool,
     },
     Tls {
+        /// `host[:port]`, as the request named it.
         host: String,
         cause: String,
-        looks_like_private_ca: bool,
+        /// Which TLS failure, for its remedy.
+        problem: TlsProblem,
     },
     Timeout {
         host: String,
@@ -413,6 +783,14 @@ pub enum ErrorKind {
     WebSessionExpired {
         host: String,
     },
+    /// A web route did not do what it was asked. Those routes have no error format of their own:
+    /// `answer` is what could be read of one, and the status decides the exit code.
+    WebRefused {
+        /// The path on the instance, without its query.
+        path: String,
+        status: u16,
+        answer: WebAnswer,
+    },
     /// Forgejo refused the password (or the second factor) at `/user/login`.
     ///
     /// `reason` is the server's own flash message where one could be read, because Forgejo
@@ -450,6 +828,13 @@ pub enum ErrorKind {
         path: PathBuf,
         mode: u32,
     },
+    /// A warning, never a failure: a name `hosts.toml` saves a host under that fjo can use only
+    /// in part. Every other saved host still works, so the file loads and says so. `problem` is
+    /// the headline; `fix` is what clears it.
+    SavedHostName {
+        problem: String,
+        fix: SavedNameFix,
+    },
     /// A warning, never a failure: `--insecure-skip-tls-verify` turned certificate verification
     /// off for this invocation, so the token travels over a connection nothing authenticates.
     TlsVerificationDisabled,
@@ -464,6 +849,14 @@ pub enum ErrorKind {
     RedirectedBodyRefused {
         from: String,
         to: String,
+    },
+    /// A redirect chain fjo would not follow to its end: it ran past the redirect limit, or
+    /// pointed at a URL that is neither `http` nor `https`. The server answers the same way
+    /// every time, so it is never retried.
+    RedirectRefused {
+        reason: RedirectRefusal,
+        /// Where the redirect that was refused pointed, masked.
+        location: String,
     },
 
     // ------------------------------------------------------------------- OAuth2
@@ -559,10 +952,13 @@ pub enum ErrorKind {
     /// wrong. The renderer says so rather than reporting a nameless object, because advice to go
     /// and list pull requests is advice about the thing the user was trying to create.
     ResourceNotFound {
-        kind: &'static str,
+        kind: Resource,
         /// The identifier from the path, or empty when the path named only the collection.
         id: String,
-        slug: Option<String>,
+        slug: Option<RepoSlug>,
+        /// The organization it was looked for in, for a thing an organization holds (a team),
+        /// so the way out lists that organization's. `None` for everything else.
+        org: Option<String>,
         /// What the server said, when it said anything beyond "not found".
         ///
         /// Without this the message is discarded **by construction**, which is the rule the whole
@@ -619,7 +1015,9 @@ pub enum ErrorKind {
     /// wait rather than to fix anything. See [`ErrorKind::exit_code`] for why this is the one
     /// variant that shares an exit code with another.
     ChecksPending {
-        slug: Option<String>,
+        /// The repository the advice names, as `--host <saved name> -R owner/name`
+        /// ([`command`](crate::error::render::command)); `None` when it needs no `-R`.
+        repo: Option<RepoRef>,
         /// The pull request index as the user typed it, without the `#`.
         pr: String,
         /// The checks still running, when they are known. Names only.
@@ -638,7 +1036,9 @@ pub enum ErrorKind {
     /// exit code comes from [`ErrorKind::exit_code`] like every other status in the tool, rather
     /// than from a `std::process::exit` that no unit test can observe.
     ChecksFailed {
-        slug: Option<String>,
+        /// The repository the advice names, as `--host <saved name> -R owner/name`
+        /// ([`command`](crate::error::render::command)); `None` when it needs no `-R`.
+        repo: Option<RepoRef>,
         /// The pull request index as the user typed it, without the `#`.
         pr: String,
         /// The checks that failed. Names, and their own URLs where they published one.
@@ -646,7 +1046,9 @@ pub enum ErrorKind {
     },
     /// An Actions run finished, unsuccessfully.
     RunFailed {
-        slug: Option<String>,
+        /// The repository the advice names, as `--host <saved name> -R owner/name`
+        /// ([`command`](crate::error::render::command)); `None` when it needs no `-R`.
+        repo: Option<RepoRef>,
         /// The run id as the user would pass it back to `fjo run view`.
         run: String,
         /// The run's own word for how it ended: `failure`, `cancelled`, `timed_out`.
@@ -664,13 +1066,14 @@ pub enum ErrorKind {
     /// [`ErrorKind::ChecksFailed`]: these are Actions runs found by listing runs for the SHA, so
     /// every one has a run id and a log `fjo` can print.
     CiFailed {
-        /// The repository, `owner/name`, when known.
-        slug: Option<String>,
+        /// The repository the advice names, as `--host <saved name> -R owner/name`
+        /// ([`command`](crate::error::render::command)); `None` when it needs no `-R`.
+        repo: Option<RepoRef>,
         /// What the user asked about, as `fjo ci` would accept it back; `None` means "here",
         /// the branch of the current checkout, and the advice then omits the positional.
         target: Option<String>,
         /// The full commit SHA the runs were listed for.
-        sha: String,
+        sha: CommitSha,
         /// The runs that failed, one entry per workflow.
         failed: Vec<FailedRun>,
         /// The `--workflow` filter the runs were selected with, repeated in the advice so it acts
@@ -683,12 +1086,13 @@ pub enum ErrorKind {
     /// The `fjo ci` counterpart to [`ErrorKind::ChecksPending`], and it exits 8 for the same
     /// reason — see [`ErrorKind::exit_code`].
     CiPending {
-        /// The repository, `owner/name`, when known.
-        slug: Option<String>,
+        /// The repository the advice names, as `--host <saved name> -R owner/name`
+        /// ([`command`](crate::error::render::command)); `None` when it needs no `-R`.
+        repo: Option<RepoRef>,
         /// What the user asked about, as `fjo ci` would accept it back; `None` means "here".
         target: Option<String>,
         /// The full commit SHA the runs were listed for.
-        sha: String,
+        sha: CommitSha,
         /// The workflow files whose runs are still queued or in progress.
         pending: Vec<String>,
         /// The `--workflow` filter the runs were selected with, repeated in the advice so it acts
@@ -753,18 +1157,6 @@ pub enum ErrorKind {
     Template {
         message: String,
         line: usize,
-    },
-    /// A path the user named does not exist **on this machine**.
-    ///
-    /// Deliberately separate from [`ErrorKind::ResourceNotFound`], which is an API 404. The two
-    /// read almost identically and have nothing else in common: one is fixed with `ls`, the
-    /// other with `fjo pr list`, and a script that treats "not on the server" and "not on my
-    /// disk" as the same condition will do the wrong thing with at least one of them. They also
-    /// carry different exit codes for exactly that reason.
-    PathNotFound {
-        path: PathBuf,
-        /// What it was wanted for — `release asset`, `--body-file`. Display only.
-        what: &'static str,
     },
     /// A shelled-out `git` command failed.
     ///
@@ -840,13 +1232,7 @@ impl ErrorKind {
     /// against `gh` keep working: 0 success, 1 generic, 2 usage, 4 auth. Beyond that:
     /// 3 update available, 5 not found, 6 network, 7 server, 8 rate limited, 130 interrupted.
     ///
-    /// Four of these deserve their reasoning written down.
-    ///
-    /// [`ErrorKind::PathNotFound`] is **2, not 5**. 5 has one job — "the server does not have
-    /// it" — and a caller uses it to decide whether to create the thing. A local path that does
-    /// not exist is a mistake in the command line, caught before anything is sent, so it belongs
-    /// with `Usage` and friends. Collapsing the two would make 5 useless for the decision it
-    /// exists to support.
+    /// Several of these deserve their reasoning written down.
     ///
     /// [`ErrorKind::PaginationDidNotTerminate`] is **7, the server bucket**, even though the
     /// remedy on offer is `--limit N`. 7 and 2 answer different questions, and the one a script
@@ -903,11 +1289,7 @@ impl ErrorKind {
     pub fn exit_code(&self) -> i32 {
         use ErrorKind::*;
         match self {
-            Usage(_)
-            | UnknownJsonField { .. }
-            | JqCompile { .. }
-            | Template { .. }
-            | PathNotFound { .. } => 2,
+            Usage(_) | UnknownJsonField { .. } | JqCompile { .. } | Template { .. } => 2,
 
             NotAuthenticated { .. }
             | JobTokenElsewhere { .. }
@@ -947,11 +1329,63 @@ impl ErrorKind {
 
             DryRunWithheld { .. } => 0,
 
+            // The code the API's answer with the same status has.
+            WebRefused { status: 500.., .. } => 7,
+            WebRefused { status: 404, .. } => 5,
+            WebRefused { status: 401, .. } => 4,
+            WebRefused { .. } => 1,
+
             // 1 is the honest answer for the rest: something the user asked for did not happen,
-            // and no finer-grained code would tell a script anything it could act on.
-            // `StateConflict`, `RunFailed`, `CiFailed` and `GitFailed` all land here alongside
-            // `Conflict`.
-            _ => 1,
+            // and no finer-grained code would tell a script anything it could act on. Listed
+            // rather than caught by a wildcard, so a new variant is placed on purpose.
+            //
+            // Settled refusals and failures of what was asked for.
+            Conflict { .. }
+            | Validation { .. }
+            | QuotaExceeded { .. }
+            | Archived { .. }
+            | StateConflict { .. }
+            | Forbidden { .. }
+            | UnexpectedStatus { .. }
+            | ChecksFailed { .. }
+            | RunFailed { .. }
+            | CiFailed { .. }
+            | GitFailed { .. }
+            | AgitRefused { .. } => 1,
+            // A credential store or web session that needs attention, which is not the
+            // token-was-refused condition 4 reports.
+            WebSessionMissing { .. }
+            | WebSessionExpired { .. }
+            | WebLoginFailed { .. }
+            | WebAuthnRequired { .. }
+            | KeyringUnavailable { .. }
+            | CredFilePermissions { .. }
+            | SavedHostName { .. } => 1,
+            // Certificate verification turned off: a warning about it, or a redirect it would
+            // not follow to another origin.
+            TlsVerificationDisabled | InsecureRedirectRefused { .. } => 1,
+            // A redirect fjo will not follow: the server's answer, not the network's.
+            RedirectRefused { .. } | RedirectedBodyRefused { .. } => 1,
+            // The repository context could not be settled from the checkout.
+            NotAGitRepo
+            | RepoNotResolved { .. }
+            | AmbiguousRemote { .. }
+            | RemoteHostUnknown { .. } => 1,
+            // Something local went wrong: a reply that would not decode, the filesystem.
+            Decode { .. } | Io(_) => 1,
+            // An upgrade refusal, or a failure after the download, left the binary as it was.
+            Upgrade(
+                UpgradeProblem::NoRelease { .. }
+                | UpgradeProblem::UnsupportedPlatform { .. }
+                | UpgradeProblem::PredatesSelfUpdate { .. }
+                | UpgradeProblem::NoSuchRelease { .. }
+                | UpgradeProblem::ChecksumMismatch { .. }
+                | UpgradeProblem::Unusable { .. }
+                | UpgradeProblem::NotWritable { .. }
+                | UpgradeProblem::CargoManaged { .. }
+                | UpgradeProblem::ContainerImage { .. }
+                | UpgradeProblem::Replace { .. },
+            ) => 1,
         }
     }
 
@@ -974,13 +1408,34 @@ impl From<std::io::Error> for Error {
 }
 
 /// Convenience constructor for the most common local error.
+///
+/// The credentials of a URL in the message are masked: it quotes what was typed, and a label, an
+/// asset or a package may be called anything, a URL included.
 pub fn usage(msg: impl Into<String>) -> Error {
-    Error::new(ErrorKind::Usage(msg.into()))
+    let msg = msg.into();
+    Error::new(ErrorKind::Usage(match crate::http::redact::urls_in_text(&msg) {
+        Cow::Borrowed(_) => msg,
+        Cow::Owned(masked) => masked,
+    }))
+}
+
+/// A local failure that nothing on the command line caused: the HTTP client would not build, a
+/// document fjo wrote itself would not serialise.
+///
+/// Filed as [`ErrorKind::Io`] (exit 1), never as [`ErrorKind::Usage`] (exit 2): 2 tells a
+/// script its invocation was wrong, and here it was not. `what` leads the cause, as in
+/// `could not store the session: …`.
+pub fn local_failure(what: &str, cause: impl fmt::Display) -> Error {
+    Error::new(ErrorKind::Io(std::io::Error::other(format!("{what}: {cause}"))))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn full_sha() -> CommitSha {
+        "a".repeat(40).parse().expect("a whole commit id")
+    }
 
     /// The boxing invariant, asserted rather than commented.
     ///
@@ -995,20 +1450,99 @@ mod tests {
         assert_eq!(std::mem::size_of::<Result<(), Error>>(), 2 * std::mem::size_of::<usize>());
     }
 
+    fn served(kind: ErrorKind) -> Error {
+        Error::new(kind).with_ctx(RequestCtx {
+            host: Some("git.example.org".into()),
+            method: Some("GET".into()),
+            path: Some("/api/v1/repos/o/r/releases/tags/v9".into()),
+            status: Some(404),
+            ..RequestCtx::default()
+        })
+    }
+
+    /// Bug this prevents: re-pointing a 404 at what the user typed dropped the request, so the
+    /// message lost its `request:` line, and dropped the server's sentence with it.
     #[test]
-    fn a_local_path_miss_is_a_usage_error_not_a_404() {
-        let local = ErrorKind::PathNotFound {
-            path: PathBuf::from("dist/fjo.tar.gz"),
-            what: "release asset",
-        };
-        let remote = ErrorKind::ResourceNotFound {
-            kind: "release",
-            id: "v1".into(),
+    fn retargeting_a_not_found_keeps_the_request_and_the_servers_words() {
+        let e = served(ErrorKind::ResourceNotFound {
+            kind: Resource::Tag,
+            id: "v9".into(),
             slug: None,
-            server_message: None,
+            org: None,
+            server_message: Some("release tag does not exist".into()),
+        })
+        .with_hint("check the tag.");
+        let slug = RepoSlug::new("o", "r");
+        let e = e.retarget_not_found(Resource::Release, "v9", Some(&slug));
+        let ErrorKind::ResourceNotFound { kind, id, slug: s, org: None, server_message } = e.kind()
+        else {
+            panic!("expected ResourceNotFound, got {:?}", e.kind());
         };
-        assert_eq!(local.exit_code(), 2);
-        assert_eq!(remote.exit_code(), 5);
+        assert_eq!((*kind, id.as_str(), s.as_ref()), (Resource::Release, "v9", Some(&slug)));
+        assert_eq!(server_message.as_deref(), Some("release tag does not exist"));
+        assert_eq!(e.ctx.host.as_deref(), Some("git.example.org"));
+        assert_eq!(e.ctx.status, Some(404));
+        assert_eq!(e.ctx.hint.as_deref(), Some("check the tag."));
+        assert_eq!(e.exit_code(), 5);
+        let url = "https://bob:hunter2@h.test/x";
+        let shown = e.retarget_not_found(Resource::WikiPage, url, Some(&slug)).to_string();
+        assert!(shown.contains("@h.test/x") && !shown.contains("hunter2"), "{shown}");
+    }
+
+    #[test]
+    fn retargeting_a_missing_route_names_the_object_and_anything_else_passes_through() {
+        let route = served(ErrorKind::RouteNotFound {
+            method: "GET".into(),
+            path: "/x".into(),
+            instance: None,
+        });
+        assert!(route.is_not_found());
+        assert!(!route.answered_not_found(), "no route is no answer");
+        let e = route.retarget_not_found(Resource::Release, "v9", None);
+        assert!(matches!(
+            e.kind(),
+            ErrorKind::ResourceNotFound { kind: Resource::Release, server_message: None, .. }
+        ));
+        assert_eq!(e.ctx.status, Some(404));
+
+        let repo = served(ErrorKind::RepoNotFound {
+            slug: "o/r".into(),
+            host: "git.example.org".into(),
+            login: None,
+            probed: true,
+            server_message: None,
+        });
+        assert!(!repo.is_not_found(), "a missing repository is not a missing object");
+        assert!(!repo.answered_not_found(), "nor an answer about the object");
+        assert_eq!(repo.not_found(), Some(NotFound::Repository));
+        let e = repo.retarget_not_found(Resource::Release, "v9", None);
+        assert!(matches!(e.kind(), ErrorKind::RepoNotFound { .. }), "{:?}", e.kind());
+
+        let other = served(ErrorKind::Forbidden { server_message: "no".into() });
+        let e = other.retarget_not_found(Resource::Release, "v9", None);
+        assert!(matches!(e.kind(), ErrorKind::Forbidden { .. }));
+    }
+
+    #[test]
+    fn a_hint_does_not_change_the_exit_code() {
+        let e = served(ErrorKind::ResourceNotFound {
+            kind: Resource::Issue,
+            id: "42".into(),
+            slug: None,
+            org: None,
+            server_message: None,
+        });
+        assert_eq!(e.with_hint("time tracking may be off.").exit_code(), 5);
+    }
+
+    /// Bug this prevents: an internal failure (a client that would not build, a config that
+    /// would not serialise) exiting 2, which tells a script to fix an invocation that was fine.
+    #[test]
+    fn a_local_failure_is_not_a_usage_error() {
+        let e = local_failure("could not store the session", "key must be a string");
+        assert_eq!(e.exit_code(), 1);
+        assert!(matches!(e.kind(), ErrorKind::Io(_)));
+        assert!(e.to_string().contains("could not store the session: key must be a string"), "{e}");
     }
 
     /// Bug this prevents: `fjo upgrade --check` being unscriptable. "There is an update" has to
@@ -1040,7 +1574,7 @@ mod tests {
     /// both mean "wait, then try again".
     #[test]
     fn pending_checks_exit_8_like_gh() {
-        let pending = ErrorKind::ChecksPending { slug: None, pr: "42".into(), pending: vec![] };
+        let pending = ErrorKind::ChecksPending { repo: None, pr: "42".into(), pending: vec![] };
         assert_eq!(pending.exit_code(), 8);
         assert_eq!(ErrorKind::RateLimited { host: "h".into(), retry_after: None }.exit_code(), 8);
     }
@@ -1054,7 +1588,7 @@ mod tests {
                 server_message: "the pull request is closed".into(),
             },
             ErrorKind::RunFailed {
-                slug: None,
+                repo: None,
                 run: "12".into(),
                 conclusion: "failure".into(),
                 failed_jobs: vec![],
@@ -1082,7 +1616,7 @@ mod tests {
                 .into(),
         };
         let checks = ErrorKind::ChecksFailed {
-            slug: Some("perf3ct/fjo".into()),
+            repo: Some(RepoSlug::new("perf3ct", "fjo").into()),
             pr: "4212".into(),
             failed: vec![FailedCheck::new("build", None)],
         };
@@ -1092,7 +1626,7 @@ mod tests {
         assert_ne!(agit.exit_code(), ErrorKind::Usage(String::new()).exit_code());
         assert_ne!(
             checks.exit_code(),
-            ErrorKind::ChecksPending { slug: None, pr: "4212".into(), pending: vec![] }.exit_code(),
+            ErrorKind::ChecksPending { repo: None, pr: "4212".into(), pending: vec![] }.exit_code(),
             "failed and pending must not be the same code: one waits, the other does not"
         );
         assert!(!agit.is_transient() && !checks.is_transient());
@@ -1104,16 +1638,16 @@ mod tests {
     #[test]
     fn ci_failed_exits_1_and_ci_pending_exits_8_like_pr_checks() {
         let failed = ErrorKind::CiFailed {
-            slug: None,
+            repo: None,
             target: Some("42".into()),
-            sha: "f36d1a7".repeat(5) + "ab0de",
+            sha: ("f36d1a7".repeat(5) + "ab0de").parse().expect("a whole commit id"),
             workflow: None,
             failed: vec![FailedRun::new(6442, "ci.yml", "failure", vec![], None)],
         };
         let pending = ErrorKind::CiPending {
-            slug: None,
+            repo: None,
             target: None,
-            sha: "a".repeat(40),
+            sha: full_sha(),
             pending: vec![],
             workflow: None,
         };
@@ -1173,7 +1707,7 @@ mod tests {
     #[test]
     fn the_new_variants_are_not_transient() {
         assert!(
-            !ErrorKind::ChecksPending { slug: None, pr: "1".into(), pending: vec![] }
+            !ErrorKind::ChecksPending { repo: None, pr: "1".into(), pending: vec![] }
                 .is_transient()
         );
         assert!(

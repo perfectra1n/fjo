@@ -16,24 +16,25 @@
 //! # What earns this a porcelain command over `fjo raw`
 //!
 //! * **Durations.** The API takes an integer number of seconds. Nobody types 5100. See
-//!   [`duration`], which is also the only place in the tool that knows Go's syntax.
+//!   [`crate::args::duration`], which is also the only place in the tool that knows Go's syntax.
 //! * **Three endpoints, one verb.** `times list` reads
 //!   `/repos/{o}/{r}/issues/{n}/times`, `/repos/{o}/{r}/times`, or `/user/times` depending on
 //!   how much you named — and the last of those works outside a checkout.
 //! * **Totals.** A timesheet's question is "how long did this take", which is a sum the API
 //!   never returns.
 
-pub(crate) mod duration;
 pub(crate) mod porcelain;
 
 use clap::{Args as ClapArgs, Subcommand};
 use forgejo_client::Api;
-use forgejo_core::error::{Error, ErrorKind, Result};
+use forgejo_core::error::{Error, Result};
 use forgejo_core::types::Timestamp;
 use forgejo_core::types::ids::{IssueIndex, TrackedTimeId};
 use forgejo_model::TrackedTime;
 use serde_json::{Value, json};
 
+use crate::args::duration::{self, WorkDuration};
+use crate::args::{EndBound, TimeBound, UserArg, YesArg};
 use crate::cmd::support::Window;
 use crate::global::GlobalOpts;
 use crate::output::{FieldKind, Term};
@@ -93,16 +94,16 @@ Include a duration unit: 1h25m, 90m, 2h, 45s, 1.5h, or 3d.
   fjo times add '#42' 90m --user bob")]
 pub struct AddArgs {
     /// Issue number, as you see it: 42 or #42
-    #[arg(value_name = "ISSUE")]
+    #[arg(value_parser = crate::args::refusing::<IssueIndex>, value_name = "ISSUE")]
     pub issue: IssueIndex,
 
     /// How long: 1h25m, 90m, 2h, 1.5h, 3d
     #[arg(value_name = "DURATION")]
-    pub duration: String,
+    pub duration: WorkDuration,
 
     /// Record it for another user; needs issue-manager rights. `@me` is you
     #[arg(long, value_name = "USER")]
-    pub user: Option<String>,
+    pub user: Option<UserArg>,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -118,7 +119,7 @@ totals contain duration, entries, and seconds.
   fjo times list --all  # every repository you can see — works outside a checkout")]
 pub struct ListArgs {
     /// Issue number; omit for the whole repository
-    #[arg(value_name = "ISSUE")]
+    #[arg(value_parser = crate::args::refusing::<IssueIndex>, value_name = "ISSUE")]
     pub issue: Option<IssueIndex>,
 
     /// List time across all accessible repositories
@@ -131,16 +132,16 @@ pub struct ListArgs {
 
     /// Only this user's entries; `@me` is you
     #[arg(long, value_name = "USER")]
-    pub user: Option<String>,
+    pub user: Option<UserArg>,
 
-    /// Only entries updated at or after this point: 2026-09-01, an RFC 3339 instant, or a
+    /// Only entries recorded at or after this point: 2026-09-01, an RFC 3339 instant, or a
     /// duration meaning "ago" (7d)
     #[arg(long, value_name = "WHEN")]
-    pub from: Option<String>,
+    pub from: Option<TimeBound>,
 
-    /// Only entries updated before this point, same formats as --from
+    /// Only entries recorded up to this point, same formats as --from; a date includes that day
     #[arg(long, value_name = "WHEN")]
-    pub until: Option<String>,
+    pub until: Option<EndBound>,
 
     /// Print the sum instead of the entries
     #[arg(long)]
@@ -154,16 +155,15 @@ Delete a time entry.
 Use the entry ID from `fjo times list`, not the issue number.")]
 pub struct DeleteArgs {
     /// Issue the entry is on
-    #[arg(value_name = "ISSUE")]
+    #[arg(value_parser = crate::args::refusing::<IssueIndex>, value_name = "ISSUE")]
     pub issue: IssueIndex,
 
     /// Entry id, from `fjo times list`
-    #[arg(value_name = "ID")]
+    #[arg(value_parser = crate::args::refusing::<TrackedTimeId>, value_name = "ID")]
     pub id: TrackedTimeId,
 
-    /// Skip the confirmation
-    #[arg(long)]
-    pub yes: bool,
+    #[command(flatten)]
+    pub yes: YesArg,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -171,12 +171,11 @@ pub struct DeleteArgs {
 Delete all time entries on an issue, for every user. This cannot be undone.")]
 pub struct ResetArgs {
     /// Issue to clear
-    #[arg(value_name = "ISSUE")]
+    #[arg(value_parser = crate::args::refusing::<IssueIndex>, value_name = "ISSUE")]
     pub issue: IssueIndex,
 
-    /// Skip the confirmation
-    #[arg(long)]
-    pub yes: bool,
+    #[command(flatten)]
+    pub yes: YesArg,
 }
 
 impl Cmd {
@@ -215,13 +214,13 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 // ------------------------------------------------------------------------------------- add
 
 async fn add(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &AddArgs) -> Result<()> {
-    let seconds = duration::parse_seconds(&args.duration)?;
+    let seconds = args.duration.seconds();
     let slug = rt.repo(globals)?.slug.clone();
     // `None`, not `Some(String::new())`: no `--user` means the field is omitted and the entry
     // lands on the token's own account. Sending an explicit `""` asks the server to look up a
     // user with no name, which is the same zero-value-for-unset mistake `repo fork` made.
     let user_name = match &args.user {
-        Some(u) => Some(porcelain::resolve_user(rt, u).await?),
+        Some(u) => Some(u.resolve(api).await?),
         None => None,
     };
 
@@ -252,8 +251,8 @@ async fn add(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &AddArgs) -> R
 // ------------------------------------------------------------------------------------ list
 
 async fn list(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &ListArgs) -> Result<()> {
-    let since = args.from.as_deref().map(parse_when).transpose()?;
-    let before = args.until.as_deref().map(parse_when).transpose()?;
+    let since = args.from.map(|TimeBound(at)| at);
+    let before = args.until.map(|EndBound(at)| at);
 
     // `--total` has to sum every entry in scope, not the first page of them: a total that
     // silently covers 30 of 400 entries is worse than no total at all. So the default limit of
@@ -278,7 +277,7 @@ async fn list(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &ListArgs) ->
         // That filter runs here, so the window has to come after it when there is one.
         let scan = if args.user.is_some() || args.mine { Window::ALL } else { window };
         let (user, times) =
-            futures::join!(wanted_user(rt, args), collect(api, &scope, None, since, before, scan));
+            futures::join!(wanted_user(api, args), collect(api, &scope, None, since, before, scan));
         let user = user?;
         let mut times = times?;
         // Applied here rather than passed into `collect`, because the filter is the whole reason
@@ -289,7 +288,7 @@ async fn list(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &ListArgs) ->
         }
         times
     } else {
-        let user = wanted_user(rt, args).await?;
+        let user = wanted_user(api, args).await?;
         let scope =
             Scope { all: false, slug: Some(rt.repo(globals)?.slug.clone()), issue: args.issue };
         collect(api, &scope, user.as_deref(), since, before, window).await?
@@ -324,10 +323,10 @@ async fn list(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &ListArgs) ->
 ///
 /// `--user` wins over `--mine` because naming someone is the more specific request; `--mine` is
 /// spelled `@me` through the same resolver so both paths agree on what "me" means.
-async fn wanted_user(rt: &Runtime, args: &ListArgs) -> Result<Option<String>> {
+async fn wanted_user(api: &Api, args: &ListArgs) -> Result<Option<String>> {
     match (&args.user, args.mine) {
-        (Some(u), _) => Ok(Some(porcelain::resolve_user(rt, u).await?)),
-        (None, true) => Ok(Some(porcelain::me(rt).await?)),
+        (Some(u), _) => Ok(Some(u.resolve(api).await?)),
+        (None, true) => Ok(Some(UserArg::Me.resolve(api).await?)),
         (None, false) => Ok(None),
     }
 }
@@ -485,7 +484,7 @@ async fn delete(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &DeleteArgs
     porcelain::confirm(
         rt,
         &format!("Delete tracked-time entry {} on {slug}#{}?", args.id, args.issue),
-        args.yes,
+        args.yes.given(),
     )?;
     api.issue()
         .delete_time(&slug.owner, &slug.name, args.issue.get(), args.id.get())
@@ -503,7 +502,7 @@ async fn reset(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &ResetArgs) 
             "Delete ALL tracked time on {slug}#{} — every user's entries, not just yours?",
             args.issue
         ),
-        args.yes,
+        args.yes.given(),
     )?;
     api.issue()
         .reset_time(&slug.owner, &slug.name, args.issue.get())
@@ -515,57 +514,27 @@ async fn reset(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &ResetArgs) 
 
 // ----------------------------------------------------------------------------------- shared
 
-/// `--from 2026-09-01`, `--from 2026-09-01T09:00:00Z`, or `--from 7d` meaning seven days ago.
-///
-/// The relative form is here because the question a timesheet answers is almost always "since
-/// when", and computing last Monday's date by hand to paste into a flag is exactly the friction
-/// a porcelain command exists to remove. It reuses [`duration`]'s grammar, so `--from 1w` works
-/// and `--from 7` is refused for the same reason `times add 90` is.
-fn parse_when(input: &str) -> Result<Timestamp> {
-    let text = input.trim();
-    if let Ok(t) = text.parse::<jiff::Timestamp>() {
-        return Ok(Timestamp::from_jiff(t));
-    }
-    // A bare civil date means local midnight, not UTC midnight: a user in UTC+13 asking for
-    // "since 2026-09-01" means their own first of September.
-    if let Ok(date) = text.parse::<jiff::civil::Date>() {
-        let zoned = date
-            .to_zoned(jiff::tz::TimeZone::system())
-            .map_err(|e| porcelain::usage(format!("{text:?} is not a usable date: {e}")))?;
-        return Ok(Timestamp::from_jiff(zoned.timestamp()));
-    }
-    if let Ok(seconds) = duration::parse_seconds(text) {
-        let ago = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(seconds);
-        return Ok(Timestamp::from_jiff(ago));
-    }
-    Err(porcelain::usage(format!(
-        "{input:?} is not a point in time; write a date (2026-09-01), an RFC 3339 instant \
-         (2026-09-01T09:00:00Z), or a duration meaning \"ago\" (7d, 12h)"
-    )))
-}
-
 /// Turn the 404 an instance with time tracking switched off returns into an explanation.
 ///
 /// Forgejo answers *every* tracked-time endpoint with 404 when the repository has the timetracker
 /// unit disabled — indistinguishable, from the status alone, from a missing issue. `tea` reports
 /// "not found" here and users conclude they typed the wrong number.
 pub(crate) fn explain_not_found(e: Error, slug: &str) -> Error {
-    match &*e.kind {
-        ErrorKind::ResourceNotFound { .. } | ErrorKind::RouteNotFound { .. } => {
-            Error::new(ErrorKind::Usage(format!(
-                "{slug} answered \"not found\" for a tracked-time request. Either the issue does \
-                 not exist, or time tracking is switched off for this repository — check \
-                 Settings ▸ Units ▸ Enable Time Tracking, or `fjo repo view --json \
-                 has_issues`. Instance-wide it is [service] ENABLE_TIMETRACKING."
-            )))
-        }
-        _ => e,
+    if !e.is_not_found() {
+        return e;
     }
+    e.with_hint(format!(
+        "{slug} answered \"not found\" for a tracked-time request. Either the issue does not \
+         exist, or time tracking is switched off for this repository — check Settings ▸ Units ▸ \
+         Enable Time Tracking, or `fjo repo view --json has_issues`. Instance-wide it is \
+         [service] ENABLE_TIMETRACKING."
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use forgejo_core::error::ErrorKind;
     use forgejo_core::http::transport::{Canned, FakeTransport};
     use porcelain::testing;
     use std::sync::Arc;
@@ -776,23 +745,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_date_an_instant_and_a_duration_all_become_timestamps() {
-        assert!(parse_when("2026-09-01").is_ok());
-        assert!(parse_when("2026-09-01T09:00:00Z").is_ok());
-        let ago = parse_when("7d").unwrap();
-        let now = jiff::Timestamp::now();
-        let delta = now.as_second() - ago.as_jiff().as_second();
-        assert!((604_700..=604_900).contains(&delta), "7d ago was {delta}s ago");
-    }
-
-    #[test]
-    fn a_bare_number_is_not_a_point_in_time() {
-        let e = parse_when("7").unwrap_err();
-        assert_eq!(e.exit_code(), 2);
-        assert!(e.to_string().contains("RFC 3339"), "{e}");
-    }
-
     /// Bug this prevents: printing the deprecated `issue_id` — a database id — in a column
     /// headed ISSUE, so `fjo times delete <that number>` operates on a different, real issue.
     #[test]
@@ -818,19 +770,27 @@ mod tests {
     /// Bug this prevents: reporting a repository with time tracking disabled as a missing
     /// issue. Both are a bare 404, and the wrong reading sends the user to check their typing
     /// instead of the repository's settings.
+    ///
+    /// And it stays a not-found: exit 5, with the request it came from, so a script that tests
+    /// for "not found" still sees one.
     #[test]
     fn a_404_names_time_tracking_as_a_possible_cause() {
         let e = explain_not_found(
             Error::new(ErrorKind::ResourceNotFound {
-                kind: "issue",
+                kind: forgejo_core::error::Resource::Issue,
                 id: "42".to_owned(),
-                slug: Some("them/proj".to_owned()),
-                // Discovered locally: there was no server reply to quote.
+                slug: Some(forgejo_core::types::RepoSlug::new("them", "proj")),
+                org: None,
                 server_message: None,
-            }),
+            })
+            .with_ctx(forgejo_core::error::RequestCtx { status: Some(404), ..Default::default() }),
             "them/proj",
         );
-        let msg = e.to_string();
+        assert_eq!(e.exit_code(), 5);
+        assert!(matches!(*e.kind, ErrorKind::ResourceNotFound { .. }), "{:?}", e.kind);
+        assert_eq!(e.ctx.status, Some(404));
+        let msg =
+            forgejo_core::error::render::render(&e, forgejo_core::error::render::Color::Never);
         assert!(msg.contains("time tracking is switched off"), "{msg}");
         assert!(msg.contains("ENABLE_TIMETRACKING"), "{msg}");
     }

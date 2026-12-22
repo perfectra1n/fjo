@@ -1,0 +1,98 @@
+---
+source: crates/fjo/tests/cli.rs
+expression: help
+---
+Delete a column
+
+Usage: fjo project column delete [OPTIONS] <PROJECT> <COLUMN>
+
+Arguments:
+  <PROJECT>
+          Board title
+
+  <COLUMN>
+          Column title
+
+Options:
+      --yes
+          Skip the confirmation
+
+      --owner <ORG>
+          An organisation or user's boards instead of the repository's
+
+  -h, --help
+          Print help (see a summary with '-h')
+
+Global options:
+      --host <HOST>
+          Forgejo server to use [env: FJO_HOST, FORGEJO_HOST]
+
+      --login <USER>
+          Account to use on the selected host [env: FJO_USER, FORGEJO_USER]
+
+  -R, --repo <OWNER/NAME>
+          Repository to act on: owner/name, host/owner/name, or a URL
+
+      --json [<FIELDS>]
+          Comma-separated fields to output as JSON; bare --json lists the fields
+
+  -q, --jq <EXPR>
+          Filter JSON output with a jq expression
+
+  -t, --template <TEMPLATE>
+          Format the JSON output with a Go template
+
+      --color <WHEN>
+          When to colourise output
+          
+          [possible values: auto, always, never]
+
+      --sudo <USER>
+          Act as another user (admin only)
+
+      --otp <CODE>
+          Two-factor code, sent as X-FORGEJO-OTP
+
+      --debug
+          Print context and request details to stderr
+
+      --no-retry
+          Send each request exactly once
+
+      --max-retries <N>
+          Retry a retryable failure at most N times
+
+      --insecure-skip-tls-verify
+          Do not verify the Forgejo instance's TLS certificate, for this command only: its API and
+          web routes, and git's clone, fetch and push of its repositories. Other hosts are still
+          verified, and git follows no redirect unless your git configuration turns redirects on for
+          a more specific URL. Not honoured by the git credential helper (which git runs, not fjo)
+          or by `fjo upgrade`. Prefer adding the instance's CA certificate to the system trust
+          store.
+
+      --paginate
+          Follow pagination to the last page
+
+  -L, --limit <N>
+          Stop after N items in total, across all pages
+
+      --output <FILE>
+          Write the response body to FILE instead of stdout
+
+      --force
+          Allow writing binary output to a terminal
+
+      --dry-run
+          Show the writes the command would make, and make none of them
+
+      --csv [<FIELDS>]
+          Comma-separated fields to output as CSV; bare --csv lists the fields
+
+      --page <N>
+          Show page N of a list, --limit items per page
+
+      --no-input
+          Never prompt or open an editor; fail with what to pass instead
+
+      --cwd <DIR>
+          Run git in DIR: find the checkout there, and resolve checkout paths against it

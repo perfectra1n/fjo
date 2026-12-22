@@ -31,6 +31,7 @@
 use std::borrow::Cow;
 use std::io::{self, Write};
 
+use forgejo_core::error::usage;
 use forgejo_core::{Error, ErrorKind};
 use jaq_core::load::{Arena, File, Loader};
 use jaq_core::{Compiler, Ctx, Vars, data, unwrap_valr};
@@ -95,10 +96,7 @@ impl Filter {
                 // `JqCompile`: the expression compiled fine, so a caret pointing into it
                 // would be misleading. Both map to exit code 2 either way.
                 Err(e) => {
-                    return Err(Error::new(ErrorKind::Usage(format!(
-                        "--jq {:?} failed while running: {e}",
-                        self.expr
-                    ))));
+                    return Err(usage(format!("--jq {:?} failed while running: {e}", self.expr)));
                 }
             }
         }

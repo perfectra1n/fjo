@@ -19,14 +19,18 @@
 #![allow(clippy::result_large_err)]
 
 pub mod hosts;
+mod instance;
 pub mod secrets;
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use crate::error::{Error, ErrorKind, Result};
+use crate::error::{Error, ErrorKind, Result, local_failure};
 
-pub use hosts::{HostEntry, HostKey, Hosts, Login, NamedHost};
+pub use hosts::longest_subpath_prefix;
+pub use hosts::{HostEntry, HostKey, HostPart, Hosts, Login, NamedHost, Origin};
+pub use instance::Instance;
 pub use secrets::{CredStore, CredentialStore, Credentials, EnvSecrets, Slot, Token};
 
 /// The preferences file, relative to the config directory.
@@ -178,6 +182,110 @@ pub fn config_dir(env: &dyn Env) -> Result<PathBuf> {
     Ok(etcetera::BaseStrategy::config_dir(&base).join("fjo"))
 }
 
+/// The error for `text`, read from `path`, that the TOML parser refused with `e`: the file,
+/// the line and column, and what is wrong there, never anything of the value.
+///
+/// Never the parser's own rendering, which quotes the broken line, and never its message once a
+/// value is spanned: a token in a config file sits on some line, and the message quotes a value
+/// of the wrong type as the parser *decoded* it (escapes resolved, then re-escaped for display),
+/// so no comparison with the text in the file can find every form it takes. What is said
+/// instead is fjo's own words for the kind of error ([`unechoed`]). With nothing spanned there is
+/// no value to echo, and the message, masked, is all there is to go on.
+pub(crate) fn invalid_toml(path: &Path, text: &str, e: &toml::de::Error) -> Error {
+    let span = e.span().map(|s| s.start.min(text.len())..s.end.min(text.len()));
+    let at = span.as_ref().and_then(|s| text.get(..s.start)).map(|before| {
+        let line = before.matches('\n').count() + 1;
+        let column = before.rsplit('\n').next().map_or(0, |l| l.chars().count()) + 1;
+        format!("line {line}, column {column}: ")
+    });
+    let spanned = span.and_then(|s| text.get(s)).unwrap_or_default();
+    let what = if spanned.trim().is_empty() {
+        crate::http::redact::text(e.message(), &[])
+    } else {
+        unechoed(e.message())
+    };
+    crate::error::usage(format!(
+        "{} is not valid TOML: {}{what}",
+        path.display(),
+        at.unwrap_or_default()
+    ))
+}
+
+/// What is wrong at a spanned value, in words that carry nothing of it: the kind of error, read
+/// from the fixed opening serde and the TOML parser give each kind.
+///
+/// A kind whose message can quote a value (`invalid type: string "…"`, `unknown variant `…``)
+/// is said in fjo's words, and so is any message not recognised here. A kind that names a key
+/// keeps the key, which is not a secret, in backticks, when it is a bare key. A syntax error is the parser's own
+/// sentence, which is fixed text and the tokens it expected, never anything from the file.
+fn unechoed(message: &str) -> Cow<'static, str> {
+    /// How a kind of error is said.
+    enum Said {
+        /// In these words, and nothing of the message.
+        Words(&'static str),
+        /// In these words, then the key the message names.
+        Key(&'static str),
+        /// As the parser said it.
+        Syntax,
+    }
+    use Said::{Key, Syntax, Words};
+    // Order matters where one opening starts another: serde's `invalid value: …` before the
+    // parser's other `invalid …`, and `missing field` before its other `missing …`.
+    const KINDS: &[(&str, Said)] = &[
+        ("invalid type", Words("a value of the wrong type")),
+        ("invalid value", Words("invalid value")),
+        ("invalid length", Words("a list of the wrong length")),
+        ("unknown variant", Words("a value that is not one of the accepted ones")),
+        ("missing field", Key("a key that must be set is missing:")),
+        ("unknown field", Key("a key fjo does not know:")),
+        ("duplicate field", Key("a key given twice:")),
+        ("duplicate key", Words("a key given twice")),
+        ("invalid ", Syntax),
+        ("missing ", Syntax),
+        ("unclosed ", Syntax),
+        ("unexpected ", Syntax),
+        ("extra ", Syntax),
+        ("expected ", Syntax),
+        ("key with no value", Syntax),
+        ("keys cannot be ", Syntax),
+        ("unquoted keys cannot be empty", Syntax),
+        ("string values must be quoted", Syntax),
+        ("carriage return must be followed by newline", Syntax),
+        ("integers with a radix cannot be signed", Syntax),
+        ("radix must be lowercase", Syntax),
+        ("redundant ", Syntax),
+        ("too few unicode value digits", Syntax),
+        ("`_` may only go between digits", Syntax),
+        ("cannot recurse further", Syntax),
+        ("recursion limit", Syntax),
+    ];
+    let Some((opening, said)) = KINDS.iter().find(|(opening, _)| message.starts_with(opening))
+    else {
+        return "invalid value".into();
+    };
+    match said {
+        Words(words) => (*words).into(),
+        Syntax => crate::http::redact::text(message, &[]).into_owned().into(),
+        Key(words) => match key_named(&message[opening.len()..]).filter(|k| is_bare_key(k)) {
+            Some(key) => format!("{words} `{key}`").into(),
+            None => words.trim_end_matches(':').to_owned().into(),
+        },
+    }
+}
+
+/// Whether `key` is a TOML bare key (`A-Za-z0-9_-`, not empty): the only keys an error shows,
+/// because a quoted key can hold anything, an escape sequence for the terminal included.
+fn is_bare_key(key: &str) -> bool {
+    !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// The key serde names after a kind's opening: `` `name` `` in `` missing field `name` `` and
+/// in `` unknown field `name`, expected one of … ``.
+fn key_named(rest: &str) -> Option<&str> {
+    let rest = rest.strip_prefix(" `")?;
+    rest.split_once("`, ").map_or_else(|| rest.strip_suffix('`'), |(key, _)| Some(key))
+}
+
 /// Writes `contents` to `path` via a same-directory temporary file plus `rename`.
 ///
 /// The rename is what makes this safe: a crash or a full disk mid-write leaves the previous
@@ -305,9 +413,9 @@ impl Config {
     pub fn load_from_dir(dir: &Path) -> Result<Self> {
         let path = dir.join(CONFIG_FILE);
         let table = match std::fs::read_to_string(&path) {
-            Ok(text) => toml::from_str::<toml::Table>(&text).map_err(|e| {
-                Error::new(ErrorKind::Usage(format!("{} is not valid TOML: {e}", path.display())))
-            })?,
+            Ok(text) => {
+                toml::from_str::<toml::Table>(&text).map_err(|e| invalid_toml(&path, &text, &e))?
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => toml::Table::new(),
             Err(e) => return Err(e.into()),
         };
@@ -334,7 +442,7 @@ impl Config {
 
     pub fn save(&self) -> Result<()> {
         let text = toml::to_string_pretty(&self.table)
-            .map_err(|e| Error::new(ErrorKind::Usage(format!("cannot serialize config: {e}"))))?;
+            .map_err(|e| local_failure("cannot serialize config", e))?;
         write_atomic(&self.path, &text, None)
     }
 
@@ -349,12 +457,14 @@ impl Config {
         self.lookup(host, key).map(render_scalar)
     }
 
-    /// Sets a top-level key, or a per-host override when `host` is given.
+    /// Sets a top-level key, or a per-host override in the section named `host` when it is given:
+    /// a saved host's name as saved, else the host as [`HostKey::parse`] spells it, which is
+    /// [`Hosts::config_key`](hosts::Hosts::config_key)'s answer for a typed `--host`.
     ///
     /// Validates against [`KEYS`] and against each key's value vocabulary, so a typo like
     /// `fjo config set prompt off` fails immediately instead of being silently ignored
     /// until someone wonders why prompting still happens.
-    pub fn set(&mut self, host: Option<&str>, key: &str, value: &str) -> Result<()> {
+    pub fn set(&mut self, host: Option<&HostKey>, key: &str, value: &str) -> Result<()> {
         let key = check_key(key)?;
         let value = check_value(key, value)?;
         match host {
@@ -372,7 +482,7 @@ impl Config {
                     )));
                 };
                 let entry = hosts
-                    .entry(HostKey::parse(h)?.to_string())
+                    .entry(h.as_str().to_owned())
                     .or_insert_with(|| toml::Value::Table(toml::Table::new()));
                 let Some(entry) = entry.as_table_mut() else {
                     return Err(Error::new(ErrorKind::Usage(format!(
@@ -385,21 +495,26 @@ impl Config {
         Ok(())
     }
 
-    /// Removes a key. Returns whether anything was there.
-    pub fn unset(&mut self, host: Option<&str>, key: &str) -> Result<bool> {
+    /// Removes a key: the top-level one, or with `host` (named as for [`Config::set`]) the
+    /// per-host overrides for it, from every section a read looks in, so the read finds none.
+    /// Returns whether anything was there.
+    pub fn unset(&mut self, host: Option<&HostKey>, key: &str) -> Result<bool> {
         let key = check_key(key)?;
         let Some(h) = host else {
             return Ok(self.table.remove(key).is_some());
         };
-        let h = HostKey::parse(h)?.to_string();
-        Ok(self
-            .table
-            .get_mut("hosts")
-            .and_then(toml::Value::as_table_mut)
-            .and_then(|t| t.get_mut(&h))
-            .and_then(toml::Value::as_table_mut)
-            .and_then(|t| t.remove(key))
-            .is_some())
+        let names: Vec<String> =
+            self.host_sections(h.as_str()).into_iter().map(|(name, _)| name.to_owned()).collect();
+        let Some(sections) = self.table.get_mut("hosts").and_then(toml::Value::as_table_mut) else {
+            return Ok(false);
+        };
+        let mut removed = false;
+        for name in names {
+            if let Some(t) = sections.get_mut(&name).and_then(toml::Value::as_table_mut) {
+                removed |= t.remove(key).is_some();
+            }
+        }
+        Ok(removed)
     }
 
     /// Every recognized key with its **effective** value — the stored value if present,
@@ -426,21 +541,34 @@ impl Config {
     }
 
     fn lookup(&self, host: Option<&str>, key: &str) -> Option<&toml::Value> {
-        // Per-host override first. A parse failure on `host` is not worth an error here:
-        // an unnormalizable host simply has no overrides.
         if let Some(h) = host
-            && let Ok(k) = HostKey::parse(h)
-            && let Some(v) = self
-                .table
-                .get("hosts")
-                .and_then(toml::Value::as_table)
-                .and_then(|t| t.get(&k.to_string()))
-                .and_then(toml::Value::as_table)
-                .and_then(|t| t.get(key))
+            && let Some(v) = self.host_sections(h).into_iter().find_map(|(_, t)| t.get(key))
         {
             return Some(v);
         }
         self.table.get(key)
+    }
+
+    /// The per-host sections for `host` (a saved host's name as saved, or a host as typed), in
+    /// the order each key is looked for in them: the section named exactly `host`, then every
+    /// one whose name reads as the same host ([`HostKey::same_host`]), so a section written by
+    /// hand, or by an earlier fjo, under another spelling (`bücher.example`, `0x7f.1`) still
+    /// applies to each key the first does not set. A name that does not read as a host has
+    /// only the section spelled exactly as it is.
+    fn host_sections(&self, host: &str) -> Vec<(&str, &toml::Table)> {
+        let exact = host.trim();
+        let Some(sections) = self.table.get("hosts").and_then(toml::Value::as_table) else {
+            return Vec::new();
+        };
+        let named = sections.get_key_value(exact);
+        let same = sections.iter().filter(|(n, _)| {
+            n.as_str() != exact && HostKey::saved(n).same_host(host, HostPart::Site)
+        });
+        named
+            .into_iter()
+            .chain(same)
+            .filter_map(|(n, v)| v.as_table().map(|t| (n.as_str(), t)))
+            .collect()
     }
 
     // ------------------------------------------------------------------- typed getters
@@ -612,6 +740,141 @@ mod tests {
         tempfile::tempdir().unwrap()
     }
 
+    /// Bug this prevents: a broken `config.toml` or `hosts.toml` reported with the parser's
+    /// excerpt of the broken line, so a token on that line (an unquoted one, a value of the
+    /// wrong type) was printed. The file, line, column and message are said, the message masked.
+    #[test]
+    fn a_broken_file_is_reported_without_its_line() {
+        let dir = tmp();
+        for (text, line, column) in [
+            ("[hosts.\"h\"]\ntoken = S3cr3tT0kenBBB\n", 2, 9),
+            ("[hosts.\"h\"]\nprompt = \"S3cr3tT0kenAAA\n", 2, 25),
+        ] {
+            std::fs::write(dir.path().join(CONFIG_FILE), text).unwrap();
+            let e = Config::load_from_dir(dir.path()).expect_err(text).to_string();
+            assert!(!e.contains("S3cr3tT0ken"), "{e}");
+            let path = dir.path().join(CONFIG_FILE);
+            let want =
+                format!("{} is not valid TOML: line {line}, column {column}: ", path.display());
+            assert!(e.starts_with(&want), "{e}");
+        }
+        for (text, line, column) in [
+            ("[[hosts]]\nname = \"h\"\nlogins = \"S3cr3tT0kenCCC\"\n", 3, 10),
+            ("[[hosts]]\nname = \"h\"\ntoken = S3cr3tT0kenBBB\n", 3, 9),
+        ] {
+            let path = dir.path().join(HOSTS_FILE);
+            std::fs::write(&path, text).unwrap();
+            let e = Hosts::load_at(&path).map(|_| ()).expect_err(text).to_string();
+            assert!(!e.contains("S3cr3tT0ken"), "{e}");
+            let want =
+                format!("{} is not valid TOML: line {line}, column {column}: ", path.display());
+            assert!(e.starts_with(&want), "{e}");
+        }
+    }
+
+    /// Bug this prevents: a value of the wrong type shorter than eight characters echoed in the
+    /// parser's message (`invalid type: string "abc1234"`), because masking skipped anything
+    /// that short. The spanned value is never printed, whatever its length.
+    #[test]
+    fn a_short_value_in_a_broken_file_is_not_echoed() {
+        let dir = tmp();
+        let path = dir.path().join(HOSTS_FILE);
+        for (value, text) in [
+            ("abc1234", "[[hosts]]\nname = \"h\"\nlogins = \"abc1234\"\n"),
+            ("q9", "[[hosts]]\nname = \"h\"\nlogins = 'q9'\n"),
+            ("7", "[[hosts]]\nname = \"h\"\nlogins = 7\n"),
+        ] {
+            std::fs::write(&path, text).unwrap();
+            let e = Hosts::load_at(&path).map(|_| ()).expect_err(text).to_string();
+            let message = e.split_once(": line 3, column 10: ").map(|(_, m)| m).expect(&e);
+            assert!(!message.contains(value), "{value}: {e}");
+            assert!(!message.is_empty(), "{e}");
+        }
+    }
+
+    /// Bug this prevents: a value the parser decoded before quoting it in its message, so the
+    /// raw text in the file matched nothing there: `'p\ss0rd'` came back as `"p\\ss0rd"`, and
+    /// `"\u0053\u0033cr3t"` as `"S3cr3t"`. Once a value is spanned, nothing of the parser's
+    /// message is printed — only where, and what kind of problem, in fjo's own words.
+    #[test]
+    fn an_escaped_value_in_a_broken_file_is_not_echoed() {
+        let dir = tmp();
+        let path = dir.path().join(HOSTS_FILE);
+        for (text, decoded) in [
+            ("[[hosts]]\nname = \"h\"\nlogins = 'p\\ss0rd'\n", "ss0rd"),
+            ("[[hosts]]\nname = \"h\"\nlogins = \"p\\\\ss0rd\"\n", "ss0rd"),
+            ("[[hosts]]\nname = \"h\"\nlogins = \"\\u0053\\u0033cr3t\"\n", "cr3t"),
+            ("[[hosts]]\nname = \"h\"\nlogins = \"\\u0041\"\n", "A"),
+            ("[[hosts]]\nname = \"h\"\nlogins = 'q9'\n", "q9"),
+        ] {
+            std::fs::write(&path, text).unwrap();
+            let e = Hosts::load_at(&path).map(|_| ()).expect_err(text).to_string();
+            let message = e.split_once(": line 3, column 10: ").map(|(_, m)| m).expect(&e);
+            assert!(!message.contains(decoded), "{text:?}: {e}");
+            assert_eq!(message, "a value of the wrong type", "{text:?}: {e}");
+        }
+    }
+
+    /// Bug this prevents: every kind of error outside a short list said as "invalid value", so
+    /// a missing `name`, an unclosed table or a missing `=` read like a bad value somewhere.
+    /// A key is named, since keys are not secret; a syntax error is the parser's own fixed
+    /// sentence; a value never is.
+    #[test]
+    fn a_broken_file_says_which_key_or_what_syntax() {
+        let dir = tmp();
+        let path = dir.path().join(HOSTS_FILE);
+        for (text, said, secret) in [
+            ("[[hosts]]\nurl = \"https://h\"\n", "a key that must be set is missing: `name`", ""),
+            (
+                "[[hosts]]\nname = \"h\"\nlogins = [1,,2]\n",
+                "extra comma in array, expected value",
+                "",
+            ),
+            (
+                "[[hosts]]\nname = \"h\"\ntoken = S3cr3tT0ken\n",
+                "string values must be quoted",
+                "S3cr3t",
+            ),
+            ("[[hosts]]\nname = \"h\"\nport = 12sekrit\n", "invalid float", "sekrit"),
+            ("[hosts\nname = \"h\"\n", "unclosed table, expected `]`", ""),
+            ("[[hosts]]\nname \"h\"\n", "key with no value, expected `=`", ""),
+        ] {
+            std::fs::write(&path, text).unwrap();
+            let e = Hosts::load_at(&path).map(|_| ()).expect_err(text).to_string();
+            assert!(e.contains(said), "{text:?}: {e}");
+            assert!(secret.is_empty() || !e.contains(secret), "{text:?}: {e}");
+        }
+        for (message, said) in [
+            ("unknown field `bogus`, expected `name` or `url`", "a key fjo does not know: `bogus`"),
+            ("duplicate field `url`", "a key given twice: `url`"),
+            (
+                "unknown variant `S3cr3t`, expected `a` or `b`",
+                "a value that is not one of the accepted ones",
+            ),
+            ("invalid value: string \"S3cr3t\", expected a host", "invalid value"),
+            ("something fjo has never seen: S3cr3t", "invalid value"),
+        ] {
+            assert_eq!(unechoed(message), said, "{message}");
+        }
+    }
+
+    /// Bug this prevents: a quoted key that holds an escape sequence (`"\u001b[31m" = 1`)
+    /// printed in backticks as it is, so the terminal ran it. A key is shown only when it is a
+    /// bare key, which has nothing a terminal acts on.
+    #[test]
+    fn a_key_that_needs_quoting_is_not_shown() {
+        for message in [
+            "unknown field `\x1b[31m`, expected `name` or `url`",
+            "unknown field `a b`, expected `name`",
+            "duplicate field `\u{9b}2J`",
+            "missing field ``",
+        ] {
+            let said = unechoed(message);
+            assert!(!said.contains('`') && !said.chars().any(char::is_control), "{said:?}");
+        }
+        assert_eq!(unechoed("unknown field `Bo_gus-2`"), "a key fjo does not know: `Bo_gus-2`");
+    }
+
     #[test]
     fn missing_file_is_defaults_not_an_error() {
         // Regression net for: a fresh install where `fjo --version` fails because there
@@ -630,7 +893,7 @@ mod tests {
         let mut c = Config::empty_at(dir.path());
         c.set(None, "editor", "hx").unwrap();
         c.set(None, "prompt", "disabled").unwrap();
-        c.set(Some("git.example.org"), "pager", "cat").unwrap();
+        c.set(Some(&HostKey::parse("git.example.org").unwrap()), "pager", "cat").unwrap();
         c.set_alias("co", "pr checkout").unwrap();
         c.save().unwrap();
 
@@ -649,10 +912,53 @@ mod tests {
         let dir = tmp();
         let mut c = Config::empty_at(dir.path());
         c.set(None, "editor", "vim").unwrap();
-        c.set(Some("git.example.org"), "editor", "hx").unwrap();
+        c.set(Some(&HostKey::parse("git.example.org").unwrap()), "editor", "hx").unwrap();
         assert_eq!(c.editor(None).as_deref(), Some("vim"));
         assert_eq!(c.editor(Some("git.example.org")).as_deref(), Some("hx"));
         assert_eq!(c.editor(Some("codeberg.org")).as_deref(), Some("vim"));
+    }
+
+    /// Bug this prevents: a per-host section saved under a host's earlier spelling no longer
+    /// applying once the parser spells internationalised names and IP addresses as it now does.
+    #[test]
+    fn a_per_host_section_under_an_earlier_spelling_still_applies() {
+        let dir = tmp();
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "editor = \"vim\"\n[hosts.\"bücher.example\"]\neditor = \"hx\"\n\
+             [hosts.\"0x7f.1\"]\neditor = \"nano\"\n[hosts.\"127.0.0.1\"]\neditor = \"ed\"\n\
+             [hosts.\"not a host\"]\neditor = \"joe\"\n",
+        )
+        .unwrap();
+        let c = Config::load_from_dir(dir.path()).unwrap();
+        assert_eq!(c.editor(Some("bücher.example")).as_deref(), Some("hx"));
+        assert_eq!(c.editor(Some("xn--bcher-kva.example")).as_deref(), Some("hx"));
+        // The section under exactly the name asked for wins: a saved host's, as it is saved.
+        assert_eq!(c.editor(Some("0x7f.1")).as_deref(), Some("nano"));
+        assert_eq!(c.editor(Some("127.0.0.1")).as_deref(), Some("ed"));
+        assert_eq!(c.editor(Some("http://127.0.0.1/")).as_deref(), Some("nano"));
+        // A saved name that no longer reads as a host still has its own section.
+        assert_eq!(c.editor(Some("not a host")).as_deref(), Some("joe"));
+        assert_eq!(c.editor(Some("not  a host")).as_deref(), Some("vim"));
+    }
+
+    /// Bug this prevents: a key read from the first section that names the host, and from none
+    /// after it, so a hand-written section under another spelling stopped applying as soon as a
+    /// section under the host's own name held any other key. Each key is looked for in every
+    /// section that names the host, the one under its own name first.
+    #[test]
+    fn each_key_is_looked_for_in_every_section_for_the_host() {
+        let dir = tmp();
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[hosts.\"127.0.0.1\"]\neditor = \"ed\"\n[hosts.\"0x7f.1\"]\npager = \"cat\"\n\
+             editor = \"nano\"\n",
+        )
+        .unwrap();
+        let c = Config::load_from_dir(dir.path()).unwrap();
+        assert_eq!(c.pager(Some("127.0.0.1")).as_deref(), Some("cat"));
+        assert_eq!(c.editor(Some("127.0.0.1")).as_deref(), Some("ed"));
+        assert_eq!(c.editor(Some("0x7f.1")).as_deref(), Some("nano"));
     }
 
     #[test]

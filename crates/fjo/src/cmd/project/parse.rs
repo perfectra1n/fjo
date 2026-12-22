@@ -32,19 +32,20 @@
 //! whole reason this can be trusted: it is a recording of the real template, not a guess at it.
 
 use forgejo_core::error::{Error, ErrorKind, Result};
+use forgejo_core::types::ids::{ColumnId, IssueId, IssueIndex, ProjectId};
 use forgejo_core::web::{VERIFIED_AGAINST, decode_entities};
 
 /// A board, as read from its page.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct Board {
-    pub id: i64,
+    pub id: ProjectId,
     pub title: String,
     pub columns: Vec<Column>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct Column {
-    pub id: i64,
+    pub id: ColumnId,
     pub title: String,
     /// `None` when the column has no custom colour.
     ///
@@ -68,21 +69,21 @@ pub struct Column {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct Card {
     /// The issue's per-repository index — what a user means by "#42".
-    pub number: i64,
+    pub number: IssueIndex,
     /// The issue's internal database id — what the move endpoint wants.
     ///
     /// These are equal in a repository whose issues were all created in it, which is exactly
     /// the shape of a test fixture and exactly why the distinction is easy to lose. They
     /// diverge as soon as an issue is transferred in, and a move posted with the wrong one
     /// silently targets another issue.
-    pub id: i64,
+    pub id: IssueId,
     pub title: String,
 }
 
 /// One board as the index page lists it.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct ProjectRef {
-    pub id: i64,
+    pub id: ProjectId,
     pub title: String,
     pub closed: bool,
 }
@@ -105,7 +106,7 @@ const INDEX_LINK: &str = r#"<a class="muted tw-break-anywhere" href=""#;
 ///
 /// The id is the caller's, from the URL it asked for: the page carries it only on its columns, and
 /// a board created without a template has none.
-pub fn parse_board(id: i64, html: &str) -> Result<Board> {
+pub fn parse_board(id: ProjectId, html: &str) -> Result<Board> {
     let title = between(html, TITLE_OPEN, "</h2>")
         .map(|t| decode_entities(t.trim()))
         .ok_or_else(|| rotted("the board's title"))?;
@@ -126,7 +127,7 @@ pub fn parse_board(id: i64, html: &str) -> Result<Board> {
 /// required an API token *as well*, which defeats the point: these routes exist precisely
 /// because the API cannot reach them, and asking for a second credential to use the first is a
 /// poor bargain. Found by running `card add` with only a session and watching it 404.
-pub fn parse_issue_id(html: &str) -> Result<i64> {
+pub fn parse_issue_id(html: &str) -> Result<IssueId> {
     attr_value(html, ISSUE_ID).and_then(|v| v.parse().ok()).ok_or_else(|| rotted("the issue's id"))
 }
 
@@ -150,7 +151,7 @@ pub fn parse_index(html: &str) -> Result<Vec<ProjectRef>> {
             None => continue,
         };
         let Some(id) =
-            href.trim_end_matches('/').rsplit('/').next().and_then(|n| n.parse::<i64>().ok())
+            href.trim_end_matches('/').rsplit('/').next().and_then(|n| n.parse::<ProjectId>().ok())
         else {
             continue;
         };
@@ -283,7 +284,7 @@ mod tests {
         ))
         .expect("the ground truth is valid JSON");
 
-        let got = parse_board(1, html).expect("the captured page parses");
+        let got = parse_board(ProjectId::new(1), html).expect("the captured page parses");
         let want = serde_json::to_value(&got).expect("a board serialises");
 
         assert_eq!(want["id"], facts["project"]["id"]);
@@ -299,7 +300,7 @@ mod tests {
     #[test]
     fn a_card_title_is_entity_decoded() {
         let html = include_str!("../../../tests/fixtures/projects/view-16.0.5.html");
-        let board = parse_board(1, html).expect("parses");
+        let board = parse_board(ProjectId::new(1), html).expect("parses");
         let title = board
             .columns
             .iter()
@@ -315,7 +316,7 @@ mod tests {
     #[test]
     fn card_counting_is_not_confused_by_the_prefixed_class_names() {
         let html = include_str!("../../../tests/fixtures/projects/view-16.0.5.html");
-        let board = parse_board(1, html).expect("parses");
+        let board = parse_board(ProjectId::new(1), html).expect("parses");
         let total: usize = board.columns.iter().map(|c| c.cards.len()).sum();
         assert_eq!(total, 3, "the fixture has exactly three cards");
         assert!(
@@ -353,8 +354,11 @@ mod tests {
     fn the_index_yields_each_board_with_its_id_and_state() {
         let got = parse_index(&index_page()).expect("parses");
         assert_eq!(got.len(), 2, "{got:?}");
-        assert_eq!(got[0], ProjectRef { id: 3, title: "Roadmap".to_owned(), closed: false });
-        assert_eq!(got[1].id, 4);
+        assert_eq!(
+            got[0],
+            ProjectRef { id: ProjectId::new(3), title: "Roadmap".to_owned(), closed: false }
+        );
+        assert_eq!(got[1].id, ProjectId::new(4));
         // Entity-decoded here too.
         assert_eq!(got[1].title, "Ship & tell");
         // It offers `/open`, so it is currently closed.
@@ -375,7 +379,7 @@ mod tests {
     #[test]
     fn the_default_column_is_the_one_the_template_offers_no_default_action_for() {
         let html = include_str!("../../../tests/fixtures/projects/view-16.0.5.html");
-        let board = parse_board(1, html).expect("parses");
+        let board = parse_board(ProjectId::new(1), html).expect("parses");
         let defaults: Vec<&str> =
             board.columns.iter().filter(|c| c.default).map(|c| c.title.as_str()).collect();
         assert_eq!(defaults, ["Backlog"], "exactly one column is the default");
@@ -399,8 +403,8 @@ mod tests {
     #[test]
     fn a_board_with_no_columns_is_read_as_empty() {
         let html = format!("{TITLE_OPEN}New board</h2><div id=\"project-board\"></div>");
-        let board = parse_board(7, &html).expect("parses");
-        assert_eq!((board.id, board.title.as_str()), (7, "New board"));
+        let board = parse_board(ProjectId::new(7), &html).expect("parses");
+        assert_eq!((board.id, board.title.as_str()), (ProjectId::new(7), "New board"));
         assert!(board.columns.is_empty());
     }
 
@@ -408,7 +412,8 @@ mod tests {
     /// user would read as "this board has nothing on it".
     #[test]
     fn a_page_that_is_not_a_board_is_an_error_not_an_empty_board() {
-        let err = parse_board(1, "<html><body>signed out</body></html>").expect_err("refuses");
+        let err = parse_board(ProjectId::new(1), "<html><body>signed out</body></html>")
+            .expect_err("refuses");
         let msg = err.to_string();
         let verified = forgejo_core::web::VERIFIED_AGAINST;
         assert!(msg.contains(verified), "the error should name the verified version: {msg}");

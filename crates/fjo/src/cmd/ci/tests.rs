@@ -10,7 +10,7 @@ use forgejo_core::error::ErrorKind;
 use forgejo_core::http::FakeTransport;
 use forgejo_core::http::transport::Canned;
 use forgejo_core::types::RepoSlug;
-use forgejo_core::types::ids::JobId;
+use forgejo_core::types::ids::{JobId, RunId};
 use forgejo_model::ActionRunJob;
 use serde_json::json;
 
@@ -29,9 +29,10 @@ fn slug() -> RepoSlug {
 fn resolved(selector: Option<&str>) -> Resolved {
     Resolved {
         slug: slug(),
-        sha: SHA.into(),
+        sha: SHA.parse().expect("a whole commit id"),
         label: "PR #2626 (renovate/zip-9.x)".into(),
         selector: selector.map(str::to_owned),
+        host: forgejo_core::config::HostKey::parse("git.example.org").expect("a host"),
     }
 }
 
@@ -107,11 +108,16 @@ fn parse(argv: &[&str]) -> std::result::Result<Args, clap::Error> {
     })
 }
 
+/// The target a positional parses to.
+fn target(raw: &str) -> Target {
+    raw.parse().expect("every non-empty target parses")
+}
+
 #[test]
 fn bare_ci_is_status_and_takes_its_flags() {
     let a = parse(&["2626", "--all", "-W", "ci.yml"]).unwrap();
     assert!(a.command.is_none());
-    assert_eq!(a.status.target.as_deref(), Some("2626"));
+    assert_eq!(a.status.target, Some(target("2626")));
     assert!(a.status.all);
     assert_eq!(a.status.workflow.as_deref(), Some("ci.yml"));
 
@@ -125,18 +131,18 @@ fn bare_ci_is_status_and_takes_its_flags() {
 fn a_subcommand_wins_and_status_reaches_a_branch_named_like_one() {
     let a = parse(&["logs", "2626", "--job", "Fast Checks"]).unwrap();
     let Some(Cmd::Logs(l)) = a.command else { panic!("logs") };
-    assert_eq!(l.target.as_deref(), Some("2626"));
+    assert_eq!(l.target, Some(target("2626")));
     assert_eq!(l.job, Some(JobRef::Name("Fast Checks".into())));
 
     let a = parse(&["status", "logs"]).unwrap();
     let Some(Cmd::Status(s)) = a.command else { panic!("status") };
-    assert_eq!(s.target.as_deref(), Some("logs"));
+    assert_eq!(s.target, Some(target("logs")));
 
     // Once a bare-status flag is given, a later word is the target, not a subcommand
     // (`args_conflicts_with_subcommands`): `--all` never silently reaches `logs`.
     let a = parse(&["--all", "logs"]).unwrap();
     assert!(a.command.is_none());
-    assert_eq!(a.status.target.as_deref(), Some("logs"));
+    assert_eq!(a.status.target, Some(target("logs")));
 }
 
 #[test]
@@ -205,12 +211,21 @@ fn selection_hides_superseded_runs_unless_all_and_filters_by_workflow_file() {
 #[test]
 fn hints_name_the_target_and_carry_an_explicit_repo() {
     let g = GlobalOpts::default();
-    assert_eq!(hint("logs", &resolved(Some("2626")), &g), "fjo ci logs 2626");
-    assert_eq!(hint("watch", &resolved(None), &g), "fjo ci watch");
+    assert_eq!(
+        hint("logs", &resolved(Some("2626")), &g, None),
+        "fjo ci logs 2626 --host git.example.org"
+    );
+    assert_eq!(hint("watch", &resolved(None), &g, None), "fjo ci watch --host git.example.org");
     let g = GlobalOpts { repo: Some("o/r".parse().unwrap()), ..GlobalOpts::default() };
-    assert_eq!(hint("logs", &resolved(Some("main")), &g), "fjo ci logs main -R o/r");
+    assert_eq!(
+        hint("logs", &resolved(Some("main")), &g, None),
+        "fjo ci logs main --host git.example.org -R o/r"
+    );
     let url = "https://git.example.org/o/r/pulls/7";
-    assert_eq!(hint("logs", &resolved(Some(url)), &g), format!("fjo ci logs {url}"));
+    assert_eq!(
+        hint("logs", &resolved(Some(url)), &g, None),
+        format!("fjo ci logs {url} --host git.example.org")
+    );
 }
 
 #[test]
@@ -225,6 +240,95 @@ fn the_empty_note_says_why_and_names_the_workflows_a_filter_missed() {
     let runs = vec![run(1, "ci.yml", "success"), run(2, "lint.yml", "waiting")];
     let note = no_runs_message(&resolved(None), &runs, Some("nope.yml"));
     assert!(note.contains("no run of nope.yml") && note.ends_with("ci.yml, lint.yml"), "{note}");
+    let note = no_runs_message(&resolved(None), &runs, Some("https://me:s3cret@h.test/ci.yml"));
+    assert!(note.contains("h.test/ci.yml") && !note.contains("s3cret"), "{note}");
+}
+
+/// Bug this prevents: `fjo ci rerun --workflow .github/workflows/ci.yml` rerunning the `ci.yml` of
+/// `.forgejo/workflows`, because a run records only the name.
+#[test]
+fn rerun_changes_no_run_of_another_file_of_the_same_name() {
+    let contents = "/api/v1/repos/o/r/contents/.forgejo/workflows";
+    let ci = r#"[{"name":"ci.yml","path":".forgejo/workflows/ci.yml","type":"file"}]"#;
+    for (given, listing, reruns) in [
+        ("ci.yml", Canned::json(200, ci), true),
+        (".forgejo/workflows/ci.yml", Canned::json(200, ci), true),
+        (".github/workflows/ci.yml", Canned::json(200, ci), false),
+        (".forgejo/workflows/ci.yml", Canned::json(403, "{}"), true),
+        (".github/workflows/ci.yml", Canned::json(403, "{}"), false),
+    ] {
+        let failed = Canned::json(200, runs_body(&[run(1, "ci.yml", "failure")]));
+        let fake = FakeTransport::new().fallback(Canned::json(404, "{}"));
+        let fake = on(fake, "GET", RUNS, failed);
+        let fake = on(fake, "GET", contents, listing);
+        let fake = Arc::new(fake);
+        let argv = ["ci", "rerun", SHA, "--workflow", given, "-R", "o/r"];
+        let result = testing::run_argv(&argv, fake.clone(), testing::checkout);
+        // The jobs are read only for a run that is about to be rerun.
+        let read = testing::calls(&fake, "GET", &jobs_path(1)).len();
+        assert_eq!(read, usize::from(reruns), "{given}: {result:?}");
+        assert!(result.is_err(), "{given}");
+    }
+}
+
+/// Bug this prevents: `fjo ci <sha> --workflow ./.forgejo/workflows/ci.yml`, or a mistyped file,
+/// saying "no run" of it and exiting 0 for a commit whose CI failed.
+#[test]
+fn a_workflow_that_is_not_there_is_never_a_pass() {
+    let contents = "/api/v1/repos/o/r/contents/.forgejo/workflows";
+    let files = r#"[{"name":"ci.yml","path":".forgejo/workflows/ci.yml","type":"file"},
+        {"name":"docs.yml","path":".forgejo/workflows/docs.yml","type":"file"}]"#;
+    let on_default =
+        r#"[{"name":"target.yml","path":".forgejo/workflows/target.yml","type":"file"}]"#;
+    for (verb, given, code) in [
+        ("status", "ci.yml", 1),
+        ("status", "./.forgejo/workflows/ci.yml", 1),
+        ("status", "./ci.yml", 1),
+        ("status", "nope.yml", 5),
+        ("status", ".forgejo/workflows/nope.yml", 5),
+        ("status", ".github/workflows/nope.yml", 5),
+        ("watch", "nope.yml", 5),
+        ("logs", "nope.yml", 5),
+        ("rerun", "nope.yml", 5),
+        // It is there, and did not run on this commit.
+        ("status", "docs.yml", 0),
+        ("rerun", "docs.yml", 0),
+        // It is on the default branch alone, as one for `pull_request_target` may be.
+        ("status", "target.yml", 0),
+    ] {
+        let fake = FakeTransport::new().fallback(Canned::json(404, "{}"));
+        let fake =
+            on(fake, "GET", RUNS, Canned::json(200, runs_body(&[run(1, "ci.yml", "failure")])));
+        let fake = on(fake, "GET", &jobs_path(1), Canned::json(200, "[]"));
+        let fake = on_fn(fake, "GET", contents, move |call| {
+            let at_the_commit = call.query.contains(SHA);
+            Canned::json(200, if at_the_commit { files } else { on_default })
+        });
+        let argv = ["ci", verb, SHA, "--workflow", given, "-R", "o/r"];
+        let result = testing::run_argv(&argv, Arc::new(fake), testing::checkout);
+        let got = result.as_ref().map_or_else(forgejo_core::Error::exit_code, |()| 0);
+        assert_eq!(got, code, "{verb} {given}: {result:?}");
+        if code == 5 {
+            let hint = result.unwrap_err().ctx.hint;
+            assert!(verb == "watch" || hint.is_some_and(|h| h.contains("ci.yml")), "{given}");
+        }
+    }
+}
+
+/// Bug this prevents: `fjo ci f36d1a7 -R x/y` in a checkout of o/r reading the short id in o/r's
+/// commits, and reporting on a commit of the wrong repository.
+#[test]
+fn a_short_commit_is_read_from_the_checkout_only_in_one_of_the_repository() {
+    use forgejo_core::context::git::GitOutput;
+    let git =
+        || testing::checkout().with_response(GitOutput::success().with_stdout(format!("{SHA}\n")));
+    for (repo, asked) in [("o/r", 0), ("x/y", 1)] {
+        let fake = Arc::new(FakeTransport::new().fallback(Canned::json(404, "{}")));
+        let result = testing::run_argv(&["ci", "status", &SHA[..7], "-R", repo], fake.clone(), git);
+        assert!(result.is_err(), "{repo}");
+        let commit = format!("/api/v1/repos/{repo}/git/commits/{}", &SHA[..7]);
+        assert_eq!(testing::calls(&fake, "GET", &commit).len(), asked, "{repo}: {result:?}");
+    }
 }
 
 // ---------------------------------------------------------------------------------- gather
@@ -340,9 +444,9 @@ fn mixed_views(runs: &[ActionRun]) -> Vec<RunView<'_>> {
 fn status_human_output_golden() {
     let runs = mixed_runs();
     let views = mixed_views(&runs);
-    let next =
-        view::next_verb(&views).map(|v| hint(v, &resolved(Some("2626")), &GlobalOpts::default()));
-    assert_eq!(next.as_deref(), Some("fjo ci logs 2626"));
+    let next = view::next_verb(&views)
+        .map(|v| hint(v, &resolved(Some("2626")), &GlobalOpts::default(), None));
+    assert_eq!(next.as_deref(), Some("fjo ci logs 2626 --host git.example.org"));
     insta::assert_snapshot!(view::render(
         &resolved(Some("2626")),
         &views,
@@ -365,8 +469,8 @@ fn status_human_output_pending_suggests_watch() {
     let runs = vec![timed(1, "ci.yml", "success", 61), run(2, "lint.yml", "running")];
     let views: Vec<RunView<'_>> =
         select(&runs, false, None).into_iter().map(RunView::bare).collect();
-    let next =
-        view::next_verb(&views).map(|v| hint(v, &resolved(Some("main")), &GlobalOpts::default()));
+    let next = view::next_verb(&views)
+        .map(|v| hint(v, &resolved(Some("main")), &GlobalOpts::default(), None));
     insta::assert_snapshot!(view::render(
         &resolved(Some("main")),
         &views,
@@ -380,7 +484,7 @@ fn status_human_output_pending_suggests_watch() {
 fn status_human_output_for_a_commit_with_no_runs() {
     let out = view::render(&resolved(Some("2626")), &[], &testing::term(), None);
     insta::assert_snapshot!(out);
-    assert!(view::verdict(&resolved(Some("2626")), &[], None).is_ok());
+    assert!(view::verdict(&resolved(Some("2626")), &[], None, None).is_ok());
 }
 
 fn json_of(selected: &[&ActionRun], fields: &str) -> String {
@@ -410,12 +514,12 @@ fn status_json_output_golden() {
 fn a_failed_run_is_ci_failed_exit_1_naming_its_failed_jobs() {
     let runs = mixed_runs();
     let views = mixed_views(&runs);
-    let err = view::verdict(&resolved(Some("2626")), &views, None).unwrap_err();
+    let err = view::verdict(&resolved(Some("2626")), &views, None, None).unwrap_err();
     assert_eq!(err.exit_code(), 1);
     let ErrorKind::CiFailed { target, sha, failed, .. } = err.kind() else { panic!("{err:?}") };
     assert_eq!((target.as_deref(), sha.as_str()), (Some("2626"), SHA));
     // A failure outranks a pending sibling; cancelled is a failure too. In display order.
-    assert_eq!(failed.iter().map(|f| f.id).collect::<Vec<_>>(), [6447, 6442]);
+    assert_eq!(failed.iter().map(|f| f.id.get()).collect::<Vec<_>>(), [6447, 6442]);
     assert_eq!(failed[1].failed_jobs, ["Fast Checks (fmt + static lints)", "Build - workspace"]);
     assert_eq!((failed[0].workflow.as_str(), failed[1].workflow.as_str()), ("build.yml", "ci.yml"));
 }
@@ -424,7 +528,7 @@ fn a_failed_run_is_ci_failed_exit_1_naming_its_failed_jobs() {
 fn an_unfinished_run_is_ci_pending_exit_8() {
     let runs = [run(1, "ci.yml", "success"), run(2, "lint.yml", "waiting")];
     let views: Vec<RunView<'_>> = runs.iter().map(RunView::bare).collect();
-    let err = view::verdict(&resolved(None), &views, None).unwrap_err();
+    let err = view::verdict(&resolved(None), &views, None, None).unwrap_err();
     assert_eq!(err.exit_code(), 8);
     let ErrorKind::CiPending { target, pending, .. } = err.kind() else { panic!("{err:?}") };
     assert_eq!((target, pending.as_slice()), (&None, &["lint.yml".to_owned()][..]));
@@ -434,7 +538,7 @@ fn an_unfinished_run_is_ci_pending_exit_8() {
 fn skipped_counts_as_success() {
     let runs = [run(1, "ci.yml", "success"), run(2, "docs.yml", "skipped")];
     let views: Vec<RunView<'_>> = runs.iter().map(RunView::bare).collect();
-    assert!(view::verdict(&resolved(None), &views, None).is_ok());
+    assert!(view::verdict(&resolved(None), &views, None, None).is_ok());
 }
 
 // ------------------------------------------------------------------------------------ logs
@@ -505,7 +609,9 @@ async fn a_job_name_ambiguous_across_workflows_is_refused_with_labelled_candidat
         .await
         .unwrap();
     assert_eq!((picked[0].0.id.get(), picked[0].1.id.get()), (6450, 22));
-    let picked = logs::pick(&api, &slug(), &selected, false, Some(&JobRef::Id(21))).await.unwrap();
+    let picked = logs::pick(&api, &slug(), &selected, false, Some(&JobRef::Id(JobId::new(21))))
+        .await
+        .unwrap();
     assert_eq!(picked[0].1.name, "build");
 }
 
@@ -597,6 +703,23 @@ async fn watch_waits_for_runs_to_appear_then_gives_up() {
     assert!(said[0].contains("waiting up to 2s"), "{said:?}");
 }
 
+/// Bug this prevents: a mistyped `--workflow` waited for until `--appear-timeout`.
+#[tokio::test]
+async fn watch_does_not_wait_for_a_workflow_that_is_not_there() {
+    let fake = FakeTransport::new().fallback(Canned::json(404, "{}"));
+    let fake = Arc::new(on(fake, "GET", RUNS, Canned::json(200, runs_body(&[]))));
+    let e = follow(
+        &testing::api(fake),
+        &resolved(None),
+        &Poll { workflow: Some("nope.yml"), ..poll(60) },
+        |_| -> std::future::Ready<()> { panic!("it waited") },
+        |line| panic!("it said {line}"),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e.exit_code(), 5, "{e}");
+}
+
 /// A run that appears after a few empty polls is followed like any other.
 #[tokio::test]
 async fn watch_follows_a_run_that_appears_late() {
@@ -656,9 +779,9 @@ async fn watch_with_no_appear_timeout_gives_up_at_once() {
 fn a_failed_run_is_reported_by_its_id_not_the_number_in_its_url() {
     let runs = [run(6442, "ci.yml", "failure")];
     let views: Vec<RunView<'_>> = runs.iter().map(RunView::bare).collect();
-    let err = view::verdict(&resolved(None), &views, None).unwrap_err();
+    let err = view::verdict(&resolved(None), &views, None, None).unwrap_err();
     let ErrorKind::CiFailed { failed, .. } = err.kind() else { panic!("{err:?}") };
-    assert_eq!(failed[0].id, 6442);
+    assert_eq!(failed[0].id, RunId::new(6442));
     assert_eq!(failed[0].url.as_deref(), Some("https://git.example.org/o/r/actions/runs/3623"));
     assert_ne!(runs[0].index_in_repo, 6442);
 }
@@ -670,7 +793,7 @@ fn rerun_takes_a_target_and_a_workflow() {
     let Some(Cmd::Rerun(r)) = parse(&["rerun", "2626", "-W", "ci.yml"]).unwrap().command else {
         panic!("rerun")
     };
-    assert_eq!((r.target.as_deref(), r.workflow.as_deref()), (Some("2626"), Some("ci.yml")));
+    assert_eq!((r.target, r.workflow.as_deref()), (Some(target("2626")), Some("ci.yml")));
     let Some(Cmd::Rerun(r)) = parse(&["rerun"]).unwrap().command else { panic!("rerun") };
     assert!(r.target.is_none() && r.workflow.is_none());
 }
@@ -707,8 +830,8 @@ async fn rerun_asks_for_the_failed_jobs_of_failed_runs_only() {
     let done =
         rerun_failed(&testing::api(fake.clone()), &slug(), &selected, |l| said.push(l.to_owned()))
             .await;
-    assert_eq!(done.runs, 1);
-    assert!(done.refused.is_none());
+    assert_eq!(done.reran, 1);
+    assert!(done.refused.is_empty());
     assert_eq!(fake.call_count(), 3, "{:?}", fake.calls());
     assert_eq!(said, ["reran build of ci.yml (run 6442)"]);
 }
@@ -759,11 +882,285 @@ async fn rerun_carries_on_past_a_run_the_server_refuses() {
     let done =
         rerun_failed(&testing::api(fake.clone()), &slug(), &selected, |l| said.push(l.to_owned()))
             .await;
-    assert_eq!(done.runs, 1);
-    assert!(done.refused.is_some());
+    assert_eq!(done.reran, 1);
+    assert_eq!(done.refused.len(), 1);
     assert!(
         said.iter().any(|l| l.starts_with("could not rerun a-legacy.yml (run 10)")),
         "{said:?}"
     );
     assert!(said.contains(&"reran build of ci.yml (run 20)".to_owned()), "{said:?}");
+}
+
+/// Bug this prevents: `fjo ci status -R o/r --host other.example` printing `fjo ci logs -R o/r`
+/// as its next command and advice, which from anywhere else reaches `o/r` on the default host,
+/// and then `-R other.example/forgejo/o/r` for a subpath install, which `-R` reads as the
+/// repository `forgejo/o` plus a path; and a guess at which host a bare `-R` reaches leaving the
+/// host out where it reaches another. A `fjo ci` hint that carries `-R owner/name` always names
+/// the host with `--host`, as saved, as a `fjo run view` hint does; one rule decides both.
+#[test]
+fn a_carried_repo_always_names_its_host() {
+    let runs = [run(1, "ci.yml", "failure")];
+    let views = red_views(&runs);
+    let flagged = GlobalOpts { repo: Some("o/r".parse().unwrap()), ..GlobalOpts::default() };
+    let here = GlobalOpts::default();
+    let hosted = GlobalOpts { host: Some("Other.Example:3000".into()), ..GlobalOpts::default() };
+    let url = "https://other.example:3000/o/r/pulls/7";
+    for (host, target, globals, want) in [
+        (
+            "other.example:3000",
+            Some("main"),
+            &flagged,
+            "fjo ci logs main --host other.example:3000 -R o/r",
+        ),
+        ("other.example:3000", None, &flagged, "fjo ci logs --host other.example:3000 -R o/r"),
+        ("other.example:3000", Some("main"), &here, "fjo ci logs main --host other.example:3000"),
+        (
+            "other.example:3000",
+            Some(url),
+            &flagged,
+            &*format!("fjo ci logs {url} --host other.example:3000"),
+        ),
+        // `--host` inside a checkout of another host: without it, the hint reaches the checkout's.
+        ("other.example:3000", None, &hosted, "fjo ci logs --host other.example:3000 -R o/r"),
+        (
+            "h.example/forgejo",
+            Some("main"),
+            &flagged,
+            "fjo ci logs main --host h.example/forgejo -R o/r",
+        ),
+    ] {
+        let saved = forgejo_core::config::HostKey::parse(host).unwrap();
+        let r = Resolved { host: saved, ..resolved(target) };
+        assert_eq!(hint("logs", &r, globals, None), want, "{host} {target:?}");
+        let out = rendered_on(
+            view::verdict(&r, &views, repo_flag(&r, globals, FollowUp::Ci), None).unwrap_err(),
+            &r,
+        );
+        assert!(out.contains(&format!("1. {want}  (")), "{target:?}:\n{out}");
+    }
+}
+
+// ------------------------------------------------------------------------------- -R advice
+
+fn rendered(err: &forgejo_core::error::Error) -> String {
+    forgejo_core::error::render::render(err, forgejo_core::error::render::Color::Never)
+}
+
+/// `err` as the user sees it: named, as every failure is on its way out, with the instance `r`
+/// ran against.
+fn rendered_on(err: forgejo_core::error::Error, r: &Resolved) -> String {
+    rendered(&err.on_instance(r.host.to_string()))
+}
+
+/// Bug this prevents: the `next:` line and the error under it naming two different commands —
+/// `next: fjo ci logs` above `fjo ci logs -R o/r`, or `-R` pasted after a URL that already
+/// names its repository. Both now follow [`repo_flag`].
+#[test]
+fn error_advice_carries_r_exactly_when_the_next_line_does() {
+    let runs = [run(1, "ci.yml", "failure")];
+    let views = red_views(&runs);
+    let check = |target: Option<&str>, globals: &GlobalOpts, want: &str| {
+        let r = resolved(target);
+        let err =
+            view::verdict(&r, &views, repo_flag(&r, globals, FollowUp::Ci), None).unwrap_err();
+        let ErrorKind::CiFailed { repo, .. } = err.kind() else { panic!("{err:?}") };
+        assert_eq!(repo.is_some(), want.contains(" -R "));
+        let out = rendered_on(err, &r);
+        let next = hint("logs", &r, globals, None);
+        assert_eq!(next, want);
+        assert!(out.contains(&format!("1. {want}  (")), "advice is not `{want}`:\n{out}");
+    };
+    let here = GlobalOpts::default();
+    let flagged = GlobalOpts { repo: Some("o/r".parse().unwrap()), ..GlobalOpts::default() };
+    // In a checkout, no -R: the repository comes from the checkout, where the command reruns.
+    check(None, &here, "fjo ci logs --host git.example.org");
+    check(Some("2626"), &here, "fjo ci logs 2626 --host git.example.org");
+    // With -R, the advice keeps it.
+    check(None, &flagged, "fjo ci logs --host git.example.org -R o/r");
+    check(Some("main"), &flagged, "fjo ci logs main --host git.example.org -R o/r");
+    // A URL names its repository; -R after it would be noise at best.
+    let url = "https://git.example.org/o/r/pulls/7";
+    check(Some(url), &flagged, &format!("fjo ci logs {url} --host git.example.org"));
+    check(Some(url), &here, &format!("fjo ci logs {url} --host git.example.org"));
+    // A scheme-relative URL names its repository too.
+    let url = "//git.example.org/o/r/pulls/7";
+    check(Some(url), &flagged, &format!("fjo ci logs {url} --host git.example.org"));
+}
+
+/// Bug this prevents: a hint naming a pull request typed as a URL with credentials in it as
+/// `https://<redacted>@…?token=<redacted>`, a command that cannot run when pasted, and a branch
+/// with shell metacharacters printed bare. The `next:` line and the error's advice both drop the
+/// credentials and quote what a shell would split.
+#[test]
+fn hints_and_advice_are_pasteable() {
+    let runs = [run(1, "ci.yml", "failure")];
+    let views = red_views(&runs);
+    let g = GlobalOpts::default();
+    for (selector, want) in [
+        (
+            "https://<redacted>@h/o/r/pulls/7?token=<redacted>",
+            "fjo ci logs https://h/o/r/pulls/7 --host git.example.org",
+        ),
+        (
+            "https://<redacted>@h/o/r/pulls/7?token=<redacted>&tab=files",
+            "fjo ci logs 'https://h/o/r/pulls/7?tab=files' --host git.example.org",
+        ),
+        ("//<redacted>@h/o/r/pulls/7", "fjo ci logs //h/o/r/pulls/7 --host git.example.org"),
+        ("fix/$(rm -rf x)", "fjo ci logs 'fix/$(rm -rf x)' --host git.example.org"),
+        ("it's", r"fjo ci logs 'it'\''s' --host git.example.org"),
+    ] {
+        let r = resolved(Some(selector));
+        assert_eq!(hint("logs", &r, &g, None), want, "{selector}");
+        let out = rendered_on(
+            view::verdict(&r, &views, repo_flag(&r, &g, FollowUp::Ci), None).unwrap_err(),
+            &r,
+        );
+        assert!(out.contains(&format!("1. {want}  (")), "{selector}:\n{out}");
+        assert!(!out.contains("fjo ci rerun https://<redacted>"), "{out}");
+    }
+}
+
+/// The same rule for pending.
+#[test]
+fn pending_advice_follows_the_same_r_rule() {
+    let runs = [run(1, "ci.yml", "running")];
+    let views = red_views(&runs);
+    let flagged = GlobalOpts { repo: Some("o/r".parse().unwrap()), ..GlobalOpts::default() };
+    let here = GlobalOpts::default();
+    let r = resolved(Some("main"));
+    let out =
+        rendered(&view::verdict(&r, &views, repo_flag(&r, &here, FollowUp::Ci), None).unwrap_err());
+    assert!(out.contains("1. fjo ci watch main  ("), "{out}");
+    let out = rendered(
+        &view::verdict(&r, &views, repo_flag(&r, &flagged, FollowUp::Ci), None).unwrap_err(),
+    );
+    assert!(out.contains("1. fjo ci watch main --host git.example.org -R o/r  ("), "{out}");
+}
+
+/// Bug this prevents: `--job deploy` matching no job across two runs and answering "the run has
+/// no jobs" or "the jobs are" as if one run had been searched. The hint says runs, and a
+/// reporter with one line to spare keeps it: the jobs there are is the only useful detail.
+#[tokio::test]
+async fn a_job_missing_from_several_runs_says_runs_and_keeps_the_jobs_in_one_line() {
+    let runs = logs_runs();
+    let selected = select(&runs, false, None);
+    assert!(selected.len() > 1, "the case is about several runs");
+    let api = testing::api(Arc::new(two_workflows()));
+    let err = logs::pick(&api, &slug(), &selected, false, Some(&JobRef::Name("deploy".into())))
+        .await
+        .unwrap_err();
+    assert_eq!(err.exit_code(), 5, "{err}");
+    let hint = err.ctx.hint.clone().unwrap_or_default();
+    assert!(hint.starts_with("the jobs in the 2 runs searched are: "), "{hint}");
+    assert!(!hint.contains("the run "), "{hint}");
+    let line = forgejo_core::error::render::error_line(&err);
+    assert!(line.starts_with("there is no job \"deploy\"; the jobs in the 2 runs"), "{line}");
+    assert!(line.contains("release.yml / build (id 21)"), "{line}");
+    let refusal = crate::args::Refusal::from(err);
+    assert!(refusal.to_string().contains("release.yml / build (id 21)"), "{refusal}");
+}
+
+/// Bug this prevents: `fjo ci logs -R o/r`, or `fjo ci logs <pull request URL>`, naming
+/// `fjo run view 8`, which run from anywhere but the checkout reads another repository's run 8 or
+/// none. A run id names no repository, so the command carries `-R` whenever the user named one,
+/// always with the host, as saved, in `--host`.
+#[test]
+fn logs_names_run_view_with_the_repository_it_was_given() {
+    let runs = [run(8, "ci.yml", "cancelled")];
+    let selected: Vec<&ActionRun> = runs.iter().collect();
+    let flagged = GlobalOpts { repo: Some("o/r".parse().unwrap()), ..GlobalOpts::default() };
+    let plain = GlobalOpts::default();
+    let hosted = GlobalOpts { host: Some("other.example:3000".into()), ..GlobalOpts::default() };
+    let url = Some("https://h/o/r/pulls/1");
+    for (target, globals, host, want) in [
+        (None, &flagged, "git.example.org", "`fjo run view 8 --host git.example.org -R o/r`"),
+        (None, &plain, "git.example.org", "`fjo run view 8 --host git.example.org`"),
+        (None, &plain, "other.example:3000", "`fjo run view 8 --host other.example:3000`"),
+        (url, &flagged, "git.example.org", "`fjo run view 8 --host git.example.org -R o/r`"),
+        (url, &plain, "other.example:3000", "`fjo run view 8 --host other.example:3000 -R o/r`"),
+        (None, &flagged, "h.example/forgejo", "`fjo run view 8 --host h.example/forgejo -R o/r`"),
+        (None, &hosted, "other.example:3000", "`fjo run view 8 --host other.example:3000 -R o/r`"),
+    ] {
+        let host = forgejo_core::config::HostKey::parse(host).unwrap();
+        let resolved = Resolved { host, ..resolved(target) };
+        let repo = repo_flag(&resolved, globals, FollowUp::Run);
+        let said = logs::nothing_to_print(&resolved, &selected, false, repo.as_ref());
+        assert!(said.contains(want), "{target:?} {}: {said}", resolved.host);
+    }
+}
+
+fn red_views(runs: &[ActionRun]) -> Vec<RunView<'_>> {
+    runs.iter().map(RunView::bare).collect()
+}
+
+/// Bug this prevents: `fjo ci -W ci.yml` answering with `next: fjo ci logs`, and an error that
+/// advises `fjo ci rerun`, for every workflow of the commit. The filter the runs were selected
+/// with is part of the command that acts on the same runs.
+#[test]
+fn a_workflow_filter_is_carried_into_the_next_command_and_the_advice() {
+    let runs = [run(1, "my ci.yml", "failure")];
+    let views = red_views(&runs);
+    let r = resolved(Some("main"));
+    let want = "fjo ci logs main -W 'my ci.yml' --host git.example.org";
+    assert_eq!(hint("logs", &r, &GlobalOpts::default(), Some("my ci.yml")), want);
+    let out = rendered_on(view::verdict(&r, &views, None, Some("my ci.yml")).unwrap_err(), &r);
+    assert!(out.contains(&format!("1. {want}  (")), "{out}");
+}
+
+/// Bug this prevents: `fjo ci` exiting 0 for a run whose status this build does not know, so a
+/// script's "did it pass" heard yes for an answer nobody could read. It is not a pass: the run is
+/// still pending as far as this build can tell, as it is under `run view --exit-status`.
+#[test]
+fn a_status_this_build_does_not_know_is_not_a_pass() {
+    let runs = [run(1, "ci.yml", "success"), run(2, "odd.yml", "paused")];
+    let views = red_views(&runs);
+    let err = view::verdict(&resolved(None), &views, None, None).unwrap_err();
+    assert_eq!(err.exit_code(), 8, "{err}");
+}
+
+/// Bug this prevents: a refused token, a missing permission or a dead connection on the first
+/// rerun reported once per failed run, each request sent anyway against a server that had already
+/// said no to all of them; and the reruns before such a failure forgotten, so no `next:` line
+/// named the runs that were running again. Only the server refusing that one run moves the loop
+/// on; anything else is the command's answer at once, with what was rerun still counted.
+#[tokio::test]
+async fn an_auth_failure_stops_the_reruns_and_keeps_the_ones_before_it() {
+    for (status, exit) in [(401, 4), (403, 1), (500, 7)] {
+        let build = job(11, "build", "failure");
+        let fake = on(
+            testing::transport(),
+            "GET",
+            &jobs_path(6442),
+            Canned::json(200, jobs_body(std::slice::from_ref(&build))),
+        );
+        let fake = on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/actions/jobs/11",
+            Canned::json(200, json!(build).to_string()),
+        );
+        let fake = on(fake, "POST", "/api/v1/repos/o/r/actions/jobs/11/rerun", testing::empty());
+        let fake = Arc::new(on(
+            fake,
+            "GET",
+            &jobs_path(6445),
+            Canned::json(status, r#"{"message":"no"}"#),
+        ));
+        let runs = [
+            run(6442, "ci.yml", "failure"),
+            run(6445, "docs.yml", "failure"),
+            run(6446, "lint.yml", "cancelled"),
+        ];
+        let selected: Vec<&ActionRun> = runs.iter().collect();
+        let mut said = Vec::new();
+        let reruns = rerun_failed(&testing::api(fake.clone()), &slug(), &selected, |l| {
+            said.push(l.to_owned())
+        })
+        .await;
+        assert_eq!(said, ["reran build of ci.yml (run 6442)"], "{status}");
+        assert_eq!(reruns.reran, 1, "{status}");
+        assert!(testing::calls(&fake, "GET", &jobs_path(6446)).is_empty(), "{status}");
+        let err = reruns.into_result().expect_err("the second run's failure");
+        assert_eq!(err.exit_code(), exit, "{status}: {err}");
+    }
 }

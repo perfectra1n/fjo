@@ -31,8 +31,8 @@ impl<'a> Task<'a> {
         let req = query.apply(
             Request::get(format!(
                 "/repos/{}/{}/actions/tasks",
-                encode::seg(owner),
-                encode::seg(repo)
+                encode::seg(owner)?,
+                encode::seg(repo)?
             ))
             .scope("read:repository"),
         );

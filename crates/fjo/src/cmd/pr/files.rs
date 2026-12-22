@@ -11,6 +11,7 @@ use forgejo_model::ChangedFile;
 
 use super::common;
 use super::diff::Look;
+use crate::args::PrSelector;
 use crate::cmd::support;
 use crate::global::GlobalOpts;
 use crate::output::Term;
@@ -31,7 +32,7 @@ On a terminal, escape sequences in filenames are displayed as caret notation.
 pub struct Args {
     /// Pull request number, URL, or branch. Defaults to the branch you are on
     #[arg(value_name = "PR")]
-    pub pr: Option<String>,
+    pub pr: Option<PrSelector>,
 
     /// Print escape sequences in filenames verbatim
     #[arg(long)]
@@ -49,7 +50,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
         let api = support::api(&rt);
-        let found = common::find(&rt, globals, &api, args.pr.as_deref()).await?;
+        let found = common::find(&rt, globals, &api, args.pr.as_ref()).await?;
         // A file list is not a 30-row resource: a large pull request touching 400 files should show
         // all of them unless asked not to.
         let window = support::Window::whole(globals);

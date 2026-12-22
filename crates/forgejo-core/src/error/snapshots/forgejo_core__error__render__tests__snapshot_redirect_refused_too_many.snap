@@ -1,0 +1,17 @@
+---
+source: crates/forgejo-core/src/error/render.rs
+expression: "snap(ErrorKind::RedirectRefused\n{\n    reason: RedirectRefusal::TooMany { limit: 10 }, location:\n    \"https://git.example.org/user/login?redirect_to=%2F\".into(),\n}, ctx())"
+---
+error: gave up after 10 redirects
+
+  request: POST /api/v1/repos/perf3ct/fjo/issues
+  last to: https://git.example.org/user/login?redirect_to=%2F
+
+what to do:
+  the server kept redirecting. That is usually a loop between the instance and a
+  reverse proxy in front of it: a proxy that forces https while ROOT_URL in the
+  instance's app.ini says http, or the other way round.
+  1. see every hop the server sends:
+     curl -sSIL --max-redirs 10 'https://git.example.org/user/login?redirect_to=%2F'
+  2. make ROOT_URL match the address the proxy serves (the instance's
+     administrator can), then retry

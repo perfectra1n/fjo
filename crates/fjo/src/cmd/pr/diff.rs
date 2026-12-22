@@ -32,6 +32,7 @@ use forgejo_core::http::{Accept, Request, encode};
 use futures::StreamExt;
 
 use super::common;
+use crate::args::PrSelector;
 use crate::cmd::support;
 use crate::global::GlobalOpts;
 use crate::output::color::{paint, style_by_name};
@@ -55,7 +56,7 @@ Color is controlled by the global --color option.
 pub struct Args {
     /// Pull request number, URL, or branch. Defaults to the branch you are on
     #[arg(value_name = "PR")]
-    pub pr: Option<String>,
+    pub pr: Option<PrSelector>,
 
     /// List the changed file names instead of the diff
     #[arg(long, conflicts_with = "patch")]
@@ -81,7 +82,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
         let api = support::api(&rt);
-        let found = common::find(&rt, globals, &api, args.pr.as_deref()).await?;
+        let found = common::find(&rt, globals, &api, args.pr.as_ref()).await?;
         let look = Look::new(rt.term(), args.allow_escape_sequences);
 
         if args.name_only {
@@ -111,8 +112,8 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         // Not the generated method, which answers with a `String`: a diff is bytes.
         let path = format!(
             "/repos/{}/{}/pulls/{}.{kind}",
-            encode::seg(&found.slug.owner),
-            encode::seg(&found.slug.name),
+            encode::seg(&found.slug.owner)?,
+            encode::seg(&found.slug.name)?,
             found.index(),
         );
         let request = Request::get(path).scope("read:repository").accept(Accept::Text);

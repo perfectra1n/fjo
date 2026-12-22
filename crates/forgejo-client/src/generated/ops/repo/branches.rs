@@ -17,10 +17,13 @@ impl super::Repo<'_> {
         repo: &str,
         body: &forgejo_model::CreateBranchRepoOption,
     ) -> Result<forgejo_model::Branch> {
-        let req =
-            Request::post(format!("/repos/{}/{}/branches", encode::seg(owner), encode::seg(repo)))
-                .scope("write:repository")
-                .json_body(body)?;
+        let req = Request::post(format!(
+            "/repos/{}/{}/branches",
+            encode::seg(owner)?,
+            encode::seg(repo)?
+        ))
+        .scope("write:repository")
+        .json_body(body)?;
         self.client.json(req).await
     }
     /// Create a branch protections for a repository
@@ -34,8 +37,8 @@ impl super::Repo<'_> {
     ) -> Result<forgejo_model::BranchProtection> {
         let req = Request::post(format!(
             "/repos/{}/{}/branch_protections",
-            encode::seg(owner),
-            encode::seg(repo)
+            encode::seg(owner)?,
+            encode::seg(repo)?
         ))
         .scope("write:repository")
         .json_body(body)?;
@@ -47,9 +50,9 @@ impl super::Repo<'_> {
     pub async fn delete_branch(&self, owner: &str, repo: &str, branch: &str) -> Result<()> {
         let req = Request::delete(format!(
             "/repos/{}/{}/branches/{}",
-            encode::seg(owner),
-            encode::seg(repo),
-            encode::seg(branch)
+            encode::seg(owner)?,
+            encode::seg(repo)?,
+            encode::seg(branch)?
         ))
         .scope("write:repository");
         self.client.empty(req).await
@@ -65,9 +68,9 @@ impl super::Repo<'_> {
     ) -> Result<()> {
         let req = Request::delete(format!(
             "/repos/{}/{}/branch_protections/{}",
-            encode::seg(owner),
-            encode::seg(repo),
-            encode::seg(name)
+            encode::seg(owner)?,
+            encode::seg(repo)?,
+            encode::seg(name)?
         ))
         .scope("write:repository");
         self.client.empty(req).await
@@ -84,9 +87,9 @@ impl super::Repo<'_> {
     ) -> Result<forgejo_model::BranchProtection> {
         let req = Request::patch(format!(
             "/repos/{}/{}/branch_protections/{}",
-            encode::seg(owner),
-            encode::seg(repo),
-            encode::seg(name)
+            encode::seg(owner)?,
+            encode::seg(repo)?,
+            encode::seg(name)?
         ))
         .scope("write:repository")
         .json_body(body)?;
@@ -103,9 +106,9 @@ impl super::Repo<'_> {
     ) -> Result<forgejo_model::Branch> {
         let req = Request::get(format!(
             "/repos/{}/{}/branches/{}",
-            encode::seg(owner),
-            encode::seg(repo),
-            encode::seg(branch)
+            encode::seg(owner)?,
+            encode::seg(repo)?,
+            encode::seg(branch)?
         ))
         .scope("read:repository");
         self.client.json(req).await
@@ -121,9 +124,9 @@ impl super::Repo<'_> {
     ) -> Result<forgejo_model::BranchProtection> {
         let req = Request::get(format!(
             "/repos/{}/{}/branch_protections/{}",
-            encode::seg(owner),
-            encode::seg(repo),
-            encode::seg(name)
+            encode::seg(owner)?,
+            encode::seg(repo)?,
+            encode::seg(name)?
         ))
         .scope("read:repository");
         self.client.json(req).await
@@ -138,8 +141,8 @@ impl super::Repo<'_> {
     ) -> Result<Vec<forgejo_model::BranchProtection>> {
         let req = Request::get(format!(
             "/repos/{}/{}/branch_protections",
-            encode::seg(owner),
-            encode::seg(repo)
+            encode::seg(owner)?,
+            encode::seg(repo)?
         ))
         .scope("read:repository");
         Ok(self
@@ -165,18 +168,16 @@ impl super::Repo<'_> {
         repo: &str,
         query: &crate::query::RepoListBranchesQuery,
     ) -> ItemStream<forgejo_model::Branch> {
-        let req = crate::stream_request(
-            query.apply(
+        crate::items(self.client, "page", || {
+            Ok(query.apply(
                 Request::get(format!(
                     "/repos/{}/{}/branches",
-                    encode::seg(owner),
-                    encode::seg(repo)
+                    encode::seg(owner)?,
+                    encode::seg(repo)?
                 ))
                 .scope("read:repository"),
-            ),
-            "page",
-        );
-        self.client.items(req)
+            ))
+        })
     }
     /// List a repository's branches
     ///
@@ -196,8 +197,8 @@ impl super::Repo<'_> {
             query.apply(
                 Request::get(format!(
                     "/repos/{}/{}/branches",
-                    encode::seg(owner),
-                    encode::seg(repo)
+                    encode::seg(owner)?,
+                    encode::seg(repo)?
                 ))
                 .scope("read:repository"),
             ),
@@ -217,9 +218,9 @@ impl super::Repo<'_> {
     ) -> Result<()> {
         let req = Request::patch(format!(
             "/repos/{}/{}/branches/{}",
-            encode::seg(owner),
-            encode::seg(repo),
-            encode::seg(branch)
+            encode::seg(owner)?,
+            encode::seg(repo)?,
+            encode::seg(branch)?
         ))
         .scope("write:repository")
         .json_body(body)?;

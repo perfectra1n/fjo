@@ -56,7 +56,8 @@ pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
         .unwrap_or_default();
     if logins.is_empty() {
         return Err(support::usage(format!(
-            "no logins are recorded for {key}; run `fjo auth login --host {key}` first"
+            "no logins are recorded for {key}; run `{}` first",
+            forgejo_core::error::render::login_command(&key.to_string(), "")
         )));
     }
 

@@ -40,9 +40,11 @@ use clap::{Args as ClapArgs, Subcommand};
 use forgejo_client::forgejo_model::{CreateHookOption, CreateHookOptionType, EditHookOption, Hook};
 use forgejo_client::{Api, query};
 use forgejo_core::error::Result;
+use forgejo_core::types::RepoSlug;
 use forgejo_core::types::ids::HookId;
 
-use crate::cmd::support::{self, Emit, Json};
+use crate::args::{HookContentType, OwnerScope, YesArg, open_enum};
+use crate::cmd::support::{self, Compare, Emit, Json, SetEdit};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -80,7 +82,7 @@ pub enum Cmd {
 #[derive(Debug, Clone, ClapArgs)]
 pub struct Scope {
     /// Act on an organization's webhooks
-    #[arg(long, value_name = "NAME", conflicts_with_all = ["user", "global"])]
+    #[arg(long, value_name = "NAME", value_parser = crate::args::account_name, conflicts_with_all = ["user", "global"])]
     pub org: Option<String>,
 
     /// Act on your own account's webhooks
@@ -101,7 +103,7 @@ pub struct Common {
 #[derive(Debug, ClapArgs)]
 pub struct One {
     /// The webhook's numeric id, as shown by `fjo webhook list`
-    #[arg(value_name = "ID")]
+    #[arg(value_parser = crate::args::refusing::<HookId>, value_name = "ID")]
     pub id: HookId,
     #[command(flatten)]
     pub scope: Scope,
@@ -109,21 +111,20 @@ pub struct One {
 
 #[derive(Debug, ClapArgs)]
 pub struct Delete {
-    #[arg(value_name = "ID")]
+    #[arg(value_parser = crate::args::refusing::<HookId>, value_name = "ID")]
     pub id: HookId,
     #[command(flatten)]
     pub scope: Scope,
-    /// Skip the confirmation
-    #[arg(long)]
-    pub yes: bool,
+    #[command(flatten)]
+    pub yes: YesArg,
 }
 
 #[derive(Debug, ClapArgs)]
 pub struct Test {
-    #[arg(value_name = "ID")]
+    #[arg(value_parser = crate::args::refusing::<HookId>, value_name = "ID")]
     pub id: HookId,
     /// Pretend the push was to this ref
-    #[arg(long, value_name = "REF")]
+    #[arg(long, value_name = "REF", value_parser = crate::args::ref_name)]
     pub r#ref: Option<String>,
 }
 
@@ -136,16 +137,16 @@ pub struct Create {
     /// Delivery format. The spec lists forgejo, gitea, gogs, slack, discord, dingtalk,
     /// telegram, msteams, feishu, wechatwork, matrix and packagist; an unlisted value is sent
     /// verbatim, so a newer instance's type still works.
-    #[arg(long = "type", value_name = "TYPE", default_value = "forgejo")]
-    pub kind: String,
+    #[arg(long = "type", value_name = "TYPE", default_value = "forgejo", value_parser = open_enum::<CreateHookOptionType>(), hide_possible_values = true)]
+    pub kind: CreateHookOptionType,
 
     /// Events to deliver; repeatable. Defaults to `push`.
     #[arg(short = 'e', long = "event", value_name = "EVENT")]
     pub event: Vec<String>,
 
     /// Payload encoding: json or form
-    #[arg(long, value_name = "TYPE", default_value = "json")]
-    pub content_type: String,
+    #[arg(long, value_name = "TYPE", default_value = "json", value_parser = open_enum::<HookContentType>(), hide_possible_values = true)]
+    pub content_type: HookContentType,
 
     /// Only deliver pushes whose branch matches this glob
     #[arg(long, value_name = "GLOB")]
@@ -170,7 +171,7 @@ pub struct Create {
 
 #[derive(Debug, ClapArgs)]
 pub struct Edit {
-    #[arg(value_name = "ID")]
+    #[arg(value_parser = crate::args::refusing::<HookId>, value_name = "ID")]
     pub id: HookId,
 
     /// Where to POST the payload
@@ -178,8 +179,8 @@ pub struct Edit {
     pub url: Option<String>,
 
     /// Payload encoding: json or form
-    #[arg(long, value_name = "TYPE")]
-    pub content_type: Option<String>,
+    #[arg(long, value_name = "TYPE", value_parser = open_enum::<HookContentType>(), hide_possible_values = true)]
+    pub content_type: Option<HookContentType>,
 
     /// Add an event to the set; repeatable
     #[arg(long = "add-event", value_name = "EVENT")]
@@ -213,38 +214,13 @@ pub struct Edit {
     pub scope: Scope,
 }
 
-/// The resolved collection, so the request builders below never re-read the flags.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Target {
-    Repo { owner: String, name: String },
-    Org(String),
-    User,
-    Global,
-}
-
-impl Target {
-    fn resolve(scope: &Scope, rt: &Runtime, globals: &GlobalOpts) -> Result<Self> {
-        if let Some(org) = &scope.org {
-            return Ok(Self::Org(org.clone()));
-        }
-        if scope.user {
-            return Ok(Self::User);
-        }
-        if scope.global {
-            return Ok(Self::Global);
-        }
-        // Only the repository scope needs `git`, so `--global` works outside a checkout.
-        let slug = &rt.repo(globals)?.slug;
-        Ok(Self::Repo { owner: slug.owner.clone(), name: slug.name.clone() })
-    }
-
-    fn label(&self) -> String {
-        match self {
-            Self::Repo { owner, name } => format!("{owner}/{name}"),
-            Self::Org(org) => format!("organization {org}"),
-            Self::User => "your account".to_owned(),
-            Self::Global => "this instance".to_owned(),
-        }
+impl Scope {
+    /// The collection the flags name. Only the repository scope needs `git`, so `--global` works
+    /// outside a checkout.
+    fn resolve(&self, rt: &Runtime, globals: &GlobalOpts) -> Result<OwnerScope> {
+        OwnerScope::from_flags(self.org.as_deref(), self.user, self.global, || {
+            Ok(rt.repo(globals)?.slug.clone())
+        })
     }
 }
 
@@ -264,11 +240,14 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         }
     };
 
-    // Parsed before the runtime exists, so `-f nonsense` is a usage error rather than "no
-    // Forgejo host is set up yet".
+    // Parsed before the runtime exists, so `-f nonsense` or a contradictory `--add-event` /
+    // `--remove-event` pair is a usage error rather than "no Forgejo host is set up yet".
     let config = match &args.command {
         Cmd::Create(a) => config_from(&a.field)?,
-        Cmd::Edit(a) => config_from(&a.field)?,
+        Cmd::Edit(a) => {
+            SetEdit::new(&a.add_event, &a.remove_event).validate("event", Compare::Exact)?;
+            config_from(&a.field)?
+        }
         _ => BTreeMap::new(),
     };
 
@@ -280,28 +259,28 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 
         match &args.command {
             Cmd::List(a) => {
-                let target = Target::resolve(&a.scope, &rt, globals)?;
+                let target = a.scope.resolve(&rt, globals)?;
                 list(&api, &target, globals, &mut emit).await
             }
             Cmd::View(a) => {
-                let target = Target::resolve(&a.scope, &rt, globals)?;
+                let target = a.scope.resolve(&rt, globals)?;
                 let hook = get(&api, &target, a.id).await?;
                 emit.one(&hook, |t| detail(t, &hook))
             }
             Cmd::Create(a) => {
-                let target = Target::resolve(&a.scope, &rt, globals)?;
+                let target = a.scope.resolve(&rt, globals)?;
                 create(&api, &target, a, config, &mut emit).await
             }
             Cmd::Edit(a) => {
-                let target = Target::resolve(&a.scope, &rt, globals)?;
+                let target = a.scope.resolve(&rt, globals)?;
                 edit(&api, &target, a, config, &mut emit).await
             }
             Cmd::Delete(a) => {
-                let target = Target::resolve(&a.scope, &rt, globals)?;
+                let target = a.scope.resolve(&rt, globals)?;
                 support::confirm_term(
                     emit.term(),
-                    a.yes,
-                    &format!("delete webhook {} on {}", a.id, target.label()),
+                    a.yes.given(),
+                    &format!("delete webhook {} on {}", a.id, target),
                 )?;
                 delete(&api, &target, a.id).await?;
                 emit.done(&format!("deleted webhook {}", a.id));
@@ -326,25 +305,30 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 
 // --------------------------------------------------------------------------------- the calls
 
-async fn list(api: &Api, target: &Target, globals: &GlobalOpts, emit: &mut Emit<'_>) -> Result<()> {
+async fn list(
+    api: &Api,
+    target: &OwnerScope,
+    globals: &GlobalOpts,
+    emit: &mut Emit<'_>,
+) -> Result<()> {
     let window = support::Window::new(globals);
     let machine = emit.machine();
     let (hooks, total) = match target {
-        Target::Repo { owner, name } => {
+        OwnerScope::Repo(RepoSlug { owner, name }) => {
             let (q, ops) = (query::RepoListHooksQuery::default(), api.repo());
             let probe = |p| ops.list_hooks_page(owner, name, &q, p);
             window.counted(ops.list_hooks(owner, name, &q), machine, probe).await?
         }
-        Target::Org(org) => {
+        OwnerScope::Org(org) => {
             let (q, ops) = (query::OrgListHooksQuery::default(), api.org());
             let probe = |p| ops.list_hooks_page(org, &q, p);
             window.counted(ops.list_hooks(org, &q), machine, probe).await?
         }
-        Target::User => {
+        OwnerScope::Me => {
             let (q, ops) = (query::UserListHooksQuery::default(), api.user());
             window.counted(ops.list_hooks(&q), machine, |p| ops.list_hooks_page(&q, p)).await?
         }
-        Target::Global => {
+        OwnerScope::Global => {
             let (q, ops) = (query::AdminListHooksQuery::default(), api.admin());
             window.counted(ops.list_hooks(&q), machine, |p| ops.list_hooks_page(&q, p)).await?
         }
@@ -364,27 +348,31 @@ async fn list(api: &Api, target: &Target, globals: &GlobalOpts, emit: &mut Emit<
     })
 }
 
-async fn get(api: &Api, target: &Target, id: HookId) -> Result<Hook> {
+async fn get(api: &Api, target: &OwnerScope, id: HookId) -> Result<Hook> {
     match target {
-        Target::Repo { owner, name } => api.repo().get_hook(owner, name, id.get()).await,
-        Target::Org(org) => api.org().get_hook(org, id.get()).await,
-        Target::User => api.user().get_hook(id.get()).await,
-        Target::Global => api.admin().get_hook(id.get()).await,
+        OwnerScope::Repo(RepoSlug { owner, name }) => {
+            api.repo().get_hook(owner, name, id.get()).await
+        }
+        OwnerScope::Org(org) => api.org().get_hook(org, id.get()).await,
+        OwnerScope::Me => api.user().get_hook(id.get()).await,
+        OwnerScope::Global => api.admin().get_hook(id.get()).await,
     }
 }
 
-async fn delete(api: &Api, target: &Target, id: HookId) -> Result<()> {
+async fn delete(api: &Api, target: &OwnerScope, id: HookId) -> Result<()> {
     match target {
-        Target::Repo { owner, name } => api.repo().delete_hook(owner, name, id.get()).await,
-        Target::Org(org) => api.org().delete_hook(org, id.get()).await,
-        Target::User => api.user().delete_hook(id.get()).await,
-        Target::Global => api.admin().delete_hook(id.get()).await,
+        OwnerScope::Repo(RepoSlug { owner, name }) => {
+            api.repo().delete_hook(owner, name, id.get()).await
+        }
+        OwnerScope::Org(org) => api.org().delete_hook(org, id.get()).await,
+        OwnerScope::Me => api.user().delete_hook(id.get()).await,
+        OwnerScope::Global => api.admin().delete_hook(id.get()).await,
     }
 }
 
 async fn create(
     api: &Api,
-    target: &Target,
+    target: &OwnerScope,
     args: &Create,
     mut config: BTreeMap<String, String>,
     emit: &mut Emit<'_>,
@@ -392,7 +380,7 @@ async fn create(
     // `-f url=…` loses to `--url`, and both are recorded in the same map, because the server
     // reads exactly one `url` key and silently ignoring the flag would be worse.
     config.insert("url".to_owned(), args.url.clone());
-    config.insert("content_type".to_owned(), args.content_type.clone());
+    config.insert("content_type".to_owned(), args.content_type.as_str().to_owned());
 
     let events = if args.event.is_empty() { vec!["push".to_owned()] } else { args.event.clone() };
 
@@ -402,16 +390,18 @@ async fn create(
         branch_filter: args.branch_filter.clone(),
         config,
         events: Some(events),
-        r#type: CreateHookOptionType::from(args.kind.as_str()),
+        r#type: args.kind.clone(),
     };
 
     let hook = match target {
-        Target::Repo { owner, name } => api.repo().create_hook(owner, name, &body).await?,
-        Target::Org(org) => api.org().create_hook(org, &body).await?,
-        Target::User => api.user().create_hook(&body).await?,
-        Target::Global => api.admin().create_hook(&body).await?,
+        OwnerScope::Repo(RepoSlug { owner, name }) => {
+            api.repo().create_hook(owner, name, &body).await?
+        }
+        OwnerScope::Org(org) => api.org().create_hook(org, &body).await?,
+        OwnerScope::Me => api.user().create_hook(&body).await?,
+        OwnerScope::Global => api.admin().create_hook(&body).await?,
     };
-    emit.done(&format!("created webhook {} on {}", hook.id, target.label()));
+    emit.done(&format!("created webhook {} on {}", hook.id, target));
     emit.one(&hook, |t| detail(t, &hook))
 }
 
@@ -433,7 +423,7 @@ async fn create(
 /// `config`, which this used to merge into, is deprecated since Forgejo 17.
 async fn edit(
     api: &Api,
-    target: &Target,
+    target: &OwnerScope,
     args: &Edit,
     config: BTreeMap<String, String>,
     emit: &mut Emit<'_>,
@@ -445,17 +435,13 @@ async fn edit(
         config.insert("url".to_owned(), url.clone());
     }
     if let Some(ct) = &args.content_type {
-        config.insert("content_type".to_owned(), ct.clone());
+        config.insert("content_type".to_owned(), ct.as_str().to_owned());
     }
     carry_slack_meta(&current, &mut config);
 
-    let mut events = current.events.clone();
-    for e in &args.add_event {
-        if !events.contains(e) {
-            events.push(e.clone());
-        }
-    }
-    events.retain(|e| !args.remove_event.contains(e));
+    // Event names are matched exactly by the server, so they are compared exactly here.
+    let events = SetEdit::new(&args.add_event, &args.remove_event)
+        .apply(current.events.clone(), Compare::Exact);
 
     let active = match (args.active, args.inactive) {
         (true, _) => true,
@@ -478,12 +464,12 @@ async fn edit(
     };
 
     let hook = match target {
-        Target::Repo { owner, name } => {
+        OwnerScope::Repo(RepoSlug { owner, name }) => {
             api.repo().edit_hook(owner, name, args.id.get(), &body).await?
         }
-        Target::Org(org) => api.org().edit_hook(org, args.id.get(), &body).await?,
-        Target::User => api.user().edit_hook(args.id.get(), &body).await?,
-        Target::Global => api.admin().edit_hook(args.id.get(), &body).await?,
+        OwnerScope::Org(org) => api.org().edit_hook(org, args.id.get(), &body).await?,
+        OwnerScope::Me => api.user().edit_hook(args.id.get(), &body).await?,
+        OwnerScope::Global => api.admin().edit_hook(args.id.get(), &body).await?,
     };
     emit.done(&format!("updated webhook {}", hook.id));
     emit.one(&hook, |t| detail(t, &hook))
@@ -568,8 +554,8 @@ mod tests {
         Scope { org: org.map(str::to_owned), user, global }
     }
 
-    fn repo_target() -> Target {
-        Target::Repo { owner: "acme".into(), name: "widget".into() }
+    fn repo_target() -> OwnerScope {
+        OwnerScope::Repo(RepoSlug::new("acme", "widget"))
     }
 
     const ONE_HOOK: &str = r#"[{"id":4,"type":"forgejo","active":true,
@@ -583,9 +569,9 @@ mod tests {
     async fn each_scope_reaches_its_own_collection() {
         for (target, path) in [
             (repo_target(), "/api/v1/repos/acme/widget/hooks"),
-            (Target::Org("acme".into()), "/api/v1/orgs/acme/hooks"),
-            (Target::User, "/api/v1/user/hooks"),
-            (Target::Global, "/api/v1/admin/hooks"),
+            (OwnerScope::Org("acme".into()), "/api/v1/orgs/acme/hooks"),
+            (OwnerScope::Me, "/api/v1/user/hooks"),
+            (OwnerScope::Global, "/api/v1/admin/hooks"),
         ] {
             let fake = Arc::new(testing::on(
                 FakeTransport::new(),
@@ -669,7 +655,7 @@ mod tests {
         let mut buf: Vec<u8> = Vec::new();
         let mut emit = Emit::new(&globals, None, &crate::output::Term::piped(), &mut buf).unwrap();
         let config = config_from(&args.field).unwrap();
-        create(&api, &Target::User, &args, config, &mut emit).await.unwrap();
+        create(&api, &OwnerScope::Me, &args, config, &mut emit).await.unwrap();
 
         let body: serde_json::Value = serde_json::from_str(&fake.calls()[0].body_str()).unwrap();
         assert_eq!(body["config"]["url"], serde_json::json!("https://real.example/hook"));
@@ -785,5 +771,20 @@ mod tests {
         // A value containing `=` is legal and is not split twice.
         let map = config_from(&["secret=a=b".to_owned()]).unwrap();
         assert_eq!(map.get("secret").map(String::as_str), Some("a=b"));
+    }
+
+    /// Bug this prevents: `--add-event push --remove-event push` silently meaning "remove". It is
+    /// refused before any request. Event names compare exactly, so `Push` and `push` differ.
+    #[test]
+    fn the_same_event_added_and_removed_is_refused_before_any_request() {
+        let argv = ["webhook", "edit", "4", "--add-event", "push", "--remove-event", "push"];
+        let fake = Arc::new(FakeTransport::new().fallback(Canned::json(200, "{}")));
+        let err = testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap_err();
+        assert_eq!(err.exit_code(), 2, "{err}");
+        assert!(
+            err.to_string().contains("`--add-event push` and `--remove-event push` cancel out"),
+            "{err}"
+        );
+        assert_eq!(fake.call_count(), 0, "sent {:?}", fake.calls());
     }
 }

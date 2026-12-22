@@ -26,19 +26,17 @@ impl super::Issue<'_> {
         index: i64,
         query: &crate::query::IssueListBlocksQuery,
     ) -> ItemStream<forgejo_model::Issue> {
-        let req = crate::stream_request(
-            query.apply(
+        crate::items(self.client, "page", || {
+            Ok(query.apply(
                 Request::get(format!(
                     "/repos/{}/{}/issues/{}/blocks",
-                    encode::seg(owner),
-                    encode::seg(repo),
+                    encode::seg(owner)?,
+                    encode::seg(repo)?,
                     index
                 ))
                 .scope("read:issue"),
-            ),
-            "page",
-        );
-        self.client.items(req)
+            ))
+        })
     }
     /// List issues that are blocked by this issue
     ///
@@ -59,8 +57,8 @@ impl super::Issue<'_> {
             query.apply(
                 Request::get(format!(
                     "/repos/{}/{}/issues/{}/blocks",
-                    encode::seg(owner),
-                    encode::seg(repo),
+                    encode::seg(owner)?,
+                    encode::seg(repo)?,
                     index
                 ))
                 .scope("read:issue"),
@@ -80,8 +78,8 @@ impl super::Issue<'_> {
     ) -> Result<Vec<forgejo_model::Attachment>> {
         let req = Request::get(format!(
             "/repos/{}/{}/issues/{}/assets",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             index
         ))
         .scope("read:issue");
@@ -102,8 +100,8 @@ impl super::Issue<'_> {
     ) -> Result<Vec<forgejo_model::Attachment>> {
         let req = Request::get(format!(
             "/repos/{}/{}/issues/comments/{}/assets",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             id
         ))
         .scope("read:issue");
@@ -131,19 +129,17 @@ impl super::Issue<'_> {
         index: i64,
         query: &crate::query::IssueListIssueDependenciesQuery,
     ) -> ItemStream<forgejo_model::Issue> {
-        let req = crate::stream_request(
-            query.apply(
+        crate::items(self.client, "page", || {
+            Ok(query.apply(
                 Request::get(format!(
                     "/repos/{}/{}/issues/{}/dependencies",
-                    encode::seg(owner),
-                    encode::seg(repo),
+                    encode::seg(owner)?,
+                    encode::seg(repo)?,
                     index
                 ))
                 .scope("read:issue"),
-            ),
-            "page",
-        );
-        self.client.items(req)
+            ))
+        })
     }
     /// List an issue's dependencies, i.e all issues that block this issue.
     ///
@@ -164,8 +160,8 @@ impl super::Issue<'_> {
             query.apply(
                 Request::get(format!(
                     "/repos/{}/{}/issues/{}/dependencies",
-                    encode::seg(owner),
-                    encode::seg(repo),
+                    encode::seg(owner)?,
+                    encode::seg(repo)?,
                     index
                 ))
                 .scope("read:issue"),
@@ -191,14 +187,16 @@ impl super::Issue<'_> {
         repo: &str,
         query: &crate::query::IssueListIssuesQuery,
     ) -> ItemStream<forgejo_model::Issue> {
-        let req = crate::stream_request(
-            query.apply(
-                Request::get(format!("/repos/{}/{}/issues", encode::seg(owner), encode::seg(repo)))
-                    .scope("read:issue"),
-            ),
-            "page",
-        );
-        self.client.items(req)
+        crate::items(self.client, "page", || {
+            Ok(query.apply(
+                Request::get(format!(
+                    "/repos/{}/{}/issues",
+                    encode::seg(owner)?,
+                    encode::seg(repo)?
+                ))
+                .scope("read:issue"),
+            ))
+        })
     }
     /// List a repository's issues
     ///
@@ -216,8 +214,12 @@ impl super::Issue<'_> {
     ) -> Result<(Vec<forgejo_model::Issue>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
-                Request::get(format!("/repos/{}/{}/issues", encode::seg(owner), encode::seg(repo)))
-                    .scope("read:issue"),
+                Request::get(format!(
+                    "/repos/{}/{}/issues",
+                    encode::seg(owner)?,
+                    encode::seg(repo)?
+                ))
+                .scope("read:issue"),
             ),
             paging,
         );
@@ -240,14 +242,16 @@ impl super::Issue<'_> {
         repo: &str,
         query: &crate::query::IssueListLabelsQuery,
     ) -> ItemStream<forgejo_model::Label> {
-        let req = crate::stream_request(
-            query.apply(
-                Request::get(format!("/repos/{}/{}/labels", encode::seg(owner), encode::seg(repo)))
-                    .scope("read:issue"),
-            ),
-            "page",
-        );
-        self.client.items(req)
+        crate::items(self.client, "page", || {
+            Ok(query.apply(
+                Request::get(format!(
+                    "/repos/{}/{}/labels",
+                    encode::seg(owner)?,
+                    encode::seg(repo)?
+                ))
+                .scope("read:issue"),
+            ))
+        })
     }
     /// Get all of a repository's labels
     ///
@@ -265,8 +269,12 @@ impl super::Issue<'_> {
     ) -> Result<(Vec<forgejo_model::Label>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
-                Request::get(format!("/repos/{}/{}/labels", encode::seg(owner), encode::seg(repo)))
-                    .scope("read:issue"),
+                Request::get(format!(
+                    "/repos/{}/{}/labels",
+                    encode::seg(owner)?,
+                    encode::seg(repo)?
+                ))
+                .scope("read:issue"),
             ),
             paging,
         );
@@ -284,8 +292,8 @@ impl super::Issue<'_> {
     ) -> Result<()> {
         let req = Request::put(format!(
             "/repos/{}/{}/issues/{}/lock",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             index
         ))
         .scope("write:issue")

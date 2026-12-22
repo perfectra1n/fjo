@@ -28,10 +28,12 @@ use forgejo_client::Api;
 use forgejo_client::forgejo_model::{
     CreateQuotaGroupOptions, CreateQuotaRuleOptions, QuotaGroup, QuotaRuleInfo,
 };
+use forgejo_core::dry_run::shell_word;
 use forgejo_core::error::Result;
 use forgejo_core::http::{Request, encode};
 use serde_json::{Map, Value};
 
+use crate::args::{ByteLimit, UserArg, YesArg, bytes};
 use crate::cmd::support::{self, Emit, Window};
 use crate::global::GlobalOpts;
 use crate::output::Table;
@@ -102,9 +104,8 @@ pub struct Named {
     /// The rule or group name
     #[arg(value_name = "NAME")]
     pub name: String,
-    /// Skip the confirmation
-    #[arg(long)]
-    pub yes: bool,
+    #[command(flatten)]
+    pub yes: YesArg,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -113,11 +114,12 @@ pub struct RuleCreate {
     #[arg(value_name = "NAME")]
     pub name: String,
 
-    /// The limit in bytes. -1 means unlimited; 0 means nothing may be stored.
+    /// The limit: 1GiB, 500MB, 1048576, or `unlimited` / -1. 0 means nothing may be stored
     ///
-    /// `--limit` is reserved for result counts.
-    #[arg(long = "bytes", value_name = "BYTES", allow_hyphen_values = true)]
-    pub limit: i64,
+    /// Units are powers of 1024, however they are written: 10GB is 10GiB. (Forgejo's own app.ini
+    /// reads GB as 10^9 bytes.) `--limit` is reserved for result counts.
+    #[arg(long = "bytes", value_name = "SIZE", allow_hyphen_values = true)]
+    pub limit: ByteLimit,
 
     /// What the limit counts, e.g. size:all or size:assets:packages:all. Repeatable.
     #[arg(long = "subject", value_name = "SUBJECT")]
@@ -129,9 +131,9 @@ pub struct RuleEdit {
     #[arg(value_name = "NAME")]
     pub name: String,
 
-    /// New limit in bytes. Leave it out to keep the current one. See `rule create --bytes`.
-    #[arg(long = "bytes", value_name = "BYTES", allow_hyphen_values = true)]
-    pub limit: Option<i64>,
+    /// New limit. Leave it out to keep the current one. See `rule create --bytes`.
+    #[arg(long = "bytes", value_name = "SIZE", allow_hyphen_values = true)]
+    pub limit: Option<ByteLimit>,
 
     /// Replace the subject list. Repeatable; leave it out to keep the current one.
     #[arg(long = "subject", value_name = "SUBJECT")]
@@ -165,9 +167,9 @@ pub struct GroupUser {
     /// The group
     #[arg(value_name = "GROUP")]
     pub group: String,
-    /// The account
+    /// The account; `@me` is you
     #[arg(value_name = "USERNAME")]
-    pub username: String,
+    pub username: UserArg,
 }
 
 pub fn op(cmd: &Cmd) -> &'static str {
@@ -186,8 +188,8 @@ pub fn writes(cmd: &Cmd) -> bool {
 
 pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Cmd) -> Result<()> {
     match cmd {
-        Cmd::Rule(r) => rule(api, globals, emit, r).await,
-        Cmd::Group(g) => group(api, globals, emit, g).await,
+        Cmd::Rule(r) => rule(api, globals, emit, r).await.map_err(crate::cmd::quota::explain),
+        Cmd::Group(g) => group(api, globals, emit, g).await.map_err(crate::cmd::quota::explain),
     }
 }
 
@@ -222,7 +224,7 @@ async fn rule(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Rule) 
 
         Rule::Create(a) => {
             let body = CreateQuotaRuleOptions {
-                limit: Some(a.limit),
+                limit: Some(a.limit.get()),
                 name: Some(a.name.clone()),
                 subjects: Some(a.subject.clone()),
             };
@@ -239,7 +241,7 @@ async fn rule(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Rule) 
         Rule::Edit(a) => {
             let mut patch = Map::new();
             if let Some(limit) = a.limit {
-                patch.insert("limit".to_owned(), Value::from(limit));
+                patch.insert("limit".to_owned(), Value::from(limit.get()));
             }
             if !a.subject.is_empty() {
                 patch.insert(
@@ -253,7 +255,7 @@ async fn rule(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Rule) 
                     a.name
                 )));
             }
-            let req = Request::patch(format!("/admin/quota/rules/{}", encode::seg(&a.name)))
+            let req = Request::patch(format!("/admin/quota/rules/{}", encode::seg(&a.name)?))
                 .json_body(&Value::Object(patch))?;
             let updated: QuotaRuleInfo = api.client().json(req).await?;
             emit.done(&format!("updated quota rule {}", updated.name));
@@ -263,7 +265,7 @@ async fn rule(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Rule) 
         Rule::Delete(a) => {
             support::confirm_term(
                 emit.term(),
-                a.yes,
+                a.yes.given(),
                 &format!(
                     "delete quota rule {} and remove it from every group that uses it",
                     a.name
@@ -312,14 +314,7 @@ async fn group(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Group
             };
             let created = api.admin().create_quota_group(&body).await?;
             if created.rules.is_empty() {
-                support::note(
-                    emit.term(),
-                    &format!(
-                        "note: {} has no rules, so it limits nothing yet — attach one with \
-                         `fjo admin quota group add-rule {} <RULE>`",
-                        created.name, created.name
-                    ),
-                );
+                support::note(emit.term(), &no_rules_yet(&created.name));
             }
             emit.done(&format!("created quota group {}", created.name));
             emit.one(&created, |t| group_detail(t, &created))
@@ -328,7 +323,7 @@ async fn group(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Group
         Group::Delete(a) => {
             support::confirm_term(
                 emit.term(),
-                a.yes,
+                a.yes.given(),
                 &format!("delete quota group {} — its members lose the quota it applied", a.name),
             )?;
             api.admin().delete_quota_group(&a.name).await?;
@@ -362,14 +357,16 @@ async fn group(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Group
         }
 
         Group::AddUser(a) => {
-            api.admin().add_user_to_quota_group(&a.group, &a.username).await?;
-            emit.done(&format!("{} is now subject to quota group {}", a.username, a.group));
+            let user = a.username.resolve(api).await?;
+            api.admin().add_user_to_quota_group(&a.group, &user).await?;
+            emit.done(&format!("{user} is now subject to quota group {}", a.group));
             Ok(())
         }
 
         Group::RemoveUser(a) => {
-            api.admin().remove_user_from_quota_group(&a.group, &a.username).await?;
-            emit.done(&format!("{} is no longer in quota group {}", a.username, a.group));
+            let user = a.username.resolve(api).await?;
+            api.admin().remove_user_from_quota_group(&a.group, &user).await?;
+            emit.done(&format!("{user} is no longer in quota group {}", a.group));
             Ok(())
         }
     }
@@ -377,29 +374,12 @@ async fn group(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Group
 
 // ----------------------------------------------------------------------------- presentation
 
-/// `-1` is Forgejo's "unlimited", and printing it as a number invites somebody to read it as a
-/// negative byte count.
-fn limit_of(bytes: i64) -> String {
-    match bytes {
-        -1 => "unlimited".to_owned(),
+/// A rule's limit, spelling out the one an administrator sets by mistake.
+fn limit_of(limit: i64) -> String {
+    match limit {
         0 => "0 (nothing may be stored)".to_owned(),
-        n => human_bytes(n),
+        n => bytes::human(n),
     }
-}
-
-/// Byte counts in the units an operator sets quotas in.
-///
-/// Binary units, because that is what Forgejo's own UI shows and a quota that reads `1.0 GB` here
-/// and `953.7 MiB` there is a support ticket.
-fn human_bytes(n: i64) -> String {
-    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
-    let mut value = n as f64;
-    let mut unit = 0;
-    while value >= 1024.0 && unit + 1 < UNITS.len() {
-        value /= 1024.0;
-        unit += 1;
-    }
-    if unit == 0 { format!("{n} B") } else { format!("{value:.1} {}", UNITS[unit]) }
 }
 
 fn rule_detail(table: &mut Table, r: &QuotaRuleInfo) {
@@ -416,6 +396,14 @@ fn group_detail(table: &mut Table, g: &QuotaGroup) {
     }
 }
 
+fn no_rules_yet(group: &str) -> String {
+    format!(
+        "note: {group} has no rules, so it limits nothing yet — attach one with \
+         `fjo admin quota group add-rule {} <RULE>`",
+        shell_word(group)
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -424,6 +412,11 @@ mod tests {
     use forgejo_core::http::FakeTransport;
     use forgejo_core::http::transport::Canned;
     use std::sync::Arc;
+
+    #[test]
+    fn the_next_step_after_creating_is_one_word_for_the_name() {
+        assert!(no_rules_yet("free tier").contains("add-rule 'free tier' <RULE>`"));
+    }
 
     fn emit_to<'a>(buf: &'a mut Vec<u8>, globals: &GlobalOpts) -> Emit<'a> {
         Emit::new(globals, None, &crate::output::Term::piped(), buf).unwrap()
@@ -540,7 +533,7 @@ mod tests {
         let mut emit = emit_to(&mut buf, &globals);
 
         let gr = || GroupRule { group: "small".into(), rule: "tight".into() };
-        let gu = || GroupUser { group: "small".into(), username: "ada".into() };
+        let gu = || GroupUser { group: "small".into(), username: UserArg::Login("ada".into()) };
         group(&api, &globals, &mut emit, &Group::AddRule(gr())).await.unwrap();
         group(&api, &globals, &mut emit, &Group::RemoveRule(gr())).await.unwrap();
         group(&api, &globals, &mut emit, &Group::AddUser(gu())).await.unwrap();

@@ -20,8 +20,8 @@ impl super::Issue<'_> {
     ) -> Result<()> {
         let req = Request::patch(format!(
             "/repos/{}/{}/issues/{}/pin/{}",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             index,
             position
         ))

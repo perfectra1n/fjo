@@ -1,0 +1,222 @@
+//! Whether a git remote is on the instance a command is about, and which repository it is there.
+
+use super::git::Remote;
+use super::remote_url::{self, RemoteUrl, Resolution};
+use crate::config::{HostKey, HostPart, Instance};
+use crate::types::RepoSlug;
+
+/// Where a remote is, as far as its URLs say, against one [`Instance`].
+///
+/// Choosing the repository, trusting the branch checked out, saving a default and refusing a
+/// checkout of another instance all ask [`Instance::remote_on`], so they cannot disagree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoteOn {
+    /// That instance, where it is this repository; `None` when its path names none.
+    This(Option<RepoSlug>),
+    /// They do not say. The host of an SSH remote may be an alias in `~/.ssh/config`, or the
+    /// separate name an instance serves SSH under, and its path never has the instance's prefix.
+    /// With the repository its path names.
+    Unsaid(Option<RepoSlug>),
+    /// Another one, called this: a saved one, or any that an `http(s)` URL gives a different
+    /// address.
+    Another(String),
+}
+
+impl RemoteOn {
+    /// Whether the remote is `slug` on the instance, or may be: an SSH remote of a host that is
+    /// not known counts when its path is that repository's.
+    pub fn is(&self, slug: &RepoSlug) -> bool {
+        match self {
+            Self::This(Some(there)) | Self::Unsaid(Some(there)) => there.same_repo(slug),
+            Self::This(None) | Self::Unsaid(None) | Self::Another(_) => false,
+        }
+    }
+
+    /// How much this says, least first: of a remote's several URLs the one that says most counts.
+    fn rank(&self) -> u8 {
+        match self {
+            Self::This(Some(_)) => 0,
+            Self::This(None) => 1,
+            Self::Unsaid(Some(_)) => 2,
+            Self::Another(_) => 3,
+            Self::Unsaid(None) => 4,
+        }
+    }
+}
+
+/// What a Forgejo Actions job checked out: its own repository, by the address the runner uses.
+///
+/// That may be an internal one, `http://forgejo:3000`, of an instance the workflow names by its
+/// public address. So a remote that is this one is on the instance the user named, whichever
+/// name that is. This is about the repository only; which instance the job's token may go to is
+/// decided elsewhere, and by the name alone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobCheckout {
+    pub server: HostKey,
+    pub repo: RepoSlug,
+}
+
+impl JobCheckout {
+    fn is_at(&self, url: &str) -> bool {
+        matches!(
+            remote_url::resolve(url, std::slice::from_ref(&self.server)),
+            Resolution::Matched { slug, .. } if slug.same_repo(&self.repo)
+        )
+    }
+}
+
+impl Instance {
+    /// Where `remote` is. It is on this instance when any of its URLs is.
+    pub fn remote_on(&self, remote: &Remote) -> RemoteOn {
+        let each = remote.urls().map(|url| self.url_on(url));
+        each.min_by_key(RemoteOn::rank).unwrap_or(RemoteOn::Unsaid(None))
+    }
+
+    fn url_on(&self, url: &str) -> RemoteOn {
+        let Some(parsed) = remote_url::parse(url) else { return RemoteOn::Unsaid(None) };
+        if parsed.is_http() { self.http_url_on(url) } else { self.ssh_url_on(url, &parsed) }
+    }
+
+    /// An HTTP(S) URL has the instance's own address, the longest saved one it starts with.
+    fn http_url_on(&self, url: &str) -> RemoteOn {
+        if let Some(job) = self.job().filter(|job| job.is_at(url)) {
+            return RemoteOn::This(Some(job.repo.clone()));
+        }
+        let known = self.known_keys();
+        let on = |host: &HostKey, slug: Option<RepoSlug>| {
+            if self.is_same(host) {
+                RemoteOn::This(slug)
+            } else {
+                RemoteOn::Another(host.to_string())
+            }
+        };
+        match remote_url::resolve(url, &known) {
+            Resolution::Matched { host, slug } => on(host, Some(slug)),
+            Resolution::NotARepoPath { host, .. } => on(host, None),
+            Resolution::UnknownHost { host } => RemoteOn::Another(host),
+            Resolution::Unparseable => RemoteOn::Unsaid(None),
+        }
+    }
+
+    /// An SSH URL has the hostname at most, which several instances may share, so this one is
+    /// asked first.
+    fn ssh_url_on(&self, url: &str, parsed: &RemoteUrl) -> RemoteOn {
+        let this = std::slice::from_ref(self.key());
+        if let Resolution::Matched { slug, .. } = remote_url::resolve(url, this) {
+            return RemoteOn::This(Some(slug));
+        }
+        let unsaid = || RemoteOn::Unsaid(parsed.path.parse().ok());
+        if self.key().same_host(&parsed.host, HostPart::Hostname) {
+            return unsaid();
+        }
+        match remote_url::resolve(url, &self.known_keys()) {
+            Resolution::Matched { host, .. } | Resolution::NotARepoPath { host, .. } => {
+                RemoteOn::Another(host.to_string())
+            }
+            Resolution::UnknownHost { .. } => unsaid(),
+            Resolution::Unparseable => RemoteOn::Unsaid(None),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Hosts;
+
+    /// `asked` among `saved` (space-separated).
+    fn instance(saved: &str, asked: &str) -> Instance {
+        let mut hosts = Hosts::empty_at(std::path::Path::new("/nonexistent/hosts.toml"));
+        for host in saved.split(' ') {
+            hosts.add_host(host).unwrap();
+        }
+        Instance::new(hosts.lookup(asked).unwrap(), &hosts)
+    }
+
+    fn slug(s: &str) -> RepoSlug {
+        s.parse().unwrap()
+    }
+
+    /// Bug this prevents: the repository, the branch, the saved default and the refusal of
+    /// another instance's checkout each reading the remotes in a way of its own, so that an
+    /// ordinary checkout works for one command and is refused by the next.
+    #[test]
+    fn where_a_remote_is() {
+        let this = |s: &str| RemoteOn::This(Some(slug(s)));
+        let unsaid = |s: &str| RemoteOn::Unsaid(Some(slug(s)));
+        let another = |s: &str| RemoteOn::Another(s.to_owned());
+        let two = "https://h.test:3000 https://h.test:4000";
+        let prefixes = "https://h.test/f1 https://h.test/f2";
+        for (saved, asked, url, expected) in [
+            // HTTP, whose address is the instance's: the scheme does not count, the port does.
+            ("a.test b.test", "a.test", "https://a.test/o/r.git", this("o/r")),
+            ("a.test b.test", "b.test", "https://a.test/o/r.git", another("a.test")),
+            ("a.test", "a.test", "http://a.test/o/r", this("o/r")),
+            ("a.test", "a.test", "https://a.test:443/o/r", this("o/r")),
+            ("a.test", "a.test", "https://a.test:8443/o/r", another("a.test:8443")),
+            ("a.test", "a.test", "https://github.com/o/r.git", another("github.com")),
+            ("a.test", "a.test", "https://a.test/o", RemoteOn::This(None)),
+            // SSH: the instance's hostname, a saved one's, an alias or a separate SSH host.
+            ("a.test b.test", "a.test", "git@a.test:o/r.git", this("o/r")),
+            ("a.test b.test", "a.test", "ssh://git@a.test:2222/o/r.git", this("o/r")),
+            ("a.test b.test", "b.test", "git@a.test:o/r.git", another("a.test")),
+            ("a.test", "a.test", "git@work-forge:o/r.git", unsaid("o/r")),
+            ("a.test", "a.test", "ssh://git@ssh.a.test:22/o/r.git", unsaid("o/r")),
+            // Two instances on one hostname, which SSH does not tell apart.
+            (two, "h.test:3000", "git@h.test:o/r.git", this("o/r")),
+            (two, "h.test:4000", "git@h.test:o/r.git", this("o/r")),
+            (two, "h.test:4000", "https://h.test:3000/o/r.git", another("h.test:3000")),
+            // An instance under a prefix, which its SSH URLs do not have.
+            (prefixes, "h.test/f1", "https://h.test/f1/o/r.git", this("o/r")),
+            (prefixes, "h.test/f2", "https://h.test/f1/o/r.git", another("h.test/f1")),
+            (prefixes, "h.test/f2", "git@h.test:o/r.git", unsaid("o/r")),
+            ("h.test h.test/f1", "h.test/f1", "git@h.test:o/r.git", unsaid("o/r")),
+            ("h.test h.test/f1", "h.test", "https://h.test/f1/o/r", another("h.test/f1")),
+            // Not on any forge.
+            ("a.test", "a.test", "/srv/mirrors/r.git", RemoteOn::Unsaid(None)),
+        ] {
+            let at = instance(saved, asked);
+            let remote = Remote { name: "origin".into(), fetch: Some(url.into()), push: None };
+            assert_eq!(at.remote_on(&remote), expected, "{url} against {asked} of {saved}");
+        }
+    }
+
+    /// Bug this prevents: a remote that fetches from one instance and pushes to another refused
+    /// for the second, or an SSH push URL hiding what the fetch URL says.
+    #[test]
+    fn a_remote_is_on_an_instance_when_any_of_its_urls_is() {
+        let (a, b) = ("https://a.test/them/proj.git", "https://b.test/me/fork.git");
+        let alias = "git@work-forge:me/fork.git";
+        for (fetch, push, asked, expected) in [
+            (a, b, "a.test", RemoteOn::This(Some(slug("them/proj")))),
+            (a, b, "b.test", RemoteOn::This(Some(slug("me/fork")))),
+            (b, alias, "a.test", RemoteOn::Unsaid(Some(slug("me/fork")))),
+            ("/srv/cache.git", a, "a.test", RemoteOn::This(Some(slug("them/proj")))),
+            ("/srv/cache.git", a, "b.test", RemoteOn::Another("a.test".into())),
+        ] {
+            let at = instance("a.test b.test", asked);
+            let name = "origin".to_owned();
+            let remote = Remote { name, fetch: Some(fetch.into()), push: Some(push.into()) };
+            assert_eq!(at.remote_on(&remote), expected, "{fetch} and {push} against {asked}");
+        }
+    }
+
+    /// Bug this prevents: a workflow that names the instance by its public address refused in
+    /// the job's own checkout, which the runner made over an internal one.
+    #[test]
+    fn the_jobs_own_checkout_is_on_the_instance_named() {
+        let job = JobCheckout {
+            server: HostKey::parse("http://forgejo:3000").unwrap(),
+            repo: slug("o/r"),
+        };
+        let at = instance("https://git.test http://forgejo:3000", "git.test").in_job(Some(job));
+        for (url, expected) in [
+            ("http://forgejo:3000/o/r", RemoteOn::This(Some(slug("o/r")))),
+            ("http://forgejo:3000/o/other", RemoteOn::Another("forgejo:3000".into())),
+            ("https://github.com/o/r", RemoteOn::Another("github.com".into())),
+        ] {
+            let remote = Remote { name: "origin".into(), fetch: Some(url.into()), push: None };
+            assert_eq!(at.remote_on(&remote), expected, "{url}");
+        }
+    }
+}

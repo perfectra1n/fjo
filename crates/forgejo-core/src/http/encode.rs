@@ -12,6 +12,11 @@
 //! survive [`path_like`] intact, and an owner literally named `a/b` must come out of [`seg`]
 //! as `a%2Fb`.
 //!
+//! Neither encoder accepts a dot segment. `.` is unreserved and `%2E` decodes straight back to
+//! it, so no encoding stops `..` from climbing out of its route once a URL parser or proxy has
+//! read it; [`refuse_dots`] refuses the
+//! value instead, and both encoders return a `Result`.
+//!
 //! We hand-roll the encoder rather than take a `percent-encoding` dependency: the rule is
 //! twelve lines, and the set of characters we preserve is a decision worth having in front of
 //! us rather than behind a crate feature flag.
@@ -56,16 +61,128 @@ fn encode<'a>(s: &'a str, extra: &[u8]) -> Cow<'a, str> {
 /// `/` is encoded. If a value containing `/` reached the URL unencoded it would add a path
 /// segment and match a *different* route — at best a 404, at worst a request against the
 /// wrong object.
-pub fn seg(s: &str) -> Cow<'_, str> {
-    encode(s, b"")
+///
+/// # Errors
+///
+/// A usage error naming the value when it is, or holds, a dot segment; see [`refuse_dots`].
+pub fn seg(s: &str) -> crate::Result<Cow<'_, str>> {
+    refuse_dots(s)?;
+    Ok(encode(s, b""))
 }
 
 /// Encode a value that is itself a path: `filepath`, `treePath`, `ref`, `path`, `filename`.
 ///
 /// `/` is preserved because it is structural to the value. Everything else is encoded, so a
 /// filename with a space or a `#` still survives.
-pub fn path_like(s: &str) -> Cow<'_, str> {
-    encode(s, b"/")
+///
+/// # Errors
+///
+/// A usage error naming the value when any of its segments is a dot segment; see
+/// [`refuse_dots`].
+pub fn path_like(s: &str) -> crate::Result<Cow<'_, str>> {
+    refuse_dots(s)?;
+    Ok(encode(s, b"/"))
+}
+
+/// Refuse a path value that is, or holds, a `.` or `..` segment.
+///
+/// URL parsers remove dot segments (RFC 3986 §5.2.4) and reverse proxies normalise them, so a
+/// value `..` climbs out of its route: `DELETE repos/o/r/push_mirrors/..` arrives as
+/// `DELETE repos/o/r`, which deletes the repository. Encoding cannot help, because `.` is
+/// unreserved. No legitimate owner, repository, branch, tag or file path has a segment that is
+/// exactly `.` or `..`, so nothing real is lost; dots inside a segment (`my.repo`, `.gitignore`,
+/// `v1..2`) are untouched.
+///
+/// Each segment is judged by `is_dot_segment`: as the most permissive reader on the way to
+/// the instance would read it, percent-decoded until nothing changes. [`seg`] sends a value
+/// `%2e%2e` as `%252e%252e`, which Forgejo decodes once to the name `%2e%2e`, but a proxy that
+/// decodes twice reads `..`; one segment's `;` parameters are dropped by a servlet-style front
+/// end, so `..;` is `..` to it. Safety wins over the rare name: a name that decodes to `.` or
+/// `..` in any of those ways, including one literally spelled with %-escapes, cannot be
+/// addressed through fjo.
+///
+/// Called by [`seg`] and [`path_like`], so every path the API client builds is checked before
+/// a request exists.
+///
+/// # Errors
+///
+/// A usage error (exit 2) quoting the value.
+pub fn refuse_dots(s: &str) -> crate::Result<()> {
+    if !s.split('/').any(is_dot_segment) {
+        return Ok(());
+    }
+    Err(crate::error::usage(format!(
+        "{:?} cannot be a part of a request path: read as a URL, `.` and `..` mean \"this \
+         directory\" and \"the one above\", so the request would act on a different resource \
+         than the one named. A name that decodes to `.` or `..` (including one spelled with \
+         %-escapes, or followed by `;`) cannot be addressed safely",
+        crate::http::redact::typed(s)
+    )))
+}
+
+/// Whether one raw path segment reads as `.` or `..` to some server or proxy on the way:
+/// percent-decoded until a pass changes nothing (a proxy may decode twice), split on any `/` or `\`
+/// that decoding produced (a proxy may decode `%2F`), and with each part's `;` path parameters
+/// dropped (a servlet-style front end reads `..;x` as `..`).
+///
+pub(crate) fn is_dot_segment(raw: &str) -> bool {
+    raw.contains(['.', '%'])
+        && fully_decoded(raw).split(is_separator).any(|part| {
+            part.split(|&b| b == b';').next().is_some_and(|head| head == b"." || head == b"..")
+        })
+}
+
+/// Whether one segment of a URL fjo did not build may leave the path it is under: any `..`, read
+/// as [`is_dot_segment`] reads one, or a segment that is nothing but `.`. A `.` beside an encoded
+/// `/` (`.%2Fnotes`, a file path in one segment) goes nowhere.
+pub(crate) fn climbs(raw: &str) -> bool {
+    is_dot_segment(raw) && {
+        let read = fully_decoded(raw);
+        !read.iter().any(is_separator)
+            || read.split(is_separator).any(|p| p.split(|&b| b == b';').next() == Some(b".."))
+    }
+}
+
+fn is_separator(b: &u8) -> bool {
+    matches!(b, b'/' | b'\\')
+}
+
+/// `s` percent-decoded until a pass changes nothing, bounded so a hostile value cannot spin.
+fn fully_decoded(s: &str) -> Vec<u8> {
+    let mut cur = s.as_bytes().to_vec();
+    // Each pass that changes anything shortens the value by at least two bytes.
+    for _ in 0..=s.len() / 2 {
+        let next = percent_decoded(&cur);
+        if next == cur {
+            break;
+        }
+        cur = next;
+    }
+    cur
+}
+
+/// A URL path the way whatever routes it may read it: decoded once, with `\\` for `/`.
+pub fn path_as_routed(path: &str) -> String {
+    String::from_utf8_lossy(&percent_decoded(path.as_bytes())).replace('\\', "/")
+}
+
+/// One pass of `%XX` decoding; a `%` not followed by two hex digits stays as it is.
+fn percent_decoded(b: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%'
+            && let (Some(hi), Some(lo)) =
+                (b.get(i + 1).copied().and_then(unhex), b.get(i + 2).copied().and_then(unhex))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    out
 }
 
 /// Encode a query-string key or value.
@@ -175,36 +292,62 @@ where
     out
 }
 
+/// `query` (without its `?`) less every pair whose name, decoded, is one of `keys`. The pairs
+/// kept are kept byte for byte and in order: a signed URL is signed over their exact spelling.
+pub(crate) fn query_without(query: &str, keys: &[&str]) -> String {
+    query
+        .split('&')
+        .filter(|pair| {
+            !pair.is_empty()
+                && !url::form_urlencoded::parse(pair.as_bytes())
+                    .next()
+                    .is_some_and(|(name, _)| keys.contains(&name.as_ref()))
+        })
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn query_without_drops_only_the_named_pairs_and_keeps_the_rest_verbatim() {
+        let q = "page=2&sudo=bob&X-Amz-Signature=a%2Fb&su%64o=eve&&flag&sudo";
+        assert_eq!(query_without(q, &["sudo"]), "page=2&X-Amz-Signature=a%2Fb&flag");
+        assert_eq!(
+            query_without(q, &[]),
+            "page=2&sudo=bob&X-Amz-Signature=a%2Fb&su%64o=eve&flag&sudo"
+        );
+        assert_eq!(query_without("", &["sudo"]), "");
+    }
 
     /// The `get-contents` 404: encoding `/` in a path-like parameter asks for a file named
     /// `src/main.rs` in the repository root instead of `main.rs` inside `src/`.
     #[test]
     fn path_like_preserves_slashes_so_nested_files_resolve() {
-        assert_eq!(path_like("src/main.rs"), "src/main.rs");
-        assert_eq!(path_like("a/b/c/d.txt"), "a/b/c/d.txt");
+        assert_eq!(path_like("src/main.rs").unwrap(), "src/main.rs");
+        assert_eq!(path_like("a/b/c/d.txt").unwrap(), "a/b/c/d.txt");
         // Still encodes everything else, so a space in a filename survives.
-        assert_eq!(path_like("docs/my notes.md"), "docs/my%20notes.md");
+        assert_eq!(path_like("docs/my notes.md").unwrap(), "docs/my%20notes.md");
     }
 
     /// The mirror-image bug: a single-segment parameter whose value contains `/` would add a
     /// path segment and match a different route entirely.
     #[test]
     fn seg_encodes_slashes_so_a_weird_owner_cannot_change_the_route() {
-        assert_eq!(seg("a/b"), "a%2Fb");
-        assert_eq!(seg("perf3ct"), "perf3ct");
-        assert_eq!(seg("my.repo-1_x~"), "my.repo-1_x~");
+        assert_eq!(seg("a/b").unwrap(), "a%2Fb");
+        assert_eq!(seg("perf3ct").unwrap(), "perf3ct");
+        assert_eq!(seg("my.repo-1_x~").unwrap(), "my.repo-1_x~");
     }
 
     #[test]
     fn seg_encodes_reserved_and_non_ascii() {
-        assert_eq!(seg("a b"), "a%20b");
-        assert_eq!(seg("a#b?c"), "a%23b%3Fc");
-        assert_eq!(seg("a:b@c"), "a%3Ab%40c");
-        assert_eq!(seg("é"), "%C3%A9");
-        assert_eq!(seg("100%"), "100%25");
+        assert_eq!(seg("a b").unwrap(), "a%20b");
+        assert_eq!(seg("a#b?c").unwrap(), "a%23b%3Fc");
+        assert_eq!(seg("a:b@c").unwrap(), "a%3Ab%40c");
+        assert_eq!(seg("é").unwrap(), "%C3%A9");
+        assert_eq!(seg("100%").unwrap(), "100%25");
     }
 
     /// A `+` in a query value must arrive as a literal `+`, or searching for `c++` silently
@@ -268,9 +411,84 @@ mod tests {
         assert!(decode_query("ok%C3%28").is_none());
     }
 
+    /// `fjo mirror delete .. --yes` was `DELETE repos/o/r/push_mirrors/..`, which every URL
+    /// parser on the way normalises to `DELETE repos/o/r`: the repository itself. A dot segment
+    /// in any spelling a server or proxy may decode is refused before a request exists.
+    #[test]
+    fn a_dot_segment_in_any_spelling_is_refused() {
+        let dots = [
+            ".",
+            "..",
+            "%2e",
+            "%2E",
+            "%2e%2e",
+            "%2E%2E",
+            "%2e%2E",
+            ".%2e",
+            ".%2E",
+            "%2e.",
+            "%2E.",
+            "%252e",
+            "%252e%252e",
+            "a/..",
+            "../x",
+            "a%2F..",
+            "./",
+            // A servlet-style front end drops a segment's `;` parameters before resolving it.
+            "..;",
+            ".;x",
+            "%2e%2e;x",
+            "..%3B",
+            "a/..;/admin",
+        ];
+        for value in dots {
+            let e = seg(value).expect_err(value);
+            assert_eq!(e.exit_code(), 2, "{value}");
+            assert!(e.to_string().contains(&format!("{value:?}")), "{value}: {e}");
+            assert!(e.to_string().contains("%-escapes"), "{value}: {e}");
+            assert!(path_like(value).is_err(), "path_like {value}");
+        }
+        for value in ["src/../../x", "a/./b", "a/%2e%2e", "a/..;/b"] {
+            assert!(path_like(value).is_err(), "path_like {value}");
+        }
+    }
+
+    /// Dots that are not a whole segment are ordinary names: a repository `my.repo`, a file
+    /// `.gitignore`, a tag `v1.0..2`, a branch `..x`.
+    #[test]
+    fn dots_inside_a_segment_are_ordinary_text() {
+        for value in [
+            "my.repo",
+            ".gitignore",
+            "...",
+            "v1.0..2",
+            "..x",
+            "x..",
+            "%2e%2e%2e",
+            ".git",
+            "a;..",
+            ";",
+            "...;x",
+        ] {
+            assert_eq!(seg(value).expect(value), encode(value, b""), "{value}");
+        }
+        assert_eq!(path_like("a/.github/x.yml").expect("dotfile dir"), "a/.github/x.yml");
+    }
+
+    /// What a server-written URL path reads as to a proxy that decodes `%2F`, or decodes twice.
+    #[test]
+    fn a_decoded_dot_segment_is_found_in_any_spelling() {
+        for s in ["..", "a%2F..%2Fb", "%252e%252e", "%2e", ".", "..;", "%2e%2e;x", "%252e%252e;x"] {
+            assert!(is_dot_segment(s), "{s}");
+        }
+        for s in ["a", "v1..2", ".gitignore", "%2e%2e%2e", "", "a;..", "...;"] {
+            assert!(!is_dot_segment(s), "{s}");
+        }
+    }
+
     #[test]
     fn empty_input_is_borrowed_and_empty() {
-        assert!(matches!(seg(""), Cow::Borrowed("")));
-        assert!(matches!(path_like("plain"), Cow::Borrowed("plain")));
+        assert!(matches!(seg(""), Ok(Cow::Borrowed(""))));
+        assert!(matches!(path_like("plain"), Ok(Cow::Borrowed("plain"))));
     }
 }

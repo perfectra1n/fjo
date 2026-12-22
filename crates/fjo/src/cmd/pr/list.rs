@@ -16,11 +16,14 @@ use clap::Args as ClapArgs;
 use forgejo_client::Api;
 use forgejo_core::Result;
 use forgejo_core::types::RepoSlug;
+use forgejo_core::types::ids::LabelId;
 use forgejo_model::PullRequest;
 use futures::{StreamExt, TryStreamExt};
 
 use super::common;
+use crate::args::{PrState, PrStateFilter, UserArg};
 use crate::cmd::support;
+use crate::cmd::support::resolve::same_name_ci;
 use crate::global::GlobalOpts;
 use crate::output::Term;
 use crate::output::table::Table;
@@ -46,25 +49,25 @@ Piped output is tab-separated. Use -L or --limit to cap the result count.
   fjo pr list -B main -l bug")]
 pub struct Args {
     /// open, closed, merged, or all
-    #[arg(short = 's', long, value_name = "STATE", default_value = "open",
-          value_parser = ["open", "closed", "merged", "all"])]
-    pub state: String,
+    #[arg(short = 's', long, value_name = "STATE", value_enum,
+          default_value_t = PrStateFilter::Open)]
+    pub state: PrStateFilter,
 
     /// Only pull requests targeting this branch
-    #[arg(short = 'B', long, value_name = "BRANCH")]
+    #[arg(short = 'B', long, value_name = "BRANCH", value_parser = crate::args::ref_name)]
     pub base: Option<String>,
 
     /// Only pull requests from this branch
-    #[arg(short = 'H', long, value_name = "BRANCH")]
+    #[arg(short = 'H', long, value_name = "BRANCH", value_parser = crate::args::ref_name)]
     pub head: Option<String>,
 
     /// Only pull requests assigned to this user; `@me` is you
     #[arg(short = 'a', long, value_name = "USER")]
-    pub assignee: Option<String>,
+    pub assignee: Option<UserArg>,
 
     /// Only pull requests opened by this user; `@me` is you
     #[arg(short = 'A', long, value_name = "USER")]
-    pub author: Option<String>,
+    pub author: Option<UserArg>,
 
     /// Only pull requests carrying this label. Repeatable
     #[arg(short = 'l', long, value_name = "NAME")]
@@ -94,7 +97,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 "{}/{slug}/pulls?state={}",
                 rt.client().web_base().trim_end_matches('/'),
                 // The web UI has no `merged` tab either; `closed` is where merged ones live.
-                if args.state == "merged" { "closed" } else { args.state.as_str() }
+                args.state.server_state().as_query()
             );
             return support::open_web(&rt, &url);
         }
@@ -126,7 +129,7 @@ async fn fetch(
     window: support::Window,
 ) -> Result<Vec<PullRequest>> {
     let mut query = forgejo_client::query::RepoListPullRequestsQuery::default()
-        .with_state(server_state(&args.state));
+        .with_state(args.state.server_state().as_query());
     if let Some(base) = &args.base {
         query = query.with_base(base);
     }
@@ -139,9 +142,7 @@ async fn fetch(
     // a command with two bad names reports the same one it always did.
     let resolve_author = async {
         match &args.author {
-            Some(a) => support::resolve_me(api, std::slice::from_ref(a))
-                .await
-                .map(|mut who| Some(who.remove(0))),
+            Some(a) => a.resolve(api).await.map(Some),
             None => Ok(None),
         }
     };
@@ -149,13 +150,11 @@ async fn fetch(
         if args.label.is_empty() {
             return Ok(None);
         }
-        common::label_ids(api, slug, &args.label).await.map(Some)
+        support::resolve::label_ids(api, slug, &args.label).await.map(Some)
     };
     let resolve_assignee = async {
         match &args.assignee {
-            Some(a) => support::resolve_me(api, std::slice::from_ref(a))
-                .await
-                .map(|mut who| Some(who.remove(0))),
+            Some(a) => a.resolve(api).await.map(Some),
             None => Ok(None),
         }
     };
@@ -169,12 +168,9 @@ async fn fetch(
         query = query.with_poster(poster);
     }
     if let Some(ids) = labels {
-        query = query.with_labels(ids);
+        query = query.with_labels(ids.into_iter().map(LabelId::get).collect());
     }
-    let client_side = assignee.is_some()
-        || args.search.is_some()
-        || args.state == "merged"
-        || args.state == "closed";
+    let client_side = assignee.is_some() || args.search.is_some() || args.state.filters_locally();
     let scan = if client_side { window.end().saturating_mul(SCAN_FACTOR) } else { usize::MAX };
 
     let found = api
@@ -185,28 +181,14 @@ async fn fetch(
     window.drain(found).await
 }
 
-/// The `state` value the API understands.
-///
-/// `merged` is not one of them. See the module docs.
-pub(crate) fn server_state(state: &str) -> &str {
-    match state {
-        "merged" => "closed",
-        other => other,
-    }
-}
-
 /// The client-side half of the filter.
 pub(crate) fn keep(pr: &PullRequest, args: &Args, assignee: Option<&str>) -> bool {
-    match args.state.as_str() {
-        "merged" if !pr.merged => return false,
-        // `-s closed` meaning "closed *and not merged*" is the only reading that makes `closed` and
-        // `merged` two useful, disjoint answers rather than one being a superset of the other.
-        "closed" if pr.merged => return false,
-        _ => {}
+    if !args.state.admits(PrState::from(pr)) {
+        return false;
     }
     if let Some(who) = assignee {
-        let assigned = pr.assignees.iter().any(|u| u.login.eq_ignore_ascii_case(who))
-            || pr.assignee.as_ref().is_some_and(|u| u.login.eq_ignore_ascii_case(who));
+        let assigned = pr.assignees.iter().any(|u| same_name_ci(&u.login, who))
+            || pr.assignee.as_ref().is_some_and(|u| same_name_ci(&u.login, who));
         if !assigned {
             return false;
         }
@@ -261,10 +243,6 @@ mod tests {
     /// error — so the command reports "no pull requests matched" for a repository full of them.
     #[test]
     fn merged_is_translated_for_the_server_and_filtered_here() {
-        assert_eq!(server_state("merged"), "closed");
-        assert_eq!(server_state("open"), "open");
-        assert_eq!(server_state("all"), "all");
-
         let merged = pr(1, "closed", true);
         let abandoned = pr(2, "closed", false);
         assert!(keep(&merged, &args(&["fjo", "-s", "merged"]), None));
@@ -311,6 +289,6 @@ mod tests {
 
     #[test]
     fn the_default_state_is_open() {
-        assert_eq!(args(&["fjo"]).state, "open");
+        assert_eq!(args(&["fjo"]).state, PrStateFilter::Open);
     }
 }

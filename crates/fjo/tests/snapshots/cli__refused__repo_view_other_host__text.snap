@@ -1,0 +1,10 @@
+---
+source: crates/fjo/tests/cli.rs
+expression: shown
+---
+exit Some(2)
+error: other.example/o/r names host other.example, but this command is talking to 127.0.0.1:1; add --host other.example
+
+what to do:
+  1. fjo --help
+  2. fjo raw search <words>  (find the operation you want)

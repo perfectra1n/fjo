@@ -945,18 +945,23 @@ impl<'a> Lowerer<'a> {
     fn one_or_many(&mut self, name: &str, declared: RustType, op_id: &str) -> Result<RustType> {
         let RustType::Model(_) = &declared else {
             bail!(
-                "overrides.toml [one_or_many] names {op_id:?}, whose declared success type is                  {declared:?}. The override wraps a single model in a One/Many enum; there is                  nothing for it to do here."
+                "overrides.toml [one_or_many] names {op_id:?}, whose declared success type is \
+                 {declared:?}. The override wraps a single model in a One/Many enum; there is \
+                 nothing for it to do here."
             );
         };
         if self.spec.definitions.contains_key(name) {
             bail!(
-                "overrides.toml [one_or_many] wants to synthesize {name:?} for {op_id:?}, but                  the spec already defines a {name:?}. Pick a name the spec does not use."
+                "overrides.toml [one_or_many] wants to synthesize {name:?} for {op_id:?}, but \
+                 the spec already defines a {name:?}. Pick a name the spec does not use."
             );
         }
         let doc = Doc::from_text(Some(&format!(
-            "Either one entry or a list of them, depending on the request.
-
-             `{op_id}` is declared in the specification as returning a single value, and              returns an array instead for some requests. Neither shape is a superset of the              other, so the type accepts both and `into_vec` collapses the distinction for              callers that do not care which arrived."
+            "Either one entry or a list of them, depending on the request.\n\n\
+             `{op_id}` is declared in the specification as returning a single value, and \
+             returns an array instead for some requests. Neither shape is a superset of the \
+             other, so the type accepts both and `into_vec` collapses the distinction for \
+             callers that do not care which arrived."
         )));
         self.synth_models.insert(
             name.to_owned(),

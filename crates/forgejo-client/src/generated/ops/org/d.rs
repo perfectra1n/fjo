@@ -13,14 +13,14 @@ impl super::Org<'_> {
     /// `DELETE /orgs/{org}` — needs the `write:organization` token scope.
     pub async fn delete(&self, org: &str) -> Result<()> {
         let req =
-            Request::delete(format!("/orgs/{}", encode::seg(org))).scope("write:organization");
+            Request::delete(format!("/orgs/{}", encode::seg(org)?)).scope("write:organization");
         self.client.empty(req).await
     }
     /// Delete an organization's avatar. It will be replaced by a default one
     ///
     /// `DELETE /orgs/{org}/avatar` — needs the `write:organization` token scope.
     pub async fn delete_avatar(&self, org: &str) -> Result<()> {
-        let req = Request::delete(format!("/orgs/{}/avatar", encode::seg(org)))
+        let req = Request::delete(format!("/orgs/{}/avatar", encode::seg(org)?))
             .scope("write:organization");
         self.client.empty(req).await
     }
@@ -28,7 +28,7 @@ impl super::Org<'_> {
     ///
     /// `DELETE /orgs/{org}/hooks/{id}` — needs the `write:organization` token scope.
     pub async fn delete_hook(&self, org: &str, id: i64) -> Result<()> {
-        let req = Request::delete(format!("/orgs/{}/hooks/{}", encode::seg(org), id))
+        let req = Request::delete(format!("/orgs/{}/hooks/{}", encode::seg(org)?, id))
             .scope("write:organization");
         self.client.empty(req).await
     }
@@ -36,7 +36,7 @@ impl super::Org<'_> {
     ///
     /// `DELETE /orgs/{org}/labels/{id}` — needs the `write:organization` token scope.
     pub async fn delete_label(&self, org: &str, id: i64) -> Result<()> {
-        let req = Request::delete(format!("/orgs/{}/labels/{}", encode::seg(org), id))
+        let req = Request::delete(format!("/orgs/{}/labels/{}", encode::seg(org)?, id))
             .scope("write:organization");
         self.client.empty(req).await
     }
@@ -46,8 +46,8 @@ impl super::Org<'_> {
     pub async fn delete_member(&self, org: &str, username: &str) -> Result<()> {
         let req = Request::delete(format!(
             "/orgs/{}/members/{}",
-            encode::seg(org),
-            encode::seg(username)
+            encode::seg(org)?,
+            encode::seg(username)?
         ))
         .scope("write:organization");
         self.client.empty(req).await
@@ -58,8 +58,8 @@ impl super::Org<'_> {
     pub async fn delete_org_runner(&self, org: &str, runner_id: &str) -> Result<()> {
         let req = Request::delete(format!(
             "/orgs/{}/actions/runners/{}",
-            encode::seg(org),
-            encode::seg(runner_id)
+            encode::seg(org)?,
+            encode::seg(runner_id)?
         ))
         .scope("write:organization");
         self.client.empty(req).await
@@ -70,8 +70,8 @@ impl super::Org<'_> {
     pub async fn delete_org_secret(&self, org: &str, secretname: &str) -> Result<()> {
         let req = Request::delete(format!(
             "/orgs/{}/actions/secrets/{}",
-            encode::seg(org),
-            encode::seg(secretname)
+            encode::seg(org)?,
+            encode::seg(secretname)?
         ))
         .scope("write:organization");
         self.client.empty(req).await
@@ -82,8 +82,8 @@ impl super::Org<'_> {
     pub async fn delete_org_variable(&self, org: &str, variablename: &str) -> Result<()> {
         let req = Request::delete(format!(
             "/orgs/{}/actions/variables/{}",
-            encode::seg(org),
-            encode::seg(variablename)
+            encode::seg(org)?,
+            encode::seg(variablename)?
         ))
         .scope("write:organization");
         self.client.empty(req).await

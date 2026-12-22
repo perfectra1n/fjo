@@ -26,19 +26,17 @@ impl super::Issue<'_> {
         index: i64,
         query: &crate::query::IssueTrackedTimesQuery,
     ) -> ItemStream<forgejo_model::TrackedTime> {
-        let req = crate::stream_request(
-            query.apply(
+        crate::items(self.client, "page", || {
+            Ok(query.apply(
                 Request::get(format!(
                     "/repos/{}/{}/issues/{}/times",
-                    encode::seg(owner),
-                    encode::seg(repo),
+                    encode::seg(owner)?,
+                    encode::seg(repo)?,
                     index
                 ))
                 .scope("read:issue"),
-            ),
-            "page",
-        );
-        self.client.items(req)
+            ))
+        })
     }
     /// List an issue's tracked times
     ///
@@ -59,8 +57,8 @@ impl super::Issue<'_> {
             query.apply(
                 Request::get(format!(
                     "/repos/{}/{}/issues/{}/times",
-                    encode::seg(owner),
-                    encode::seg(repo),
+                    encode::seg(owner)?,
+                    encode::seg(repo)?,
                     index
                 ))
                 .scope("read:issue"),

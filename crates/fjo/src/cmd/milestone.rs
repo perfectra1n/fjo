@@ -5,7 +5,7 @@
 //! milestone called `1.0` is id 7. `list --state all` is searched, so closing a milestone does
 //! not make it unreachable, and an *ambiguous* title is refused rather than guessed —
 //! Forgejo happily allows two milestones called `1.0`, which real testing turned up. See
-//! `crate::cmd::issue::shared::milestone_by_title`.
+//! `crate::cmd::support::resolve::milestone`.
 //!
 //! `issues` is the other reason this group exists: it is `issue list -m <title>` with the
 //! milestone's own progress counters in the banner, which is the question people actually ask
@@ -13,11 +13,11 @@
 
 use clap::{Args as ClapArgs, Subcommand};
 use forgejo_core::error::Result;
-use forgejo_core::types::Timestamp;
 use forgejo_model::Milestone;
 use futures::StreamExt;
 
-use crate::cmd::issue::shared::{self, Cx, MilestonePatch, Out, State, label_chip, timeago};
+use crate::args::{Deadline, OpenClosed, StateFilter, YesArg};
+use crate::cmd::issue::shared::{self, Cx, MilestonePatch, Out, label_chip, timeago};
 use crate::cmd::support;
 use crate::global::GlobalOpts;
 use crate::output::Table;
@@ -69,8 +69,8 @@ pub struct TitleArgs {
 #[derive(Debug, ClapArgs)]
 pub struct ListArgs {
     /// Which milestones to show
-    #[arg(short = 's', long, value_enum, default_value_t = State::Open)]
-    pub state: State,
+    #[arg(short = 's', long, value_enum, default_value_t = StateFilter::Open)]
+    pub state: StateFilter,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -81,7 +81,7 @@ pub struct CreateArgs {
 
     /// Due date: YYYY-MM-DD, or a full RFC 3339 timestamp
     #[arg(short = 'd', long, value_name = "DATE")]
-    pub deadline: Option<String>,
+    pub deadline: Option<Deadline>,
 
     /// What the milestone is for
     #[arg(long, value_name = "TEXT")]
@@ -99,7 +99,7 @@ pub struct EditArgs {
 
     /// New due date: YYYY-MM-DD, or a full RFC 3339 timestamp
     #[arg(short = 'd', long, value_name = "DATE")]
-    pub deadline: Option<String>,
+    pub deadline: Option<Deadline>,
 
     /// New description
     #[arg(long, value_name = "TEXT")]
@@ -107,7 +107,7 @@ pub struct EditArgs {
 
     /// Set the state directly, instead of using close/reopen
     #[arg(short = 's', long, value_enum)]
-    pub state: Option<State>,
+    pub state: Option<StateFilter>,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -115,9 +115,8 @@ pub struct DeleteArgs {
     #[command(flatten)]
     pub target: TitleArgs,
 
-    /// Skip the confirmation
-    #[arg(long)]
-    pub yes: bool,
+    #[command(flatten)]
+    pub yes: YesArg,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -126,8 +125,8 @@ pub struct IssuesArgs {
     pub target: TitleArgs,
 
     /// Which issues to show
-    #[arg(short = 's', long, value_enum, default_value_t = State::Open)]
-    pub state: State,
+    #[arg(short = 's', long, value_enum, default_value_t = StateFilter::Open)]
+    pub state: StateFilter,
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
@@ -146,8 +145,8 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             Cmd::List(a) => list(&cx, globals, a).await,
             Cmd::Create(a) => create(&cx, a).await,
             Cmd::Edit(a) => edit(&cx, a).await,
-            Cmd::Close(a) => set_state(&cx, a, "closed").await,
-            Cmd::Reopen(a) => set_state(&cx, a, "open").await,
+            Cmd::Close(a) => set_state(&cx, a, OpenClosed::Closed).await,
+            Cmd::Reopen(a) => set_state(&cx, a, OpenClosed::Open).await,
             Cmd::Delete(a) => delete(&cx, a).await,
             Cmd::Issues(a) => issues(&cx, globals, a).await,
         }
@@ -157,8 +156,8 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 // ---------------------------------------------------------------------------------- list
 
 async fn list(cx: &Cx, globals: &GlobalOpts, a: &ListArgs) -> Result<()> {
-    let query =
-        forgejo_client::query::IssueGetMilestonesListQuery::default().with_state(a.state.as_str());
+    let query = forgejo_client::query::IssueGetMilestonesListQuery::default()
+        .with_state(a.state.as_query());
     let window = support::Window::new(globals);
     let mut stream = std::pin::pin!(window.apply(cx.api.issue().get_milestones_list(
         cx.owner()?,
@@ -184,7 +183,7 @@ async fn list(cx: &Cx, globals: &GlobalOpts, a: &ListArgs) -> Result<()> {
         .await
     };
     if milestones.is_empty() {
-        let otherwise = format!("no {} milestones in {}", a.state.as_str(), cx.repo()?);
+        let otherwise = format!("no {} milestones in {}", a.state.as_query(), cx.repo()?);
         support::note(&cx.term, &window.empty_note(total, otherwise));
         return cx.out.table(&Table::new(&cx.term));
     }
@@ -205,7 +204,7 @@ async fn list(cx: &Cx, globals: &GlobalOpts, a: &ListArgs) -> Result<()> {
     table.banner(support::banner(
         milestones.len(),
         total,
-        &format!("{} milestone{} in {}", a.state.as_str(), support::plural_s(n), cx.repo()?),
+        &format!("{} milestone{} in {}", a.state.as_query(), support::plural_s(n), cx.repo()?),
     ));
     cx.out.table(&table)
 }
@@ -218,8 +217,8 @@ async fn create(cx: &Cx, a: &CreateArgs) -> Result<()> {
         description: a.description.clone(),
         ..forgejo_model::CreateMilestoneOption::default()
     };
-    if let Some(text) = &a.deadline {
-        body.due_on = Some(parse_deadline(text)?);
+    if let Some(Deadline(due)) = a.deadline {
+        body.due_on = Some(due);
     }
     let milestone = cx.api.issue().create_milestone(cx.owner()?, cx.name()?, &body).await?;
     emit(cx, &milestone, "Created")
@@ -228,40 +227,46 @@ async fn create(cx: &Cx, a: &CreateArgs) -> Result<()> {
 // ---------------------------------------------------------------------- edit, close, reopen
 
 async fn edit(cx: &Cx, a: &EditArgs) -> Result<()> {
+    let state = a
+        .state
+        .map(OpenClosed::try_from)
+        .transpose()
+        .map_err(|_| support::usage("-s/--state on an edit takes open or closed, not all"))?;
     let mut patch = MilestonePatch {
         title: a.new_title.clone(),
         description: a.description.clone(),
-        state: a.state.map(|s| s.as_str().to_owned()),
+        state,
         ..MilestonePatch::default()
     };
-    if let Some(text) = &a.deadline {
-        patch.due_on = Some(parse_deadline(text)?);
+    if let Some(Deadline(due)) = a.deadline {
+        patch.due_on = Some(due);
     }
     if patch.is_empty() {
         return Err(support::usage(
             "nothing to change; pass --title, -d/--deadline, --description or -s/--state",
         ));
     }
-    if a.state == Some(State::All) {
-        return Err(support::usage("-s/--state on an edit takes open or closed, not all"));
-    }
 
-    let existing = shared::milestone_by_title(cx, &a.target.title).await?;
+    let existing = support::resolve::milestone(&cx.api, cx.repo()?, &a.target.title).await?;
     let milestone = shared::patch_milestone(cx, existing.id, &patch).await?;
     emit(cx, &milestone, "Updated")
 }
 
-async fn set_state(cx: &Cx, a: &TitleArgs, state: &str) -> Result<()> {
-    let existing = shared::milestone_by_title(cx, &a.title).await?;
+async fn set_state(cx: &Cx, a: &TitleArgs, state: OpenClosed) -> Result<()> {
+    let existing = support::resolve::milestone(&cx.api, cx.repo()?, &a.title).await?;
     // A sparse patch: `EditMilestoneOption` would also send `description:""`, erasing it, and
     // `title:""`, which Forgejo rejects outright.
-    let patch = MilestonePatch { state: Some(state.to_owned()), ..MilestonePatch::default() };
+    let patch = MilestonePatch { state: Some(state), ..MilestonePatch::default() };
     let milestone = shared::patch_milestone(cx, existing.id, &patch).await?;
-    emit(cx, &milestone, if state == "closed" { "Closed" } else { "Reopened" })
+    let verb = match state {
+        OpenClosed::Closed => "Closed",
+        OpenClosed::Open => "Reopened",
+    };
+    emit(cx, &milestone, verb)
 }
 
 async fn delete(cx: &Cx, a: &DeleteArgs) -> Result<()> {
-    let existing = shared::milestone_by_title(cx, &a.target.title).await?;
+    let existing = support::resolve::milestone(&cx.api, cx.repo()?, &a.target.title).await?;
     cx.confirm(
         &format!(
             "Delete milestone {:?} from {} ({} open, {} closed issue(s) lose it)",
@@ -270,7 +275,7 @@ async fn delete(cx: &Cx, a: &DeleteArgs) -> Result<()> {
             existing.open_issues,
             existing.closed_issues
         ),
-        a.yes,
+        a.yes.given(),
     )?;
     cx.api.issue().delete_milestone(cx.owner()?, cx.name()?, existing.id.get()).await?;
     if cx.out.is_machine() {
@@ -284,13 +289,13 @@ async fn delete(cx: &Cx, a: &DeleteArgs) -> Result<()> {
 async fn issues(cx: &Cx, globals: &GlobalOpts, a: &IssuesArgs) -> Result<()> {
     // Resolved first, so a mistyped title is "no milestone titled …, it has: …" rather than an
     // empty list that looks like a finished milestone.
-    let milestone = shared::milestone_by_title(cx, &a.target.title).await?;
+    let milestone = support::resolve::milestone(&cx.api, cx.repo()?, &a.target.title).await?;
 
     // `type=issues` for the same reason as `fjo issue list`: this endpoint answers with pull
     // requests too. `milestones` takes the title; the id would also work, but the title is what
     // the `Link` header then echoes, which keeps `--paginate` legible in `--debug`.
     let query = forgejo_client::query::IssueListIssuesQuery::default()
-        .with_state(a.state.as_str())
+        .with_state(a.state.as_query())
         .with_type("issues")
         .with_milestones(&milestone.title);
     let window = support::Window::new(globals);
@@ -307,7 +312,7 @@ async fn issues(cx: &Cx, globals: &GlobalOpts, a: &IssuesArgs) -> Result<()> {
     }
     if found.is_empty() {
         let otherwise =
-            format!("no {} issues in milestone {:?}", a.state.as_str(), milestone.title);
+            format!("no {} issues in milestone {:?}", a.state.as_query(), milestone.title);
         support::note(&cx.term, &window.empty_note(None, otherwise));
         return cx.out.table(&Table::new(&cx.term));
     }
@@ -335,29 +340,6 @@ async fn issues(cx: &Cx, globals: &GlobalOpts, a: &IssuesArgs) -> Result<()> {
 }
 
 // ------------------------------------------------------------------------------- helpers
-
-/// `2026-12-31`, or a full RFC 3339 timestamp.
-///
-/// A bare date is what people type, and it is not a valid RFC 3339 timestamp — so without this
-/// the server answers `parsing time "2026-12-31" as "2006-01-02T15:04:05Z07:00": cannot parse`,
-/// which tells a user nothing about what to write instead. Midnight UTC is the interpretation
-/// Forgejo's own web UI uses for a date picker.
-fn parse_deadline(text: &str) -> Result<Timestamp> {
-    let trimmed = text.trim();
-    if let Ok(ts) = trimmed.parse::<jiff::Timestamp>() {
-        return Ok(Timestamp::from_jiff(ts));
-    }
-    if let Ok(date) = trimmed.parse::<jiff::civil::Date>() {
-        let zoned = date
-            .to_zoned(jiff::tz::TimeZone::UTC)
-            .map_err(|e| support::usage(format!("{trimmed:?} is not a date fjo can use: {e}")))?;
-        return Ok(Timestamp::from_jiff(zoned.timestamp()));
-    }
-    Err(support::usage(format!(
-        "{trimmed:?} is not a date; write it as YYYY-MM-DD (e.g. 2026-12-31) or as a full RFC \
-         3339 timestamp"
-    )))
-}
 
 fn emit(cx: &Cx, milestone: &Milestone, verb: &str) -> Result<()> {
     if cx.out.is_machine() {
@@ -450,7 +432,7 @@ mod tests {
             Term::piped(),
             forgejo_client::fields::FIELDS_MILESTONE,
         );
-        set_state(&cx, &TitleArgs { title: "1.0".to_owned() }, "closed").await.unwrap();
+        set_state(&cx, &TitleArgs { title: "1.0".to_owned() }, OpenClosed::Closed).await.unwrap();
 
         let patch = fake.calls_to(&method!("PATCH"), "/api/v1/repos/perf3ct/fjo/milestones/7");
         assert_eq!(patch.len(), 1, "the id came from the lookup, not from the title");
@@ -500,7 +482,9 @@ mod tests {
             Term::piped(),
             forgejo_client::fields::FIELDS_MILESTONE,
         );
-        let e = set_state(&cx, &TitleArgs { title: "1.0".to_owned() }, "closed").await.unwrap_err();
+        let e = set_state(&cx, &TitleArgs { title: "1.0".to_owned() }, OpenClosed::Closed)
+            .await
+            .unwrap_err();
         assert_eq!(e.exit_code(), 2);
         assert!(e.to_string().contains("ids 7, 8"), "{e}");
         assert!(
@@ -515,7 +499,9 @@ mod tests {
         let buf = Arc::new(Mutex::new(Vec::new()));
         let globals = GlobalOpts::default();
         let cx = cx(fake, &buf, &globals, Term::piped(), forgejo_client::fields::FIELDS_MILESTONE);
-        let e = set_state(&cx, &TitleArgs { title: "3.0".to_owned() }, "closed").await.unwrap_err();
+        let e = set_state(&cx, &TitleArgs { title: "3.0".to_owned() }, OpenClosed::Closed)
+            .await
+            .unwrap_err();
         // Exit 2: the argument was wrong, and nothing reached the server — so this must not
         // render as "the server rejected the values in this request".
         assert_eq!(e.exit_code(), 2);
@@ -528,7 +514,7 @@ mod tests {
         let buf = Arc::new(Mutex::new(Vec::new()));
         let globals = GlobalOpts::default();
         let cx = cx(fake, &buf, &globals, Term::tty(90), forgejo_client::fields::FIELDS_MILESTONE);
-        let args = ListArgs { state: State::Open };
+        let args = ListArgs { state: StateFilter::Open };
         list(&cx, &globals, &args).await.unwrap();
         insta::assert_snapshot!("list_human", text(&buf));
     }
@@ -542,7 +528,7 @@ mod tests {
             ..GlobalOpts::default()
         };
         let cx = cx(fake, &buf, &globals, Term::piped(), forgejo_client::fields::FIELDS_MILESTONE);
-        let args = ListArgs { state: State::Open };
+        let args = ListArgs { state: StateFilter::Open };
         list(&cx, &globals, &args).await.unwrap();
         insta::assert_snapshot!("list_json", text(&buf));
     }
@@ -566,7 +552,8 @@ mod tests {
         let globals = GlobalOpts::default();
         let cx =
             cx(fake.clone(), &buf, &globals, Term::tty(90), forgejo_client::fields::FIELDS_ISSUE);
-        let args = IssuesArgs { target: TitleArgs { title: "1.0".to_owned() }, state: State::Open };
+        let args =
+            IssuesArgs { target: TitleArgs { title: "1.0".to_owned() }, state: StateFilter::Open };
         issues(&cx, &globals, &args).await.unwrap();
 
         let call = fake
@@ -577,21 +564,6 @@ mod tests {
         assert!(call.query.contains("milestones=1.0"), "{}", call.query);
         assert!(call.query.contains("type=issues"), "{}", call.query);
         insta::assert_snapshot!("issues_human", text(&buf));
-    }
-
-    #[test]
-    fn a_bare_date_is_accepted_as_midnight_utc() {
-        // Bug this prevents: passing `2026-12-31` straight to the API, which answers with a Go
-        // time-parsing error naming a layout string no user has ever seen.
-        let ts = parse_deadline("2026-12-31").unwrap();
-        assert_eq!(ts.as_jiff().to_string(), "2026-12-31T00:00:00Z");
-        // A full timestamp still works, and keeps its time of day.
-        let ts = parse_deadline("2026-12-31T13:45:00Z").unwrap();
-        assert_eq!(ts.as_jiff().to_string(), "2026-12-31T13:45:00Z");
-
-        let e = parse_deadline("next tuesday").unwrap_err();
-        assert_eq!(e.exit_code(), 2);
-        assert!(e.to_string().contains("YYYY-MM-DD"), "{e}");
     }
 
     #[tokio::test]

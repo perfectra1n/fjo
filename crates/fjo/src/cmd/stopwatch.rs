@@ -29,13 +29,14 @@
 
 use clap::{Args as ClapArgs, Subcommand};
 use forgejo_client::Api;
-use forgejo_core::error::{Error, ErrorKind, Result};
+use forgejo_core::error::{Error, Result};
 use forgejo_core::types::RepoSlug;
 use forgejo_core::types::ids::IssueIndex;
 use forgejo_model::StopWatch;
 use futures::StreamExt;
 
-use crate::cmd::times::duration;
+use crate::args::{YesArg, duration};
+use crate::cmd::support::usage;
 use crate::cmd::times::porcelain::{self, Fields, Machine};
 use crate::global::GlobalOpts;
 use crate::output::Term;
@@ -81,7 +82,7 @@ Start timing an issue.
 If another timer is running, stop or cancel it first.")]
 pub struct StartArgs {
     /// Issue number, as you see it: 42 or #42
-    #[arg(value_name = "ISSUE")]
+    #[arg(value_parser = crate::args::refusing::<IssueIndex>, value_name = "ISSUE")]
     pub issue: IssueIndex,
 }
 
@@ -92,7 +93,7 @@ Stop the timer and save the elapsed time.
 No issue argument or checkout is required.")]
 pub struct StopArgs {
     /// Placeholder so `--json` has a document; see the group help
-    #[arg(hide = true, value_name = "ISSUE")]
+    #[arg(value_parser = crate::args::refusing::<IssueIndex>, hide = true, value_name = "ISSUE")]
     pub issue: Option<IssueIndex>,
 }
 
@@ -103,12 +104,11 @@ Stop the timer and discard the elapsed time. This cannot be undone.
 Use `fjo stopwatch stop` to save the time instead.")]
 pub struct CancelArgs {
     /// Placeholder so an explicit issue can still be named
-    #[arg(hide = true, value_name = "ISSUE")]
+    #[arg(value_parser = crate::args::refusing::<IssueIndex>, hide = true, value_name = "ISSUE")]
     pub issue: Option<IssueIndex>,
 
-    /// Skip the confirmation
-    #[arg(long)]
-    pub yes: bool,
+    #[command(flatten)]
+    pub yes: YesArg,
 }
 
 impl Cmd {
@@ -186,13 +186,13 @@ async fn start(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &StartArgs) 
 /// The taxonomy has no variant for "the instance's state makes this impossible, and here is what
 /// to do about it"; one would be worth adding.
 fn already_running(running: &StopWatch) -> Error {
-    Error::new(ErrorKind::Usage(format!(
+    usage(format!(
         "a stopwatch is already running on {} ({} so far), and Forgejo allows only one at a \
          time. Stop it and record the time with `fjo stopwatch stop`, or discard it with \
          `fjo stopwatch cancel`.",
         label(running),
         elapsed(running)
-    )))
+    ))
 }
 
 // -------------------------------------------------------------------------------- stop/cancel
@@ -233,7 +233,7 @@ async fn cancel(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &CancelArgs
         Some(w) => format!("Discard {} of untimed work on {}?", elapsed(w), label(w)),
         None => format!("Discard the running timer on {}?", target.describe()),
     };
-    porcelain::confirm(rt, &question, args.yes)?;
+    porcelain::confirm(rt, &question, args.yes.given())?;
 
     api.issue()
         .delete_stop_watch(&target.slug.owner, &target.slug.name, target.issue.get())
@@ -356,8 +356,7 @@ async fn target(
 
 fn is_same(w: &StopWatch, slug: &RepoSlug, index: IssueIndex) -> bool {
     w.issue_index == index.get()
-        && w.repo_name.eq_ignore_ascii_case(&slug.name)
-        && w.repo_owner_name.eq_ignore_ascii_case(&slug.owner)
+        && slug.same_repo(&RepoSlug::new(w.repo_owner_name.as_str(), w.repo_name.as_str()))
 }
 
 /// `owner/repo#42`.

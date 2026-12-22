@@ -149,7 +149,7 @@ pub fn run(mut setup: Setup, ctx: Ctx<'_>) -> Result<()> {
         setup.hosts.save_if_dirty()?;
 
         for kind in creds.take_warnings() {
-            common::warn(&kind);
+            common::warn(&forgejo_core::Error::new(kind));
         }
 
         let mut out = support::writer(ctx.globals)?;

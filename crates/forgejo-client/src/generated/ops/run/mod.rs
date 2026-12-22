@@ -37,19 +37,17 @@ impl<'a> Run<'a> {
         run_id: i64,
         query: &crate::query::ListActionRunArtifactsQuery,
     ) -> ItemStream<forgejo_model::ActionArtifact> {
-        let req = crate::stream_request(
-            query.apply(
+        crate::items(self.client, "page", || {
+            Ok(query.apply(
                 Request::get(format!(
                     "/repos/{}/{}/actions/runs/{}/artifacts",
-                    encode::seg(owner),
-                    encode::seg(repo),
+                    encode::seg(owner)?,
+                    encode::seg(repo)?,
                     run_id
                 ))
                 .scope("read:repository"),
-            ),
-            "page",
-        );
-        self.client.items(req)
+            ))
+        })
     }
     /// List artifacts of a workflow run
     ///
@@ -70,8 +68,8 @@ impl<'a> Run<'a> {
             query.apply(
                 Request::get(format!(
                     "/repos/{}/{}/actions/runs/{}/artifacts",
-                    encode::seg(owner),
-                    encode::seg(repo),
+                    encode::seg(owner)?,
+                    encode::seg(repo)?,
                     run_id
                 ))
                 .scope("read:repository"),
@@ -88,8 +86,8 @@ impl<'a> Run<'a> {
     pub async fn cancel(&self, owner: &str, repo: &str, run_id: i64) -> Result<()> {
         let req = Request::post(format!(
             "/repos/{}/{}/actions/runs/{}/cancel",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             run_id
         ))
         .scope("write:repository");
@@ -103,8 +101,8 @@ impl<'a> Run<'a> {
     pub async fn delete(&self, owner: &str, repo: &str, run_id: i64) -> Result<()> {
         let req = Request::delete(format!(
             "/repos/{}/{}/actions/runs/{}",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             run_id
         ))
         .scope("write:repository");
@@ -121,8 +119,8 @@ impl<'a> Run<'a> {
     ) -> Result<Vec<forgejo_model::ActionRunJob>> {
         let req = Request::get(format!(
             "/repos/{}/{}/actions/runs/{}/jobs",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             run_id
         ))
         .scope("read:repository");
@@ -144,8 +142,8 @@ impl<'a> Run<'a> {
         let req = query.apply(
             Request::get(format!(
                 "/repos/{}/{}/actions/runs",
-                encode::seg(owner),
-                encode::seg(repo)
+                encode::seg(owner)?,
+                encode::seg(repo)?
             ))
             .scope("read:repository"),
         );
@@ -159,8 +157,8 @@ impl<'a> Run<'a> {
     pub async fn rerun(&self, owner: &str, repo: &str, run_id: i64) -> Result<()> {
         let req = Request::post(format!(
             "/repos/{}/{}/actions/runs/{}/rerun",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             run_id
         ))
         .scope("write:repository");
@@ -177,8 +175,8 @@ impl<'a> Run<'a> {
     ) -> Result<forgejo_model::ActionRun> {
         let req = Request::get(format!(
             "/repos/{}/{}/actions/runs/{}",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             run_id
         ))
         .scope("read:repository");

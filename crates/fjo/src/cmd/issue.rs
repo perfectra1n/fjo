@@ -36,7 +36,7 @@ use forgejo_core::types::ids::{CommentId, IssueIndex};
 
 use crate::global::GlobalOpts;
 
-use shared::State;
+use crate::args::{StateFilter, UserArg, YesArg};
 
 #[derive(Debug, ClapArgs)]
 #[command(long_about = LONG_ABOUT)]
@@ -88,7 +88,7 @@ pub enum Cmd {
 #[derive(Debug, ClapArgs)]
 pub struct TargetArgs {
     /// Issue number, as you would write it: 42 or '#42'
-    #[arg(value_name = "NUMBER", value_parser = clap::value_parser!(IssueIndex))]
+    #[arg(value_name = "NUMBER", value_parser = crate::args::refusing::<IssueIndex>)]
     pub number: IssueIndex,
 }
 
@@ -116,7 +116,7 @@ pub struct CreateArgs {
 
     /// Assign a user; '@me' is you. Repeatable
     #[arg(short = 'a', long, value_name = "USER")]
-    pub assignee: Vec<String>,
+    pub assignee: Vec<UserArg>,
 
     /// Add a label by name. Repeatable
     #[arg(short = 'l', long, value_name = "NAME")]
@@ -138,16 +138,16 @@ pub struct CreateArgs {
 #[derive(Debug, ClapArgs)]
 pub struct ListArgs {
     /// Which issues to show
-    #[arg(short = 's', long, value_enum, default_value_t = State::Open)]
-    pub state: State,
+    #[arg(short = 's', long, value_enum, default_value_t = StateFilter::Open)]
+    pub state: StateFilter,
 
     /// Only issues assigned to this user; '@me' is you
     #[arg(short = 'a', long, value_name = "USER")]
-    pub assignee: Option<String>,
+    pub assignee: Option<UserArg>,
 
     /// Only issues opened by this user; '@me' is you
     #[arg(short = 'A', long, value_name = "USER")]
-    pub author: Option<String>,
+    pub author: Option<UserArg>,
 
     /// Only issues with this label. Repeatable
     #[arg(short = 'l', long, value_name = "NAME")]
@@ -209,7 +209,7 @@ pub struct CommentArgs {
 
     /// Edit an existing comment instead of adding one. This is a comment id — a database id,
     /// not an issue number — as printed by `fjo issue view --comments`
-    #[arg(long, value_name = "COMMENT-ID", value_parser = clap::value_parser!(CommentId))]
+    #[arg(long, value_name = "COMMENT-ID", value_parser = crate::args::refusing::<CommentId>)]
     pub edit: Option<CommentId>,
 
     /// Open the issue in a browser to comment there
@@ -248,11 +248,11 @@ pub struct EditArgs {
 
     /// Add an assignee; '@me' is you. Repeatable
     #[arg(long, value_name = "USER")]
-    pub add_assignee: Vec<String>,
+    pub add_assignee: Vec<UserArg>,
 
     /// Remove an assignee; '@me' is you. Repeatable
     #[arg(long, value_name = "USER")]
-    pub remove_assignee: Vec<String>,
+    pub remove_assignee: Vec<UserArg>,
 
     /// Set the milestone, by title
     #[arg(short = 'm', long, value_name = "TITLE")]
@@ -268,9 +268,8 @@ pub struct DeleteArgs {
     #[command(flatten)]
     pub target: TargetArgs,
 
-    /// Skip the confirmation
-    #[arg(long)]
-    pub yes: bool,
+    #[command(flatten)]
+    pub yes: YesArg,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -300,11 +299,11 @@ pub struct DependsArgs {
     pub target: TargetArgs,
 
     /// The other issue must be finished first
-    #[arg(long, value_name = "NUMBER", value_parser = clap::value_parser!(IssueIndex))]
+    #[arg(long, value_name = "NUMBER", value_parser = crate::args::refusing::<IssueIndex>)]
     pub blocked_by: Option<IssueIndex>,
 
     /// This issue must be finished before the other one
-    #[arg(long, value_name = "NUMBER", value_parser = clap::value_parser!(IssueIndex))]
+    #[arg(long, value_name = "NUMBER", value_parser = crate::args::refusing::<IssueIndex>)]
     pub blocks: Option<IssueIndex>,
 }
 

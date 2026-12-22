@@ -12,10 +12,12 @@
 
 use clap::Args as ClapArgs;
 use forgejo_client::Api;
-use forgejo_core::{ErrorKind, Result};
+use forgejo_core::Result;
+use forgejo_core::error::NotFound;
 use forgejo_model::Repository;
 use futures::TryStreamExt;
 
+use crate::args::UserArg;
 use crate::cmd::support;
 use crate::global::GlobalOpts;
 use crate::output::Term;
@@ -38,7 +40,7 @@ Columns: name, description, visibility, and last update. Piped output is TSV.
 pub struct Args {
     /// User or organization. Defaults to you
     #[arg(value_name = "OWNER")]
-    pub owner: Option<String>,
+    pub owner: Option<UserArg>,
 
     /// Only forks
     #[arg(long, conflicts_with = "source")]
@@ -65,7 +67,7 @@ pub struct Args {
     pub public: bool,
 
     /// Only repositories carrying this topic
-    #[arg(long, value_name = "TOPIC")]
+    #[arg(long, value_name = "TOPIC", value_parser = crate::args::topic_name)]
     pub topic: Option<String>,
 
     /// Open the owner's repository list in a browser
@@ -81,12 +83,12 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
         let api = support::api(&rt);
-        let owner = args.owner.clone();
+        let owner = UserArg::resolve_opt(args.owner.as_ref(), &api).await?;
 
         if args.web {
             let who = match &owner {
                 Some(o) => o.clone(),
-                None => support::me(&api).await?,
+                None => crate::args::user::me(&api).await?,
             };
             let url =
                 format!("{}/{who}?tab=repositories", rt.client().web_base().trim_end_matches('/'));
@@ -134,8 +136,8 @@ async fn fetch(
     match wanted(api.user().list_repos(owner, &query)).await {
         Err(e)
             if matches!(
-                e.kind(),
-                ErrorKind::ResourceNotFound { .. } | ErrorKind::RepoNotFound { .. }
+                e.not_found(),
+                Some(NotFound::Object | NotFound::Unprobed | NotFound::Repository)
             ) =>
         {
             let query = forgejo_client::query::OrgListReposQuery::default();
@@ -166,7 +168,7 @@ pub(crate) fn keep(repo: &Repository, args: &Args) -> bool {
         return false;
     }
     if let Some(topic) = &args.topic
-        && !repo.topics.iter().any(|t| t.eq_ignore_ascii_case(topic))
+        && !repo.topics.iter().any(|t| crate::cmd::support::resolve::same_name_ci(t, topic))
     {
         return false;
     }

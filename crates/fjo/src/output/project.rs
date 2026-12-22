@@ -23,6 +23,7 @@
 
 use std::io::{self, Write};
 
+use forgejo_core::error::usage;
 use forgejo_core::{Error, ErrorKind};
 use serde_json::{Map, Value};
 
@@ -114,9 +115,9 @@ pub fn resolve(raw: &str, available: &[FieldSpec]) -> Result<Selection, Error> {
         let name = part.trim();
         if name.is_empty() {
             // `--json title,,number` is a typo, not a request for an empty field.
-            return Err(Error::new(ErrorKind::Usage(format!(
+            return Err(usage(format!(
                 "the field list {raw:?} has an empty name in it; separate names with a single comma"
-            ))));
+            )));
         }
         if !available.iter().any(|f| f.name == name) {
             return Err(unknown_field(name, available));
@@ -236,21 +237,21 @@ pub fn project(value: Value, fields: &[String]) -> Result<Value, Error> {
             Ok(Value::Array(projected?))
         }
         v @ Value::Object(_) => project_object(v, fields),
-        other => Err(Error::new(ErrorKind::Usage(format!(
+        other => Err(usage(format!(
             "fields can only be selected from an object or an array of objects, but the \
              response was {}; use --jq to reach into it instead",
             type_name(&other)
-        )))),
+        ))),
     }
 }
 
 fn project_object(value: Value, fields: &[String]) -> Result<Value, Error> {
     let Value::Object(map) = value else {
-        return Err(Error::new(ErrorKind::Usage(format!(
+        return Err(usage(format!(
             "fields can only be selected from objects, but an array element was {}; \
              use --jq to reach into it instead",
             type_name(&value)
-        ))));
+        )));
     };
     let mut out = Map::new();
     for name in fields {

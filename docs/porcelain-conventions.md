@@ -26,9 +26,9 @@ If a command does none of these, leave it to `fjo raw` and say so in the group's
 
 ## Addressing by title, not id
 
-`fjo project` follows a convention `fjo milestone` already set: **the user names things by title, never by numeric id.** Forgejo's project routes are all `/projects/{id}/{columnID}`, and nobody knows that a board called `Roadmap` is id 3 — the same reasoning that put `milestone_by_title` in `crates/fjo/src/cmd/issue/shared.rs` and is written out in full in `crates/fjo/src/cmd/milestone.rs`'s module doc.
+`fjo project` follows a convention `fjo milestone` already set: **the user names things by title, never by numeric id.** Forgejo's project routes are all `/projects/{id}/{columnID}`, and nobody knows that a board called `Roadmap` is id 3 — the same reasoning that put the milestone lookup in `crates/fjo/src/cmd/support/resolve.rs` and is written out in full in `crates/fjo/src/cmd/milestone.rs`'s module doc. Every name-to-thing lookup (labels, milestones, teams, boards, columns, jobs) goes through that module's `pick`, under a `Matching` rule the caller states. Two names that are one name ignoring case are compared with `support::resolve::same_name_ci` and nothing else: `pick`'s `IgnoreCase`, `SetEdit`'s `Compare::IgnoreCase` and every owner, login and label comparison use it, and it is Unicode-aware, so `Ärger` is `ärger` everywhere.
 
-The corollary `fjo milestone` established holds here too: an **ambiguous** title is refused, not guessed. Forgejo does not require titles to be unique — real testing found two milestones called `1.0` on the same repository — and `fjo milestone` answers that by listing the colliding ids and telling the user to rename or delete one; it will not guess which was meant. `fjo project` lists the matches the same way, and adds the one thing `fjo milestone` does not have: `--id` is accepted as a single escape hatch, so an ambiguous project or column can be pinned to one of the ids the error just listed instead of requiring a rename.
+The corollary `fjo milestone` established holds here too: an **ambiguous** title is refused, not guessed. Forgejo does not require titles to be unique — real testing found two milestones called `1.0` on the same repository — and `fjo milestone` answers that by listing the colliding ids and naming the `fjo api` routes that rename or delete one by id (a name-based `edit` or `delete` would be refused the same way); it will not guess which was meant. `fjo project` lists the matches the same way, and adds the one thing `fjo milestone` does not have: `--id` is accepted as a single escape hatch, so an ambiguous project or column can be pinned to one of the ids the error just listed instead of requiring a rename.
 
 ## Flags every command shares
 
@@ -62,6 +62,8 @@ Copy these exactly. A flag that means something different here than in `gh` is w
 
 `--add-label`/`--remove-label` rather than `--label` on `edit` is `gh`'s convention and it matters: replace-semantics on an edit silently discards labels someone else added.
 
+The same value in both lists (`--add-label bug --remove-label bug`) is a usage error, exit 2, refused before any request: it has no answer a script could rely on. Every pair goes through `support::SetEdit`, which validates it and computes the edited set; the caller picks the comparison (`Compare::IgnoreCase` for labels and logins, `Compare::Exact` for webhook event names). Labels are named by name but attached by id, so a label edit goes through `support::resolve::plan_label_change`: it keeps the attached labels by id, resolves only the added names, and removes by name among the attached labels. A removed name no attached label has is looked up too: a label that exists is a note (nothing to remove), and a name no label has is refused, before any write, as a typo would otherwise be ignored.
+
 ## Global behaviours every command inherits
 
 Five global flags change what a command does without the command asking for them. Each has **one typed entry point**, and a command uses that entry point or nothing at all; reaching around it is how a flag ends up honoured by forty commands and silently ignored by the forty-first.
@@ -92,7 +94,7 @@ Five global flags change what a command does without the command asking for them
 - An editor (`-e`, and every editor fallback) is opened only through `support::interact::edit_text`, which applies one rule. If stdin and stdout are both terminals, the editor inherits them. Otherwise, on Unix, it runs on `/dev/tty` when that opens, so `-e --json | jq` works. Otherwise, if stdin is a terminal or the editor was chosen for fjo or git (`FJO_EDITOR`, `editor` in config.toml, `GIT_EDITOR` or `core.editor`; `editor::EditorSource` records which), it inherits fjo's streams and runs, because a chosen editor may be a GUI one (`code --wait`) that needs no terminal. With no terminal at all and only `VISUAL`, `EDITOR` or the platform default (`vi`, or `notepad`) to run, it is a usage error naming `-b/--body` and `-F/--body-file`: CI images export `VISUAL` and `EDITOR` without meaning anything by them. Apart from that, it is refused for exactly what refuses a prompt: a dry run of a write, `--no-input`, `FJO_PROMPT_DISABLED`, or the host's `prompt = "disabled"` (`interact::refusal` decides both). The editor value runs as git runs `core.editor`: through `sh -c '<editor> "$@"'` on Unix, and on Windows split on whitespace with double quotes honoured and backslashes left alone.
 - When a required value is missing and prompting is unavailable, **error naming the flag** — never hang, never guess. Every `support::interact` question takes a `Needed` (`Needed::Flag("--host")`, or `Needed::Value("the redirect URL")` where no flag exists), and both the refusal and a failed prompt name that, not the prompt's wording.
 - Destructive actions confirm on a terminal and require `--yes` otherwise.
-- `@me` is resolved for any user-valued flag.
+- `@me` is resolved for any user-valued flag, an owner that may be a user included: type the flag as `fjo::args::UserArg` and resolve it with `UserArg::resolve`, `UserArg::resolve_opt` for one that is only there when given, or `args::resolve_users` (one `GET /user` however many say `@me`).
 
 ## Output
 
@@ -113,11 +115,15 @@ Every command routes through `fjo::output`. Never `println!` a result directly.
 
 Take a resolved `RepoContext` from `Runtime`. Never call `resolve_repo` yourself, and never parse a remote URL in a command — that logic lives in `forgejo_core::context` and has a seven-form test table behind it.
 
+A web URL on the command line or in a server's answer (a pull request, a run, a comment, a commit status's `target_url`) names an instance as well as a repository. Parse it with `forgejo_core::types::InstanceUrl::parse`, never by splitting the string: the repository and page it names are reachable only through `InstanceUrl::on(rt.host())`, which refuses a URL on another instance as a usage error, so a URL from `other.example` can never act on the same-named repository here.
+
 Commands that genuinely work without a repository (`fjo auth`, `fjo search`, `fjo api`, `fjo org list`) must not trigger resolution at all, so they work outside a checkout.
 
 ## Newtyped ids
 
 Use `IssueIndex` for what users type as `#42`, and `IssueId`/`CommentId` for database ids. The API is inconsistent about which a path wants, and mixing them silently operates on a *different, real* issue. The newtypes make that a compile error; do not `.get()` your way around them.
+
+A flag or positional typed as a `forgejo_core` type (an id, `HexColor`, `AbbrevSha`, `RepoRef`) takes `value_parser = crate::args::refusing::<T>`, and a type of `fjo`'s own refuses with `args::Refusal`, so the refusal reads in the type's own words. Every value clap refuses, whichever parser refused it (a number, a path, a boolean, one of a closed set of values), is `fjo`'s usage error, exit 2, and JSON under `FJO_ERROR_FORMAT=json`: `args::Refusal::of_clap` rewords a refusal of clap's own to name the flag and what it takes (`--limit <N> takes a whole number, not "abc"`). A test walks every argument of every command, `fjo raw`'s leaves included, to hold this.
 
 ## Tests
 

@@ -34,6 +34,16 @@ fn leaves() -> Vec<String> {
     out
 }
 
+/// A value clap accepts for an argument with these value names: `1` for most, since most are
+/// numbers or free text, and a value of the right shape for the ones parsed into a type.
+fn placeholder(names: Option<&[clap::builder::Str]>) -> &'static str {
+    match names.and_then(<[_]>::first).map(clap::builder::Str::as_str) {
+        Some("DURATION") => "1h",
+        Some("OWNER/NAME") => "o/r",
+        _ => "1",
+    }
+}
+
 /// A placeholder for each argument `leaf` requires, and for one member of each required group,
 /// so that clap accepts the line and the command itself answers `--json`.
 fn required_args(leaf: &str) -> Vec<String> {
@@ -54,9 +64,8 @@ fn required_args(leaf: &str) -> Vec<String> {
     }
     let mut out = Vec::new();
     for arg in required {
-        let repository = arg.get_value_names().is_some_and(|n| n.iter().any(|n| n == "OWNER/NAME"));
         let value = arg.get_possible_values().first().map_or_else(
-            || if repository { "o/r" } else { "1" }.to_owned(),
+            || placeholder(arg.get_value_names()).to_owned(),
             |v| v.get_name().to_owned(),
         );
         let takes_value = arg.get_num_args().is_none_or(|n| n.takes_values());

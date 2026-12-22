@@ -504,8 +504,7 @@ impl<'a> Ctx<'a> {
                 #stream_arity
                 pub fn #name(#(#args),*) -> ItemStream<#item> {
                     #pre
-                    let req = crate::stream_request(#req, #page_param);
-                    self.client.items(req)
+                    crate::items(self.client, #page_param, || Ok(#req))
                 }
 
                 #page_doc
@@ -795,16 +794,19 @@ impl<'a> Ctx<'a> {
         Ok(quote! { format!(#fmt, #(#args),*) })
     }
 
+    /// One `format!` argument of the path. A string is encoded with `?`: the encoders refuse a
+    /// dot segment (`..` climbs out of the route), so every method builds its path where a
+    /// `Result` can carry that refusal out before anything is sent.
     fn path_arg(&self, p: &Param, needs: &mut Needs) -> Result<TokenStream> {
         let ident = p.rust.to_ident();
         Ok(match (&p.ty, p.encoding) {
             (RustType::String, PathEncoding::Segment) => {
                 needs.http.insert("encode");
-                quote! { encode::seg(#ident) }
+                quote! { encode::seg(#ident)? }
             }
             (RustType::String, PathEncoding::PathLike) => {
                 needs.http.insert("encode");
-                quote! { encode::path_like(#ident) }
+                quote! { encode::path_like(#ident)? }
             }
             // An integer's `Display` is digits and an optional `-`, all of which RFC 3986 calls
             // unreserved, so encoding it is provably a no-op. Interpolating directly keeps the
@@ -1462,7 +1464,7 @@ mod tests {
     fn repos_owner_repo_git_commits_sha_dot_difftype_renders_a_literal_dot() {
         let src = method_src("ops/repo/git.rs", "download_commit_diff_or_patch");
         assert!(src.contains(r#""/repos/{}/{}/git/commits/{}.{}""#), "{src}");
-        assert!(src.contains("encode::seg(sha), encode::seg(diff_type)"), "{src}");
+        assert!(src.contains("encode::seg(sha) ?, encode::seg(diff_type) ?"), "{src}");
     }
 
     /// `fjo raw repo get-contents o r src/main.rs` 404s if `filepath` is encoded as a segment,
@@ -1470,12 +1472,14 @@ mod tests {
     #[test]
     fn a_path_like_parameter_keeps_its_slashes() {
         let src = method_src("ops/repo/contents.rs", "get_contents");
-        assert!(src.contains("encode::path_like(filepath)"), "{src}");
+        // Unformatted token text: `?` is its own token here.
+        assert!(src.contains("encode::path_like(filepath) ?"), "{src}");
         assert!(!src.contains("encode::seg(filepath)"), "{src}");
     }
 
     /// The mirror-image bug: an owner literally named `a/b` must not be able to change which
-    /// route matches, so every single-segment string parameter goes through `encode::seg`.
+    /// route matches, so every single-segment string parameter goes through `encode::seg` — and
+    /// with `?`, so a `..` it refuses stops the method before a request exists.
     #[test]
     fn single_segment_parameters_are_segment_encoded() {
         for op in &ir().operations {
@@ -1483,7 +1487,7 @@ mod tests {
                 if p.ty != RustType::String || p.encoding != PathEncoding::Segment {
                     continue;
                 }
-                let want = format!("encode::seg({})", p.rust);
+                let want = format!("encode::seg({}) ?", p.rust);
                 let found = ops_files().any(|f| f.contents.contains(&want));
                 assert!(found, "{}: {:?} is not segment-encoded anywhere", op.op_id, p.wire);
             }

@@ -23,11 +23,9 @@ impl super::Issue<'_> {
         &self,
         query: &crate::query::IssueSearchIssuesQuery,
     ) -> ItemStream<forgejo_model::Issue> {
-        let req = crate::stream_request(
-            query.apply(Request::get("/repos/issues/search").scope("read:issue")),
-            "page",
-        );
-        self.client.items(req)
+        crate::items(self.client, "page", || {
+            Ok(query.apply(Request::get("/repos/issues/search").scope("read:issue")))
+        })
     }
     /// Search for issues across the repositories that the user has access to
     ///
@@ -53,8 +51,8 @@ impl super::Issue<'_> {
     pub async fn start_stop_watch(&self, owner: &str, repo: &str, index: i64) -> Result<()> {
         let req = Request::post(format!(
             "/repos/{}/{}/issues/{}/stopwatch/start",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             index
         ))
         .scope("write:issue");
@@ -66,8 +64,8 @@ impl super::Issue<'_> {
     pub async fn stop_stop_watch(&self, owner: &str, repo: &str, index: i64) -> Result<()> {
         let req = Request::post(format!(
             "/repos/{}/{}/issues/{}/stopwatch/stop",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             index
         ))
         .scope("write:issue");
@@ -91,19 +89,17 @@ impl super::Issue<'_> {
         index: i64,
         query: &crate::query::IssueSubscriptionsQuery,
     ) -> ItemStream<forgejo_model::User> {
-        let req = crate::stream_request(
-            query.apply(
+        crate::items(self.client, "page", || {
+            Ok(query.apply(
                 Request::get(format!(
                     "/repos/{}/{}/issues/{}/subscriptions",
-                    encode::seg(owner),
-                    encode::seg(repo),
+                    encode::seg(owner)?,
+                    encode::seg(repo)?,
                     index
                 ))
                 .scope("read:issue"),
-            ),
-            "page",
-        );
-        self.client.items(req)
+            ))
+        })
     }
     /// Get users who subscribed on an issue.
     ///
@@ -124,8 +120,8 @@ impl super::Issue<'_> {
             query.apply(
                 Request::get(format!(
                     "/repos/{}/{}/issues/{}/subscriptions",
-                    encode::seg(owner),
-                    encode::seg(repo),
+                    encode::seg(owner)?,
+                    encode::seg(repo)?,
                     index
                 ))
                 .scope("read:issue"),

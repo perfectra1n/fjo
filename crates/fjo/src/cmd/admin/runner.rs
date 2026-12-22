@@ -11,10 +11,11 @@
 
 use clap::{Args as ClapArgs, Subcommand};
 use forgejo_client::Api;
-use forgejo_client::forgejo_model::ActionRunner;
+use forgejo_client::forgejo_model::{ActionRunner, ActionRunnerStatus};
 use forgejo_core::error::Result;
 use futures::TryStreamExt;
 
+use crate::args::{YesArg, open_enum};
 use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
 
@@ -38,9 +39,9 @@ pub struct List {
     #[arg(long)]
     pub instance_only: bool,
 
-    /// Only runners whose status matches, e.g. online, offline, idle, active
-    #[arg(long, value_name = "STATUS")]
-    pub status: Option<String>,
+    /// Only runners whose status matches: offline, idle or active
+    #[arg(long, value_name = "STATUS", value_parser = open_enum::<ActionRunnerStatus>(), hide_possible_values = true)]
+    pub status: Option<ActionRunnerStatus>,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -49,9 +50,8 @@ pub struct Delete {
     #[arg(value_name = "RUNNER-ID")]
     pub id: String,
 
-    /// Skip the confirmation
-    #[arg(long)]
-    pub yes: bool,
+    #[command(flatten)]
+    pub yes: YesArg,
 }
 
 pub fn op(cmd: &Cmd) -> &'static str {
@@ -79,7 +79,7 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Cmd
                 // with that status is known only when the walk reached the end.
                 Some(want) => {
                     let wanted = ops.get_admin_runners(&q).try_filter(|r| {
-                        std::future::ready(r.status.as_str().eq_ignore_ascii_case(want))
+                        std::future::ready(r.status.as_str().eq_ignore_ascii_case(want.as_str()))
                     });
                     (window.drain(wanted).await?, None)
                 }
@@ -109,7 +109,7 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Cmd
         Cmd::Delete(a) => {
             support::confirm_term(
                 emit.term(),
-                a.yes,
+                a.yes.given(),
                 &format!("unregister runner {} from this instance", a.id),
             )?;
             api.admin().delete_admin_runner(&a.id).await?;

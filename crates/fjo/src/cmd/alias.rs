@@ -23,7 +23,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::io::{Read, Write};
+use std::io::Write;
 
 use clap::{Args as ClapArgs, Subcommand};
 use forgejo_core::config::Config;
@@ -208,7 +208,8 @@ fn check_expansion(name: &str, expansion: &str, existing: &BTreeMap<String, Stri
     if !known_command && !known_alias {
         return Err(support::usage(format!(
             "{head:?} is not a real fjo command or an existing alias, so {name:?} could never run; \
-             `fjo --help` lists the commands and `fjo raw search {head}` searches the API"
+             `fjo --help` lists the commands and `fjo raw search {}` searches the API",
+            forgejo_core::dry_run::shell_word(head)
         )));
     }
 
@@ -309,11 +310,7 @@ fn delete(_globals: &GlobalOpts, args: &DeleteArgs) -> Result<()> {
 
 fn import(_globals: &GlobalOpts, args: &ImportArgs) -> Result<()> {
     let text = if args.file == "-" {
-        let mut buf = String::new();
-        std::io::stdin()
-            .read_to_string(&mut buf)
-            .map_err(|e| support::usage(format!("could not read stdin: {e}")))?;
-        buf
+        support::read_stdin("", &mut std::io::stdin())?
     } else {
         std::fs::read_to_string(&args.file)
             .map_err(|e| support::usage(format!("{}: {e}", args.file)))?
@@ -347,7 +344,9 @@ fn import(_globals: &GlobalOpts, args: &ImportArgs) -> Result<()> {
         config.save()?;
     }
     for line in &skipped {
-        common::warn(&forgejo_core::ErrorKind::Usage(format!("skipped {line}")));
+        common::warn(&forgejo_core::Error::new(forgejo_core::ErrorKind::Usage(format!(
+            "skipped {line}"
+        ))));
     }
     support::note(&term, &format!("imported {added} of {} alias(es)", incoming.len()));
     Ok(())
@@ -753,6 +752,8 @@ mod tests {
         assert!(check_expansion("prs", "pr list", &empty).is_ok());
         let e = check_expansion("prs", "prr list", &empty).unwrap_err();
         assert!(e.to_string().contains("not a real fjo command"), "{e}");
+        let e = check_expansion("prs", "a;b list", &empty).unwrap_err();
+        assert!(e.to_string().contains("`fjo raw search 'a;b'`"), "{e}");
         let e = check_expansion("prs", "--json number", &empty).unwrap_err();
         assert!(e.to_string().contains("starts with the flag"), "{e}");
         // ...but chaining onto another alias is fine.

@@ -14,7 +14,7 @@ use forgejo_core::config::{Config, HostKey, KEYS};
 use forgejo_core::error::Result;
 use serde_json::{Value, json};
 
-use super::auth::common::{self};
+use super::auth::common::{self, Setup};
 use crate::cmd::support;
 use crate::cmd::support::machine::Triad;
 use crate::global::GlobalOpts;
@@ -97,17 +97,23 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     }
 }
 
-/// `--host` as a normalized key, or `None`.
+/// `config.toml`, and the name of the per-host section `--host` selects, or `None`.
 ///
-/// Normalized through [`HostKey`] rather than used verbatim so that
-/// `--host https://Git.Example.ORG/` addresses the same override table as `--host git.example.org`.
-/// An override written under one spelling and read under another is a setting that silently does
-/// nothing.
-fn host_of(globals: &GlobalOpts) -> Result<Option<String>> {
-    match globals.host.as_deref() {
-        None => Ok(None),
-        Some(h) => Ok(Some(HostKey::parse(h)?.to_string())),
-    }
+/// Named by [`Hosts::config_key`] rather than as typed: a saved host's section is under its name
+/// as saved, and any other host's under the parser's spelling, so `--host https://Git.Example.ORG/`
+/// addresses the same override table as `--host git.example.org`, and a host saved under an
+/// earlier spelling keeps one section. An override written under one spelling and read under
+/// another is a setting that silently does nothing.
+///
+/// `hosts.toml` is read only for `--host`: without it, `config.toml` is all a command here reads
+/// or writes, and a `hosts.toml` that does not load does not stand in its way.
+fn load(globals: &GlobalOpts) -> Result<(Config, Option<HostKey>)> {
+    let Some(typed) = globals.host.as_deref() else {
+        return Ok((Setup::load_config()?, None));
+    };
+    let Setup { config, hosts } = Setup::load()?;
+    let host = hosts.config_key(typed)?;
+    Ok((config, Some(host)))
 }
 
 /// A key, checked against [`KEYS`].
@@ -128,21 +134,19 @@ fn checked_key(key: &str) -> Result<&str> {
 
 fn get(globals: &GlobalOpts, args: &GetArgs) -> Result<()> {
     let key = checked_key(args.key.trim())?;
-    let config = Config::load(common::env())?;
-    let host = host_of(globals)?;
+    let (config, host) = load(globals)?;
     let mut out = support::writer(globals)?;
     // An unset key prints an empty line, not the default: see the group's `--help`.
-    writeln!(out, "{}", config.get(host.as_deref(), key).unwrap_or_default())?;
+    writeln!(out, "{}", config.get(host.as_ref().map(HostKey::as_str), key).unwrap_or_default())?;
     out.flush()?;
     Ok(())
 }
 
 fn set(globals: &GlobalOpts, args: &SetArgs) -> Result<()> {
-    let mut config = Config::load(common::env())?;
-    let host = host_of(globals)?;
+    let (mut config, host) = load(globals)?;
     // `Config::set` owns both the key check and the value vocabulary, so `config set prompt off`
     // fails naming `enabled`/`disabled` instead of being silently ignored forever.
-    config.set(host.as_deref(), args.key.trim(), args.value.trim())?;
+    config.set(host.as_ref(), args.key.trim(), args.value.trim())?;
     config.save()?;
 
     let term = Term::detect();
@@ -155,9 +159,8 @@ fn set(globals: &GlobalOpts, args: &SetArgs) -> Result<()> {
 
 fn unset(globals: &GlobalOpts, args: &UnsetArgs) -> Result<()> {
     let key = checked_key(args.key.trim())?;
-    let mut config = Config::load(common::env())?;
-    let host = host_of(globals)?;
-    let removed = config.unset(host.as_deref(), key)?;
+    let (mut config, host) = load(globals)?;
+    let removed = config.unset(host.as_ref(), key)?;
     if removed {
         config.save()?;
     }
@@ -173,8 +176,7 @@ fn unset(globals: &GlobalOpts, args: &UnsetArgs) -> Result<()> {
 
 fn list(globals: &GlobalOpts, _args: &ListArgs) -> Result<()> {
     let Some(machine) = Triad::for_local_table(globals, FIELDS)? else { return Ok(()) };
-    let config = Config::load(common::env())?;
-    let host = host_of(globals)?;
+    let (config, host) = load(globals)?;
     let term = Term::detect();
 
     // Keys the file holds that this build does not know. Reported rather than dropped, because
@@ -182,15 +184,15 @@ fn list(globals: &GlobalOpts, _args: &ListArgs) -> Result<()> {
     // one's settings vanished.
     let unknown = config.unknown_keys();
     if !unknown.is_empty() {
-        common::warn(&forgejo_core::ErrorKind::Usage(format!(
+        common::warn(&forgejo_core::Error::new(forgejo_core::ErrorKind::Usage(format!(
             "{} has {} key(s) this build does not recognise ({}); they are preserved, not applied",
             config.path().display(),
             unknown.len(),
             unknown.join(", ")
-        )));
+        ))));
     }
 
-    let mut rows = rows(&config, host.as_deref());
+    let mut rows = rows(&config, host.as_ref().map(HostKey::as_str));
     support::Window::whole(globals).apply_vec(&mut rows);
     let mut out = support::writer(globals)?;
     if machine.is_explicit() {
@@ -256,9 +258,10 @@ mod tests {
     /// `--host https://Git.Example.ORG/` sets a key that `--host git.example.org` cannot read.
     #[test]
     fn a_host_override_is_normalised_before_use() {
-        let globals =
-            GlobalOpts { host: Some("https://Git.Example.ORG/".to_owned()), ..Default::default() };
-        assert_eq!(host_of(&globals).unwrap().as_deref(), Some("git.example.org"));
+        let hosts =
+            forgejo_core::config::Hosts::empty_at(std::path::Path::new("/nonexistent/hosts.toml"));
+        let section = hosts.config_key("https://Git.Example.ORG/").unwrap();
+        assert_eq!(section.as_str(), "git.example.org");
     }
 
     /// `list` must show where a value came from, or a per-host override is invisible and the user
@@ -268,7 +271,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut config = Config::empty_at(dir.path());
         config.set(None, "editor", "hx").unwrap();
-        config.set(Some("git.example.org"), "pager", "cat").unwrap();
+        config.set(Some(&HostKey::parse("git.example.org").unwrap()), "pager", "cat").unwrap();
 
         let by_key = |host: Option<&str>, want: &str| -> (String, &'static str) {
             rows(&config, host)

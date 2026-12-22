@@ -6,6 +6,7 @@ use clap::Args as ClapArgs;
 use forgejo_core::Result;
 
 use super::common;
+use crate::args::PrSelector;
 use crate::cmd::support;
 use crate::global::GlobalOpts;
 use crate::output::color::{paint, style_by_name};
@@ -26,7 +27,7 @@ Without an argument, uses the pull request for the current branch.
 pub struct Args {
     /// Pull request number, URL, or branch. Defaults to the branch you are on
     #[arg(value_name = "PR")]
-    pub pr: Option<String>,
+    pub pr: Option<PrSelector>,
 
     /// Open in a browser instead of printing
     #[arg(short = 'w', long)]
@@ -45,7 +46,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
         let api = support::api(&rt);
-        let found = common::find(&rt, globals, &api, args.pr.as_deref()).await?;
+        let found = common::find(&rt, globals, &api, args.pr.as_ref()).await?;
 
         if args.web {
             return support::open_web(&rt, &found.pr.html_url);

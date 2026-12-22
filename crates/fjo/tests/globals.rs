@@ -1519,3 +1519,271 @@ fn a_file_written_from_a_terminal_keeps_the_servers_bytes() {
         assert!(std::fs::read_to_string(&file).unwrap().contains("a\u{1b}[2Jb"), "{flags:?}");
     }
 }
+
+/// Passwords for the leak tests, each with the fragments that must not come back: one plain, and
+/// one with each character that can end a userinfo early in some reading — `?`, `@`, `/`, `#`,
+/// `:` — whose halves on either side of it are distinctive enough to search the output for.
+const PASSWORDS: [(&str, &[&str]); 6] = [
+    ("hunter2-in-the-url", &["hunter2-in-the-url"]),
+    ("S3cr?tZq9", &["S3cr", "tZq9"]),
+    ("Pq8x@ssW0rdQ", &["Pq8x", "ssW0rdQ"]),
+    ("Ab7k/Cd9Xy", &["Ab7k", "Cd9Xy"]),
+    ("Hj4m#Kp2Wz", &["Hj4m", "Kp2Wz"]),
+    ("Kx3v:Lm8Ty", &["Kx3v", "Lm8Ty"]),
+];
+
+/// Bug this prevents: a password typed inside a URL coming back in the refusal of that URL. Every
+/// argument that takes a URL (a pull request, a comment, a `fjo ci` target, a repository, a run,
+/// an issue, `status --exclude`, an endpoint, a host, a mirror's address) is handed one with
+/// `user:password@` in each shape a URL is typed (`https://`, scheme-relative `//`, bare, with
+/// whitespace around it), on another instance and on this one, and the password must appear in
+/// neither the text nor the JSON form of whatever the command answers.
+///
+/// Each of [`PASSWORDS`] is tried, and no fragment of it may come back: the masking and the
+/// parsers once disagreed on where the userinfo ends, and printed the half of a password the
+/// masking took for a host, a query or a path.
+#[test]
+fn a_password_in_a_url_never_comes_back_in_a_refusal() {
+    // The passwords side by side: a `status` case waits out its retries for seconds.
+    std::thread::scope(|scope| {
+        for (password, fragments) in PASSWORDS {
+            scope.spawn(move || {
+                no_fragment_comes_back(&url_argument_cases(&format!("user:{password}@")), fragments)
+            });
+        }
+    });
+}
+
+/// Bug this prevents: a userinfo whose end no parser reads where the user meant it printed in
+/// part, the half after a `/` taken for a path: a password with an `@` and then a `/` in it, a
+/// token with a `/` in it, a secret split by `/`s, and, without a scheme, `user:pass@` in front of
+/// `owner/name`. Every URL-taking argument is handed each, and no part of it may come back.
+#[test]
+fn a_userinfo_no_parser_reads_as_meant_never_comes_back() {
+    let shapes: [(&str, &[&str]); 3] = [
+        ("u:Pw3d@Qs5x/Ry7z@", &["Pw3d", "Qs5x", "Ry7z"]),
+        ("Tk9Qm2/Xv7Lp@", &["Tk9Qm2", "Xv7Lp"]),
+        ("Ab3q/Cd4w/Ef5z@", &["Ab3q", "Cd4w", "Ef5z"]),
+    ];
+    std::thread::scope(|scope| {
+        for (userinfo, fragments) in shapes {
+            scope.spawn(move || no_fragment_comes_back(&url_argument_cases(userinfo), fragments));
+        }
+        scope.spawn(|| {
+            let cases: Vec<Vec<String>> = [
+                &["issue", "list", "-R", "u:Pw7Rk3@o/r"][..],
+                &["repo", "view", "u:Pw7Rk3@o/r"],
+                &["repo", "view", "u:Pw7Rk3@o"],
+                &["status", "--exclude", "u:Pw7Rk3@o/r"],
+                &["issue", "list", "--host", "u:Pw7Rk3@o/r"],
+            ]
+            .iter()
+            .map(|argv| argv.iter().map(|a| (*a).to_owned()).collect())
+            .collect();
+            no_fragment_comes_back(&cases, &["Pw7Rk3"]);
+        });
+    });
+}
+
+/// Bug this prevents: a token in a URL's query printed back, in any case of its name, followed by
+/// a fragment or not, or printed in part from its `?` on. Every URL-taking argument is handed one
+/// with the query in place.
+#[test]
+fn a_token_in_a_query_never_comes_back() {
+    let queries: [(&str, &[&str]); 7] = [
+        ("?token=Qz8Vt4", &["Qz8Vt4"]),
+        ("?page=1&access_token=Qz8Vt4", &["Qz8Vt4"]),
+        ("?private_token=Qz8Vt4", &["Qz8Vt4"]),
+        ("?ToKeN=Qz8Vt4", &["Qz8Vt4"]),
+        ("?a=1?token=Qz8Vt4", &["Qz8Vt4"]),
+        ("?token=Ab12?Qz8Vt4", &["Ab12", "Qz8Vt4"]),
+        ("?token=Ab12?Qz8Vt4&page=2", &["Ab12", "Qz8Vt4"]),
+    ];
+    std::thread::scope(|scope| {
+        for (query, fragments) in queries {
+            scope.spawn(move || {
+                let cases: Vec<Vec<String>> = url_argument_cases("")
+                    .into_iter()
+                    .map(|argv| argv.into_iter().map(|a| with_query(&a, query)).collect())
+                    .collect();
+                no_fragment_comes_back(&cases, fragments);
+            });
+        }
+    });
+    // A dry run prints the request it would send, query and all, with or without a scheme.
+    for endpoint in
+        ["repos/o/r?token=Qz8Vt4", "/repos/o/r?ToKeN=Qz8Vt4#x", "repos/o/r?token=Qz8V?Qz8Vt4"]
+    {
+        for format in [&["--dry-run"][..], &["--dry-run", "--json"]] {
+            let out = cmd(tmp().path())
+                .env("FJO_HOST", NOWHERE)
+                .env("FJO_TOKEN", "t")
+                .args(["api", "-X", "DELETE", endpoint])
+                .args(format)
+                .output()
+                .expect("runs");
+            let said = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(out.status.success(), "{endpoint} {format:?}: {said}");
+            assert!(!said.contains("Qz8Vt4"), "{endpoint} {format:?}: {said}");
+        }
+    }
+}
+
+/// `query` put into `arg` where a URL's query goes, in front of any `#fragment`, when `arg` is a
+/// URL on one of the hosts [`url_argument_cases`] names.
+fn with_query(arg: &str, query: &str) -> String {
+    if !(arg.contains("other.example") || arg.contains("127.0.0.1:9")) {
+        return arg.to_owned();
+    }
+    let trimmed = arg.trim_end();
+    let (url, tail) = trimmed.split_at(trimmed.find('#').unwrap_or(trimmed.len()));
+    format!("{url}{query}{tail}{}", &arg[trimmed.len()..])
+}
+
+/// Every URL-taking argument, handed `userinfo` (`user:secret@`, or nothing) in each shape a URL
+/// is typed.
+fn url_argument_cases(userinfo: &str) -> Vec<Vec<String>> {
+    let other = format!("https://{userinfo}other.example");
+    let here = format!("https://{userinfo}127.0.0.1:9");
+    let relative = format!("//{userinfo}other.example");
+    let bare = format!("{userinfo}other.example");
+    let comment = |base: &str, tail: &str| format!("{base}/o/r/pulls/1{tail}");
+    vec![
+        // A pull request, in every `fjo pr` positional.
+        vec!["pr".into(), "view".into(), comment(&other, "")],
+        vec!["pr".into(), "view".into(), comment(&relative, "")],
+        vec!["pr".into(), "view".into(), format!(" {}", comment(&relative, ""))],
+        vec!["pr".into(), "checkout".into(), comment(&other, "")],
+        vec!["pr".into(), "diff".into(), comment(&other, "/files")],
+        vec!["pr".into(), "threads".into(), comment(&other, "")],
+        // A comment, in the pull request's slot and in its flag.
+        vec!["pr".into(), "resolve".into(), comment(&other, "#issuecomment-2")],
+        vec!["pr".into(), "resolve".into(), comment(&here, "#issuecomment-x")],
+        vec!["pr".into(), "resolve".into(), comment(&relative, "#issuecomment-2")],
+        vec!["pr".into(), "resolve".into(), "--comment".into(), comment(&other, "#issuecomment-2")],
+        vec!["pr".into(), "resolve".into(), "--comment".into(), comment(&here, "")],
+        vec!["pr".into(), "resolve".into(), "--comment".into(), comment(&relative, "#x")],
+        vec!["pr".into(), "resolve".into(), "--comment".into(), format!("{here}/o/r/issues/1")],
+        vec![
+            "pr".into(),
+            "reply".into(),
+            "--to".into(),
+            comment(&relative, "#issuecomment-2"),
+            "-b".into(),
+            "hi".into(),
+        ],
+        // A `fjo ci` target: a pull request, and what is left over, a branch.
+        vec!["ci".into(), "status".into(), comment(&other, "")],
+        vec!["ci".into(), "status".into(), comment(&relative, "")],
+        vec!["ci".into(), "logs".into(), format!("{here}/o/r")],
+        vec!["ci".into(), "rerun".into(), format!("{relative}/o/r")],
+        // A repository, as -R and as a positional.
+        vec!["issue".into(), "list".into(), "-R".into(), format!("{other}/o/r")],
+        vec!["issue".into(), "list".into(), "-R".into(), format!("{relative}/o/r")],
+        vec!["issue".into(), "list".into(), "-R".into(), format!("{bare}/o/r")],
+        vec!["issue".into(), "list".into(), "-R".into(), here.clone()],
+        vec!["repo".into(), "view".into(), format!("{other}/o/r")],
+        vec!["repo".into(), "view".into(), format!(" {bare}/o/r ")],
+        vec!["label".into(), "clone".into(), format!("{other}/o/r"), "-R".into(), "o/r".into()],
+        // An issue, a run, and the repositories `status` leaves out.
+        vec!["issue".into(), "view".into(), format!("{other}/o/r/issues/1")],
+        vec!["issue".into(), "view".into(), format!("{here}/o/r/issues/x")],
+        vec!["run".into(), "view".into(), format!("{other}/o/r/actions/runs/1")],
+        vec!["run".into(), "view".into(), format!("{here}/o/r/actions/nope")],
+        vec!["run".into(), "view".into(), format!("{relative}/o/r/actions/runs/1")],
+        vec!["status".into(), "--exclude".into(), format!("{here}/o/r")],
+        vec!["status".into(), "--exclude".into(), format!(" {bare}/o")],
+        // An endpoint, a host, and a mirror's address.
+        vec!["api".into(), format!("{other}/api/v1/version")],
+        vec!["api".into(), format!("{relative}/api/v1/version")],
+        vec!["issue".into(), "list".into(), "--host".into(), other.clone()],
+        vec!["issue".into(), "list".into(), "--host".into(), bare.clone()],
+        vec!["mirror".into(), "add".into(), format!("{bare}/o/r.git"), "-R".into(), "o/r".into()],
+    ]
+}
+
+/// Bug this prevents: a host that does not parse (no host after the credentials, a port that is
+/// no number) quoted back whole, password and all, in the refusal of it. A host is typed in
+/// `--host` (globally, and to `auth login` and `config`), in `$FJO_HOST`, and as the host of a
+/// `-R` repository; each is tried with every one of [`PASSWORDS`].
+#[test]
+fn a_password_in_a_malformed_host_never_comes_back() {
+    for (password, fragments) in PASSWORDS {
+        let hosts = [
+            format!("https://user:{password}@"),
+            format!("user:{password}@:99999"),
+            format!("https://user:{password}@h:notaport/"),
+        ];
+        let mut cases: Vec<Vec<String>> = Vec::new();
+        for host in &hosts {
+            let host = host.clone();
+            cases.push(["issue", "list", "-R", "o/r", "--host", &host].map(String::from).into());
+            cases.push(["auth", "login", "--host", &host, "--with-token"].map(String::from).into());
+            cases.push(["config", "get", "pager", "--host", &host].map(String::from).into());
+            cases.push(vec!["issue".into(), "list".into(), "-R".into(), format!("{host}/o/r")]);
+        }
+        no_fragment_comes_back(&cases, fragments);
+        // `$FJO_HOST`, which no flag overrides here.
+        for host in &hosts {
+            let out = cmd(tmp().path())
+                .env("FJO_HOST", host)
+                .env("FJO_TOKEN", "t")
+                .args(["issue", "list", "-R", "o/r"])
+                .output()
+                .expect("runs");
+            let said = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(!out.status.success(), "{host}: {said}");
+            assert!(!fragments.iter().any(|f| said.contains(f)), "{host}: {said}");
+        }
+    }
+}
+
+/// Runs each of `cases` in text and JSON error formats; none may succeed, and none may print any
+/// of `fragments`.
+fn no_fragment_comes_back(cases: &[Vec<String>], fragments: &[&str]) {
+    let dir = tmp();
+    // One thread per case: each runs the binary twice, and there are hundreds.
+    let found: Vec<String> = std::thread::scope(|scope| {
+        let runs: Vec<_> = cases
+            .iter()
+            .map(|argv| {
+                let dir = dir.path();
+                scope.spawn(move || {
+                    let mut found = Vec::new();
+                    for format in ["text", "json"] {
+                        let out = cmd(dir)
+                            .current_dir(dir)
+                            .env("FJO_HOST", NOWHERE)
+                            .env("FJO_TOKEN", "t")
+                            .env("FJO_ERROR_FORMAT", format)
+                            .args(argv)
+                            .output()
+                            .expect("runs");
+                        let said = format!(
+                            "{}{}",
+                            String::from_utf8_lossy(&out.stdout),
+                            String::from_utf8_lossy(&out.stderr)
+                        );
+                        if out.status.success() {
+                            found.push(format!("{format} {argv:?} succeeded:\n{said}"));
+                        }
+                        if let Some(fragment) = fragments.iter().find(|f| said.contains(*f)) {
+                            found.push(format!("{format} {argv:?} kept {fragment:?}:\n{said}"));
+                        }
+                    }
+                    found
+                })
+            })
+            .collect();
+        runs.into_iter().flat_map(|run| run.join().expect("a case ran")).collect()
+    });
+    assert!(found.is_empty(), "the password came back:\n{}", found.join("\n"));
+}

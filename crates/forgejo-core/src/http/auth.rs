@@ -54,6 +54,9 @@ pub const OTP_HEADER: &str = "x-forgejo-otp";
 /// The `Sudo` header, for instance admins acting as another user.
 pub const SUDO_HEADER: &str = "sudo";
 
+/// The `sudo` query parameter, under [`SudoStyle::Query`].
+pub const SUDO_QUERY: &str = "sudo";
+
 /// How the caller authenticates.
 ///
 /// `Default` is [`Auth::None`]: unauthenticated requests are legitimate (`/nodeinfo`, public
@@ -228,7 +231,7 @@ impl Credentials {
                 SudoStyle::Header => {
                     headers.insert(name(SUDO_HEADER), sensitive(user, "sudo user")?);
                 }
-                SudoStyle::Query => query.push(("sudo", user.clone())),
+                SudoStyle::Query => query.push((SUDO_QUERY, user.clone())),
             }
         }
         Ok(query)

@@ -25,8 +25,8 @@ use forgejo_model::ActionRun;
 
 use super::target::{self, Resolved};
 use super::view::names;
-use super::{WatchArgs, report, select, sha7};
-use crate::cmd::run::is_finished;
+use super::{WatchArgs, report, select};
+use crate::args::ActionsOutcome;
 use crate::cmd::support;
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
@@ -37,7 +37,8 @@ pub(super) async fn run(
     api: &Api,
     args: &WatchArgs,
 ) -> Result<()> {
-    let resolved = target::resolve_target(rt, globals, api, args.target.as_deref()).await?;
+    crate::cmd::workflow::note_other_directory(args.workflow.as_deref());
+    let resolved = target::resolve_target(rt, globals, api, args.target.as_ref()).await?;
     let poll = Poll {
         workflow: args.workflow.as_deref(),
         interval: Duration::from_secs(args.interval),
@@ -86,9 +87,14 @@ where
                 return Ok(runs);
             }
             if !announced {
+                // Waiting for a run of a file that is not there would be for nothing.
+                if let Some(workflow) = poll.workflow {
+                    crate::cmd::workflow::must_exist(api, &resolved.slug, workflow, &resolved.sha)
+                        .await?;
+                }
                 say(&format!(
                     "no runs for {} ({}) yet; waiting up to {}s for them to appear …",
-                    sha7(&resolved.sha),
+                    resolved.sha.short(),
                     resolved.label,
                     poll.appear_timeout.as_secs()
                 ));
@@ -102,7 +108,7 @@ where
                 }
             }
             seen = Some(now);
-            if selected.iter().all(|r| is_finished(&r.status)) {
+            if selected.iter().all(|r| r.run_status().is_finished()) {
                 return Ok(runs);
             }
         }

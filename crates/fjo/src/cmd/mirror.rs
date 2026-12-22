@@ -38,8 +38,8 @@ use forgejo_core::types::RepoSlug;
 use forgejo_model::{PushMirror, Repository};
 use futures::StreamExt;
 
+use crate::args::{YesArg, duration};
 use crate::cmd::support::Window;
-use crate::cmd::times::duration;
 use crate::cmd::times::porcelain::{self, Fields, Machine};
 use crate::global::GlobalOpts;
 use crate::output::Term;
@@ -139,9 +139,8 @@ pub struct DeleteArgs {
     #[arg(value_name = "REMOTE")]
     pub remote: String,
 
-    /// Skip the confirmation
-    #[arg(long)]
-    pub yes: bool,
+    #[command(flatten)]
+    pub yes: YesArg,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -319,11 +318,10 @@ async fn add(
 /// Forgejo stores the remote address verbatim, so a password in the URL is persisted server-side
 /// *and* is now in the user's shell history. `--username`/`--password` keep it out of both.
 fn credentials_in_address(address: &str) -> Option<String> {
-    let after_scheme = address.split_once("://").map(|(_, rest)| rest).unwrap_or(address);
-    let authority = after_scheme.split('/').next().unwrap_or("");
     // `git@host:owner/name` is SSH's own syntax and carries no secret; a colon before the `@` is
-    // what makes it a password.
-    let (userinfo, _) = authority.rsplit_once('@')?;
+    // what makes it a password. Read as the masking reads it, so a note is never missing where
+    // the masking would hide something.
+    let userinfo = forgejo_core::http::redact::userinfo(address.trim())?;
     if !userinfo.contains(':') {
         return None;
     }
@@ -341,7 +339,13 @@ fn credentials_in_address(address: &str) -> Option<String> {
 /// which spellings that parser accepts.
 fn go_interval(text: &str) -> Result<String> {
     let nanos = duration::parse_nanos(text)?;
-    let seconds = (nanos / 1_000_000_000) as i64;
+    let seconds = i64::try_from(nanos / 1_000_000_000)
+        .map_err(|_| porcelain::usage(format!("a mirror interval of {text} is too long")))?;
+    if seconds == 0 && nanos > 0 {
+        return Err(porcelain::usage(format!(
+            "a mirror interval of {text} is less than a second; write 0 for no schedule"
+        )));
+    }
     if seconds == 0 {
         // Forgejo reads an empty interval as "never on a schedule"; `0` is how a user asks for
         // that, and `0s` is what Go's parser accepts for it.
@@ -356,7 +360,11 @@ fn go_interval(text: &str) -> Result<String> {
 // ------------------------------------------------------------------------------------ delete
 
 async fn delete(rt: &Runtime, api: &Api, slug: &RepoSlug, args: &DeleteArgs) -> Result<()> {
-    porcelain::confirm(rt, &format!("Stop mirroring {slug} to {}?", args.remote), args.yes)?;
+    porcelain::confirm(
+        rt,
+        &format!("Stop mirroring {slug} to {}?", args.remote),
+        args.yes.given(),
+    )?;
     api.repo()
         .delete_push_mirror(&slug.owner, &slug.name, &args.remote)
         .await
@@ -499,8 +507,9 @@ pub(crate) fn render_status(
 /// The repository and whether it has any push mirror, concurrently.
 ///
 /// `join!` rather than `try_join!`, and this one is not a preference: the mirror listing is
-/// *allowed* to fail — a non-`Ok` first item is read below as "no push mirrors", which is how an
-/// instance with `ALLOW_PUSH_MIRRORS = false` still gets a working `mirror sync --pull`.
+/// *allowed* to fail — a non-`Ok` first item is read below as "no push mirrors", which is how
+/// someone who may write to the repository without administering it, and so may not list its push
+/// mirrors, still gets a working `mirror sync --pull`.
 /// `try_join!` would turn that tolerated failure into a hard abort. `repo` is unwrapped first,
 /// through [`explain`], so the error precedence is the serial version's.
 ///
@@ -547,25 +556,28 @@ fn first_line(s: &str) -> String {
     s.lines().next().unwrap_or("").trim().to_owned()
 }
 
-/// Push-mirror endpoints 404 when the *instance* has mirroring switched off, which is
-/// indistinguishable from a missing repository by status alone.
+/// Every mirror endpoint answers 400 `Mirror feature is disabled` when the *instance* has
+/// mirroring switched off, which is nothing the values sent can mend. (`DISABLE_NEW_PUSH` stops
+/// only the web form: the API does not read it.)
 fn explain(e: Error) -> Error {
     match &*e.kind {
-        ErrorKind::RouteNotFound { .. } => Error::new(ErrorKind::Usage(
-            "this instance did not answer the mirror endpoint. Mirroring can be switched off \
-             instance-wide with [mirror] ENABLED = false (and push mirrors separately with \
-             ALLOW_PUSH_MIRRORS = false) — ask an administrator, or check `fjo nodeinfo`."
-                .to_owned(),
-        )),
+        ErrorKind::Validation { server_message: Some(said), .. }
+            if said.contains("Mirror feature is disabled") =>
+        {
+            e.with_hint(
+                "mirroring is switched off for the whole instance, with [mirror] ENABLED = false \
+                 in the server's app.ini. Only its administrator can turn it on.",
+            )
+        }
         _ => e,
     }
 }
 
 fn explain_named(e: Error, remote: &str) -> Error {
     match &*e.kind {
-        ErrorKind::ResourceNotFound { .. } => Error::new(ErrorKind::Usage(format!(
+        ErrorKind::ResourceNotFound { .. } => e.with_hint(format!(
             "no push mirror named {remote:?}. Use the generated name from the REMOTE column of `fjo mirror list`."
-        ))),
+        )),
         _ => explain(e),
     }
 }
@@ -600,6 +612,27 @@ mod tests {
             t.calls_to(&get, "/api/v1/repos/them/proj").len(),
             t.calls_to(&get, "/api/v1/repos/them/proj/push_mirrors").len(),
         )
+    }
+
+    /// `fjo mirror delete .. --yes` sent `DELETE repos/o/r/push_mirrors/..`, which a URL parser
+    /// reads as `DELETE repos/o/r`: the repository itself. Every spelling of a dot segment is a
+    /// usage error, and nothing reaches the wire: `%2e%2e` is sent as `%252e%252e`, which a
+    /// proxy that decodes twice reads as `..` all the same.
+    #[test]
+    fn deleting_a_mirror_named_dot_dot_sends_nothing() {
+        for name in ["..", ".", "%2e%2e", ".%2E", "%252e%252e", "..;", "%2e%2e;x"] {
+            let fake = Arc::new(FakeTransport::new().fallback(Canned::json(204, "")));
+            let argv = ["mirror", "delete", name, "--yes", "-R", "them/proj"];
+            let e = crate::cmd::support::testing::run_argv(
+                &argv,
+                fake.clone(),
+                crate::cmd::support::testing::checkout,
+            )
+            .expect_err("a dot segment");
+            assert_eq!(e.exit_code(), 2, "{name}: {e}");
+            assert!(e.to_string().contains(&format!("{name:?}")), "{name}: {e}");
+            assert!(fake.calls().is_empty(), "{name}: {:?}", fake.calls());
+        }
     }
 
     /// Bug this prevents: `sync` deciding which endpoints apply from two *serial* reads, and then
@@ -807,6 +840,10 @@ mod tests {
         // `0` disables scheduled syncing, which is a real thing to ask for — so unlike a tracked
         // time it must not be refused.
         assert_eq!(go_interval("0").unwrap(), "0s");
+        // Bug this prevents: `500ms` sent as `0s`, which stops the schedule, and an interval
+        // past what an `i64` counts sent as some other one.
+        assert!(go_interval("500ms").is_err());
+        assert!(go_interval("99999999999999999h").is_err());
         assert!(go_interval("soon").is_err());
         assert!(go_interval("8").is_err(), "a bare number is as ambiguous here as anywhere");
     }
@@ -824,31 +861,50 @@ mod tests {
         assert!(credentials_in_address("https://github.com/me/proj:x.git").is_none());
     }
 
+    fn rendered(e: &Error) -> String {
+        forgejo_core::error::render::render(e, forgejo_core::error::render::Color::Never)
+    }
+
+    fn with_status(e: Error) -> Error {
+        e.with_ctx(forgejo_core::error::RequestCtx { status: Some(404), ..Default::default() })
+    }
+
+    /// Both explanations keep the not-found: exit 5 and the request, so a script that tests for
+    /// "not found" is not handed a usage error instead.
     #[test]
     fn a_missing_remote_name_explains_where_the_name_comes_from() {
         let e = explain_named(
-            Error::new(ErrorKind::ResourceNotFound {
-                kind: "push mirror",
+            with_status(Error::new(ErrorKind::ResourceNotFound {
+                kind: forgejo_core::error::Resource::PushMirror,
                 id: "origin".to_owned(),
                 slug: None,
-                // Discovered locally: there was no server reply to quote.
+                org: None,
                 server_message: None,
-            }),
+            })),
             "origin",
         );
-        assert!(e.to_string().contains("REMOTE column"), "{e}");
+        assert_eq!(e.exit_code(), 5);
+        assert_eq!(e.ctx.status, Some(404));
+        assert!(rendered(&e).contains("REMOTE column"), "{}", rendered(&e));
     }
 
-    /// A 404 from an instance with mirroring disabled must name the setting, not the repository.
+    /// Bug this prevents: an instance with mirroring switched off reported as if the values sent
+    /// were wrong, or with a setting Forgejo does not have named as the reason.
     #[test]
-    fn a_missing_route_blames_the_instance_setting() {
-        let e = explain(Error::new(ErrorKind::RouteNotFound {
-            method: "GET".to_owned(),
-            path: "/repos/o/r/push_mirrors".to_owned(),
-            instance: None,
-        }));
-        let msg = e.to_string();
-        assert!(msg.contains("[mirror] ENABLED"), "{msg}");
-        assert!(msg.contains("ALLOW_PUSH_MIRRORS"), "{msg}");
+    fn mirroring_switched_off_names_the_instance_setting() {
+        use crate::cmd::support::testing;
+        let off = r#"{"message":"Mirror feature is disabled","url":"x"}"#;
+        let path = "/api/v1/repos/o/r/push_mirrors";
+        for method in ["GET", "POST"] {
+            let fake = testing::on(testing::transport(), method, path, Canned::json(400, off));
+            let argv: &[&str] = match method {
+                "GET" => &["mirror", "list", "-R", "o/r"],
+                _ => &["mirror", "add", "https://h.example/o/r.git", "-R", "o/r"],
+            };
+            let e = testing::run_argv(argv, Arc::new(fake), testing::checkout).unwrap_err();
+            let msg = e.ctx.hint.unwrap_or_default();
+            assert!(msg.contains("[mirror] ENABLED = false"), "{msg}");
+            assert!(!msg.contains("ALLOW_PUSH_MIRRORS"), "{msg}");
+        }
     }
 }

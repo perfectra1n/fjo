@@ -26,7 +26,7 @@ use std::borrow::Cow;
 use std::io::Write;
 
 use clap::{ArgMatches, Args};
-use forgejo_core::error::{Error, ErrorKind, Result};
+use forgejo_core::error::{Error, ErrorKind, Result, usage};
 use forgejo_core::http::{Accept, Body, Client, Mime, RawResponse, Request, encode, redact};
 use serde_json::Value;
 
@@ -413,6 +413,7 @@ fn endpoint_path(
     rt: &Runtime,
     globals: &GlobalOpts,
 ) -> Result<(String, Vec<(String, String)>)> {
+    refuse_a_url(endpoint)?;
     let substituted = substitute(endpoint, rt, globals)?;
     let trimmed = substituted.trim();
     if trimmed.is_empty() {
@@ -423,6 +424,23 @@ fn endpoint_path(
         None => (trimmed, Vec::new()),
     };
     Ok((strip_api_prefix(path), query))
+}
+
+/// A usage error for an endpoint written as a URL (`https://host/api/v1/user`, `//host/…`).
+///
+/// The endpoint is a path on the instance `--host` picks, so a URL would be sent as a path under
+/// `/api/v1`, its host and any credentials in it quoted back in the failure. It is refused
+/// before anything is sent, and quoted with its credentials masked.
+fn refuse_a_url(endpoint: &str) -> Result<()> {
+    let path = endpoint.split_once('?').map_or(endpoint, |(path, _)| path);
+    if !forgejo_core::types::written_as_url(path) {
+        return Ok(());
+    }
+    Err(usage(format!(
+        "{:?} is a URL, and `fjo api` takes a path on the instance, such as `fjo api user` or \
+         `fjo api repos/{{owner}}/{{repo}}`; pick the instance with --host",
+        redact::typed(endpoint)
+    )))
 }
 
 /// The `k=v&k=v` half of a typed endpoint, decoded.
@@ -472,6 +490,7 @@ fn strip_api_prefix(endpoint: &str) -> String {
 /// a repository whose name contains a `/` (rejected by Forgejo, but reachable through `-R`)
 /// would otherwise silently address a different route.
 fn substitute(endpoint: &str, rt: &Runtime, globals: &GlobalOpts) -> Result<String> {
+    use crate::cmd::support::resolve::{current_branch, current_branch_of};
     if !endpoint.contains('{') {
         return Ok(endpoint.to_owned());
     }
@@ -486,7 +505,15 @@ fn substitute(endpoint: &str, rt: &Runtime, globals: &GlobalOpts) -> Result<Stri
         let value = match name {
             "owner" => rt.repo(globals)?.slug.owner.clone(),
             "repo" => rt.repo(globals)?.slug.name.clone(),
-            "branch" => rt.branch()?,
+            "branch" => {
+                let instead = "the branch in the path instead of {branch}";
+                // A path that spells its repository out does not ask which one this is.
+                if endpoint.contains("{owner}") || endpoint.contains("{repo}") {
+                    current_branch_of(rt.git(), rt.repo(globals)?, instead)?
+                } else {
+                    current_branch(rt.git(), instead)?
+                }
+            }
             other => {
                 return Err(usage(format!(
                     "{{{other}}} is not a placeholder fjo substitutes; \
@@ -494,7 +521,7 @@ fn substitute(endpoint: &str, rt: &Runtime, globals: &GlobalOpts) -> Result<Stri
                 )));
             }
         };
-        out.push_str(&encode::seg(&value));
+        out.push_str(&encode::seg(&value)?);
         rest = &rest[close + 1..];
     }
     out.push_str(rest);
@@ -503,10 +530,7 @@ fn substitute(endpoint: &str, rt: &Runtime, globals: &GlobalOpts) -> Result<Stri
 
 fn read_input(source: &str, stdin: &mut dyn std::io::Read) -> Result<Vec<u8>> {
     if source == "-" {
-        let mut buf = Vec::new();
-        std::io::Read::read_to_end(stdin, &mut buf)
-            .map_err(|e| usage(format!("--input -: could not read stdin: {e}")))?;
-        return Ok(buf);
+        return crate::cmd::support::read_stdin_bytes("--input -", stdin);
     }
     std::fs::read(source).map_err(|e| usage(format!("--input {source}: {e}")))
 }
@@ -574,10 +598,6 @@ fn looks_like_json(body: &[u8]) -> bool {
     matches!(body.iter().find(|b| !b.is_ascii_whitespace()), Some(b'{' | b'['))
 }
 
-fn usage(msg: String) -> Error {
-    Error::new(ErrorKind::Usage(msg))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -593,6 +613,48 @@ mod tests {
         let m = Harness::command().try_get_matches_from(words).unwrap_or_else(|e| panic!("{e}"));
         let h = Harness::from_arg_matches(&m).unwrap();
         (h.api, m)
+    }
+
+    /// Bug this prevents: `fjo api https://user:pass@host/api/v1/user` sent as the path
+    /// `/api/v1/https://user:pass@host/…` to the configured host, and the password printed back
+    /// in the connection failure. A URL is refused before anything is sent, quoted masked.
+    #[test]
+    fn an_endpoint_written_as_a_url_is_refused_masked() {
+        for url in [
+            "https://user:pass@h/api/v1/user",
+            "//user:pass@h/api/v1/user",
+            " //user:pass@h/user?x=1",
+        ] {
+            let e = refuse_a_url(url).unwrap_err();
+            assert_eq!(e.exit_code(), 2, "{url}: {e}");
+            assert!(!e.to_string().contains("pass@"), "{url}: {e}");
+            assert!(e.to_string().contains("--host"), "{url}: {e}");
+        }
+        // A query may carry a URL as a value; the path is what must not be one.
+        for path in ["user", "/user", "repos/o/r/issues?next=https://h/x"] {
+            refuse_a_url(path).unwrap_or_else(|e| panic!("{path}: {e}"));
+        }
+    }
+
+    /// A placeholder filled with a dot segment would climb out of the route the user wrote:
+    /// `repos/{owner}/{repo}` with a repository spelled `%2e%2e` is `repos/o/..` to a server or
+    /// proxy that decodes it, which is `repos`. It is refused before anything is sent, as a
+    /// usage error.
+    #[test]
+    fn a_placeholder_filled_with_a_dot_segment_sends_nothing() {
+        use crate::cmd::support::testing;
+        use forgejo_core::http::transport::{Canned, FakeTransport};
+        use std::sync::Arc;
+
+        for repo in ["o/%2e%2e", "o/%2E.", "%2e/r", "o/%252e%252e", "o/..;"] {
+            let fake = Arc::new(FakeTransport::new().fallback(Canned::json(204, "")));
+            let argv = ["api", "-X", "DELETE", "repos/{owner}/{repo}", "-R", repo];
+            let e = testing::run_argv(&argv, fake.clone(), testing::checkout)
+                .expect_err("a dot segment");
+            assert_eq!(e.exit_code(), 2, "{repo}: {e}");
+            assert!(e.to_string().contains("request path"), "{repo}: {e}");
+            assert!(fake.calls().is_empty(), "{repo}: {:?}", fake.calls());
+        }
     }
 
     #[test]

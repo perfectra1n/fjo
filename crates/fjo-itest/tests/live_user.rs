@@ -303,25 +303,31 @@ fn patching_one_profile_setting_leaves_the_others_alone() {
 /// `POST /user/avatar` answers `204`, so "it worked" is unobservable from the response. Forgejo
 /// serves the default avatar from a hash of the email and a custom one from a hash of the file,
 /// which makes `avatar_url` the out-of-band witness.
+///
+/// On an account of its own: whoever first asks for the avatar of one that has none makes Forgejo
+/// draw it and store it when it is done, which on the shared administrator can be another test's
+/// request, landing after the upload here.
 #[test]
 fn uploading_an_avatar_changes_the_url_and_deleting_it_restores_the_default() {
     let inst = instance_or_skip!();
     cover!(raw: ["userUpdateAvatar", "userDeleteAvatar"]);
 
+    let user = inst.scoped_user("avatar", &["write:user"]).expect("an account of its own");
     let url_now = || {
-        expect_json("GET /user", inst.api("GET", "user", None))["avatar_url"]
+        expect_json("GET /user", inst.api_as(&user.token, "GET", "user", None))["avatar_url"]
             .as_str()
             .unwrap_or_default()
             .to_owned()
     };
     let default_url = url_now();
 
-    inst.fjo(["raw", "user", "update-avatar", "--image", TINY_PNG])
+    inst.fjo_as(&user.token, ["raw", "user", "update-avatar", "--image", TINY_PNG])
         .assert_ok("fjo raw user update-avatar");
     let uploaded = url_now();
     assert_ne!(uploaded, default_url, "avatar_url did not move, so nothing was stored");
 
-    inst.fjo(["raw", "user", "delete-avatar"]).assert_ok("fjo raw user delete-avatar");
+    inst.fjo_as(&user.token, ["raw", "user", "delete-avatar"])
+        .assert_ok("fjo raw user delete-avatar");
     assert_eq!(url_now(), default_url, "deleting the avatar did not restore the default");
 }
 

@@ -48,6 +48,17 @@ pub fn api_at(base: &str, fake: Arc<FakeTransport>) -> Api {
     )
 }
 
+/// The repository `owner/name` on [`EXAMPLE`]'s host, as a command resolves the one it works
+/// in: what a run or pull request URL on `git.example.org` is checked against.
+pub fn here(owner: &str, name: &str) -> forgejo_core::context::RepoContext {
+    forgejo_core::context::RepoContext {
+        host: forgejo_core::config::Instance::alone(EXAMPLE).expect("the test host"),
+        login: None,
+        slug: forgejo_core::types::RepoSlug::new(owner, name),
+        source: forgejo_core::context::RepoSource::Flag,
+    }
+}
+
 /// A transport whose *unmatched* requests fail loudly.
 ///
 /// A silent fallback turns "the command built the wrong path" into "the command got an empty
@@ -150,4 +161,45 @@ fn carrier(name: &str) -> Request {
     let mut req = Request::get("/");
     crate::api::set_method(&mut req, name).expect("test used a valid HTTP method");
     req
+}
+
+/// Run `fjo <argv>` in-process, as `main` would, against `fake` and a `git` that sees `git()`.
+///
+/// For a test about what a whole command line does before (or instead of) any request: the
+/// answer is the command's result, and [`FakeTransport::calls`] says what reached the wire.
+/// The seam and the session are reset afterwards, so the next test on this thread starts clean.
+pub fn run_argv(
+    argv: &[&str],
+    fake: Arc<FakeTransport>,
+    git: fn() -> forgejo_core::context::git::FakeGit,
+) -> forgejo_core::Result<()> {
+    use crate::cli::{Cmd, Parsed};
+    use crate::runtime::testing::{self as seam, Seam};
+
+    seam::install(Seam { transport: fake, git });
+    let mut words: Vec<std::ffi::OsString> = vec!["fjo".into()];
+    words.extend(argv.iter().map(Into::into));
+    let result = match Parsed::from_argv(&words) {
+        Ok(parsed) => {
+            let mut globals = parsed.globals();
+            crate::cli::start(&mut globals, &parsed.leaf_path(), parsed.leaf()).and_then(|()| {
+                match &parsed.cli.command {
+                    Cmd::Porcelain(p) => p.run(&globals),
+                    Cmd::Api(args) => crate::api::run(&globals, args, parsed.leaf()),
+                    Cmd::Web(_) | Cmd::Raw { .. } => Ok(()),
+                }
+            })
+        }
+        Err(e) => panic!("`fjo {}` does not parse: {e:?}", argv.join(" ")),
+    };
+    seam::clear();
+    crate::session::begin(&GlobalOpts::default());
+    result
+}
+
+/// A checkout of `o/r` on branch `feature`, whose `origin` is the seam's instance.
+pub fn checkout() -> forgejo_core::context::git::FakeGit {
+    forgejo_core::context::git::FakeGit::repo()
+        .with_branch("feature")
+        .with_remote("origin", "https://forge.test/o/r.git")
 }

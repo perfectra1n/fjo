@@ -24,6 +24,18 @@
 //! flags use `KNOWN` only to *suggest* values for completion, never to reject input, because
 //! the server may well accept something our spec does not list.
 
+/// What every open enum offers generic code: its known values and its wire form.
+///
+/// A command-line parser reads a flag into any open enum through this, listing [`Self::KNOWN`]
+/// for help and completion while still accepting a value outside it (see the module docs).
+pub trait OpenEnum: for<'a> From<&'a str> {
+    /// Every value the specification listed.
+    const KNOWN: &'static [&'static str];
+
+    /// The wire representation. For an unknown value, the original string.
+    fn as_str(&self) -> &str;
+}
+
 /// Declares an open enum. See the module docs for why these are not plain derived enums.
 ///
 /// ```ignore
@@ -79,6 +91,14 @@ macro_rules! open_enum {
             /// Whether this value came from the specification rather than an unknown server.
             pub fn is_known(&self) -> bool {
                 !matches!(self, Self::Unknown(_))
+            }
+        }
+
+        impl $crate::open_enum::OpenEnum for $name {
+            const KNOWN: &'static [&'static str] = $name::KNOWN;
+
+            fn as_str(&self) -> &str {
+                $name::as_str(self)
             }
         }
 
@@ -203,6 +223,16 @@ mod tests {
     #[test]
     fn known_list_is_the_spec_values() {
         assert_eq!(StateType::KNOWN, &["open", "closed"]);
+    }
+
+    #[test]
+    fn the_trait_agrees_with_the_inherent_items() {
+        fn known<E: crate::open_enum::OpenEnum>() -> &'static [&'static str] {
+            E::KNOWN
+        }
+        assert_eq!(known::<StateType>(), StateType::KNOWN);
+        let v = StateType::from("draft");
+        assert_eq!(crate::open_enum::OpenEnum::as_str(&v), "draft");
     }
 
     #[test]

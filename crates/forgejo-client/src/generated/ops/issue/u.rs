@@ -14,8 +14,8 @@ impl super::Issue<'_> {
     pub async fn unlock_issue(&self, owner: &str, repo: &str, index: i64) -> Result<()> {
         let req = Request::delete(format!(
             "/repos/{}/{}/issues/{}/lock",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             index
         ))
         .scope("write:issue");
@@ -27,8 +27,8 @@ impl super::Issue<'_> {
     pub async fn unpin_issue(&self, owner: &str, repo: &str, index: i64) -> Result<()> {
         let req = Request::delete(format!(
             "/repos/{}/{}/issues/{}/pin",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             index
         ))
         .scope("write:issue");

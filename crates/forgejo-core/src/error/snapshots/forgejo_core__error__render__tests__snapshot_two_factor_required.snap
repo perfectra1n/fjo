@@ -1,5 +1,6 @@
 ---
 source: crates/forgejo-core/src/error/render.rs
+assertion_line: 3944
 expression: "snap(ErrorKind::TwoFactorRequired { host: \"git.example.org\".into() }, ctx())"
 ---
 error: git.example.org requires a two-factor code
@@ -10,6 +11,6 @@ error: git.example.org requires a two-factor code
 
 what to do:
   password authentication requires a two-factor code for this account.
-  1. fjo --otp 123456 <command>  (the current code)
+  1. fjo --otp 123456 <command> --host git.example.org  (the current code)
   2. fjo auth login --host git.example.org  (store a token instead)
   note: API tokens do not require a two-factor code.

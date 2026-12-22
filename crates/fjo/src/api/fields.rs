@@ -27,7 +27,7 @@
 
 use std::io::Read;
 
-use forgejo_core::error::{Error, ErrorKind, Result};
+use forgejo_core::error::{Error, Result, usage};
 use serde_json::{Map, Value};
 
 /// Which flag a field came from, i.e. whether its value is typed.
@@ -102,11 +102,7 @@ fn typed_value(key: &str, raw: &str, stdin: &mut dyn Read) -> Result<Value> {
 
 fn read_file(key: &str, path: &str, stdin: &mut dyn Read) -> Result<String> {
     if path == "-" {
-        let mut s = String::new();
-        stdin
-            .read_to_string(&mut s)
-            .map_err(|e| usage(format!("--field {key}=@-: could not read stdin: {e}")))?;
-        return Ok(s);
+        return crate::cmd::support::read_stdin(&format!("--field {key}=@-"), stdin);
     }
     std::fs::read_to_string(path).map_err(|e| usage(format!("--field {key}=@{path}: {e}")))
 }
@@ -229,10 +225,6 @@ fn insert(root: &mut Value, name: &str, segments: &[Seg], value: Value, key: &st
 
 fn conflict(key: &str, name: &str) -> Error {
     usage(format!("{key:?} conflicts with an earlier field that set {name:?} to a different shape"))
-}
-
-fn usage(msg: String) -> Error {
-    Error::new(ErrorKind::Usage(msg))
 }
 
 #[cfg(test)]

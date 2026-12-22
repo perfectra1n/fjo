@@ -45,19 +45,20 @@ use std::io::Write;
 
 use clap::{Args as ClapArgs, Subcommand};
 use forgejo_client::Api;
-use forgejo_core::error::Result;
+use forgejo_core::error::{Error, ErrorKind, Result};
+use forgejo_core::http::redact;
+use forgejo_core::types::{RepoRef, RepoSlug};
 use forgejo_model::ActionRun;
 
-use crate::cmd::run::{RUN_FIELDS, warn_if_actions_disabled};
+use crate::args::{ActionsOutcome, Verdict};
+use crate::cmd::run::{RUN_FIELDS, rerun_failed_jobs, warn_if_actions_disabled};
 use crate::cmd::run_ref::JobRef;
 use crate::cmd::support;
 use crate::cmd::support::listing::{self as emit, Fields, Listing};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
-use target::{Resolved, latest_per_workflow, sort_for_display};
-
-pub(crate) use view::job_failed;
+use target::{Resolved, Target, latest_per_workflow, sort_for_display};
 
 /// `fjo ci --help`. Set on the `Porcelain::Ci` variant, because a variant's doc comment
 /// overrides a `long_about` on the struct it wraps.
@@ -77,8 +78,9 @@ each workflow is shown; a run it superseded is hidden (`fjo ci status --all` sho
 `fjo ci [TARGET]` is `fjo ci status [TARGET]`. A branch named like a subcommand needs
 the explicit form: `fjo ci status logs`.
 
-Exit codes: 0 when every run passed (skipped counts as passed), 1 when a run failed,
-8 while a run has not finished. The same under --json.
+Exit codes: 0 when every run passed (success or skipped), 1 when a run failed or was
+cancelled, 8 while a run has not finished; `fjo run view --exit-status` judges a run by
+the same rule. The same under --json.
 
   fjo ci                     # CI for the branch you are on
   fjo ci 2626                # CI for pull request #2626
@@ -158,7 +160,7 @@ Needs Forgejo 17 or later: earlier releases have no rerun route.
 pub struct StatusArgs {
     /// A pull request (42, #42, URL), a branch, or a commit. Defaults to the branch you are on
     #[arg(value_name = "TARGET")]
-    pub target: Option<String>,
+    pub target: Option<Target>,
     /// Also show runs a newer run of the same workflow superseded
     #[arg(long)]
     pub all: bool,
@@ -171,7 +173,7 @@ pub struct StatusArgs {
 pub struct LogsArgs {
     /// A pull request (42, #42, URL), a branch, or a commit. Defaults to the branch you are on
     #[arg(value_name = "TARGET")]
-    pub target: Option<String>,
+    pub target: Option<Target>,
     /// Every job's log, not only the failed ones
     #[arg(long, conflicts_with = "job")]
     pub all: bool,
@@ -187,7 +189,7 @@ pub struct LogsArgs {
 pub struct WatchArgs {
     /// A pull request (42, #42, URL), a branch, or a commit. Defaults to the branch you are on
     #[arg(value_name = "TARGET")]
-    pub target: Option<String>,
+    pub target: Option<Target>,
     /// Seconds between polls
     #[arg(short = 'i', long, value_name = "SECONDS", default_value_t = 5,
           value_parser = clap::value_parser!(u64).range(1..=3600))]
@@ -205,7 +207,7 @@ pub struct WatchArgs {
 pub struct RerunArgs {
     /// A pull request (42, #42, URL), a branch, or a commit. Defaults to the branch you are on
     #[arg(value_name = "TARGET")]
-    pub target: Option<String>,
+    pub target: Option<Target>,
     /// Only runs of this workflow file, e.g. `ci.yml`
     #[arg(short = 'W', long, value_name = "FILE")]
     pub workflow: Option<String>,
@@ -238,11 +240,6 @@ fn fields_for(cmd: Option<&Cmd>) -> Fields {
     }
 }
 
-/// The first seven characters of a SHA.
-pub(crate) fn sha7(sha: &str) -> &str {
-    sha.get(..7).unwrap_or(sha)
-}
-
 /// The runs a subcommand works on: the newest per workflow (or all of them), optionally one
 /// workflow's, in the order that puts what needs attention first.
 pub(crate) fn select<'a>(
@@ -259,50 +256,110 @@ pub(crate) fn select<'a>(
     };
     if let Some(w) = workflow {
         // `.forgejo/workflows/ci.yml` and `ci.yml` both mean the file Forgejo reports as `ci.yml`.
-        let want = w.rsplit('/').next().unwrap_or(w);
+        let want = crate::cmd::workflow::workflow_id(w);
         picked.retain(|r| r.workflow_id == want);
     }
     picked
 }
 
-/// `fjo ci <verb> [target]`, the command a hint names.
+/// `fjo ci <verb> [target]`, the command a hint names, always on this instance (`--host`, as
+/// saved).
 ///
-/// `-R` is carried over when the user gave it, so the hint runs as printed from wherever the
-/// user is — a hint that only works inside the checkout is not "the exact next command".
-pub(crate) fn hint(verb: &str, resolved: &Resolved, globals: &GlobalOpts) -> String {
-    let mut cmd = format!("fjo ci {verb}");
-    if let Some(sel) = &resolved.selector {
-        cmd.push(' ');
-        cmd.push_str(sel);
-    }
-    let is_url = resolved.selector.as_deref().is_some_and(|s| s.contains("://"));
-    if globals.repo.is_some() && !is_url {
-        cmd.push_str(&format!(" -R {}", resolved.slug));
-    }
-    cmd
+/// `-R` is added exactly when [`repo_flag`] says so, and `workflow` is the `-W` the runs were
+/// selected with: the same rules the advice of a `CiFailed`/`CiPending` error follows, so the
+/// `next:` line and the error under it never name two different commands.
+///
+/// Built by the same [`ci_command`](forgejo_core::error::render::ci_command) as that advice, so it
+/// is as pasteable: no credentials, and shell-quoted.
+pub(crate) fn hint(
+    verb: &str,
+    resolved: &Resolved,
+    globals: &GlobalOpts,
+    workflow: Option<&str>,
+) -> String {
+    let repo = repo_flag(resolved, globals, FollowUp::Ci);
+    forgejo_core::error::render::ci_command(
+        verb,
+        resolved.selector.as_deref(),
+        workflow,
+        Some(&resolved.host.to_string()),
+        repo.as_ref().map(|r| &r.slug),
+    )
+}
+
+/// The command a hint or an error's advice names next, for [`repo_flag`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FollowUp {
+    /// `fjo ci <verb> [target]`: a target written as a URL names its repository itself.
+    Ci,
+    /// `fjo run view <id>`: a run id names no repository.
+    Run,
+}
+
+/// The repository a follow-up command must name with `-R`, or `None` when it reaches the same
+/// one without.
+///
+/// `-R` is carried over when the user gave it, or `--host`, so the command runs as printed from
+/// wherever the user is — one that only works inside the checkout is not "the exact next
+/// command", and one that drops `--host` reaches the checkout's host there. With neither, the
+/// repository came from the checkout, where a `fjo ci` command will run again; a target written
+/// as a URL names its repository, so a `fjo ci` command leaves `-R` off, while a `fjo run`
+/// command, whose run id names none, carries the repository the URL named.
+///
+/// The value always names the instance, as saved ([`Resolved::host`]), and is printed as
+/// `--host <saved name> -R owner/name` ([`command`](forgejo_core::error::render::command)): a
+/// bare `-R owner/name` reaches whichever host the place it is run from does, which need not be
+/// this one, and no guess about where that is is worth a command that reaches another instance.
+///
+/// The one source of this decision. [`hint`] prints it; the `fjo ci` error variants carry it as
+/// their `repo`, which `forgejo-core` renders as `-R` whenever it is set.
+pub(crate) fn repo_flag(
+    resolved: &Resolved,
+    globals: &GlobalOpts,
+    follow_up: FollowUp,
+) -> Option<RepoRef> {
+    let is_url = resolved.selector.as_deref().is_some_and(forgejo_core::types::written_as_url);
+    let named = globals.repo.is_some() || globals.host.is_some();
+    let carried = match follow_up {
+        FollowUp::Ci => named && !is_url,
+        FollowUp::Run => named || is_url,
+    };
+    carried.then(|| RepoRef { host: Some((&resolved.host).into()), slug: resolved.slug.clone() })
 }
 
 /// The stderr note for a commit with nothing selected, and a check for the usual reason.
+///
+/// Refused, with the same note as the hint, when `workflow` names no file there is: no run of a
+/// mistyped name is not a commit that passed.
 pub(crate) async fn no_runs(
     rt: &Runtime,
     api: &Api,
     resolved: &Resolved,
     runs: &[ActionRun],
     workflow: Option<&str>,
-) {
-    support::warn(&no_runs_message(resolved, runs, workflow));
+) -> Result<()> {
+    let note = no_runs_message(resolved, runs, workflow);
+    if let Some(w) = workflow
+        && let Err(e) =
+            crate::cmd::workflow::must_exist(api, &resolved.slug, w, &resolved.sha).await
+    {
+        return Err(e.with_hint(note));
+    }
+    support::warn(&note);
     if runs.is_empty() {
         warn_if_actions_disabled(rt, api, &resolved.slug).await;
     }
+    Ok(())
 }
 
 fn no_runs_message(resolved: &Resolved, runs: &[ActionRun], workflow: Option<&str>) -> String {
-    let at = format!("{} ({})", sha7(&resolved.sha), resolved.label);
+    let at = format!("{} ({})", resolved.sha.short(), resolved.label);
     match workflow {
         Some(w) if !runs.is_empty() => {
             let mut have: Vec<&str> = runs.iter().map(|r| r.workflow_id.as_str()).collect();
             have.sort_unstable();
             have.dedup();
+            let w = redact::name(w);
             format!("no run of {w} for {at}; its runs are of: {}", have.join(", "))
         }
         _ => format!(
@@ -315,7 +372,8 @@ fn no_runs_message(resolved: &Resolved, runs: &[ActionRun], workflow: Option<&st
 // ----------------------------------------------------------------------------------- status
 
 async fn status(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &StatusArgs) -> Result<()> {
-    let resolved = target::resolve_target(rt, globals, api, args.target.as_deref()).await?;
+    crate::cmd::workflow::note_other_directory(args.workflow.as_deref());
+    let resolved = target::resolve_target(rt, globals, api, args.target.as_ref()).await?;
     let runs = target::runs_for_sha(api, &resolved.slug, &resolved.sha).await?;
     let selected = select(&runs, args.all, args.workflow.as_deref());
     report(rt, globals, api, &resolved, &runs, &selected, args.workflow.as_deref()).await
@@ -339,15 +397,15 @@ pub(crate) async fn report(
     if machine {
         emit::list(rt, globals, listing(selected)?, |_| {})?;
     } else {
-        let next = view::next_verb(&views).map(|verb| hint(verb, resolved, globals));
+        let next = view::next_verb(&views).map(|verb| hint(verb, resolved, globals, workflow));
         let mut out = support::writer(globals)?;
         out.write_all(view::render(resolved, &views, rt.term(), next.as_deref()).as_bytes())?;
         out.flush()?;
     }
     if selected.is_empty() {
-        no_runs(rt, api, resolved, runs, workflow).await;
+        no_runs(rt, api, resolved, runs, workflow).await?;
     }
-    view::verdict(resolved, &views, workflow)
+    view::verdict(resolved, &views, repo_flag(resolved, globals, FollowUp::Ci), workflow)
 }
 
 /// The selected runs as `--json` prints them: the API's own objects, validated against
@@ -366,75 +424,127 @@ fn listing<'a>(selected: &[&ActionRun]) -> Result<Listing<'a>> {
 // ------------------------------------------------------------------------------------ rerun
 
 async fn rerun(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &RerunArgs) -> Result<()> {
-    let resolved = target::resolve_target(rt, globals, api, args.target.as_deref()).await?;
+    let resolved = target::resolve_target(rt, globals, api, args.target.as_ref()).await?;
     let runs = target::runs_for_sha(api, &resolved.slug, &resolved.sha).await?;
-    let selected = select(&runs, false, args.workflow.as_deref());
+    let id = match &args.workflow {
+        Some(w) => {
+            let id = crate::cmd::workflow::id_to_change(api, &resolved.slug, w, &resolved.sha);
+            Some(id.await?)
+        }
+        None => None,
+    };
+    let selected = select(&runs, false, id.as_deref());
     if selected.is_empty() {
-        no_runs(rt, api, &resolved, &runs, args.workflow.as_deref()).await;
-        return Ok(());
+        return no_runs(rt, api, &resolved, &runs, args.workflow.as_deref()).await;
     }
-    let RerunSummary { runs: reran, refused } =
-        rerun_failed(api, &resolved.slug, &selected, support::warn).await;
-    if reran > 0 {
-        // Printed even when another run was refused: the reruns that did start are worth
-        // following, and the error below still decides the exit code.
+    let workflow = args.workflow.as_deref();
+    let reruns = rerun_failed(api, &resolved.slug, &selected, support::warn).await;
+    // The reruns that went through are worth watching even when another was refused, or the
+    // token or the connection failed on a later one.
+    if reruns.reran > 0 {
         let mut out = support::writer(globals)?;
-        writeln!(out, "next: {}", hint("watch", &resolved, globals))?;
+        writeln!(out, "next: {}", hint("watch", &resolved, globals, workflow))?;
         out.flush()?;
     }
-    if let Some(e) = refused {
-        return Err(e);
-    }
-    if reran == 0 {
+    if reruns.into_result()? == 0 {
         support::warn(&format!(
             "no run failed for {} ({}); there is nothing to rerun",
-            sha7(&resolved.sha),
+            resolved.sha.short(),
             resolved.label
         ));
     }
     Ok(())
 }
 
-/// What [`rerun_failed`] did across the selected runs.
-pub(crate) struct RerunSummary {
-    /// How many runs had at least one job rerun.
-    pub(crate) runs: usize,
-    /// The first refusal, when any run could not be rerun (fully). The rest were still tried.
-    pub(crate) refused: Option<forgejo_core::error::Error>,
+/// What [`rerun_failed`] did: how many runs it reran, and what stopped the others.
+#[derive(Debug, Default)]
+pub(crate) struct Reruns {
+    /// The runs with at least one job rerun.
+    pub reran: usize,
+    /// What stopped the loop: a failure no other run would fare better against (a token
+    /// refused, a permission missing, the connection gone), after the reruns before it.
+    stopped: Option<Error>,
+    /// Each run the server refused to rerun (fully), in order; each was reported as it happened.
+    refused: Vec<Error>,
+    /// The first rerun a dry run withheld, which is the command's answer when nothing failed.
+    withheld: Option<Error>,
 }
 
-/// Rerun the failed jobs of every failed run in `selected`, saying so for each as it goes. A run
-/// that passed or is still going is not touched: rerunning a green workflow is not what "rerun
-/// CI" means, and Forgejo refuses a job that has not finished.
+impl Reruns {
+    /// How many runs were rerun, or what stopped the loop, or the first refusal once every run
+    /// was tried (its own exit code: 1 for a run the server will not rerun), or the dry run's
+    /// withheld write.
+    pub(crate) fn into_result(self) -> Result<usize> {
+        let error = self.stopped.or(self.refused.into_iter().next()).or(self.withheld);
+        error.map_or(Ok(self.reran), Err)
+    }
+}
+
+/// Rerun the failed jobs of every failed run in `selected`, saying so for each as it goes.
 ///
-/// A run Forgejo refuses (a disabled or invalid workflow) is reported and the walk carries on,
-/// because one dead workflow must not stand between the user and rerunning the others — which is
-/// what `fjo ci`'s own failure advice tells them to do.
+/// Only a [`Verdict::Failed`] run is rerun. A run that passed or is still going is not touched:
+/// rerunning a green workflow is not what "rerun CI" means, and Forgejo refuses a job that has not
+/// finished. A rerun the server refuses for that run alone ([`refuses_only_this_run`]: a disabled
+/// or invalid workflow) is said and the next run is tried, because one dead workflow must not
+/// stand between the user and rerunning the others; any other failure — a token refused, a
+/// permission missing, the connection gone — would fail every run alike, so it stops the loop and
+/// is [`Reruns::into_result`]'s answer, with the reruns before it still counted.
 pub(crate) async fn rerun_failed(
     api: &Api,
-    slug: &forgejo_core::types::RepoSlug,
+    slug: &RepoSlug,
     selected: &[&ActionRun],
     mut say: impl FnMut(&str),
-) -> RerunSummary {
-    let mut summary = RerunSummary { runs: 0, refused: None };
-    for run in selected.iter().filter(|r| target::ci_state(r) == target::CiState::Failed) {
-        let (reran, error) = match crate::cmd::run::rerun_failed_jobs(api, slug, run).await {
+) -> Reruns {
+    let mut reruns = Reruns::default();
+    for run in selected.iter().filter(|r| r.verdict() == Verdict::Failed) {
+        let (reran, error) = match rerun_failed_jobs(api, slug, run).await {
             Ok(done) => (done.reran, done.error),
             Err(e) => (Vec::new(), Some(e)),
         };
         if !reran.is_empty() {
             say(&format!("reran {} of {} (run {})", reran.join(", "), run.workflow_id, run.id));
-            summary.runs += 1;
+            reruns.reran += 1;
         }
-        if let Some(e) = error {
+        match error {
+            None => {}
             // A dry run's withheld request was not refused; the report shows it.
-            if !forgejo_core::dry_run::withheld(&e) {
-                say(&format!("could not rerun {} (run {}): {e}", run.workflow_id, run.id));
+            Some(e) if forgejo_core::dry_run::withheld(&e) => {
+                reruns.withheld.get_or_insert(e);
             }
-            summary.refused.get_or_insert(e);
+            Some(e) if !refuses_only_this_run(&e) => {
+                reruns.stopped = Some(e);
+                break;
+            }
+            Some(e) => {
+                say(&format!(
+                    "could not rerun {} (run {}): {}",
+                    run.workflow_id,
+                    run.id,
+                    forgejo_core::error::render::error_line(&e)
+                ));
+                reruns.refused.push(e);
+            }
         }
     }
-    summary
+    reruns
+}
+
+/// Whether `e` is the server refusing to rerun one run — it is not in a state to rerun, it is
+/// gone, the request about it was invalid — rather than refusing the caller or not being reached,
+/// which no other run would fare better against.
+fn refuses_only_this_run(e: &Error) -> bool {
+    match e.kind() {
+        ErrorKind::Conflict { .. }
+        | ErrorKind::StateConflict { .. }
+        | ErrorKind::Validation { .. }
+        | ErrorKind::ResourceNotFound { .. } => true,
+        ErrorKind::UnexpectedStatus { status, .. } => {
+            (400..500).contains(status) && !matches!(status, 401 | 403 | 407 | 429)
+        }
+        // Authentication and permission, transport, rate limits, the server failing, and
+        // anything a rerun's answer cannot otherwise be: the same for every run.
+        _ => false,
+    }
 }
 
 #[cfg(test)]

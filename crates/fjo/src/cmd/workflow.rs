@@ -7,20 +7,23 @@
 //! `GET …/actions/workflows` and no enable/disable route — both exist in Gitea and neither was
 //! carried into Forgejo. So:
 //!
-//! * **`list` and `view` are built from the contents API.** The workflow directories
-//!   (`.forgejo/workflows`, `.gitea/workflows`, `.github/workflows` — Forgejo reads all three)
-//!   are listed, and each file is read and scanned by [`yaml`]. That is what makes the
+//! * **`list` and `view` are built from the contents API.** The workflow directory
+//!   (`.forgejo/workflows`, `.gitea/workflows`, `.github/workflows`: Forgejo uses the first
+//!   that exists) is listed, and each file is read and scanned by [`yaml`]. That is what makes the
 //!   `DISPATCH` and `RUNS-ON` columns possible, and `RUNS-ON` is the column that matters on
 //!   Forgejo, because a label no runner carries means the run waits forever (see [`crate::cmd::run`]).
-//! * **`enable` and `disable` probe the Gitea-compatible route.** They work against Gitea and
-//!   against any Forgejo that gains the route; against Forgejo 16 they report "this instance has
-//!   no such API endpoint", which is the truth and is more useful than refusing locally.
+//! * **`enable` and `disable` go through the web session.** Only the web UI can switch a workflow
+//!   on or off: `POST /{owner}/{repo}/actions/{enable,disable}` with the file's name as
+//!   `workflow`, for an administrator of the repository. Like `fjo project` and `fjo pr resolve`,
+//!   they need `fjo auth login --with-password` once. Nothing answers which workflows are
+//!   disabled, so `list` cannot say.
 //!
 //! # Dispatch takes a *filename*, not an id
 //!
-//! `{workflowfilename}` is `ci.yml`, not a number — unlike GitHub, where the same command takes
+//! `{workflowfilename}` is `ci.yml`, or `nightly/ci.yml` for a file in a directory below: the
+//! path under the workflow directory, not a number — unlike GitHub, where the same command takes
 //! either. `fjo workflow run ci.yml` and `fjo workflow run .forgejo/workflows/ci.yml` both
-//! work: the path form is resolved against the discovered files and only the base name is sent.
+//! work: the path form is resolved against the discovered files and only the name is sent.
 //!
 //! # `-f`, `-F`, and where `gh`'s `--json` went
 //!
@@ -34,12 +37,15 @@
 pub(crate) mod yaml;
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use clap::{Args as ClapArgs, Subcommand};
 use forgejo_client::{Api, query};
-use forgejo_core::error::{Error, ErrorKind, Result};
-use forgejo_core::http::Request;
-use forgejo_core::types::RepoSlug;
+use forgejo_core::dry_run::shell_word;
+use forgejo_core::error::{Error, ErrorKind, NotFound, Resource, Result};
+use forgejo_core::http::{Method, redact};
+use forgejo_core::types::{CommitSha, RepoSlug};
+use forgejo_core::web::WebBody;
 use forgejo_model::ContentsResponse;
 use futures::{StreamExt, TryStreamExt};
 use serde_json::Value;
@@ -52,15 +58,9 @@ use crate::output::Term;
 use crate::output::project::{FieldKind, FieldSpec};
 use crate::runtime::Runtime;
 
-/// Where Forgejo looks for workflow files, in the order it prefers them.
-///
-/// All three are read: `.forgejo/workflows` is Forgejo's own, `.gitea/workflows` is inherited,
-/// and `.github/workflows` is what a repository mirrored from GitHub has. A tool that only
-/// looked in one of them would report "no workflows" for a repository whose Actions work.
-///
-/// The usual repository has **one** of the three, so two of the three reads exist only to be
-/// discarded as 404s — see [`discover`], which therefore sends all three at once rather than
-/// paying two serial round trips for answers it is going to throw away.
+/// Where Forgejo looks for workflow files, in order. It uses the **first that exists** and no
+/// other, even when that one holds no workflow: a repository with `.forgejo/workflows` never
+/// runs what is in `.github/workflows` (`modules/actions/workflows.go`, `ListWorkflows`).
 const WORKFLOW_DIRS: [&str; 3] = [".forgejo/workflows", ".gitea/workflows", ".github/workflows"];
 
 /// How many workflow files [`list`] reads at once.
@@ -104,16 +104,16 @@ pub enum Cmd {
     View(ViewArgs),
     /// Start a workflow that declares `workflow_dispatch`
     Run(RunArgs),
-    /// Enable a workflow (needs an instance with the Gitea-compatible route)
+    /// Let a disabled workflow run again (needs a web session: see `fjo auth login --help`)
     Enable(ToggleArgs),
-    /// Disable a workflow (needs an instance with the Gitea-compatible route)
+    /// Stop a workflow from running on events (needs a web session: see `fjo auth login --help`)
     Disable(ToggleArgs),
 }
 
 #[derive(Debug, ClapArgs)]
 pub struct ListArgs {
     /// Read the workflows at this ref instead of the default branch
-    #[arg(long = "ref", value_name = "REF")]
+    #[arg(long = "ref", value_name = "REF", value_parser = crate::args::ref_name)]
     pub git_ref: Option<String>,
     /// Only workflows that can be started with `fjo workflow run`
     #[arg(long)]
@@ -129,7 +129,7 @@ pub struct ViewArgs {
     #[arg(long)]
     pub yaml: bool,
     /// Read the workflow at this ref instead of the default branch
-    #[arg(long = "ref", value_name = "REF")]
+    #[arg(long = "ref", value_name = "REF", value_parser = crate::args::ref_name)]
     pub git_ref: Option<String>,
 }
 
@@ -139,7 +139,7 @@ pub struct RunArgs {
     #[arg(value_name = "FILE")]
     pub file: String,
     /// The ref to run on; defaults to the checked-out branch, else the default branch
-    #[arg(short = 'r', long = "ref", value_name = "REF")]
+    #[arg(short = 'r', long = "ref", value_name = "REF", value_parser = crate::args::ref_name)]
     pub git_ref: Option<String>,
     /// An input as a string: `-f environment=staging`
     #[arg(short = 'f', long = "raw-field", value_name = "KEY=VALUE")]
@@ -164,14 +164,14 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         return Ok(());
     }
     crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
+        let mut rt = Runtime::new(globals)?;
         let api = Api::new(rt.client().clone());
         match &args.command {
             Cmd::List(a) => list(&rt, globals, &api, a).await,
             Cmd::View(a) => view(&rt, globals, &api, a).await,
             Cmd::Run(a) => dispatch(&rt, globals, &api, a).await,
-            Cmd::Enable(a) => toggle(&rt, globals, &api, a, true).await,
-            Cmd::Disable(a) => toggle(&rt, globals, &api, a, false).await,
+            Cmd::Enable(a) => toggle(&mut rt, globals, &api, a, true).await,
+            Cmd::Disable(a) => toggle(&mut rt, globals, &api, a, false).await,
         }
     })
 }
@@ -241,7 +241,10 @@ async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) ->
     if rows.is_empty() {
         support::note(
             rt.term(),
-            &format!("no workflow files in {}; Forgejo reads {}", slug, WORKFLOW_DIRS.join(", ")),
+            &format!(
+                "no workflow files in {slug}; Forgejo reads the first of {} that exists",
+                WORKFLOW_DIRS.join(", ")
+            ),
         );
     }
     Ok(())
@@ -268,7 +271,10 @@ async fn view(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ViewArgs) ->
         (
             "dispatch".to_owned(),
             if parsed.dispatchable() {
-                format!("yes: `fjo workflow run {}`", entry.name)
+                format!(
+                    "yes: `{}`",
+                    rt.repo(globals)?.command(&format!("workflow run {}", shell_word(&entry.name)))
+                )
             } else {
                 "no (the file declares no workflow_dispatch trigger)".to_owned()
             },
@@ -300,26 +306,35 @@ async fn dispatch(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &RunArgs)
     let slug = rt.repo(globals)?.slug.clone();
     let inputs = collect_inputs(args)?;
 
-    // The file name, not a path and not an id: that is what the endpoint takes.
-    let entry = resolve_file(api, &slug, &args.file, None).await.ok();
+    let git_ref = match &args.git_ref {
+        Some(r) => r.clone(),
+        None => {
+            support::resolve::current_or_default_branch(rt.git(), api, rt.repo(globals)?).await?
+        }
+    };
+
+    // The name, not a path and not an id: that is what the endpoint takes. Looked up at the ref
+    // it is started on, as the server does.
+    let entry = match resolve_file(api, &slug, &args.file, Some(&git_ref)).await {
+        Ok(entry) => Some(entry),
+        // A path that is not the file Forgejo runs under that name would start the other one.
+        Err(e) if !same_without_looking(&args.file, &e) => return Err(e),
+        // Unreadable, or missing: the server decides.
+        Err(_) => None,
+    };
     let filename = match &entry {
         Some(e) => e.name.clone(),
-        None => file_name(&args.file).to_owned(),
+        None => workflow_id(&args.file).to_owned(),
     };
 
     // Validate against the file when we can read it. Doing this before the request turns
     // "the run started and did nothing" into a message naming the input.
     if let Some(e) = &entry
-        && let Ok(source) = read_source(api, &slug, &e.path, None).await
+        && let Ok(source) = read_source(api, &slug, &e.path, Some(&git_ref)).await
     {
         let parsed = yaml::parse(&source);
         check_inputs(rt.term(), &parsed, &inputs, &filename)?;
     }
-
-    let git_ref = match &args.git_ref {
-        Some(r) => r.clone(),
-        None => default_ref(rt, api, &slug).await?,
-    };
 
     let body = forgejo_model::DispatchWorkflowOption {
         inputs: Some(inputs.clone()),
@@ -335,14 +350,14 @@ async fn dispatch(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &RunArgs)
         rt,
         globals,
         Fields::Op("DispatchWorkflow"),
-        serde_json::to_value(&started).map_err(encode_failed)?,
+        support::to_value(&started)?,
         vec![
             ("workflow".to_owned(), filename.clone()),
             ("ref".to_owned(), git_ref),
             ("run".to_owned(), started.id.to_string()),
             ("run number".to_owned(), started.run_number.to_string()),
             ("jobs".to_owned(), started.jobs.join(", ")),
-            ("next".to_owned(), format!("fjo run watch {}", started.id)),
+            ("next".to_owned(), rt.repo(globals)?.command(&format!("run watch {}", started.id))),
         ],
     )
 }
@@ -502,88 +517,102 @@ fn flag_for(input: &yaml::Input) -> String {
 
 // -------------------------------------------------------------------------- enable / disable
 
-/// `PUT …/actions/workflows/{file}/{enable,disable}`.
+/// `POST /{owner}/{repo}/actions/{enable,disable}`, the web UI's own button.
 ///
-/// Not in Forgejo 16.0.4's specification, so there is no generated method to call and this builds
-/// the request itself. That is a deliberate probe rather than a local refusal: the route exists
-/// on Gitea and on anything that later adopts it, and a 404 is classified into "this instance has
-/// no such API endpoint", which tells the user something true about their server. Refusing
-/// locally would tell them something true about our *spec file*, which is not their problem.
+/// Forgejo stores the name it is given without looking for the file, so a typo would answer
+/// success and change nothing that runs. The file is therefore looked up first, on the default
+/// branch, which is where the page the button is on takes its list from.
 async fn toggle(
-    rt: &Runtime,
+    rt: &mut Runtime,
     globals: &GlobalOpts,
     api: &Api,
     args: &ToggleArgs,
     enable: bool,
 ) -> Result<()> {
     let slug = rt.repo(globals)?.slug.clone();
-    let entry = resolve_file(api, &slug, &args.file, None).await.ok();
-    let filename = entry.map(|e| e.name).unwrap_or_else(|| file_name(&args.file).to_owned());
+    let filename = resolve_file(api, &slug, &args.file, None).await?.name;
     let verb = if enable { "enable" } else { "disable" };
 
-    let path = format!(
-        "/repos/{}/{}/actions/workflows/{}/{verb}",
-        forgejo_core::http::encode::seg(&slug.owner),
-        forgejo_core::http::encode::seg(&slug.name),
-        forgejo_core::http::encode::seg(&filename),
-    );
-    api.client().empty(Request::put(path)).await?;
+    let path = format!("{}/{}/actions/{verb}", slug.owner, slug.name);
+    let form = WebBody::Form(vec![("workflow".to_owned(), filename.clone())]);
+    crate::web::submit(rt, Method::POST, &path, form).await.map_err(|e| match e.kind() {
+        // One answer for both: the page is not there for whoever may not use it.
+        ErrorKind::WebRefused { status: 403 | 404, .. } => e.with_hint(format!(
+            "switching a workflow on or off takes an administrator of {slug}, and Actions turned \
+             on in its settings"
+        )),
+        _ => e,
+    })?;
     support::note(rt.term(), &format!("{verb}d {filename}"));
     Ok(())
 }
 
 // ---------------------------------------------------------------------------------- plumbing
 
-/// Every workflow file in the repository, across all three directories Forgejo reads.
+/// Every workflow file Forgejo sees at `git_ref`, by path, each `name` being its path below the
+/// workflow directory: the id the server knows it by.
 ///
-/// # All three at once, and `join!` is not `try_join!`
-///
-/// A repository normally has exactly one of the three directories, so two of these reads are
-/// 404s that the arm below deliberately discards — and read in series that is two round trips
-/// spent on answers nobody wants, charged to every `fjo workflow` subcommand because
-/// [`resolve_file`] comes through here too. [`futures::join!`] drives all three to completion;
-/// [`futures::try_join!`] would cancel the other two the moment one returned, and **a 404 here is
-/// the normal case**, so the first missing directory would take the present one down with it.
-///
-/// The results are then triaged in `WORKFLOW_DIRS` order rather than in the order they arrived,
-/// so `first_error` still means "the first directory's error" and the message the user sees does
-/// not depend on which request the network happened to answer first.
+/// As `ListWorkflows` reads them: the first of [`WORKFLOW_DIRS`] that exists, whatever is in it,
+/// and the directories below it. Any answer but "not there" ends the search, so a directory that
+/// cannot be read is not passed over for the next.
 async fn discover(
     api: &Api,
     slug: &RepoSlug,
     git_ref: Option<&str>,
 ) -> Result<Vec<ContentsResponse>> {
-    // Destructured rather than indexed: adding a fourth directory to `WORKFLOW_DIRS` then fails
-    // to compile here instead of quietly becoming a directory that is never read.
-    let [forgejo, gitea, github] = WORKFLOW_DIRS;
-    let (a, b, c) = futures::join!(
-        list_dir(api, slug, forgejo, git_ref),
-        list_dir(api, slug, gitea, git_ref),
-        list_dir(api, slug, github, git_ref),
-    );
-
-    let mut out: Vec<ContentsResponse> = Vec::new();
-    let mut first_error: Option<Error> = None;
-
-    for result in [a, b, c] {
-        match result {
-            Ok(entries) => out.extend(
-                entries.into_iter().filter(|e| e.r#type == "file" && is_workflow_file(&e.name)),
-            ),
-            // A repository without `.github/workflows` is the normal case, not a failure.
-            Err(e) if is_not_found(&e) => {}
-            Err(e) => first_error = first_error.or(Some(e)),
+    let mut unsure = None;
+    for dir in WORKFLOW_DIRS {
+        let Some(entries) = list_if_there(api, slug, dir, git_ref, &mut unsure).await? else {
+            continue;
+        };
+        let mut files = Vec::new();
+        let mut level = entries;
+        // A level at a time, and [`READ_CONCURRENCY`] of its directories at once.
+        while !level.is_empty() {
+            let mut below = Vec::new();
+            for entry in level {
+                match entry.r#type.as_str() {
+                    "dir" => below.push(entry.path),
+                    "file" if is_workflow_file(&entry.name) => files.push(ContentsResponse {
+                        name: workflow_id(&entry.path).to_owned(),
+                        ..entry
+                    }),
+                    _ => {}
+                }
+            }
+            let listed: Vec<Vec<ContentsResponse>> =
+                futures::stream::iter(below.iter().map(|dir| list_dir(api, slug, dir, git_ref)))
+                    .buffered(READ_CONCURRENCY)
+                    .try_collect()
+                    .await?;
+            level = listed.into_iter().flatten().collect();
         }
+        files.sort_by(|a, b| a.path.cmp(&b.path));
+        return Ok(files);
     }
-    // Every directory failing for a reason other than absence — a missing repository, a token
-    // without `read:repository` — must surface, not read as "no workflows".
-    if out.is_empty()
-        && let Some(e) = first_error
-    {
-        return Err(e);
+    unsure.map_or(Ok(Vec::new()), Err)
+}
+
+/// [`list_dir`], or `None` for a directory that is not there. `unsure` keeps the first such answer
+/// that did not say whether it is the directory or the repository that is missing.
+async fn list_if_there(
+    api: &Api,
+    slug: &RepoSlug,
+    dir: &str,
+    git_ref: Option<&str>,
+    unsure: &mut Option<Error>,
+) -> Result<Option<Vec<ContentsResponse>>> {
+    match list_dir(api, slug, dir, git_ref).await {
+        Ok(entries) => Ok(Some(entries)),
+        Err(e) => match e.not_found() {
+            Some(NotFound::Object | NotFound::Route) => Ok(None),
+            Some(NotFound::Unprobed) => {
+                unsure.get_or_insert(e);
+                Ok(None)
+            }
+            Some(NotFound::Repository) | None => Err(e),
+        },
     }
-    out.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(out)
 }
 
 /// List one directory.
@@ -606,25 +635,57 @@ async fn list_dir(
     Ok(entries.into_vec())
 }
 
-/// Turn what the user typed into the file we will act on.
+/// The file the user named, by its name or its whole path. A path names that file and no other:
+/// `.github/workflows/ci.yml` is not the `ci.yml` Forgejo runs from `.forgejo/workflows`.
+///
+/// Only the directory the file is in is listed, and one before it only to learn that it is not
+/// there.
 async fn resolve_file(
     api: &Api,
     slug: &RepoSlug,
     given: &str,
     git_ref: Option<&str>,
 ) -> Result<ContentsResponse> {
-    let files = discover(api, slug, git_ref).await?;
-    let wanted = file_name(given);
-    if let Some(hit) = files.iter().find(|e| e.path == given || e.name == wanted) {
-        return Ok(hit.clone());
+    let given = as_named(given);
+    let id = workflow_id(given);
+    let missing = || {
+        Error::new(ErrorKind::ResourceNotFound {
+            kind: Resource::Workflow,
+            id: redact::typed(given),
+            slug: Some(slug.clone()),
+            org: None,
+            // Discovered locally: there was no server reply to quote.
+            server_message: None,
+        })
+    };
+    // No path in a repository, a URL included: there is no such directory to ask for.
+    if id.split('/').any(|part| matches!(part, "" | "." | "..")) {
+        return Err(missing());
     }
-    Err(Error::new(ErrorKind::ResourceNotFound {
-        kind: "workflow",
-        id: given.to_owned(),
-        slug: Some(slug.to_string()),
-        // Discovered locally: there was no server reply to quote.
-        server_message: None,
-    }))
+    let below = id.rsplit_once('/').map(|(dir, _)| dir);
+    let mut unsure = None;
+    for root in WORKFLOW_DIRS {
+        let path = format!("{root}/{id}");
+        // What is in another directory is not what was named, and what is in this one matters
+        // only for whether it is there.
+        let named = given == id || given == path;
+        let dir = match below.filter(|_| named) {
+            Some(below) => format!("{root}/{below}"),
+            None => root.to_owned(),
+        };
+        let mut listed = list_if_there(api, slug, &dir, git_ref, &mut unsure).await?;
+        if listed.is_none() && dir != root {
+            let there = list_if_there(api, slug, root, git_ref, &mut unsure).await?.is_some();
+            listed = there.then(Vec::new);
+        }
+        if let Some(entries) = listed {
+            let hit = entries
+                .into_iter()
+                .find(|e| named && e.path == path && e.r#type == "file" && is_workflow_file(&path));
+            return hit.map(|e| ContentsResponse { name: id.to_owned(), ..e }).ok_or_else(missing);
+        }
+    }
+    Err(unsure.unwrap_or_else(missing))
 }
 
 /// Read a workflow file's text.
@@ -681,14 +742,6 @@ async fn read_all(
     .await
 }
 
-/// The ref to dispatch on: the checked-out branch, else the repository's default branch.
-async fn default_ref(rt: &Runtime, api: &Api, slug: &RepoSlug) -> Result<String> {
-    if let Ok(Some(branch)) = rt.git().current_branch() {
-        return Ok(branch);
-    }
-    Ok(api.repo().get(&slug.owner, &slug.name).await?.default_branch)
-}
-
 fn as_json(entry: &ContentsResponse, parsed: &yaml::Parsed) -> Value {
     serde_json::json!({
         "path": entry.path,
@@ -707,30 +760,94 @@ fn is_workflow_file(name: &str) -> bool {
     name.ends_with(".yml") || name.ends_with(".yaml")
 }
 
-fn file_name(given: &str) -> &str {
-    given.rsplit('/').next().unwrap_or(given)
+/// A workflow somebody typed, less the `./` a shell's completion or `find` puts in front.
+fn as_named(given: &str) -> &str {
+    given.trim_start_matches("./")
+}
+
+/// Whether the id of a workflow that `e` kept from being looked up is still that file's and no
+/// other's. A name is its own id. A path may be another file's of the same name, which only the
+/// listing says, unless it is in the first directory Forgejo reads: then nothing goes before it,
+/// and only its not being there counts.
+fn same_without_looking(given: &str, e: &Error) -> bool {
+    let given = as_named(given);
+    let in_the_first = || Path::new(given).starts_with(WORKFLOW_DIRS[0]);
+    !given.contains('/') || (in_the_first() && !e.is_not_found())
+}
+
+/// The id of the workflow whose runs a command is about to change, the file looked up at `sha`
+/// first: Forgejo keeps no directory with a run, so another file's path would select the runs of
+/// its namesake. A name is taken as it is.
+pub(crate) async fn id_to_change(
+    api: &Api,
+    slug: &RepoSlug,
+    given: &str,
+    sha: &CommitSha,
+) -> Result<String> {
+    let given = as_named(given);
+    if !given.contains('/') {
+        return Ok(given.to_owned());
+    }
+    match resolve_file(api, slug, given, Some(sha.as_str())).await {
+        Ok(file) => Ok(file.name),
+        Err(e) if same_without_looking(given, &e) => Ok(workflow_id(given).to_owned()),
+        Err(e) => Err(e),
+    }
+}
+
+/// What to say on stderr when runs are shown for a path in a directory Forgejo reads only when
+/// there is none before it: they may be another file's. Nothing is changed by showing them, so
+/// that costs no request.
+pub(crate) fn other_directory_note(given: &str) -> Option<String> {
+    let id = workflow_id(given);
+    let first = WORKFLOW_DIRS[0];
+    (id != as_named(given) && !Path::new(as_named(given)).starts_with(first)).then(|| {
+        format!(
+            "note: Forgejo records a run's workflow as {id}, without its directory; these are of \
+             {first}/{id} where the repository has {first}"
+        )
+    })
+}
+
+/// Say [`other_directory_note`] about a `--workflow`, if there is one to say.
+pub(crate) fn note_other_directory(given: Option<&str>) {
+    if let Some(note) = given.and_then(other_directory_note) {
+        support::warn(&note);
+    }
+}
+
+/// Refuse a `--workflow` that names no file: not at `sha`, the commit the runs were looked up
+/// for, and not on the default branch, whose files run for `pull_request_target`. A commit with
+/// no run of a workflow that is not there says nothing about the commit.
+pub(crate) async fn must_exist(
+    api: &Api,
+    slug: &RepoSlug,
+    given: &str,
+    sha: &CommitSha,
+) -> Result<()> {
+    match resolve_file(api, slug, given, Some(sha.as_str())).await {
+        Err(e) if e.is_not_found() => resolve_file(api, slug, given, None).await.map(drop),
+        found => found.map(drop),
+    }
+}
+
+/// The id Forgejo gives a workflow file: its path below the workflow directory, which is what
+/// `workflow_id` of a run holds. A name is its own id. The one reading of a workflow somebody
+/// typed, here and in every `--workflow`.
+pub(crate) fn workflow_id(given: &str) -> &str {
+    let given = as_named(given);
+    WORKFLOW_DIRS.iter().find_map(|dir| given.strip_prefix(dir)?.strip_prefix('/')).unwrap_or(given)
 }
 
 fn join(values: &[String]) -> String {
     if values.is_empty() { "-".to_owned() } else { values.join(", ") }
 }
 
-fn is_not_found(e: &Error) -> bool {
-    matches!(e.kind(), ErrorKind::ResourceNotFound { .. } | ErrorKind::RouteNotFound { .. })
-}
-
 fn read_input(source: &str) -> Result<Vec<u8>> {
     if source == "-" {
-        let mut buf = Vec::new();
-        std::io::Read::read_to_end(&mut std::io::stdin(), &mut buf)
-            .map_err(|e| support::usage(format!("--input -: could not read stdin: {e}")))?;
-        return Ok(buf);
+        return support::read_stdin_bytes("--input -", &mut std::io::stdin());
     }
     std::fs::read(source).map_err(|e| support::usage(format!("--input {source}: {e}")))
-}
-
-fn encode_failed(e: serde_json::Error) -> Error {
-    Error::new(ErrorKind::Usage(format!("could not serialise the response: {e}")))
 }
 
 #[cfg(test)]
@@ -740,7 +857,7 @@ mod tests {
     use forgejo_core::http::{Auth, Client, FakeTransport, RetryPolicy};
     use std::sync::Arc;
 
-    fn api_for(fake: Arc<FakeTransport>) -> Api {
+    fn api_for(fake: Arc<dyn forgejo_core::http::Transport>) -> Api {
         Api::new(
             Client::builder("https://git.example.org", Auth::token("t"))
                 .transport(fake)
@@ -761,121 +878,359 @@ mod tests {
         }
     }
 
-    /// `list` must look in all three directories Forgejo reads, and must not fail because two of
-    /// them are absent — which is the normal case.
+    const FORGEJO: &str = "/api/v1/repos/o/r/contents/.forgejo/workflows";
+    const GITEA: &str = "/api/v1/repos/o/r/contents/.gitea/workflows";
+    const GITHUB: &str = "/api/v1/repos/o/r/contents/.github/workflows";
+
+    /// The repository `o/r` holding only `dirs`.
+    fn repo_with(dirs: &[(&str, Canned)]) -> Arc<FakeTransport> {
+        let mut fake = FakeTransport::new()
+            .fallback(Canned::json(404, r#"{"message":"path does not exist"}"#))
+            .on("GET".parse().unwrap(), "/api/v1/repos/o/r", Canned::json(200, "{}"));
+        for (path, answer) in dirs {
+            fake = fake.on("GET".parse().unwrap(), path, answer.clone());
+        }
+        Arc::new(fake)
+    }
+
+    fn dir_of(dir: &str, names: &[&str]) -> Canned {
+        let entries: Vec<Value> = names
+            .iter()
+            .map(|n| {
+                let kind = if n.contains('.') { "file" } else { "dir" };
+                serde_json::json!({ "name": n, "path": format!("{dir}/{n}"), "type": kind })
+            })
+            .collect();
+        Canned::json(200, Value::Array(entries).to_string())
+    }
+
+    async fn found(fake: &Arc<FakeTransport>) -> Result<Vec<ContentsResponse>> {
+        let api = Client::builder("https://git.example.org", Auth::token("t"))
+            .transport(fake.clone())
+            .retry(RetryPolicy::none())
+            .build()
+            .expect("a well-formed base URL");
+        discover(&Api::new(api), &RepoSlug::new("o", "r"), None).await
+    }
+
+    fn asked(fake: &FakeTransport) -> Vec<String> {
+        fake.calls().iter().map(|c| c.path.clone()).filter(|p| p.contains("/contents/")).collect()
+    }
+
+    /// Bug this prevents: workflows listed that Forgejo never runs. It uses the first of the
+    /// three directories that exists, even one with no workflow in it.
     #[tokio::test]
-    async fn discovery_reads_three_directories_and_tolerates_missing_ones() {
-        let fake = Arc::new(
-            FakeTransport::new()
-                .on(
-                    "GET".parse().unwrap(),
-                    "/api/v1/repos/o/r/contents/.forgejo/workflows",
-                    Canned::json(
-                        200,
-                        r#"[{"name":"ci.yml","path":".forgejo/workflows/ci.yml","type":"file"},
-                            {"name":"README.md","path":".forgejo/workflows/README.md","type":"file"}]"#,
-                    ),
-                )
-                .fallback(Canned::json(404, r#"{"message":"path does not exist"}"#)),
+    async fn only_the_first_directory_that_exists_is_read() {
+        let github = || (GITHUB, dir_of(".github/workflows", &["gh.yml"]));
+        let paths = |files: Vec<ContentsResponse>| -> Vec<String> {
+            files.into_iter().map(|f| f.path).collect()
+        };
+
+        let fake = repo_with(&[
+            (FORGEJO, dir_of(".forgejo/workflows", &["ci.yml", "README.md"])),
+            github(),
+        ]);
+        assert_eq!(paths(found(&fake).await.unwrap()), [".forgejo/workflows/ci.yml"]);
+        assert_eq!(asked(&fake), [FORGEJO]);
+
+        let fake = repo_with(&[(FORGEJO, dir_of(".forgejo/workflows", &["README.md"])), github()]);
+        assert!(found(&fake).await.unwrap().is_empty(), "an empty one still counts");
+
+        let fake = repo_with(&[github()]);
+        assert_eq!(paths(found(&fake).await.unwrap()), [".github/workflows/gh.yml"]);
+        assert_eq!(asked(&fake), [FORGEJO, GITEA, GITHUB]);
+
+        assert!(found(&repo_with(&[])).await.unwrap().is_empty());
+
+        // A repository that is not there is not one without workflows.
+        let gone = FakeTransport::new().fallback(Canned::json(404, r#"{"message":"no"}"#));
+        let e = found(&Arc::new(gone)).await.expect_err("no repository");
+        assert_eq!(e.not_found(), Some(NotFound::Repository), "{e:?}");
+    }
+
+    /// Bug this prevents: a directory that could not be read passed over for the next one, whose
+    /// files are not the ones Forgejo runs.
+    #[tokio::test]
+    async fn an_unreadable_directory_is_reported_not_passed_over() {
+        let fake = repo_with(&[
+            (FORGEJO, Canned::json(500, r#"{"message":"boom"}"#)),
+            (GITHUB, dir_of(".github/workflows", &["gh.yml"])),
+        ]);
+        let e = found(&fake).await.unwrap_err();
+        assert!(matches!(e.kind(), ErrorKind::ServerError { .. }), "{e:?}");
+        assert_eq!(asked(&fake), [FORGEJO]);
+    }
+
+    /// Bug this prevents: a workflow in a directory below missing from the list, and its id cut
+    /// to the last part of its path, which is another workflow's or none's.
+    #[tokio::test]
+    async fn a_workflow_below_the_directory_is_known_by_its_path_in_it() {
+        let deeper = format!("{FORGEJO}/nightly");
+        let fake = repo_with(&[
+            (FORGEJO, dir_of(".forgejo/workflows", &["ci.yml", "nightly"])),
+            (&deeper, dir_of(".forgejo/workflows/nightly", &["ci.yml"])),
+        ]);
+        let names: Vec<String> = found(&fake).await.unwrap().into_iter().map(|f| f.name).collect();
+        assert_eq!(names, ["ci.yml", "nightly/ci.yml"]);
+
+        let find = async |given: &str| {
+            resolve_file(&api_for(fake.clone()), &RepoSlug::new("o", "r"), given, None).await
+        };
+        for (given, path) in [
+            ("ci.yml", ".forgejo/workflows/ci.yml"),
+            (".forgejo/workflows/ci.yml", ".forgejo/workflows/ci.yml"),
+            ("nightly/ci.yml", ".forgejo/workflows/nightly/ci.yml"),
+            (".forgejo/workflows/nightly/ci.yml", ".forgejo/workflows/nightly/ci.yml"),
+        ] {
+            assert_eq!(find(given).await.unwrap().path, path, "{given}");
+        }
+        // Another file of the same name is not the one that was named.
+        for given in [".github/workflows/ci.yml", "weekly/ci.yml", "/ci.yml"] {
+            let e = find(given).await.expect_err(given);
+            assert_eq!(e.exit_code(), 5, "{given}: {e}");
+        }
+        // Nor is a URL, whose password stays out of the error.
+        let e = find("https://me:s3cret@forge.test/o/r/ci.yml").await.expect_err("a URL");
+        assert!(!e.to_string().contains("s3cret"), "{e}");
+    }
+
+    /// Bug this prevents: a file named in full costing a request for every directory there is, one
+    /// after another.
+    #[tokio::test]
+    async fn a_named_file_lists_its_own_directory_and_no_other() {
+        let below = |dir: &str| format!("{FORGEJO}/{dir}");
+        let fake = || {
+            repo_with(&[
+                (FORGEJO, dir_of(".forgejo/workflows", &["ci.yml", "a", "b", "c"])),
+                (&below("a"), dir_of(".forgejo/workflows/a", &["ci.yml"])),
+                (&below("b"), dir_of(".forgejo/workflows/b", &["ci.yml"])),
+                (&below("c"), dir_of(".forgejo/workflows/c", &["ci.yml"])),
+            ])
+        };
+        for (given, listed) in [
+            ("ci.yml", vec![FORGEJO.to_owned()]),
+            (".forgejo/workflows/ci.yml", vec![FORGEJO.to_owned()]),
+            ("b/ci.yml", vec![below("b")]),
+            (".forgejo/workflows/b/ci.yml", vec![below("b")]),
+            ("b/no.yml", vec![below("b")]),
+            ("d/ci.yml", vec![below("d"), FORGEJO.to_owned()]),
+            (".github/workflows/b/ci.yml", vec![FORGEJO.to_owned()]),
+            ("https://me:s3cret@forge.test/ci.yml", vec![]),
+            ("../ci.yml", vec![]),
+        ] {
+            let fake = fake();
+            let slug = RepoSlug::new("o", "r");
+            let found = resolve_file(&api_for(fake.clone()), &slug, given, None).await;
+            assert_eq!(asked(&fake), listed, "{given}: {found:?}");
+        }
+        // Another root is read only once the ones before it are known not to be there.
+        let github = repo_with(&[
+            (GITHUB, dir_of(".github/workflows", &["n"])),
+            (&format!("{GITHUB}/n"), dir_of(".github/workflows/n", &["ci.yml"])),
+        ]);
+        let slug = RepoSlug::new("o", "r");
+        let file = ".github/workflows/n/ci.yml";
+        let found = resolve_file(&api_for(github.clone()), &slug, file, None).await.unwrap();
+        assert_eq!((found.path.as_str(), found.name.as_str()), (file, "n/ci.yml"));
+        assert_eq!(asked(&github), [FORGEJO, GITEA, &format!("{GITHUB}/n")]);
+    }
+
+    /// Bug this prevents: `workflow list` waiting for each directory before it asks for the next.
+    #[tokio::test]
+    async fn the_directories_of_a_level_are_listed_at_once() {
+        use forgejo_core::http::Transport;
+        use forgejo_core::http::transport::{HttpRequest, Response};
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+        /// Counts the requests that are waiting for an answer.
+        struct Busy {
+            fake: Arc<FakeTransport>,
+            now: AtomicUsize,
+            most: AtomicUsize,
+        }
+        impl Transport for Busy {
+            fn execute(
+                &self,
+                req: HttpRequest,
+            ) -> futures::future::BoxFuture<'_, Result<Response>> {
+                Box::pin(async move {
+                    let now = self.now.fetch_add(1, Relaxed) + 1;
+                    self.most.fetch_max(now, Relaxed);
+                    tokio::task::yield_now().await;
+                    let answer = self.fake.execute(req).await;
+                    self.now.fetch_sub(1, Relaxed);
+                    answer
+                })
+            }
+        }
+
+        let dirs: Vec<String> = (0..10).map(|n| format!("d{n}")).collect();
+        let names: Vec<&str> = dirs.iter().map(String::as_str).collect();
+        let mut fake = FakeTransport::new().fallback(Canned::json(404, "{}")).on(
+            "GET".parse().unwrap(),
+            FORGEJO,
+            dir_of(".forgejo/workflows", &names),
         );
-        let files = discover(&api_for(fake.clone()), &RepoSlug::new("o", "r"), None).await.unwrap();
-        // The non-YAML file is not a workflow.
-        assert_eq!(files.len(), 1, "{files:?}");
-        assert_eq!(files[0].path, ".forgejo/workflows/ci.yml");
-        let paths: Vec<String> = fake.calls().iter().map(|c| c.path.clone()).collect();
-        for dir in WORKFLOW_DIRS {
-            assert!(paths.iter().any(|p| p.ends_with(dir)), "{dir} was never listed: {paths:?}");
+        for dir in &dirs {
+            let listing = dir_of(&format!(".forgejo/workflows/{dir}"), &["ci.yml"]);
+            fake = fake.on("GET".parse().unwrap(), &format!("{FORGEJO}/{dir}"), listing);
+        }
+        let busy = Arc::new(Busy {
+            fake: Arc::new(fake),
+            now: AtomicUsize::new(0),
+            most: AtomicUsize::new(0),
+        });
+        let found = discover(&api_for(busy.clone()), &RepoSlug::new("o", "r"), None).await.unwrap();
+        assert_eq!(found.len(), dirs.len());
+        assert_eq!(busy.fake.call_count(), dirs.len() + 1);
+        assert_eq!(busy.most.load(Relaxed), READ_CONCURRENCY);
+    }
+
+    /// Bug this prevents: `workflow run .github/workflows/ci.yml` starting `ci.yml` in
+    /// `.forgejo/workflows`, the only one Forgejo runs, because the path was cut to its name.
+    #[test]
+    fn dispatch_never_starts_another_file_of_the_same_name() {
+        use crate::cmd::support::testing;
+
+        let post = |id: &str| format!("/api/v1/repos/o/r/actions/workflows/{id}/dispatches");
+        for (given, sent) in [
+            ("ci.yml", Some("ci.yml")),
+            (".forgejo/workflows/ci.yml", Some("ci.yml")),
+            ("./.forgejo/workflows/ci.yml", Some("ci.yml")),
+            ("nightly/ci.yml", Some("nightly%2Fci.yml")),
+            (".github/workflows/ci.yml", None),
+        ] {
+            let mut fake = FakeTransport::new()
+                .fallback(Canned::json(404, r#"{"message":"path does not exist"}"#))
+                .on(
+                    testing::method("GET"),
+                    FORGEJO,
+                    dir_of(".forgejo/workflows", &["ci.yml", "nightly"]),
+                )
+                .on(
+                    testing::method("GET"),
+                    &format!("{FORGEJO}/nightly"),
+                    dir_of(".forgejo/workflows/nightly", &["ci.yml"]),
+                );
+            for id in ["ci.yml", "nightly%2Fci.yml"] {
+                let started = Canned::json(201, r#"{"id":12,"run_number":3,"jobs":["build"]}"#);
+                fake = fake.on(testing::method("POST"), &post(id), started);
+            }
+            let fake = Arc::new(fake);
+            let argv = ["workflow", "run", given, "--ref", "main"];
+            let result = testing::run_argv(&argv, fake.clone(), testing::checkout);
+            let posted: Vec<String> =
+                fake.calls().into_iter().filter(|c| c.method == *"POST").map(|c| c.path).collect();
+            assert_eq!(posted, sent.map(post).into_iter().collect::<Vec<_>>(), "{given}");
+            assert_eq!(result.is_ok(), sent.is_some(), "{given}: {result:?}");
         }
     }
 
-    /// Bug this prevents: the three directory listings now overlap, so the error the user is shown
-    /// would otherwise be whichever request the network happened to answer first — a message that
-    /// changes between runs of the same command against the same broken instance. The triage runs
-    /// in `WORKFLOW_DIRS` order, so the *first directory's* error is the one that survives.
-    #[tokio::test]
-    async fn a_concurrent_discovery_still_reports_the_first_directorys_error() {
-        // `.forgejo` is scope-shaped, the other two are 500s. Whatever order they come back in,
-        // the scope error is the one the user is told about.
-        let fake = Arc::new(
-            FakeTransport::new()
-                .on(
-                    "GET".parse().unwrap(),
-                    "/api/v1/repos/o/r/contents/.forgejo/workflows",
-                    Canned::json(403, r#"{"message":"token does not have scope"}"#),
-                )
-                .fallback(Canned::json(500, r#"{"message":"boom"}"#)),
-        );
-        let e = discover(&api_for(fake.clone()), &RepoSlug::new("o", "r"), None).await.unwrap_err();
-        assert!(matches!(e.kind(), ErrorKind::InsufficientScope { .. }), "{e:?}");
-        // All three are still asked for, concurrently: none was cancelled by an early return, the
-        // way `try_join!` would have cancelled them.
-        let paths: Vec<String> = fake.calls().iter().map(|c| c.path.clone()).collect();
-        for dir in WORKFLOW_DIRS {
-            assert!(paths.iter().any(|p| p.ends_with(dir)), "{dir} was never listed: {paths:?}");
-        }
-        assert_eq!(fake.call_count(), WORKFLOW_DIRS.len(), "{paths:?}");
+    /// Bug this prevents: `workflow run .github/workflows/ci.yml` starting the `ci.yml` in
+    /// `.forgejo/workflows` when a directory answers 403 or 500, as if the path had been checked.
+    #[test]
+    fn dispatch_starts_no_path_it_could_not_check() {
+        use crate::cmd::support::testing;
 
-        // Swap the two failures over and the *other* error wins, which is what makes this a test
-        // of position rather than of which error happens to look more interesting.
-        let fake = Arc::new(
-            FakeTransport::new()
-                .on(
-                    "GET".parse().unwrap(),
-                    "/api/v1/repos/o/r/contents/.forgejo/workflows",
-                    Canned::json(500, r#"{"message":"boom"}"#),
-                )
-                .fallback(Canned::json(403, r#"{"message":"token does not have scope"}"#)),
-        );
-        let e = discover(&api_for(fake), &RepoSlug::new("o", "r"), None).await.unwrap_err();
-        assert!(matches!(e.kind(), ErrorKind::ServerError { .. }), "{e:?}");
+        let post = "/api/v1/repos/o/r/actions/workflows/ci.yml/dispatches";
+        for status in [403, 500] {
+            for (given, starts) in [
+                ("ci.yml", true),
+                (".forgejo/workflows/ci.yml", true),
+                (".github/workflows/ci.yml", false),
+                ("nightly/ci.yml", false),
+            ] {
+                let fake = FakeTransport::new()
+                    .fallback(Canned::json(404, "{}"))
+                    .on(testing::method("GET"), FORGEJO, Canned::json(status, "{}"))
+                    .on(
+                        testing::method("POST"),
+                        post,
+                        Canned::json(201, r#"{"id":12,"run_number":3,"jobs":["build"]}"#),
+                    );
+                let fake = Arc::new(fake);
+                let argv = ["workflow", "run", given, "--ref", "main", "--no-retry"];
+                let result = testing::run_argv(&argv, fake.clone(), testing::checkout);
+                assert_eq!(
+                    testing::calls(&fake, "POST", post).len(),
+                    usize::from(starts),
+                    "{given}"
+                );
+                assert_eq!(result.is_ok(), starts, "{status} {given}: {result:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_path_that_may_be_another_files_is_said_to_be() {
+        for (given, noted) in [
+            ("ci.yml", false),
+            ("a/ci.yml", false),
+            ("./.forgejo/workflows/ci.yml", false),
+            (".gitea/workflows/ci.yml", true),
+            ("./.github/workflows/a/ci.yml", true),
+        ] {
+            assert_eq!(other_directory_note(given).is_some(), noted, "{given}");
+        }
+    }
+
+    #[test]
+    fn an_id_is_the_path_below_a_workflow_directory() {
+        for (given, id) in [
+            ("ci.yml", "ci.yml"),
+            (".github/workflows/ci.yml", "ci.yml"),
+            (".gitea/workflows/a/b.yml", "a/b.yml"),
+            ("./.forgejo/workflows/ci.yml", "ci.yml"),
+            ("./ci.yml", "ci.yml"),
+            ("a/b.yml", "a/b.yml"),
+            ("docs/.github/workflows/ci.yml", "docs/.github/workflows/ci.yml"),
+            (".github/workflowsx/ci.yml", ".github/workflowsx/ci.yml"),
+        ] {
+            assert_eq!(workflow_id(given), id, "{given}");
+        }
     }
 
     /// Bug this prevents: one request per file and no more — `--limit` caps the *requests* by
     /// capping the slice this is given, and a concurrent read that fanned out over everything
     /// `discover` found would quietly undo that.
     ///
-    /// The pairing is asserted alongside it, because the failure mode of getting the ordering
-    /// wrong is a plausible-looking table with each row's `DISPATCH`/`RUNS-ON` columns taken from
-    /// a different file. That half cannot fail here — `FakeTransport` resolves without ever
-    /// returning `Pending`, so even `buffer_unordered` comes back in order (the same caveat
-    /// `forgejo_core::capabilities`' own concurrency test records) — and it is written down so
-    /// that the pairing is at least stated where the code that must preserve it can be read.
+    /// The answers come back in the opposite order to the requests, so a table built in the order
+    /// of arrival would show each row with another file's columns.
     #[tokio::test]
     async fn every_workflow_file_is_read_once_and_the_bodies_stay_in_path_order() {
-        let fake = Arc::new(
-            FakeTransport::new()
-                .on(
-                    "GET".parse().unwrap(),
-                    "/api/v1/repos/o/r/raw/.forgejo/workflows/a.yml",
-                    Canned::text(
-                        200,
-                        "name: A
-on: push
-",
-                    ),
-                )
-                .on(
-                    "GET".parse().unwrap(),
-                    "/api/v1/repos/o/r/raw/.forgejo/workflows/b.yml",
-                    Canned::text(
-                        200,
-                        "name: B
-on: push
-",
-                    ),
-                )
-                .on(
-                    "GET".parse().unwrap(),
-                    "/api/v1/repos/o/r/raw/.forgejo/workflows/c.yml",
-                    Canned::text(
-                        200,
-                        "name: C
-on: push
-",
-                    ),
-                ),
-        );
-        let entries: Vec<ContentsResponse> = ["a.yml", "b.yml", "c.yml"]
+        use forgejo_core::http::Transport;
+        use forgejo_core::http::transport::{HttpRequest, Response};
+
+        /// Answers the first request last: each waits for as many turns as are left in `turns`.
+        struct LastFirst {
+            fake: Arc<FakeTransport>,
+            turns: std::sync::atomic::AtomicUsize,
+        }
+        impl Transport for LastFirst {
+            fn execute(
+                &self,
+                req: HttpRequest,
+            ) -> futures::future::BoxFuture<'_, Result<Response>> {
+                let turns = self.turns.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                Box::pin(async move {
+                    for _ in 0..turns * 10 {
+                        tokio::task::yield_now().await;
+                    }
+                    self.fake.execute(req).await
+                })
+            }
+        }
+
+        let names = ["a.yml", "b.yml", "c.yml"];
+        let mut fake = FakeTransport::new();
+        for name in names {
+            let path = format!("/api/v1/repos/o/r/raw/.forgejo/workflows/{name}");
+            let body = format!("name: from {name}\non: push\n");
+            fake = fake.on("GET".parse().unwrap(), &path, Canned::text(200, body));
+        }
+        let fake = Arc::new(fake);
+        let slow = LastFirst { fake: fake.clone(), turns: names.len().into() };
+        let entries: Vec<ContentsResponse> = names
             .iter()
             .map(|n| ContentsResponse {
                 name: (*n).to_owned(),
@@ -885,12 +1240,13 @@ on: push
             })
             .collect();
 
-        let parsed = read_all(&api_for(fake.clone()), &RepoSlug::new("o", "r"), &entries, None)
+        let parsed = read_all(&api_for(Arc::new(slow)), &RepoSlug::new("o", "r"), &entries, None)
             .await
             .unwrap();
         let names: Vec<String> =
             parsed.iter().zip(&entries).map(|(p, e)| p.display_name(&e.path)).collect();
-        assert_eq!(names, ["A", "B", "C"], "the bodies came back paired with the wrong files");
+        assert_eq!(names, ["from a.yml", "from b.yml", "from c.yml"]);
+        assert!(fake.calls()[0].path.ends_with("c.yml"), "the last one asked was answered first");
         assert_eq!(fake.call_count(), entries.len());
     }
 
@@ -909,8 +1265,7 @@ on: push
         assert_eq!(e.exit_code(), 4);
     }
 
-    /// Dispatch takes the workflow *filename*, and a path is reduced to it. Bug this prevents:
-    /// posting to `…/workflows/.forgejo%2Fworkflows%2Fci.yml/dispatches`, which 404s.
+    /// Every input is a string, and the run's id is asked for.
     #[tokio::test]
     async fn dispatch_posts_to_the_filename_with_string_inputs() {
         let fake = Arc::new(FakeTransport::new().on(
@@ -926,11 +1281,7 @@ on: push
             r#ref: "main".to_owned(),
             return_run_info: Some(true),
         };
-        let started = api
-            .workflow()
-            .dispatch("o", "r", file_name(".forgejo/workflows/ci.yml"), &body)
-            .await
-            .unwrap();
+        let started = api.workflow().dispatch("o", "r", "ci.yml", &body).await.unwrap();
         assert_eq!(started.id, 12);
 
         // Matched on path, not on `calls()[0]`: an assertion that depends on *arrival order* is

@@ -1,0 +1,18 @@
+---
+source: crates/forgejo-core/src/error/render.rs
+expression: "snap(ErrorKind::RedirectRefused\n{\n    reason: RedirectRefusal::NotHttp { scheme: \"file\".into() }, location:\n    \"file:///etc/forgejo/app.ini\".into(),\n}, ctx())"
+---
+error: refused to follow a redirect to a file: URL
+
+  request:  POST /api/v1/repos/perf3ct/fjo/issues
+  location: file:///etc/forgejo/app.ini
+
+what to do:
+  the server answered with a redirect to a file: URL. fjo follows only http and
+  https redirects: another scheme could read a local file or start another
+  program.
+  1. if you expected it, open the location with a program that handles file:
+     URLs
+  2. fjo api version  (check the instance answers without one)
+  note: the instance or a proxy in front of it sets a redirect like this;
+        its administrator can say why.

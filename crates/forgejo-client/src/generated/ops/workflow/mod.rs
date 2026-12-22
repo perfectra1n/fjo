@@ -31,9 +31,9 @@ impl<'a> Workflow<'a> {
     ) -> Result<forgejo_model::DispatchWorkflowRun> {
         let req = Request::post(format!(
             "/repos/{}/{}/actions/workflows/{}/dispatches",
-            encode::seg(owner),
-            encode::seg(repo),
-            encode::seg(workflowfilename)
+            encode::seg(owner)?,
+            encode::seg(repo)?,
+            encode::seg(workflowfilename)?
         ))
         .scope("write:repository")
         .json_body(body)?;

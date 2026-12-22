@@ -38,13 +38,14 @@ use std::io::Write;
 
 use clap::Args as ClapArgs;
 use forgejo_client::Api;
-use forgejo_core::context::{RepoContext, RepoSource};
+use forgejo_core::config::Instance;
 use forgejo_core::error::FailedCheck;
-use forgejo_core::types::RepoSlug;
+use forgejo_core::types::{RepoRef, RepoSlug};
 use forgejo_core::{Error, ErrorKind, Result};
-use forgejo_model::{CombinedStatus, CommitStatus};
+use forgejo_model::{CombinedStatus, CommitStatus, CommitStatusState};
 
 use super::common;
+use crate::args::PrSelector;
 use crate::cmd::run_ref::parse_run_url;
 use crate::cmd::support;
 use crate::global::GlobalOpts;
@@ -74,7 +75,7 @@ Exit codes: 0 for passed or no checks, 1 for failed checks, 8 for pending checks
 pub struct Args {
     /// Pull request number, URL, or branch. Defaults to the branch you are on
     #[arg(value_name = "PR")]
-    pub pr: Option<String>,
+    pub pr: Option<PrSelector>,
 
     /// Open the pull request's checks in a browser
     #[arg(short = 'w', long)]
@@ -92,7 +93,7 @@ Without an argument, uses the pull request for the current branch.
 pub struct StatusArgs {
     /// Pull request number, URL, or branch. Defaults to the branch you are on
     #[arg(value_name = "PR")]
-    pub pr: Option<String>,
+    pub pr: Option<PrSelector>,
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
@@ -103,7 +104,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
         let api = support::api(&rt);
-        let found = common::find(&rt, globals, &api, args.pr.as_deref()).await?;
+        let found = common::find(&rt, globals, &api, args.pr.as_ref()).await?;
 
         if args.web {
             return support::open_web(&rt, &format!("{}/checks", found.pr.html_url));
@@ -124,18 +125,17 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 &status,
                 rt.term(),
                 &found,
-                false,
+                Hint { host: rt.host() },
                 &mut support::writer(globals)?,
                 &mut std::io::sink(),
             )?;
         } else {
-            let scoped = needs_repo_flag(rt.repo(globals).ok(), &found.slug);
             write_report(
                 None,
                 &status,
                 rt.term(),
                 &found,
-                scoped,
+                Hint { host: rt.host() },
                 &mut support::Sink::new(globals),
                 &mut crate::output::stderr(),
             )?;
@@ -143,7 +143,8 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 support::empty_note(rt.term(), "checks");
             }
         }
-        finish(verdict(&status), &found.slug, &found.pr.number.to_string(), &status)
+        let repo = RepoRef { host: Some(rt.host().key().into()), slug: found.slug.clone() };
+        finish(verdict(&status), &repo, &found.pr.number.to_string(), &status)
     })
 }
 
@@ -155,7 +156,7 @@ pub fn run_status(globals: &GlobalOpts, args: &StatusArgs) -> Result<()> {
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
         let api = support::api(&rt);
-        let found = common::find(&rt, globals, &api, args.pr.as_deref()).await?;
+        let found = common::find(&rt, globals, &api, args.pr.as_ref()).await?;
 
         let checks =
             status_for(&api, &found, !matches!(wanted, support::machine::Wanted::Machine(_))).await;
@@ -231,7 +232,7 @@ fn write_report(
     status: &CombinedStatus,
     term: &Term,
     found: &common::Found,
-    scoped: bool,
+    hint: Hint<'_>,
     out: &mut impl Write,
     err: &mut impl Write,
 ) -> Result<()> {
@@ -239,7 +240,7 @@ fn write_report(
         return m.render(support::to_value(status)?, term, out);
     }
     out.write_all(render(status, term).as_bytes())?;
-    let footer = footer(status, &found.slug, found.index(), scoped);
+    let footer = footer(status, hint, &found.slug, found.index());
     if term.tty {
         out.write_all(footer.as_bytes())?;
         out.flush()?;
@@ -267,12 +268,7 @@ async fn combined(api: &Api, slug: &RepoSlug, sha: &str) -> Result<CombinedStatu
     let query = forgejo_client::query::RepoGetCombinedStatusByRefQuery::default();
     match api.repo().get_combined_status_by_ref(&slug.owner, &slug.name, sha, &query).await {
         Ok(status) => Ok(status),
-        Err(e)
-            if matches!(
-                e.kind(),
-                ErrorKind::ResourceNotFound { .. } | ErrorKind::RouteNotFound { .. }
-            ) =>
-        {
+        Err(e) if e.is_not_found() => {
             Ok(CombinedStatus { sha: sha.to_owned(), ..CombinedStatus::default() })
         }
         Err(e) => Err(e),
@@ -300,10 +296,10 @@ pub fn verdict(status: &CombinedStatus) -> Verdict {
     }
     let mut pending = false;
     for check in &status.statuses {
-        match check.status.as_str() {
-            "failure" | "error" => return Verdict::Failed,
-            "pending" | "" => pending = true,
-            _ => {}
+        match tally(check) {
+            Tally::Failed => return Verdict::Failed,
+            Tally::Pending => pending = true,
+            Tally::Passed | Tally::Skipped => {}
         }
     }
     if pending { Verdict::Pending } else { Verdict::Passed }
@@ -323,17 +319,17 @@ pub fn verdict(status: &CombinedStatus) -> Verdict {
 /// check; the error's job is that the exit code comes from the one table in
 /// [`forgejo_core::ErrorKind::exit_code`], where a unit test can read it without spawning a
 /// process. This function used to end in `std::process::exit`, the last such call in the tree.
-fn finish(verdict: Verdict, slug: &RepoSlug, pr: &str, status: &CombinedStatus) -> Result<()> {
+fn finish(verdict: Verdict, repo: &RepoRef, pr: &str, status: &CombinedStatus) -> Result<()> {
     match verdict {
         // Nothing to wait for and nothing broken.
         Verdict::None | Verdict::Passed => Ok(()),
         Verdict::Pending => Err(Error::new(ErrorKind::ChecksPending {
-            slug: Some(slug.to_string()),
+            repo: Some(repo.clone()),
             pr: pr.to_owned(),
             pending: pending_names(status),
         })),
         Verdict::Failed => Err(Error::new(ErrorKind::ChecksFailed {
-            slug: Some(slug.to_string()),
+            repo: Some(repo.clone()),
             pr: pr.to_owned(),
             failed: failed_checks(status),
         })),
@@ -345,19 +341,14 @@ fn failed_checks(status: &CombinedStatus) -> Vec<FailedCheck> {
     status
         .statuses
         .iter()
-        .filter(|c| matches!(c.status.as_str(), "failure" | "error"))
+        .filter(|c| tally(c) == Tally::Failed)
         .map(|c| FailedCheck::new(display_name(c), Some(c.target_url.clone())))
         .collect()
 }
 
 /// The checks still running, by name — what `ChecksPending` prints under `still running`.
 fn pending_names(status: &CombinedStatus) -> Vec<String> {
-    status
-        .statuses
-        .iter()
-        .filter(|c| matches!(c.status.as_str(), "pending" | ""))
-        .map(display_name)
-        .collect()
+    status.statuses.iter().filter(|c| tally(c) == Tally::Pending).map(display_name).collect()
 }
 
 pub(crate) fn render(status: &CombinedStatus, term: &Term) -> String {
@@ -391,36 +382,38 @@ enum Tally {
     Skipped,
 }
 
+/// How one check counts. An empty status is Forgejo's "queued but not started", so it is pending.
 fn tally(check: &CommitStatus) -> Tally {
-    match check.status.as_str() {
-        "failure" | "error" => Tally::Failed,
-        "pending" | "" => Tally::Pending,
-        "skipped" => Tally::Skipped,
+    match &check.status {
+        CommitStatusState::Failure | CommitStatusState::Error => Tally::Failed,
+        CommitStatusState::Pending => Tally::Pending,
+        CommitStatusState::Unknown(s) if s.is_empty() => Tally::Pending,
+        // Forgejo posts it for a skipped Actions job; its specification leaves the word out.
+        CommitStatusState::Unknown(s) if s == "skipped" => Tally::Skipped,
         _ => Tally::Passed,
     }
 }
 
-/// Whether a `next:` hint has to carry `-R owner/name` to reach the same repository.
-///
-/// It does unless the repository the hint would resolve on its own — from the checkout, `git
-/// config` or `$FJO_REPO` — is the one the pull request lives in. `-R` itself does not survive
-/// into the next command, and a pull request named by URL can live anywhere.
-fn needs_repo_flag(context: Option<&RepoContext>, slug: &RepoSlug) -> bool {
-    context.is_none_or(|ctx| matches!(ctx.source, RepoSource::Flag) || !same_repo(&ctx.slug, slug))
+/// What the `next:` hint needs besides the pull request.
+#[derive(Debug, Clone, Copy)]
+struct Hint<'a> {
+    /// The instance the command talks to: a run on any other is not one `fjo ci` can follow,
+    /// and the hint names it with `--host`.
+    host: &'a Instance,
 }
 
-/// Whether a check is a Forgejo Actions run of `slug` — the only kind `fjo ci` can follow.
+/// Whether a check is a Forgejo Actions run of `slug` on `host` — the only kind `fjo ci` can
+/// follow.
 ///
 /// Parsed with the same function `RunRef` uses, so `pr checks` and `ci` cannot disagree about
 /// which URLs are runs. A run of a *different* repository (a fork's, or a reusable workflow
-/// elsewhere) is not this pull request's CI as `fjo ci <pr>` sees it.
-fn is_own_actions_run(check: &CommitStatus, slug: &RepoSlug) -> bool {
-    parse_run_url(&check.target_url).is_some_and(|u| same_repo(&u.slug, slug))
-}
-
-/// Forgejo's owner and repository names are case-insensitive: `Them/Proj` in a URL is `them/proj`.
-pub(super) fn same_repo(a: &RepoSlug, b: &RepoSlug) -> bool {
-    a.owner.eq_ignore_ascii_case(&b.owner) && a.name.eq_ignore_ascii_case(&b.name)
+/// elsewhere) is not this pull request's CI as `fjo ci <pr>` sees it, and neither is a run of
+/// the same `owner/name` on another instance, which `fjo ci` would look up here as some other
+/// run.
+fn is_own_actions_run(check: &CommitStatus, host: &Instance, slug: &RepoSlug) -> bool {
+    parse_run_url(&check.target_url)
+        .and_then(|u| u.on(host).ok())
+        .is_some_and(|u| u.slug.same_repo(slug))
 }
 
 /// What the human view prints after the table: the summary line and, when `fjo ci` can help,
@@ -433,7 +426,8 @@ pub(super) fn same_repo(a: &RepoSlug, b: &RepoSlug) -> bool {
 ///
 /// The hint is only for checks posted by this repository's Actions. A failure from external CI
 /// has nothing `fjo ci logs` could print, and pointing at it would send someone to an empty page.
-fn footer(status: &CombinedStatus, slug: &RepoSlug, pr: i64, scoped: bool) -> String {
+fn footer(status: &CombinedStatus, hint: Hint<'_>, slug: &RepoSlug, pr: i64) -> String {
+    let Hint { host } = hint;
     if status.statuses.is_empty() {
         return String::new();
     }
@@ -447,7 +441,7 @@ fn footer(status: &CombinedStatus, slug: &RepoSlug, pr: i64, scoped: bool) -> St
             Tally::Pending => pending += 1,
             Tally::Skipped => skipped += 1,
         }
-        let own = is_own_actions_run(check, slug);
+        let own = is_own_actions_run(check, host, slug);
         actions_failed |= own && t == Tally::Failed;
         actions_pending |= own && t == Tally::Pending;
     }
@@ -460,8 +454,17 @@ fn footer(status: &CombinedStatus, slug: &RepoSlug, pr: i64, scoped: bool) -> St
     } else {
         return out;
     };
-    let scope = if scoped { format!(" -R {slug}") } else { String::new() };
-    out.push_str(&format!("next: fjo ci {verb} {pr}{scope}\n"));
+    // `--host`, as saved, and `-R`, always, as the `ChecksFailed`/`ChecksPending` advice under
+    // it names them: one rule for both, and a command that reaches this pull request from
+    // wherever it is pasted.
+    let next = forgejo_core::error::render::ci_command(
+        verb,
+        Some(&pr.to_string()),
+        None,
+        Some(&host.to_string()),
+        Some(slug),
+    );
+    out.push_str(&format!("next: {next}\n"));
     out
 }
 
@@ -472,20 +475,18 @@ fn display_name(check: &CommitStatus) -> String {
 
 /// The state as a word `autocolor` recognises.
 fn state_word(check: &CommitStatus) -> String {
-    match check.status.as_str() {
+    match tally(check) {
         // An empty status is Forgejo's "queued but not started", and printing nothing there makes
         // the row look truncated.
-        "" => "pending".to_owned(),
-        other => other.to_owned(),
+        Tally::Pending => CommitStatusState::Pending.to_string(),
+        Tally::Passed | Tally::Failed | Tally::Skipped => check.status.to_string(),
     }
 }
 
 fn summary(status: &CombinedStatus) -> String {
     let total = status.statuses.len();
-    let failed =
-        status.statuses.iter().filter(|c| matches!(c.status.as_str(), "failure" | "error")).count();
-    let pending =
-        status.statuses.iter().filter(|c| matches!(c.status.as_str(), "pending" | "")).count();
+    let failed = status.statuses.iter().filter(|c| tally(c) == Tally::Failed).count();
+    let pending = status.statuses.iter().filter(|c| tally(c) == Tally::Pending).count();
     match verdict(status) {
         Verdict::None => "none configured".to_owned(),
         Verdict::Passed => format!("all {total} passed"),
@@ -562,15 +563,15 @@ mod tests {
         let pending = status(vec![check("build", "pending"), check("test", "success")]);
         assert_eq!(verdict(&pending), Verdict::Pending);
 
-        let err = finish(Verdict::Pending, &RepoSlug::new("them", "proj"), "42", &pending)
+        let err = finish(Verdict::Pending, &repo(), "42", &pending)
             .expect_err("pending checks are not a success");
         assert_eq!(err.exit_code(), 8, "gh's code for `still running`");
         assert_eq!(EXIT_PENDING, 8, "and the constant this module documents agrees");
 
-        let ErrorKind::ChecksPending { slug, pr, pending } = err.kind() else {
+        let ErrorKind::ChecksPending { repo: named, pr, pending } = err.kind() else {
             panic!("pending checks must not be reported as a rate limit: {:?}", err.kind())
         };
-        assert_eq!(slug.as_deref(), Some("them/proj"));
+        assert_eq!(named.as_ref(), Some(&repo()));
         assert_eq!(pr, "42");
         // Only the ones actually still running: naming a check that already passed would send
         // someone looking at the wrong job.
@@ -592,12 +593,12 @@ mod tests {
         let red = status(vec![check("build", "success"), check("test", "error")]);
         assert_eq!(verdict(&red), Verdict::Failed);
 
-        let err = finish(Verdict::Failed, &RepoSlug::new("them", "proj"), "42", &red).unwrap_err();
+        let err = finish(Verdict::Failed, &repo(), "42", &red).unwrap_err();
         assert_eq!(err.exit_code(), EXIT_FAILED, "gh exits 1 for a failed check");
-        let ErrorKind::ChecksFailed { slug, pr, failed } = &*err.kind else {
+        let ErrorKind::ChecksFailed { repo: named, pr, failed } = &*err.kind else {
             panic!("a failed check must be ChecksFailed, not {:?}", err.kind())
         };
-        assert_eq!(slug.as_deref(), Some("them/proj"));
+        assert_eq!(named.as_ref(), Some(&repo()));
         assert_eq!(pr, "42");
         // Only the ones that actually failed: naming a check that passed sends someone to the
         // wrong job, exactly as it would for `ChecksPending`.
@@ -611,7 +612,7 @@ mod tests {
     fn a_pull_request_with_no_ci_is_not_a_failure_and_not_pending() {
         let none = status(Vec::new());
         assert_eq!(verdict(&none), Verdict::None);
-        let slug = RepoSlug::new("them", "proj");
+        let slug = repo();
         assert!(finish(Verdict::None, &slug, "42", &none).is_ok(), "no checks must exit 0");
         assert!(
             finish(Verdict::Passed, &slug, "42", &status(vec![check("build", "success")])).is_ok(),
@@ -684,6 +685,16 @@ mod tests {
         }
     }
 
+    /// `them/proj` on [`host`], as `finish` is handed it.
+    fn repo() -> RepoRef {
+        RepoRef { host: Some(host().key().into()), slug: RepoSlug::new("them", "proj") }
+    }
+
+    /// The instance the pull request is on.
+    fn host() -> Instance {
+        Instance::alone("forgejo.example.org").expect("a host")
+    }
+
     fn found() -> common::Found {
         common::Found {
             slug: RepoSlug::new("them", "proj"),
@@ -696,16 +707,17 @@ mod tests {
 
     /// The human view exactly as `pr checks` writes it to a terminal (no colour): stdout, and
     /// stderr, which must stay empty there.
-    fn human(s: &CombinedStatus, scoped: bool) -> String {
-        let (out, err) = streams(s, &Term::tty(120), scoped);
+    fn human(s: &CombinedStatus) -> String {
+        let (out, err) = streams(s, &Term::tty(120));
         assert_eq!(err, "", "on a terminal the summary and hint belong on stdout");
         out
     }
 
     /// `(stdout, stderr)` of the human path under `term`.
-    fn streams(s: &CombinedStatus, term: &Term, scoped: bool) -> (String, String) {
+    fn streams(s: &CombinedStatus, term: &Term) -> (String, String) {
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        write_report(None, s, term, &found(), scoped, &mut out, &mut err).unwrap();
+        let hint = Hint { host: &host() };
+        write_report(None, s, term, &found(), hint, &mut out, &mut err).unwrap();
         (String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
     }
 
@@ -719,7 +731,7 @@ mod tests {
             actions("ci / test", "failure", 6442),
             check("lint", "pending"),
         ]);
-        let (out, err) = streams(&s, &Term::piped(), false);
+        let (out, err) = streams(&s, &Term::piped());
         assert_eq!(
             out,
             render(&s, &Term::piped()),
@@ -736,7 +748,7 @@ mod tests {
     #[test]
     fn piped_all_green_puts_only_the_summary_on_stderr() {
         let s = status(vec![check("lint", "success")]);
-        let (out, err) = streams(&s, &Term::piped(), false);
+        let (out, err) = streams(&s, &Term::piped());
         assert_eq!(out, render(&s, &Term::piped()));
         assert_eq!(err, "1 passed, 0 failed, 0 pending, 0 skipped\n");
     }
@@ -751,7 +763,7 @@ mod tests {
             check("external", "pending"),
             check("docs", "skipped"),
         ]);
-        insta::assert_snapshot!(human(&s, false));
+        insta::assert_snapshot!(human(&s));
     }
 
     #[test]
@@ -761,7 +773,7 @@ mod tests {
             actions("ci / test", "pending", 6442),
             actions("ci / queued", "", 6443),
         ]);
-        insta::assert_snapshot!(human(&s, false));
+        insta::assert_snapshot!(human(&s));
     }
 
     /// Bug this prevents: `next: fjo ci logs 42` for a failure posted by external CI, which has
@@ -772,9 +784,33 @@ mod tests {
         let mut elsewhere = actions("fork / test", "failure", 7);
         elsewhere.target_url = "https://forgejo.example.org/someone/fork/actions/runs/7".to_owned();
         let s = status(vec![check("jenkins", "failure"), elsewhere, check("lint", "success")]);
-        let out = human(&s, false);
+        let out = human(&s);
         assert!(!out.contains("next:"), "external CI has nothing for fjo ci to show: {out}");
         insta::assert_snapshot!(out);
+    }
+
+    /// Bug this prevents: a failed run of `them/proj` on another instance read as a run of this
+    /// pull request's `them/proj`, and a `next: fjo ci logs` hint that would look its id up
+    /// here, where it is some other run. A full URL on this instance is still this one's run.
+    #[test]
+    fn a_run_on_another_instance_is_not_this_pull_requests_ci() {
+        for (url, own) in [
+            ("https://other.example/them/proj/actions/runs/7", false),
+            ("//other.example/them/proj/actions/runs/7", false),
+            ("https://forgejo.example.org:3000/them/proj/actions/runs/7", false),
+            ("https://FORGEJO.example.org:443/them/proj/actions/runs/7", true),
+            ("/them/proj/actions/runs/7", true),
+        ] {
+            let mut c = actions("ci / test", "failure", 7);
+            c.target_url = url.to_owned();
+            assert_eq!(
+                is_own_actions_run(&c, &host(), &RepoSlug::new("them", "proj")),
+                own,
+                "{url}"
+            );
+            let out = human(&status(vec![c]));
+            assert_eq!(out.contains("next: fjo ci logs 42"), own, "{url}: {out}");
+        }
     }
 
     #[test]
@@ -784,39 +820,39 @@ mod tests {
             check("lint", "success"),
             check("style", "warning"),
         ]);
-        let out = human(&s, false);
+        let out = human(&s);
         assert!(!out.contains("next:"));
         insta::assert_snapshot!(out);
     }
 
     /// A failure outranks a pending sibling, as it does in [`verdict`]: watching a run whose
-    /// sibling already failed is a wait that ends red.
+    /// sibling already failed is a wait that ends red. The hint carries `-R` with the host, as
+    /// saved, or it reaches whichever host the place it is pasted in does.
     #[test]
-    fn logs_outranks_watch_and_the_hint_carries_the_repo_when_it_must() {
+    fn logs_outranks_watch_and_the_hint_carries_the_repo() {
         let s = status(vec![actions("a", "pending", 1), actions("b", "error", 2)]);
-        let out = human(&s, true);
-        assert!(out.ends_with("next: fjo ci logs 42 -R them/proj\n"), "{out}");
+        let out = human(&s);
+        assert!(
+            out.ends_with("next: fjo ci logs 42 --host forgejo.example.org -R them/proj\n"),
+            "{out}"
+        );
     }
 
-    /// `-R` survives into the hint exactly when the hint would otherwise land somewhere else: the
-    /// repository came from `-R`, there was none to infer, or the pull request was named by a URL
-    /// for a different repository than the checkout's.
+    /// Bug this prevents: inside the checkout, `next: fjo ci logs 42` above a failure whose
+    /// advice says `fjo ci logs 42 --host forgejo.example.org -R them/proj` — two rules for one
+    /// command, and the bare one reaches whichever repository the place it is pasted in names.
+    /// The `next:` line always carries `--host` and `-R`, as the advice under it does.
     #[test]
-    fn the_hint_names_the_repo_only_when_it_was_not_inferred() {
-        let here = RepoSlug::new("them", "proj");
-        let ctx = |source| RepoContext {
-            host: forgejo_core::config::HostKey::parse("forgejo.example.org").unwrap(),
-            login: None,
-            slug: here.clone(),
-            source,
-        };
-        let remote = ctx(RepoSource::Remote { remote: "origin".to_owned(), score: 3 });
-        assert!(!needs_repo_flag(Some(&remote), &here));
-        assert!(!needs_repo_flag(Some(&remote), &RepoSlug::new("Them", "Proj")));
-        assert!(!needs_repo_flag(Some(&ctx(RepoSource::Env { var: "FJO_REPO" })), &here));
-        assert!(needs_repo_flag(Some(&ctx(RepoSource::Flag)), &here));
-        assert!(needs_repo_flag(Some(&remote), &RepoSlug::new("someone", "else")));
-        assert!(needs_repo_flag(None, &here));
+    fn the_hint_and_the_failure_under_it_name_the_same_command() {
+        let s = status(vec![actions("ci / test", "failure", 6442)]);
+        let out = human(&s);
+        let next = out.lines().find_map(|l| l.strip_prefix("next: ")).expect("a next: line");
+        assert_eq!(next, "fjo ci logs 42 --host forgejo.example.org -R them/proj");
+        let repo = RepoRef { host: Some(host().key().into()), slug: found().slug };
+        let err = finish(verdict(&s), &repo, "42", &s).unwrap_err();
+        let advice =
+            forgejo_core::error::render::render(&err, forgejo_core::error::render::Color::Never);
+        assert!(advice.lines().any(|l| l.trim() == next), "{advice}");
     }
 
     /// `--json` is a contract with scripts: the summary line and the hint are human output, and
@@ -833,8 +869,16 @@ mod tests {
 
         let mut via_report = Vec::new();
         let mut err = Vec::new();
-        write_report(Some(&triad), &s, &Term::piped(), &found(), true, &mut via_report, &mut err)
-            .unwrap();
+        write_report(
+            Some(&triad),
+            &s,
+            &Term::piped(),
+            &found(),
+            Hint { host: &host() },
+            &mut via_report,
+            &mut err,
+        )
+        .unwrap();
         assert!(err.is_empty(), "--json writes no summary or hint to stderr either");
         let mut before = Vec::new();
         triad.render(support::to_value(&s).unwrap(), &Term::piped(), &mut before).unwrap();
@@ -847,10 +891,7 @@ mod tests {
     /// No checks keeps printing nothing on stdout: the "no checks" note is stderr's job.
     #[test]
     fn no_checks_prints_no_summary() {
-        assert_eq!(human(&status(Vec::new()), true), "");
-        assert_eq!(
-            streams(&status(Vec::new()), &Term::piped(), true),
-            (String::new(), String::new())
-        );
+        assert_eq!(human(&status(Vec::new())), "");
+        assert_eq!(streams(&status(Vec::new()), &Term::piped()), (String::new(), String::new()));
     }
 }

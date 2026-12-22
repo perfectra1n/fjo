@@ -19,8 +19,8 @@ impl super::Issue<'_> {
     ) -> Result<forgejo_model::WatchInfo> {
         let req = Request::get(format!(
             "/repos/{}/{}/issues/{}/subscriptions/check",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             index
         ))
         .scope("read:issue");
@@ -38,8 +38,8 @@ impl super::Issue<'_> {
     ) -> Result<()> {
         let req = Request::delete(format!(
             "/repos/{}/{}/issues/{}/labels",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             index
         ))
         .scope("write:issue")
@@ -58,8 +58,8 @@ impl super::Issue<'_> {
     ) -> Result<forgejo_model::Comment> {
         let req = Request::post(format!(
             "/repos/{}/{}/issues/{}/comments",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             index
         ))
         .scope("write:issue")
@@ -77,7 +77,7 @@ impl super::Issue<'_> {
         body: &forgejo_model::CreateIssueOption,
     ) -> Result<forgejo_model::Issue> {
         let req =
-            Request::post(format!("/repos/{}/{}/issues", encode::seg(owner), encode::seg(repo)))
+            Request::post(format!("/repos/{}/{}/issues", encode::seg(owner)?, encode::seg(repo)?))
                 .scope("write:issue")
                 .json_body(body)?;
         self.client.json(req).await
@@ -98,8 +98,8 @@ impl super::Issue<'_> {
         let req = query.apply(
             Request::post(format!(
                 "/repos/{}/{}/issues/{}/assets",
-                encode::seg(owner),
-                encode::seg(repo),
+                encode::seg(owner)?,
+                encode::seg(repo)?,
                 index
             ))
             .scope("write:issue")
@@ -120,8 +120,8 @@ impl super::Issue<'_> {
     ) -> Result<forgejo_model::Issue> {
         let req = Request::post(format!(
             "/repos/{}/{}/issues/{}/blocks",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             index
         ))
         .scope("write:issue")
@@ -144,8 +144,8 @@ impl super::Issue<'_> {
         let req = query.apply(
             Request::post(format!(
                 "/repos/{}/{}/issues/comments/{}/assets",
-                encode::seg(owner),
-                encode::seg(repo),
+                encode::seg(owner)?,
+                encode::seg(repo)?,
                 id
             ))
             .scope("write:issue")
@@ -166,8 +166,8 @@ impl super::Issue<'_> {
     ) -> Result<forgejo_model::Issue> {
         let req = Request::post(format!(
             "/repos/{}/{}/issues/{}/dependencies",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             index
         ))
         .scope("write:issue")
@@ -184,7 +184,7 @@ impl super::Issue<'_> {
         body: &forgejo_model::CreateLabelOption,
     ) -> Result<forgejo_model::Label> {
         let req =
-            Request::post(format!("/repos/{}/{}/labels", encode::seg(owner), encode::seg(repo)))
+            Request::post(format!("/repos/{}/{}/labels", encode::seg(owner)?, encode::seg(repo)?))
                 .scope("write:issue")
                 .json_body(body)?;
         self.client.json(req).await
@@ -200,8 +200,8 @@ impl super::Issue<'_> {
     ) -> Result<forgejo_model::Milestone> {
         let req = Request::post(format!(
             "/repos/{}/{}/milestones",
-            encode::seg(owner),
-            encode::seg(repo)
+            encode::seg(owner)?,
+            encode::seg(repo)?
         ))
         .scope("write:issue")
         .json_body(body)?;

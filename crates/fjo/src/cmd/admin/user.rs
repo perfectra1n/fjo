@@ -35,11 +35,12 @@
 
 use clap::{Args as ClapArgs, Subcommand};
 use forgejo_client::Api;
-use forgejo_client::forgejo_model::{CreateUserOption, User};
+use forgejo_client::forgejo_model::{CreateUserOption, User, VisibilityMode};
 use forgejo_core::error::Result;
 use forgejo_core::http::{Request, encode};
 use serde_json::{Map, Value};
 
+use crate::args::{UserArg, UserSort, YesArg, open_enum};
 use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
 use crate::output::Table;
@@ -110,14 +111,14 @@ pub struct List {
     pub two_factor: bool,
 
     /// Ordering: oldest, newest, alphabetically, reversealphabetically, recentupdate, leastupdate
-    #[arg(long, value_name = "ORDER")]
-    pub sort: Option<String>,
+    #[arg(long, value_name = "ORDER", value_parser = open_enum::<UserSort>(), hide_possible_values = true)]
+    pub sort: Option<UserSort>,
 }
 
 #[derive(Debug, ClapArgs)]
 pub struct Create {
     /// The account name people will type
-    #[arg(value_name = "USERNAME")]
+    #[arg(value_name = "USERNAME", value_parser = crate::args::account_name)]
     pub username: String,
 
     /// The account's email address; Forgejo requires one and refuses duplicates
@@ -153,8 +154,8 @@ pub struct Create {
     pub send_notify: bool,
 
     /// Profile visibility: public, limited or private
-    #[arg(long, value_name = "MODE")]
-    pub visibility: Option<String>,
+    #[arg(long, value_name = "MODE", value_parser = open_enum::<VisibilityMode>(), hide_possible_values = true)]
+    pub visibility: Option<VisibilityMode>,
 
     /// Authentication source id, for an externally authenticated account
     #[arg(long, value_name = "ID")]
@@ -168,7 +169,7 @@ pub struct Create {
 #[derive(Debug, ClapArgs)]
 pub struct Edit {
     #[arg(value_name = "USERNAME")]
-    pub username: String,
+    pub username: UserArg,
 
     /// Grant site administrator
     #[arg(long, conflicts_with = "no_admin")]
@@ -219,8 +220,8 @@ pub struct Edit {
     pub max_repo_creation: Option<i64>,
 
     /// Profile visibility: public, limited or private
-    #[arg(long, value_name = "MODE")]
-    pub visibility: Option<String>,
+    #[arg(long, value_name = "MODE", value_parser = open_enum::<VisibilityMode>(), hide_possible_values = true)]
+    pub visibility: Option<VisibilityMode>,
 
     /// Free-text description on the profile
     #[arg(long, value_name = "TEXT")]
@@ -238,15 +239,14 @@ pub struct Edit {
 #[derive(Debug, ClapArgs)]
 pub struct Delete {
     #[arg(value_name = "USERNAME")]
-    pub username: String,
+    pub username: UserArg,
 
     /// Also delete everything the account owns: repositories, packages, comments
     #[arg(long)]
     pub purge: bool,
 
-    /// Skip the confirmation
-    #[arg(long)]
-    pub yes: bool,
+    #[command(flatten)]
+    pub yes: YesArg,
 }
 
 pub fn op(cmd: &Cmd) -> &'static str {
@@ -281,7 +281,7 @@ async fn list(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, args: &List)
         q = q.with_is_2_fa_enabled(true);
     }
     if let Some(s) = &args.sort {
-        q = q.with_sort(s);
+        q = q.with_sort(s.as_str());
     }
 
     let window = support::Window::new(globals);
@@ -329,7 +329,7 @@ async fn create(api: &Api, emit: &mut Emit<'_>, args: &Create) -> Result<()> {
         send_notify: Some(args.send_notify),
         source_id: args.source_id,
         username: args.username.clone(),
-        visibility: args.visibility.clone(),
+        visibility: args.visibility.as_ref().map(ToString::to_string),
     };
 
     let mut user = api.admin().create_user(&body).await?;
@@ -354,22 +354,24 @@ async fn edit(api: &Api, emit: &mut Emit<'_>, args: &Edit) -> Result<()> {
         )));
     }
     let changed: Vec<&str> = patch.keys().map(String::as_str).collect();
-    let user = send_patch(api, &args.username, patch.clone()).await?;
+    let username = args.username.resolve(api).await?;
+    let user = send_patch(api, &username, patch.clone()).await?;
     emit.done(&format!("updated {} ({})", user.login, changed.join(", ")));
     emit.one(&user, |t| detail(t, &user))
 }
 
 async fn delete(api: &Api, emit: &mut Emit<'_>, args: &Delete) -> Result<()> {
+    let username = args.username.resolve(api).await?;
     let what = if args.purge {
-        format!("delete {} and everything it owns — there is no undo", args.username)
+        format!("delete {username} and everything it owns — there is no undo")
     } else {
-        format!("delete the account {}", args.username)
+        format!("delete the account {username}")
     };
-    support::confirm_term(emit.term(), args.yes, &what)?;
+    support::confirm_term(emit.term(), args.yes.given(), &what)?;
 
     let q = forgejo_client::query::AdminDeleteUserQuery::default().with_purge(args.purge);
-    api.admin().delete_user(&args.username, &q).await?;
-    emit.done(&format!("deleted {}", args.username));
+    api.admin().delete_user(&username, &q).await?;
+    emit.done(&format!("deleted {username}"));
     Ok(())
 }
 
@@ -393,16 +395,16 @@ fn patch_from(args: &Edit) -> Map<String, Value> {
         p.insert("must_change_password".to_owned(), Value::Bool(true));
     }
     for (key, value) in [
-        ("email", &args.email),
-        ("full_name", &args.full_name),
-        ("password", &args.password),
-        ("visibility", &args.visibility),
-        ("description", &args.description),
-        ("location", &args.location),
-        ("website", &args.website),
+        ("email", args.email.as_deref()),
+        ("full_name", args.full_name.as_deref()),
+        ("password", args.password.as_deref()),
+        ("visibility", args.visibility.as_ref().map(VisibilityMode::as_str)),
+        ("description", args.description.as_deref()),
+        ("location", args.location.as_deref()),
+        ("website", args.website.as_deref()),
     ] {
         if let Some(v) = value {
-            p.insert(key.to_owned(), Value::String(v.clone()));
+            p.insert(key.to_owned(), Value::String(v.to_owned()));
         }
     }
     if let Some(n) = args.max_repo_creation {
@@ -413,12 +415,12 @@ fn patch_from(args: &Edit) -> Map<String, Value> {
 
 /// The path the generated `Admin::edit_user` builds. Pinned by a test against the real method, so
 /// a spec change that moves the route cannot leave this behind.
-fn edit_path(username: &str) -> String {
-    format!("/admin/users/{}", encode::seg(username))
+fn edit_path(username: &str) -> Result<String> {
+    Ok(format!("/admin/users/{}", encode::seg(username)?))
 }
 
 async fn send_patch(api: &Api, username: &str, patch: Map<String, Value>) -> Result<User> {
-    let req = Request::patch(edit_path(username)).json_body(&Value::Object(patch))?;
+    let req = Request::patch(edit_path(username)?).json_body(&Value::Object(patch))?;
     api.client().json(req).await
 }
 
@@ -479,7 +481,7 @@ mod tests {
 
     fn blank_edit(username: &str) -> Edit {
         Edit {
-            username: username.to_owned(),
+            username: username.parse::<UserArg>().unwrap(),
             admin: false,
             no_admin: false,
             activate: false,
@@ -554,7 +556,7 @@ mod tests {
         everything.email = Some("a@b".into());
         everything.full_name = Some("A".into());
         everything.password = Some("p".into());
-        everything.visibility = Some("private".into());
+        everything.visibility = Some(VisibilityMode::Private);
         everything.description = Some("d".into());
         everything.location = Some("l".into());
         everything.website = Some("w".into());

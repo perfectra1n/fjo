@@ -34,11 +34,9 @@ impl<'a> Notify<'a> {
         &self,
         query: &crate::query::NotifyGetListQuery,
     ) -> ItemStream<forgejo_model::NotificationThread> {
-        let req = crate::stream_request(
-            query.apply(Request::get("/notifications").scope("read:notification")),
-            "page",
-        );
-        self.client.items(req)
+        crate::items(self.client, "page", || {
+            Ok(query.apply(Request::get("/notifications").scope("read:notification")))
+        })
     }
     /// List users's notification threads
     ///
@@ -75,18 +73,16 @@ impl<'a> Notify<'a> {
         repo: &str,
         query: &crate::query::NotifyGetRepoListQuery,
     ) -> ItemStream<forgejo_model::NotificationThread> {
-        let req = crate::stream_request(
-            query.apply(
+        crate::items(self.client, "page", || {
+            Ok(query.apply(
                 Request::get(format!(
                     "/repos/{}/{}/notifications",
-                    encode::seg(owner),
-                    encode::seg(repo)
+                    encode::seg(owner)?,
+                    encode::seg(repo)?
                 ))
                 .scope("read:notification"),
-            ),
-            "page",
-        );
-        self.client.items(req)
+            ))
+        })
     }
     /// List users's notification threads on a specific repo
     ///
@@ -106,8 +102,8 @@ impl<'a> Notify<'a> {
             query.apply(
                 Request::get(format!(
                     "/repos/{}/{}/notifications",
-                    encode::seg(owner),
-                    encode::seg(repo)
+                    encode::seg(owner)?,
+                    encode::seg(repo)?
                 ))
                 .scope("read:notification"),
             ),
@@ -155,8 +151,8 @@ impl<'a> Notify<'a> {
         let req = query.apply(
             Request::put(format!(
                 "/repos/{}/{}/notifications",
-                encode::seg(owner),
-                encode::seg(repo)
+                encode::seg(owner)?,
+                encode::seg(repo)?
             ))
             .scope("write:notification"),
         );

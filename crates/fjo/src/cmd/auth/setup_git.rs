@@ -8,8 +8,8 @@ use std::io::Write;
 use std::process::Command;
 
 use clap::Args as ClapArgs;
-use forgejo_core::config::{HostEntry, Hosts};
-use forgejo_core::dry_run::{Withheld, WithheldCommand};
+use forgejo_core::config::{HostEntry, HostPart, Hosts};
+use forgejo_core::dry_run::{Withheld, WithheldCommand, shell_word};
 use forgejo_core::error::Result;
 
 use super::common::Setup;
@@ -107,8 +107,11 @@ pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
 /// `example.org/b` are indistinguishable to the helper, which then answers nothing. The one at
 /// the root needs it as much as the others once there are others, whichever was set up first.
 fn needing_the_path<'a>(hosts: &'a Hosts, entry: &'a HostEntry) -> Vec<&'a str> {
-    let mut sharing = hosts.hosts().iter().filter(|h| h.name.authority() == entry.name.authority());
-    let is_root = |h: &HostEntry| h.name.subpath().is_empty();
+    let here = entry.name.as_read();
+    let mut sharing =
+        hosts.hosts().iter().filter(|h| h.name.same_host(here.authority(), HostPart::Authority));
+    // As the helper reads a saved name: `https://h.example/` has no subpath.
+    let is_root = |h: &HostEntry| h.name.as_read().subpath().is_empty();
     if is_root(entry) {
         return if sharing.count() > 1 { vec![&entry.url] } else { Vec::new() };
     }
@@ -128,13 +131,12 @@ fn helper_command() -> Result<String> {
             "cannot find the fjo executable path for the Git credential helper: {e}"
         ))
     })?;
-    let path = exe.display().to_string();
-    // git runs the value through a shell, so a path with a space in it needs quoting. Single
-    // quotes with the usual `'\''` escape, which is safe for every byte a path can hold.
-    if path.contains(['\'', ' ', '"', '$', '\\']) {
-        return Ok(format!("!'{}' auth git-credential", path.replace('\'', r"'\''")));
-    }
-    Ok(format!("!{path} auth git-credential"))
+    Ok(helper_for(&exe.display().to_string()))
+}
+
+/// git runs the value through a shell, so the path is quoted for one.
+fn helper_for(exe: &str) -> String {
+    format!("!{} auth git-credential", shell_word(exe))
 }
 
 /// `git config --global` has no equivalent on [`forgejo_core::context::GitCtx`], which exposes
@@ -175,18 +177,11 @@ mod tests {
     /// `credential helper '!/Users/a' not found` and nobody connects that to the space in
     /// `/Users/a b/bin/fjo`.
     #[test]
-    fn a_path_with_a_space_is_quoted() {
-        // Exercised through the same expression the function uses, because `current_exe` cannot
-        // be made to contain a space from inside a test.
-        let quote = |path: &str| {
-            if path.contains(['\'', ' ', '"', '$', '\\']) {
-                format!("!'{}' auth git-credential", path.replace('\'', r"'\''"))
-            } else {
-                format!("!{path} auth git-credential")
-            }
-        };
-        assert_eq!(quote("/a b/fjo"), "!'/a b/fjo' auth git-credential");
-        assert_eq!(quote("/a/fjo"), "!/a/fjo auth git-credential");
-        assert_eq!(quote("/it's/fjo"), r"!'/it'\''s/fjo' auth git-credential");
+    fn a_path_a_shell_would_split_is_quoted() {
+        assert_eq!(helper_for("/a b/fjo"), "!'/a b/fjo' auth git-credential");
+        assert_eq!(helper_for("/a/fjo"), "!/a/fjo auth git-credential");
+        assert_eq!(helper_for("/it's/fjo"), r"!'/it'\''s/fjo' auth git-credential");
+        assert_eq!(helper_for("/r&d (old)/fjo"), "!'/r&d (old)/fjo' auth git-credential");
+        assert_eq!(helper_for("/r&d/fjo"), "!'/r&d/fjo' auth git-credential");
     }
 }

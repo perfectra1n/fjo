@@ -19,8 +19,8 @@ impl super::Repo<'_> {
     ) -> Result<()> {
         let req = Request::delete(format!(
             "/repos/{}/{}/pulls/{}/merge",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             index
         ))
         .scope("write:repository");
@@ -36,7 +36,7 @@ impl super::Repo<'_> {
         body: &forgejo_model::CreatePullRequestOption,
     ) -> Result<forgejo_model::PullRequest> {
         let req =
-            Request::post(format!("/repos/{}/{}/pulls", encode::seg(owner), encode::seg(repo)))
+            Request::post(format!("/repos/{}/{}/pulls", encode::seg(owner)?, encode::seg(repo)?))
                 .scope("write:repository")
                 .json_body(body)?;
         self.client.json(req).await
@@ -53,8 +53,8 @@ impl super::Repo<'_> {
     ) -> Result<forgejo_model::PullReview> {
         let req = Request::post(format!(
             "/repos/{}/{}/pulls/{}/reviews",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             index
         ))
         .scope("write:repository")
@@ -74,8 +74,8 @@ impl super::Repo<'_> {
     ) -> Result<forgejo_model::PullReviewComment> {
         let req = Request::post(format!(
             "/repos/{}/{}/pulls/{}/reviews/{}/comments",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             index,
             id
         ))
@@ -95,8 +95,8 @@ impl super::Repo<'_> {
     ) -> Result<Vec<forgejo_model::PullReview>> {
         let req = Request::post(format!(
             "/repos/{}/{}/pulls/{}/requested_reviewers",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             index
         ))
         .scope("write:repository")
@@ -119,8 +119,8 @@ impl super::Repo<'_> {
     ) -> Result<()> {
         let req = Request::delete(format!(
             "/repos/{}/{}/pulls/{}/reviews/{}",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             index,
             id
         ))
@@ -140,8 +140,8 @@ impl super::Repo<'_> {
     ) -> Result<()> {
         let req = Request::delete(format!(
             "/repos/{}/{}/pulls/{}/reviews/{}/comments/{}",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             index,
             id,
             comment
@@ -161,8 +161,8 @@ impl super::Repo<'_> {
     ) -> Result<()> {
         let req = Request::delete(format!(
             "/repos/{}/{}/pulls/{}/requested_reviewers",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             index
         ))
         .scope("write:repository")
@@ -182,8 +182,8 @@ impl super::Repo<'_> {
     ) -> Result<forgejo_model::PullReview> {
         let req = Request::post(format!(
             "/repos/{}/{}/pulls/{}/reviews/{}/dismissals",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             index,
             id
         ))
@@ -205,10 +205,10 @@ impl super::Repo<'_> {
         let req = query.apply(
             Request::get(format!(
                 "/repos/{}/{}/pulls/{}.{}",
-                encode::seg(owner),
-                encode::seg(repo),
+                encode::seg(owner)?,
+                encode::seg(repo)?,
                 index,
-                encode::seg(diff_type)
+                encode::seg(diff_type)?
             ))
             .scope("read:repository")
             .accept(Accept::Text),
@@ -228,8 +228,8 @@ impl super::Repo<'_> {
     ) -> Result<forgejo_model::PullRequest> {
         let req = Request::patch(format!(
             "/repos/{}/{}/pulls/{}",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             index
         ))
         .scope("write:repository")
@@ -247,8 +247,8 @@ impl super::Repo<'_> {
     ) -> Result<forgejo_model::PullRequest> {
         let req = Request::get(format!(
             "/repos/{}/{}/pulls/{}",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             index
         ))
         .scope("read:repository");
@@ -266,10 +266,10 @@ impl super::Repo<'_> {
     ) -> Result<forgejo_model::PullRequest> {
         let req = Request::get(format!(
             "/repos/{}/{}/pulls/{}/{}",
-            encode::seg(owner),
-            encode::seg(repo),
-            encode::seg(base),
-            encode::seg(head)
+            encode::seg(owner)?,
+            encode::seg(repo)?,
+            encode::seg(base)?,
+            encode::seg(head)?
         ))
         .scope("read:repository");
         self.client.json(req).await
@@ -292,19 +292,17 @@ impl super::Repo<'_> {
         index: i64,
         query: &crate::query::RepoGetPullRequestCommitsQuery,
     ) -> ItemStream<forgejo_model::Commit> {
-        let req = crate::stream_request(
-            query.apply(
+        crate::items(self.client, "page", || {
+            Ok(query.apply(
                 Request::get(format!(
                     "/repos/{}/{}/pulls/{}/commits",
-                    encode::seg(owner),
-                    encode::seg(repo),
+                    encode::seg(owner)?,
+                    encode::seg(repo)?,
                     index
                 ))
                 .scope("read:repository"),
-            ),
-            "page",
-        );
-        self.client.items(req)
+            ))
+        })
     }
     /// Get commits for a pull request
     ///
@@ -325,8 +323,8 @@ impl super::Repo<'_> {
             query.apply(
                 Request::get(format!(
                     "/repos/{}/{}/pulls/{}/commits",
-                    encode::seg(owner),
-                    encode::seg(repo),
+                    encode::seg(owner)?,
+                    encode::seg(repo)?,
                     index
                 ))
                 .scope("read:repository"),
@@ -353,19 +351,17 @@ impl super::Repo<'_> {
         index: i64,
         query: &crate::query::RepoGetPullRequestFilesQuery,
     ) -> ItemStream<forgejo_model::ChangedFile> {
-        let req = crate::stream_request(
-            query.apply(
+        crate::items(self.client, "page", || {
+            Ok(query.apply(
                 Request::get(format!(
                     "/repos/{}/{}/pulls/{}/files",
-                    encode::seg(owner),
-                    encode::seg(repo),
+                    encode::seg(owner)?,
+                    encode::seg(repo)?,
                     index
                 ))
                 .scope("read:repository"),
-            ),
-            "page",
-        );
-        self.client.items(req)
+            ))
+        })
     }
     /// Get changed files for a pull request
     ///
@@ -386,8 +382,8 @@ impl super::Repo<'_> {
             query.apply(
                 Request::get(format!(
                     "/repos/{}/{}/pulls/{}/files",
-                    encode::seg(owner),
-                    encode::seg(repo),
+                    encode::seg(owner)?,
+                    encode::seg(repo)?,
                     index
                 ))
                 .scope("read:repository"),
@@ -408,8 +404,8 @@ impl super::Repo<'_> {
     ) -> Result<forgejo_model::PullReview> {
         let req = Request::get(format!(
             "/repos/{}/{}/pulls/{}/reviews/{}",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             index,
             id
         ))
@@ -429,8 +425,8 @@ impl super::Repo<'_> {
     ) -> Result<forgejo_model::PullReviewComment> {
         let req = Request::get(format!(
             "/repos/{}/{}/pulls/{}/reviews/{}/comments/{}",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             index,
             id,
             comment
@@ -450,8 +446,8 @@ impl super::Repo<'_> {
     ) -> Result<Vec<forgejo_model::PullReviewComment>> {
         let req = Request::get(format!(
             "/repos/{}/{}/pulls/{}/reviews/{}/comments",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             index,
             id
         ))
@@ -472,8 +468,8 @@ impl super::Repo<'_> {
     ) -> Result<Vec<forgejo_model::PullRequest>> {
         let req = Request::get(format!(
             "/repos/{}/{}/pulls/pinned",
-            encode::seg(owner),
-            encode::seg(repo)
+            encode::seg(owner)?,
+            encode::seg(repo)?
         ))
         .scope("read:repository");
         Ok(self
@@ -500,14 +496,16 @@ impl super::Repo<'_> {
         repo: &str,
         query: &crate::query::RepoListPullRequestsQuery,
     ) -> ItemStream<forgejo_model::PullRequest> {
-        let req = crate::stream_request(
-            query.apply(
-                Request::get(format!("/repos/{}/{}/pulls", encode::seg(owner), encode::seg(repo)))
-                    .scope("read:repository"),
-            ),
-            "page",
-        );
-        self.client.items(req)
+        crate::items(self.client, "page", || {
+            Ok(query.apply(
+                Request::get(format!(
+                    "/repos/{}/{}/pulls",
+                    encode::seg(owner)?,
+                    encode::seg(repo)?
+                ))
+                .scope("read:repository"),
+            ))
+        })
     }
     /// List a repo's pull requests. If a pull request is selected but fails to be retrieved for any
     /// reason, it will be a null value in the list of results.
@@ -526,8 +524,12 @@ impl super::Repo<'_> {
     ) -> Result<(Vec<forgejo_model::PullRequest>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
-                Request::get(format!("/repos/{}/{}/pulls", encode::seg(owner), encode::seg(repo)))
-                    .scope("read:repository"),
+                Request::get(format!(
+                    "/repos/{}/{}/pulls",
+                    encode::seg(owner)?,
+                    encode::seg(repo)?
+                ))
+                .scope("read:repository"),
             ),
             paging,
         );
@@ -551,19 +553,17 @@ impl super::Repo<'_> {
         index: i64,
         query: &crate::query::RepoListPullReviewsQuery,
     ) -> ItemStream<forgejo_model::PullReview> {
-        let req = crate::stream_request(
-            query.apply(
+        crate::items(self.client, "page", || {
+            Ok(query.apply(
                 Request::get(format!(
                     "/repos/{}/{}/pulls/{}/reviews",
-                    encode::seg(owner),
-                    encode::seg(repo),
+                    encode::seg(owner)?,
+                    encode::seg(repo)?,
                     index
                 ))
                 .scope("read:repository"),
-            ),
-            "page",
-        );
-        self.client.items(req)
+            ))
+        })
     }
     /// List all reviews for a pull request
     ///
@@ -584,8 +584,8 @@ impl super::Repo<'_> {
             query.apply(
                 Request::get(format!(
                     "/repos/{}/{}/pulls/{}/reviews",
-                    encode::seg(owner),
-                    encode::seg(repo),
+                    encode::seg(owner)?,
+                    encode::seg(repo)?,
                     index
                 ))
                 .scope("read:repository"),
@@ -606,8 +606,8 @@ impl super::Repo<'_> {
     ) -> Result<()> {
         let req = Request::post(format!(
             "/repos/{}/{}/pulls/{}/merge",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             index
         ))
         .scope("write:repository")
@@ -620,8 +620,8 @@ impl super::Repo<'_> {
     pub async fn pull_request_is_merged(&self, owner: &str, repo: &str, index: i64) -> Result<()> {
         let req = Request::get(format!(
             "/repos/{}/{}/pulls/{}/merge",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             index
         ))
         .scope("read:repository");
@@ -640,8 +640,8 @@ impl super::Repo<'_> {
     ) -> Result<forgejo_model::PullReview> {
         let req = Request::post(format!(
             "/repos/{}/{}/pulls/{}/reviews/{}",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             index,
             id
         ))
@@ -661,8 +661,8 @@ impl super::Repo<'_> {
     ) -> Result<forgejo_model::PullReview> {
         let req = Request::post(format!(
             "/repos/{}/{}/pulls/{}/reviews/{}/undismissals",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             index,
             id
         ))
@@ -682,8 +682,8 @@ impl super::Repo<'_> {
         let req = query.apply(
             Request::post(format!(
                 "/repos/{}/{}/pulls/{}/update",
-                encode::seg(owner),
-                encode::seg(repo),
+                encode::seg(owner)?,
+                encode::seg(repo)?,
                 index
             ))
             .scope("write:repository"),

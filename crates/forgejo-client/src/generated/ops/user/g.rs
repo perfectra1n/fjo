@@ -12,7 +12,7 @@ impl super::User<'_> {
     ///
     /// `GET /users/{username}` — needs the `read:user` token scope.
     pub async fn get(&self, username: &str) -> Result<forgejo_model::User> {
-        let req = Request::get(format!("/users/{}", encode::seg(username))).scope("read:user");
+        let req = Request::get(format!("/users/{}", encode::seg(username)?)).scope("read:user");
         self.client.json(req).await
     }
     /// Get the authenticated user
@@ -30,7 +30,7 @@ impl super::User<'_> {
         username: &str,
     ) -> Result<Vec<forgejo_model::UserHeatmapData>> {
         let req =
-            Request::get(format!("/users/{}/heatmap", encode::seg(username))).scope("read:user");
+            Request::get(format!("/users/{}/heatmap", encode::seg(username)?)).scope("read:user");
         Ok(self
             .client
             .json::<Option<Vec<forgejo_model::UserHeatmapData>>>(req)
@@ -87,11 +87,9 @@ impl super::User<'_> {
         &self,
         query: &crate::query::UserGetStopWatchesQuery,
     ) -> ItemStream<forgejo_model::StopWatch> {
-        let req = crate::stream_request(
-            query.apply(Request::get("/user/stopwatches").scope("read:user")),
-            "page",
-        );
-        self.client.items(req)
+        crate::items(self.client, "page", || {
+            Ok(query.apply(Request::get("/user/stopwatches").scope("read:user")))
+        })
     }
     /// Get list of all existing stopwatches
     ///
@@ -127,13 +125,12 @@ impl super::User<'_> {
         username: &str,
         query: &crate::query::UserGetTokensQuery,
     ) -> ItemStream<forgejo_model::AccessToken> {
-        let req = crate::stream_request(
-            query.apply(
-                Request::get(format!("/users/{}/tokens", encode::seg(username))).scope("read:user"),
-            ),
-            "page",
-        );
-        self.client.items(req)
+        crate::items(self.client, "page", || {
+            Ok(query.apply(
+                Request::get(format!("/users/{}/tokens", encode::seg(username)?))
+                    .scope("read:user"),
+            ))
+        })
     }
     /// List the specified user's access tokens
     ///
@@ -150,7 +147,8 @@ impl super::User<'_> {
     ) -> Result<(Vec<forgejo_model::AccessToken>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
-                Request::get(format!("/users/{}/tokens", encode::seg(username))).scope("read:user"),
+                Request::get(format!("/users/{}/tokens", encode::seg(username)?))
+                    .scope("read:user"),
             ),
             paging,
         );
@@ -160,7 +158,7 @@ impl super::User<'_> {
     ///
     /// `GET /user/actions/runners/{runner_id}` — needs the `read:user` token scope.
     pub async fn get_user_runner(&self, runner_id: &str) -> Result<forgejo_model::ActionRunner> {
-        let req = Request::get(format!("/user/actions/runners/{}", encode::seg(runner_id)))
+        let req = Request::get(format!("/user/actions/runners/{}", encode::seg(runner_id)?))
             .scope("read:user");
         self.client.json(req).await
     }
@@ -179,11 +177,9 @@ impl super::User<'_> {
         &self,
         query: &crate::query::GetUserRunnersQuery,
     ) -> ItemStream<forgejo_model::ActionRunner> {
-        let req = crate::stream_request(
-            query.apply(Request::get("/user/actions/runners").scope("read:user")),
-            "page",
-        );
-        self.client.items(req)
+        crate::items(self.client, "page", || {
+            Ok(query.apply(Request::get("/user/actions/runners").scope("read:user")))
+        })
     }
     /// Get the user's runners
     ///
@@ -217,7 +213,7 @@ impl super::User<'_> {
         &self,
         variablename: &str,
     ) -> Result<forgejo_model::ActionVariable> {
-        let req = Request::get(format!("/user/actions/variables/{}", encode::seg(variablename)))
+        let req = Request::get(format!("/user/actions/variables/{}", encode::seg(variablename)?))
             .scope("read:user");
         self.client.json(req).await
     }
@@ -236,11 +232,9 @@ impl super::User<'_> {
         &self,
         query: &crate::query::GetUserVariablesListQuery,
     ) -> ItemStream<forgejo_model::ActionVariable> {
-        let req = crate::stream_request(
-            query.apply(Request::get("/user/actions/variables").scope("read:user")),
-            "page",
-        );
-        self.client.items(req)
+        crate::items(self.client, "page", || {
+            Ok(query.apply(Request::get("/user/actions/variables").scope("read:user")))
+        })
     }
     /// Get the user-level list of variables which is created by current doer
     ///

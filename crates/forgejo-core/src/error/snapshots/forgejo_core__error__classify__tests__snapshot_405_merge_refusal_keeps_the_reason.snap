@@ -1,5 +1,6 @@
 ---
 source: crates/forgejo-core/src/error/classify.rs
+assertion_line: 1523
 expression: "rendered(405, &json(),\nbr#\"{\"message\":\"Please try again later: the head branch is out of date with the base branch\"}\"#,\n&c)"
 ---
 error: operation unavailable in the current state of pull request 4212
@@ -10,6 +11,6 @@ error: operation unavailable in the current state of pull request 4212
 
 what to do:
   the current state prevents this operation. Check the server message above.
-  1. fjo api -X POST repos/perf3ct/fjo/pulls/4212/merge  (read the current state)
+  1. fjo api repos/perf3ct/fjo/pulls/4212  (read the current state)
   2. resolve the reported state conflict, then retry
   note: changing token scopes does not resolve a state conflict.

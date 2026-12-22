@@ -19,12 +19,14 @@ use forgejo_client::query::{
     IssueGetCommentsQuery, IssueListBlocksQuery, IssueListIssueDependenciesQuery,
     IssueListIssuesQuery,
 };
-use forgejo_core::error::{Error, ErrorKind, Result};
+use forgejo_core::dry_run::shell_word;
+use forgejo_core::error::{Error, Result};
 use forgejo_core::http::encode;
-use forgejo_core::types::ids::{CommentId, IssueIndex};
+use forgejo_core::types::ids::{CommentId, IssueIndex, LabelId};
 use forgejo_model::{Comment, Issue};
 use futures::StreamExt;
 
+use crate::args::{OpenClosed, UserArg, resolve_users};
 use crate::global::GlobalOpts;
 use crate::output::{Table, escape};
 use crate::runtime::Runtime;
@@ -34,7 +36,8 @@ use super::{
     Args, Cmd, CommentArgs, CreateArgs, DeleteArgs, DependsArgs, DependsCmd, EditArgs, ListArgs,
     PinArgs, TargetArgs, ViewArgs,
 };
-use crate::cmd::support;
+use crate::cmd::support::resolve::{IdFallback, Matching, Miss, pick};
+use crate::cmd::support::{self, Compare, SetEdit, usage};
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     // The field table depends on what the verb answers with, and `--json` discovery has to be
@@ -81,7 +84,7 @@ struct Draft {
     #[serde(default)]
     labels: Vec<String>,
     #[serde(default)]
-    assignees: Vec<String>,
+    assignees: Vec<UserArg>,
     #[serde(default)]
     milestone: Option<String>,
 }
@@ -114,11 +117,7 @@ async fn create(cx: &Cx, a: &CreateArgs) -> Result<()> {
     // `--recover` first, so a template and explicit flags can still override the recovered
     // draft rather than being overridden by it.
     if let Some(path) = &a.recover {
-        let text = std::fs::read_to_string(path)
-            .map_err(|e| support::usage(format!("--recover {}: {e}", path.display())))?;
-        let saved: Draft = serde_json::from_str(&text).map_err(|e| {
-            support::usage(format!("--recover {}: not a draft fjo wrote ({e})", path.display()))
-        })?;
+        let saved: Draft = support::drafts::load(path, &cx.host, cx.repo()?)?;
         draft = Draft {
             labels: if a.label.is_empty() { saved.labels } else { a.label.clone() },
             assignees: if a.assignee.is_empty() { saved.assignees } else { a.assignee.clone() },
@@ -137,7 +136,7 @@ async fn create(cx: &Cx, a: &CreateArgs) -> Result<()> {
             draft.body = chosen.content;
         }
         for label in chosen.labels {
-            if !draft.labels.iter().any(|l| l.eq_ignore_ascii_case(&label)) {
+            if !draft.labels.iter().any(|l| crate::cmd::support::resolve::same_name_ci(l, &label)) {
                 draft.labels.push(label);
             }
         }
@@ -184,14 +183,18 @@ async fn create(cx: &Cx, a: &CreateArgs) -> Result<()> {
     // labels were looked up first, and `try_join!` returns the first error to *occur* — so
     // `-l nope -m nope` would report a different problem depending on which response the network
     // delivered first.
-    let resolve_labels = shared::label_ids(&cx.api, cx.repo()?, &draft.labels);
+    let resolve_labels = support::resolve::label_ids(&cx.api, cx.repo()?, &draft.labels);
     let resolve_milestone = async {
         match &draft.milestone {
-            Some(title) => shared::milestone_by_title(cx, title).await.map(Some),
+            Some(title) => {
+                support::resolve::milestone_id(&cx.api, cx.repo()?, title, IdFallback::Refuse)
+                    .await
+                    .map(Some)
+            }
             None => Ok(None),
         }
     };
-    let resolve_assignees = cx.resolve_users(&draft.assignees);
+    let resolve_assignees = resolve_users(&cx.api, &draft.assignees);
     let resolved = futures::join!(resolve_labels, resolve_milestone, resolve_assignees);
     let label_ids = resolved.0?;
     let milestone = resolved.1?;
@@ -201,11 +204,11 @@ async fn create(cx: &Cx, a: &CreateArgs) -> Result<()> {
         title: draft.title.clone(),
         body: Some(draft.body.clone()),
         assignees: Some(assignees.clone()),
-        labels: Some(label_ids),
+        labels: Some(label_ids.into_iter().map(LabelId::get).collect()),
         ..forgejo_model::CreateIssueOption::default()
     };
     if let Some(m) = &milestone {
-        body.milestone = Some(m.id.get());
+        body.milestone = Some(m.get());
     }
 
     let issue = match cx.api.issue().create_issue(cx.owner()?, cx.name()?, &body).await {
@@ -214,11 +217,15 @@ async fn create(cx: &Cx, a: &CreateArgs) -> Result<()> {
         Err(e) if forgejo_core::dry_run::withheld(&e) => return Err(e),
         Err(e) => {
             // Never swallow the server's reason; add the draft path and re-raise.
-            if let Some(path) = save_draft(&draft) {
+            let target = support::fs::Target::Fresh { prefix: "fjo-issue-draft", ext: "json" };
+            if let Some(path) = support::drafts::save(target, &cx.host, cx.repo()?, &draft) {
+                let retry = forgejo_core::error::render::command(
+                    &format!("issue create --recover {}", shell_word(&path.to_string_lossy())),
+                    Some(cx.host.as_str()),
+                    Some(cx.repo()?),
+                );
                 support::warn(&format!(
-                    "the issue was not created; your draft is at {} — retry with `fjo issue \
-                     create --recover {}`",
-                    path.display(),
+                    "the issue was not created; your draft is at {} — retry with `{retry}`",
                     path.display()
                 ));
             }
@@ -228,24 +235,19 @@ async fn create(cx: &Cx, a: &CreateArgs) -> Result<()> {
     emit_issue(cx, &issue, "Created")
 }
 
-/// Save a draft as a new private file in the temporary directory, returning where.
-///
-/// Best effort: a failure to save is reported by *not* mentioning a path, never by replacing
-/// the server's error with a filesystem one.
-fn save_draft(draft: &Draft) -> Option<std::path::PathBuf> {
-    let json = serde_json::to_vec_pretty(draft).ok()?;
-    let target = support::fs::Target::Fresh { prefix: "fjo-issue-draft", ext: "json" };
-    support::fs::write_private(target, &json).ok()
-}
-
 async fn pick_template(cx: &Cx, name: &str) -> Result<forgejo_model::IssueTemplate> {
     let templates = cx.api.repo().get_issue_templates(cx.owner()?, cx.name()?).await?;
-    let hit = templates
-        .iter()
-        .find(|t| t.name.eq_ignore_ascii_case(name) || t.file_name.eq_ignore_ascii_case(name));
+    // By the name the web UI shows, else by file name (`bug.md`).
+    let by = |key: fn(&forgejo_model::IssueTemplate) -> &str| {
+        pick(&templates, name, key, Matching::IgnoreCase)
+    };
+    let hit = by(|t| t.name.as_str()).or_else(|miss| match miss {
+        Miss::None { .. } => by(|t| t.file_name.as_str()),
+        ambiguous @ Miss::Ambiguous { .. } => Err(ambiguous),
+    });
     match hit {
-        Some(t) => Ok(t.clone()),
-        None => {
+        Ok(t) => Ok(t.clone()),
+        Err(Miss::None { .. }) => {
             let mut names: Vec<&str> = templates.iter().map(|t| t.name.as_str()).collect();
             names.sort_unstable();
             Err(support::usage(format!(
@@ -254,6 +256,12 @@ async fn pick_template(cx: &Cx, name: &str) -> Result<forgejo_model::IssueTempla
                 if names.is_empty() { "none".to_owned() } else { names.join(", ") }
             )))
         }
+        Err(Miss::Ambiguous { hits }) => Err(support::usage(format!(
+            "{} has {} issue templates called {name:?} ({}); pass the file name of one",
+            cx.repo()?,
+            hits.len(),
+            hits.iter().map(|t| t.file_name.as_str()).collect::<Vec<_>>().join(", ")
+        ))),
     }
 }
 
@@ -261,14 +269,14 @@ async fn pick_template(cx: &Cx, name: &str) -> Result<forgejo_model::IssueTempla
 
 async fn list(cx: &Cx, globals: &GlobalOpts, a: &ListArgs) -> Result<()> {
     if a.web {
-        let query = encode::query_string([("state", a.state.as_str())]);
+        let query = encode::query_string([("state", a.state.as_query())]);
         return cx.browse(&format!("{}/{}/issues?{query}", cx.web, cx.repo()?));
     }
 
     // `type=issues`: this endpoint answers with pull requests too, and a pull request that
     // arrives in `fjo issue list` is one `fjo issue close` away from real damage.
     let mut query =
-        IssueListIssuesQuery::default().with_state(a.state.as_str()).with_type("issues");
+        IssueListIssuesQuery::default().with_state(a.state.as_query()).with_type("issues");
     if !a.label.is_empty() {
         query = query.with_labels(&a.label.join(","));
     }
@@ -278,10 +286,10 @@ async fn list(cx: &Cx, globals: &GlobalOpts, a: &ListArgs) -> Result<()> {
         query = query.with_milestones(m);
     }
     if let Some(user) = &a.assignee {
-        query = query.with_assigned_by(&cx.resolve_user(user).await?);
+        query = query.with_assigned_by(&user.resolve(&cx.api).await?);
     }
     if let Some(user) = &a.author {
-        query = query.with_created_by(&cx.resolve_user(user).await?);
+        query = query.with_created_by(&user.resolve(&cx.api).await?);
     }
     if let Some(q) = &a.search {
         query = query.with_q(q);
@@ -321,7 +329,7 @@ async fn list(cx: &Cx, globals: &GlobalOpts, a: &ListArgs) -> Result<()> {
         .await
     };
     if issues.is_empty() {
-        let otherwise = format!("no {} issues in {}", a.state.as_str(), cx.repo()?);
+        let otherwise = format!("no {} issues in {}", a.state.as_query(), cx.repo()?);
         support::note(&cx.term, &window.empty_note(total, otherwise));
         // Still exit 0 with an empty table: emptiness is not an error.
         return cx.out.table(&Table::new(&cx.term));
@@ -342,7 +350,7 @@ async fn list(cx: &Cx, globals: &GlobalOpts, a: &ListArgs) -> Result<()> {
     table.banner(support::banner(
         issues.len(),
         total,
-        &format!("{} issue{} in {}", a.state.as_str(), support::plural_s(n), cx.repo()?),
+        &format!("{} issue{} in {}", a.state.as_query(), support::plural_s(n), cx.repo()?),
     ));
     cx.out.table(&table)
 }
@@ -450,13 +458,13 @@ async fn close(cx: &Cx, target: &TargetArgs, comment_text: Option<&str>) -> Resu
         };
         cx.api.issue().create_comment(cx.owner()?, cx.name()?, target.number.get(), &body).await?;
     }
-    let patch = IssuePatch { state: Some("closed".to_owned()), ..IssuePatch::default() };
+    let patch = IssuePatch { state: Some(OpenClosed::Closed), ..IssuePatch::default() };
     let issue = shared::patch_issue(cx, target.number, &patch).await?;
     emit_issue(cx, &issue, "Closed")
 }
 
 async fn reopen(cx: &Cx, a: &TargetArgs) -> Result<()> {
-    let patch = IssuePatch { state: Some("open".to_owned()), ..IssuePatch::default() };
+    let patch = IssuePatch { state: Some(OpenClosed::Open), ..IssuePatch::default() };
     let issue = shared::patch_issue(cx, a.number, &patch).await?;
     emit_issue(cx, &issue, "Reopened")
 }
@@ -465,7 +473,7 @@ async fn delete(cx: &Cx, a: &DeleteArgs) -> Result<()> {
     let issue = shared::get_issue(cx, a.target.number).await?;
     cx.confirm(
         &format!("Delete issue #{} ({}) from {}", issue.number, issue.title, cx.repo()?),
-        a.yes,
+        a.yes.given(),
     )?;
     cx.api.issue().delete(cx.owner()?, cx.name()?, a.target.number.get()).await?;
     if cx.out.is_machine() {
@@ -543,14 +551,27 @@ async fn existing_comment(cx: &Cx, id: CommentId) -> Result<Comment> {
 // ----------------------------------------------------------------------------------- edit
 
 async fn edit(cx: &Cx, a: &EditArgs) -> Result<()> {
+    let (issue, notes) = apply_edit(cx, a).await?;
+    for note in &notes {
+        support::note(&cx.term, note);
+    }
+    emit_issue(cx, &issue, "Updated")
+}
+
+/// The edit `a` asks for, written, and the issue as it is now with the notes about the edit (a
+/// `--remove-label` naming a label that is not attached). The notes come back only once the last
+/// write has gone through, so a failed edit never prints a note about a change it did not make.
+async fn apply_edit(cx: &Cx, a: &EditArgs) -> Result<(Issue, Vec<String>)> {
+    let labels = SetEdit::new(&a.add_label, &a.remove_label);
+    let assignees = SetEdit::new(&a.add_assignee, &a.remove_assignee);
+    labels.validate("label", Compare::IgnoreCase)?;
+    assignees.validate("assignee", Compare::IgnoreCase)?;
     let nothing = a.title.is_none()
         && a.body.is_none()
         && a.body_file.is_none()
         && !a.editor
-        && a.add_label.is_empty()
-        && a.remove_label.is_empty()
-        && a.add_assignee.is_empty()
-        && a.remove_assignee.is_empty()
+        && labels.is_empty()
+        && assignees.is_empty()
         && a.milestone.is_none()
         && !a.remove_milestone;
     if nothing {
@@ -561,7 +582,7 @@ async fn edit(cx: &Cx, a: &EditArgs) -> Result<()> {
         ));
     }
 
-    let needs_current = a.editor || !a.add_assignee.is_empty() || !a.remove_assignee.is_empty();
+    let needs_current = a.editor || !assignees.is_empty();
     let current =
         if needs_current { Some(shared::get_issue(cx, a.target.number).await?) } else { None };
 
@@ -591,7 +612,11 @@ async fn edit(cx: &Cx, a: &EditArgs) -> Result<()> {
     }
 
     if let Some(title) = &a.milestone {
-        patch.milestone = Some(shared::milestone_by_title(cx, title).await?.id.get());
+        patch.milestone = Some(
+            support::resolve::milestone_id(&cx.api, cx.repo()?, title, IdFallback::Refuse)
+                .await?
+                .get(),
+        );
     }
     if a.remove_milestone {
         // 0 is Forgejo's "no milestone". It is only ever sent when asked for, which is the
@@ -601,41 +626,37 @@ async fn edit(cx: &Cx, a: &EditArgs) -> Result<()> {
 
     // Assignees are a replace-only field on the API, so "add one" has to read first. This is
     // the one place `edit` is racy, and it is racy because the endpoint offers nothing better.
-    if !a.add_assignee.is_empty() || !a.remove_assignee.is_empty() {
+    if !assignees.is_empty() {
         let issue = current.as_ref().expect("needs_current covers assignee flags");
-        let mut who: Vec<String> = issue.assignees.iter().map(|u| u.login.clone()).collect();
-        for user in cx.resolve_users(&a.add_assignee).await? {
-            if !who.iter().any(|w| w.eq_ignore_ascii_case(&user)) {
-                who.push(user);
-            }
-        }
-        for user in cx.resolve_users(&a.remove_assignee).await? {
-            who.retain(|w| !w.eq_ignore_ascii_case(&user));
-        }
-        patch.assignees = Some(who);
+        let add = resolve_users(&cx.api, assignees.add).await?;
+        let remove = resolve_users(&cx.api, assignees.remove).await?;
+        // Again once `@me` is a login, since `@me` and your own login are one assignee.
+        let resolved = SetEdit::new(&add, &remove);
+        resolved.validate("assignee", Compare::IgnoreCase)?;
+        let who = issue.assignees.iter().map(|u| u.login.clone()).collect();
+        patch.assignees = Some(resolved.apply(who, Compare::IgnoreCase));
     }
 
     // Labels go through the label endpoints. `PUT /labels` would replace the set, which is
-    // exactly the silent data loss `--add-label` exists to avoid.
-    if !a.add_label.is_empty() {
-        let option = forgejo_model::IssueLabelsOption {
-            labels: Some(a.add_label.clone()),
-            ..forgejo_model::IssueLabelsOption::default()
+    // exactly the silent data loss `--add-label` exists to avoid. Every name is resolved before
+    // the first write, so a typo in the second name changes nothing.
+    let mut notes = Vec::new();
+    let mut detached = Vec::new();
+    if !labels.is_empty() {
+        let attached = match &current {
+            Some(issue) => issue.labels.clone(),
+            None => shared::get_issue(cx, a.target.number).await?.labels,
         };
-        cx.api.issue().add_label(cx.owner()?, cx.name()?, a.target.number.get(), &option).await?;
-    }
-    for name in &a.remove_label {
-        // `{identifier}` accepts a name or an id, so no lookup is needed.
-        cx.api
-            .issue()
-            .remove_label(
-                cx.owner()?,
-                cx.name()?,
-                a.target.number.get(),
-                name,
-                &forgejo_model::DeleteLabelsOption::default(),
-            )
-            .await?;
+        let (change, label_notes) =
+            support::resolve::plan_label_change(&cx.api, cx.repo()?, &attached, labels).await?;
+        notes = label_notes;
+        if !change.add.is_empty() {
+            shared::add_labels(cx, a.target.number, &change.add).await?;
+        }
+        for label in attached.iter().filter(|l| change.remove.contains(&l.id)) {
+            shared::detach_label(cx, a.target.number, label, &attached).await?;
+        }
+        detached = change.remove;
     }
 
     let issue = if patch.is_empty() {
@@ -643,7 +664,35 @@ async fn edit(cx: &Cx, a: &EditArgs) -> Result<()> {
     } else {
         shared::patch_issue(cx, a.target.number, &patch).await?
     };
-    emit_issue(cx, &issue, "Updated")
+    Ok((detach_missed(cx, a.target.number, issue, &detached).await?, notes))
+}
+
+/// Take off by id what is left on `issue` of the labels `detached` by name: the name went to
+/// another label called that, which the issue does not carry. Answers the issue as it then is,
+/// or the refusal of a label that no request takes off.
+async fn detach_missed(
+    cx: &Cx,
+    index: IssueIndex,
+    issue: Issue,
+    detached: &[LabelId],
+) -> Result<Issue> {
+    let left = |issue: &Issue| -> Vec<forgejo_model::Label> {
+        issue.labels.iter().filter(|l| detached.contains(&l.id)).cloned().collect()
+    };
+    let missed = left(&issue);
+    if missed.is_empty() {
+        return Ok(issue);
+    }
+    for label in &missed {
+        if !shared::detach_label_by_id(cx, index, label).await? {
+            return Err(shared::still_attached(cx, index, label));
+        }
+    }
+    let issue = shared::get_issue(cx, index).await?;
+    match left(&issue).first() {
+        Some(label) => Err(shared::still_attached(cx, index, label)),
+        None => Ok(issue),
+    }
 }
 
 // ------------------------------------------------------------------------------ pin, unpin
@@ -859,9 +908,7 @@ fn emit_issue(cx: &Cx, issue: &Issue, verb: &str) -> Result<()> {
 /// raised.
 #[allow(dead_code, reason = "used by tests and by future verbs that reject a pull request")]
 fn not_an_issue(index: IssueIndex) -> Error {
-    Error::new(ErrorKind::Usage(format!(
-        "#{index} is a pull request, not an issue; use `fjo pr` for it"
-    )))
+    usage(format!("#{index} is a pull request, not an issue; use `fjo pr` for it"))
 }
 
 /// Write a line to stderr. Used for progress, never for results.
@@ -874,8 +921,9 @@ fn progress(message: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::args::StateFilter;
     use crate::cmd::issue::TargetArgs;
-    use crate::cmd::issue::shared::State;
+    use crate::cmd::support::testing;
     use forgejo_core::http::transport::Canned;
     use forgejo_core::http::{Auth, Client, FakeTransport, RetryPolicy};
     use forgejo_core::types::RepoSlug;
@@ -1007,7 +1055,10 @@ mod tests {
                     method!("GET"),
                     "/api/v1/repos/perf3ct/fjo/issues/42",
                     Canned::json(200, issue_42()),
-                ),
+                )
+                .on_fn(method!("GET"), "/api/v1/repos/perf3ct/fjo/labels", |c| {
+                    crate::cmd::support::testing::paged(c, r#"[{"id":7,"name":"ci"}]"#)
+                }),
         );
         let buf = Arc::new(Mutex::new(Vec::new()));
         let globals = GlobalOpts::default();
@@ -1029,13 +1080,233 @@ mod tests {
 
         let posts = fake.calls_to(&method!("POST"), "/api/v1/repos/perf3ct/fjo/issues/42/labels");
         assert_eq!(posts.len(), 1, "one additive call");
-        assert_eq!(posts[0].body_str(), r#"{"labels":["ci"]}"#);
+        // By id: a name would let the server pick the repository label over the organization's.
+        assert_eq!(posts[0].body_str(), r#"{"labels":[7]}"#);
         assert!(
             fake.calls().iter().all(|c| c.method.as_str() != "PUT"),
             "PUT /labels replaces the set and must never be used by an edit"
         );
         // And no PATCH at all, because nothing else changed: an empty patch is not sent.
         assert!(fake.calls().iter().all(|c| c.method.as_str() != "PATCH"), "{:?}", fake.calls());
+    }
+
+    /// [`issue_42`] once its label is gone.
+    fn unlabelled() -> String {
+        let mut issue: serde_json::Value = serde_json::from_str(&issue_42()).unwrap();
+        issue["labels"] = serde_json::json!([]);
+        issue.to_string()
+    }
+
+    fn remove_label(name: &str) -> EditArgs {
+        EditArgs {
+            target: TargetArgs { number: IssueIndex::new(42) },
+            title: None,
+            body: None,
+            body_file: None,
+            editor: false,
+            add_label: Vec::new(),
+            remove_label: Vec::from([name.to_owned()]),
+            add_assignee: Vec::new(),
+            remove_assignee: Vec::new(),
+            milestone: None,
+            remove_milestone: false,
+        }
+    }
+
+    /// Bug this prevents: an organization's label taken off by its id, which Forgejo's removal
+    /// looks up among the repository's labels only and answers with a 422. And, when a label of
+    /// the repository shares the name, the removal resolving to that one and answering 204 while
+    /// the issue keeps the label: the command must not then report success.
+    #[tokio::test]
+    async fn an_organization_label_is_removed_by_name_and_checked() {
+        let org = || {
+            let mut issue: serde_json::Value = serde_json::from_str(&issue_42()).unwrap();
+            issue["labels"][0]["url"] = "https://git.example.org/api/v1/orgs/o/labels/4".into();
+            issue.to_string()
+        };
+        for (after, removed) in [(unlabelled(), true), (org(), false)] {
+            let path = "/api/v1/repos/perf3ct/fjo/issues/42/labels/bug";
+            let fake = Arc::new(
+                FakeTransport::new().on(method!("DELETE"), path, Canned::new(204)).on_sequence(
+                    method!("GET"),
+                    "/api/v1/repos/perf3ct/fjo/issues/42",
+                    Vec::from([Canned::json(200, org()), Canned::json(200, after)]),
+                ),
+            );
+            let buf = Arc::new(Mutex::new(Vec::new()));
+            let globals = GlobalOpts::default();
+            let cx = cx(fake.clone(), &buf, &globals, crate::output::Term::piped());
+            let done = edit(&cx, &remove_label("bug")).await;
+            assert_eq!(fake.calls_to(&method!("DELETE"), path).len(), 1, "{:?}", fake.calls());
+            match done {
+                Ok(()) => assert!(removed),
+                Err(e) => assert!(!removed && e.to_string().contains("still attached"), "{e}"),
+            }
+        }
+    }
+
+    /// Bug this prevents: `--remove-label` resolving the name against the repository's labels,
+    /// which refused a name two labels share and could pick a label the issue does not carry.
+    /// It takes off the attached label of that name, as the issue spells it, without listing any
+    /// labels.
+    #[tokio::test]
+    async fn remove_label_takes_off_the_attached_label() {
+        let fake = Arc::new(
+            FakeTransport::new()
+                .on(
+                    method!("DELETE"),
+                    "/api/v1/repos/perf3ct/fjo/issues/42/labels/bug",
+                    Canned::new(204),
+                )
+                .on_sequence(
+                    method!("GET"),
+                    "/api/v1/repos/perf3ct/fjo/issues/42",
+                    Vec::from([Canned::json(200, issue_42()), Canned::json(200, unlabelled())]),
+                ),
+        );
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let globals = GlobalOpts::default();
+        let cx = cx(fake.clone(), &buf, &globals, crate::output::Term::piped());
+        let args = remove_label("BUG");
+        edit(&cx, &args).await.unwrap();
+
+        let deletes =
+            fake.calls_to(&method!("DELETE"), "/api/v1/repos/perf3ct/fjo/issues/42/labels/bug");
+        assert_eq!(deletes.len(), 1, "{:?}", fake.calls());
+        assert!(
+            fake.calls().iter().all(|c| !c.path.ends_with("/fjo/labels")),
+            "no label listing: {:?}",
+            fake.calls()
+        );
+    }
+
+    /// Bug this prevents: removing `bug`, whose id is 3, taking off the label *named* `3`.
+    /// Forgejo reads what it is given as a name first, so the server here does too.
+    #[tokio::test]
+    async fn remove_label_takes_off_no_other_label() {
+        type Attached = &'static [(i64, &'static str)];
+        // What the issue carries, what is removed, and the ids left on it.
+        let cases: &[(Attached, &str, &[i64])] = &[
+            (&[(3, "bug"), (9, "3")], "bug", &[9]),
+            (&[(3, "bug"), (9, "3")], "3", &[3]),
+            // Two of one name: each is told apart by its id.
+            (&[(3, "bug"), (4, "bug"), (9, "7")], "bug", &[9]),
+        ];
+        for (attached, name, left) in cases {
+            let labels = Arc::new(Mutex::new(attached.to_vec()));
+            let issue = {
+                let labels = Arc::clone(&labels);
+                move |_: &forgejo_core::http::transport::RecordedCall| {
+                    let mut issue: serde_json::Value = serde_json::from_str(&issue_42()).unwrap();
+                    let of = |(id, name): &(i64, &str)| {
+                        let url = format!("https://git.example.org/api/v1/repos/o/r/labels/{id}");
+                        serde_json::json!({ "id": id, "name": name, "url": url })
+                    };
+                    issue["labels"] = labels.lock().unwrap().iter().map(of).collect();
+                    Canned::json(200, issue.to_string())
+                }
+            };
+            let mut fake = FakeTransport::new().on_fn(
+                method!("GET"),
+                "/api/v1/repos/perf3ct/fjo/issues/42",
+                issue,
+            );
+            for identifier in ["bug", "3", "4"] {
+                let labels = Arc::clone(&labels);
+                let path = format!("/api/v1/repos/perf3ct/fjo/issues/42/labels/{identifier}");
+                fake = fake.on_fn(method!("DELETE"), &path, move |_| {
+                    let mut labels = labels.lock().unwrap();
+                    let named = labels.iter().position(|(_, n)| *n == identifier);
+                    let hit = named
+                        .or_else(|| labels.iter().position(|(id, _)| id.to_string() == identifier));
+                    hit.map_or_else(
+                        || Canned::new(422),
+                        |at| {
+                            labels.remove(at);
+                            Canned::new(204)
+                        },
+                    )
+                });
+            }
+            let buf = Arc::new(Mutex::new(Vec::new()));
+            let globals = GlobalOpts::default();
+            let cx = cx(Arc::new(fake), &buf, &globals, crate::output::Term::piped());
+            edit(&cx, &remove_label(name)).await.unwrap();
+            let ids: Vec<i64> = labels.lock().unwrap().iter().map(|(id, _)| *id).collect();
+            assert_eq!(&ids, left, "removing {name} from {attached:?}");
+        }
+    }
+
+    /// Bug this prevents: `--remove-label bug` refused when the repository has two labels called
+    /// `bug` and the issue carries the second: the name is the first one's to Forgejo, so only the
+    /// id takes the other off, and only while no label is *called* that number. A label called
+    /// `..` has no name that can be sent at all.
+    #[tokio::test]
+    async fn a_label_whose_name_is_anothers_is_removed_by_its_id() {
+        type Labels = &'static [(i64, &'static str)];
+        // The repository's labels, the organization's, the attached one, and whether it goes.
+        let cases: &[(Labels, Labels, (i64, &str), bool)] = &[
+            (&[(3, "bug"), (4, "bug")], &[], (4, "bug"), true),
+            (&[(3, "bug"), (4, "bug"), (9, "4")], &[], (4, "bug"), false),
+            (&[(3, "bug"), (4, "bug")], &[(9, "4")], (4, "bug"), false),
+            (&[(4, "..")], &[], (4, ".."), true),
+            (&[(4, ".."), (9, "4")], &[], (4, ".."), false),
+        ];
+        let list = |labels: Labels| {
+            let of = |(id, name): &(i64, &str)| serde_json::json!({ "id": id, "name": name });
+            serde_json::Value::Array(labels.iter().map(of).collect()).to_string()
+        };
+        for (repo, org, (id, name), goes) in cases {
+            let gone = Arc::new(Mutex::new(false));
+            let issue = {
+                let gone = Arc::clone(&gone);
+                move |_: &forgejo_core::http::transport::RecordedCall| {
+                    let mut issue: serde_json::Value = serde_json::from_str(&issue_42()).unwrap();
+                    issue["labels"] = if *gone.lock().unwrap() {
+                        serde_json::json!([])
+                    } else {
+                        let url = format!("https://git.example.org/api/v1/repos/o/r/labels/{id}");
+                        serde_json::json!([{ "id": id, "name": name, "url": url }])
+                    };
+                    Canned::json(200, issue.to_string())
+                }
+            };
+            let (in_repo, in_org) = (list(repo), list(org));
+            let base = "/api/v1/repos/perf3ct/fjo";
+            let mut fake = FakeTransport::new()
+                .on_fn(method!("GET"), &format!("{base}/issues/42"), issue)
+                .on_fn(method!("GET"), &format!("{base}/labels"), move |c| {
+                    crate::cmd::support::testing::paged(c, &in_repo)
+                })
+                .on_fn(method!("GET"), "/api/v1/orgs/perf3ct/labels", move |c| {
+                    crate::cmd::support::testing::paged(c, &in_org)
+                });
+            for identifier in ["bug", "4"] {
+                let gone = Arc::clone(&gone);
+                let named: Vec<i64> = repo
+                    .iter()
+                    .chain(*org)
+                    .filter(|(_, n)| *n == identifier)
+                    .map(|l| l.0)
+                    .collect();
+                let hit = named.first().copied().or_else(|| identifier.parse().ok());
+                let path = format!("{base}/issues/42/labels/{identifier}");
+                fake = fake.on_fn(method!("DELETE"), &path, move |_| {
+                    // One that is not attached is answered the same way.
+                    *gone.lock().unwrap() |= hit == Some(*id);
+                    Canned::new(204)
+                });
+            }
+            let buf = Arc::new(Mutex::new(Vec::new()));
+            let globals = GlobalOpts::default();
+            let fake = Arc::new(fake);
+            let cx = cx(fake.clone(), &buf, &globals, crate::output::Term::piped());
+            let done = edit(&cx, &remove_label(name)).await;
+            assert_eq!((done.is_ok(), *gone.lock().unwrap()), (*goes, *goes), "{repo:?}: {done:?}");
+            // A number that is another label's name is not sent at all.
+            let by_id = format!("{base}/issues/42/labels/{id}");
+            assert_eq!(testing::calls(&fake, "DELETE", &by_id).len(), usize::from(*goes));
+        }
     }
 
     /// Bug this prevents: closing an issue with the generated `EditIssueOption`, which also
@@ -1082,7 +1353,7 @@ mod tests {
         let globals = GlobalOpts::default();
         let cx = cx(fake.clone(), &buf, &globals, crate::output::Term::tty(100));
         let args = ListArgs {
-            state: State::Open,
+            state: StateFilter::Open,
             assignee: None,
             author: None,
             label: Vec::from(["bug".to_owned()]),
@@ -1138,7 +1409,7 @@ mod tests {
         let globals = GlobalOpts { limit: Some(1), ..GlobalOpts::default() };
         let cx = cx(fake.clone(), &buf, &globals, crate::output::Term::tty(100));
         let args = ListArgs {
-            state: State::Open,
+            state: StateFilter::Open,
             assignee: None,
             author: None,
             label: Vec::new(),
@@ -1196,7 +1467,7 @@ mod tests {
         let globals = GlobalOpts::default();
         let cx = cx(fake.clone(), &buf, &globals, crate::output::Term::tty(100));
         let args = ListArgs {
-            state: State::Open,
+            state: StateFilter::Open,
             assignee: None,
             author: None,
             label: Vec::new(),
@@ -1466,7 +1737,7 @@ mod tests {
         let globals = GlobalOpts::default();
         let cx = cx(fake, &buf, &globals, crate::output::Term::piped());
         let args = ListArgs {
-            state: State::Open,
+            state: StateFilter::Open,
             assignee: None,
             author: None,
             label: Vec::new(),
@@ -1476,6 +1747,53 @@ mod tests {
         };
         list(&cx, &globals, &args).await.unwrap();
         assert_eq!(text(&buf), "", "an empty table, not a message, on stdout");
+    }
+
+    /// Bug this prevents: `issue edit --remove-label docs --title x` printing "label docs is
+    /// not attached" before its writes, so an edit whose `PATCH` then failed had already told the
+    /// user about a change. The notes come back with the updated issue, after the last write.
+    #[tokio::test]
+    async fn label_notes_come_back_only_after_the_last_write() {
+        let routes = |patch: Canned| {
+            let issue = r#"{"number":4,"title":"t","state":"open","labels":[]}"#;
+            let fake = FakeTransport::new().fallback(Canned::json(404, r#"{"message":"no"}"#));
+            let fake = testing::on(
+                fake,
+                "GET",
+                "/api/v1/repos/perf3ct/fjo/issues/4",
+                Canned::json(200, issue),
+            );
+            let fake = testing::on_fn(fake, "GET", "/api/v1/repos/perf3ct/fjo/labels", |c| {
+                testing::paged(c, r#"[{"id":2,"name":"docs"}]"#)
+            });
+            Arc::new(testing::on(fake, "PATCH", "/api/v1/repos/perf3ct/fjo/issues/4", patch))
+        };
+        let args = EditArgs {
+            target: TargetArgs { number: IssueIndex::new(4) },
+            title: Some("x".to_owned()),
+            body: None,
+            body_file: None,
+            editor: false,
+            add_label: Vec::new(),
+            remove_label: vec!["docs".to_owned()],
+            add_assignee: Vec::new(),
+            remove_assignee: Vec::new(),
+            milestone: None,
+            remove_milestone: false,
+        };
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let globals = GlobalOpts::default();
+
+        let fake = routes(Canned::json(500, r#"{"message":"boom"}"#));
+        let failing = cx(fake, &buf, &globals, crate::output::Term::piped());
+        apply_edit(&failing, &args).await.expect_err("the PATCH fails");
+
+        let patched = r#"{"number":4,"title":"x","state":"open","labels":[]}"#;
+        let fake = routes(Canned::json(200, patched));
+        let working = cx(fake, &buf, &globals, crate::output::Term::piped());
+        let (issue, notes) = apply_edit(&working, &args).await.expect("edited");
+        assert_eq!(issue.title, "x");
+        assert_eq!(notes, [r#"label "docs" is not attached; nothing to remove"#]);
     }
 
     /// Bug this prevents: `edit` with no flags silently doing nothing (or worse, sending an
@@ -1503,5 +1821,142 @@ mod tests {
         assert_eq!(e.exit_code(), 2);
         assert!(e.to_string().contains("--add-label"), "{e}");
         assert_eq!(fake.call_count(), 0);
+    }
+
+    /// Bug this prevents: a draft of an issue in one repository filed in another, because
+    /// `--recover` was run from a different checkout.
+    #[test]
+    fn a_draft_is_recovered_only_into_the_repository_it_was_written_for() {
+        let host = forgejo_core::config::HostKey::parse("forge.test").unwrap();
+        let draft = Draft { title: "leak".into(), body: "private".into(), ..Draft::default() };
+        for (repo, sent) in [("o/r", 1), ("o/private", 0)] {
+            let target = support::fs::Target::Fresh { prefix: "fjo-test-draft", ext: "json" };
+            let path =
+                support::drafts::save(target, &host, &repo.parse().unwrap(), &draft).unwrap();
+            let fake =
+                Arc::new(FakeTransport::new().fallback(Canned::json(201, r#"{"number":4}"#)));
+            let argv = ["issue", "create", "--recover", path.to_str().unwrap()];
+            let done = testing::run_argv(&argv, fake.clone(), testing::checkout);
+            std::fs::remove_file(&path).unwrap();
+            let posts = testing::calls(&fake, "POST", "/api/v1/repos/o/r/issues");
+            assert_eq!(posts.len(), sent, "{repo}: {done:?}");
+            match done {
+                Ok(()) => assert_eq!(sent, 1),
+                Err(e) => {
+                    assert!(e.to_string().contains("written for forge.test/o/private"), "{e}");
+                }
+            }
+        }
+    }
+
+    /// Bug this prevents: `--add-label bug --remove-label bug` meaning "remove" here and "add"
+    /// on `pr edit`. It is refused before any request, so nothing is read or changed.
+    #[test]
+    fn the_same_value_added_and_removed_is_refused_before_any_request() {
+        for (argv, pair) in [
+            (
+                &["issue", "edit", "4", "--add-label", "bug", "--remove-label", "Bug"][..],
+                "`--add-label bug` and `--remove-label Bug` cancel out",
+            ),
+            (
+                &["issue", "edit", "4", "--add-assignee", "alice", "--remove-assignee", "ALICE"][..],
+                "`--add-assignee alice` and `--remove-assignee ALICE` cancel out",
+            ),
+        ] {
+            let fake = Arc::new(FakeTransport::new().fallback(Canned::json(200, "{}")));
+            let err = testing::run_argv(argv, fake.clone(), testing::checkout).unwrap_err();
+            assert_eq!(err.exit_code(), 2, "{err}");
+            assert!(err.to_string().contains(pair), "{err}");
+            assert_eq!(fake.call_count(), 0, "{argv:?} sent {:?}", fake.calls());
+        }
+    }
+
+    /// Bug this prevents: `--remove-label nope` (a typo, or a label that does not exist) ignored
+    /// in silence, so the edit reported success having removed nothing. A name no label has is
+    /// refused before anything is written; a label that exists but is not attached is a note.
+    #[test]
+    fn removing_a_label_no_label_has_is_refused_before_any_write() {
+        let fake = FakeTransport::new().fallback(Canned::json(200, "{}"));
+        let fake = testing::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/issues/4",
+            Canned::json(
+                200,
+                r#"{"number":4,"title":"t","state":"open","labels":[{"id":1,"name":"bug"}]}"#,
+            ),
+        );
+        let fake = testing::on_fn(fake, "GET", "/api/v1/repos/o/r/labels", |c| {
+            testing::paged(c, r#"[{"id":1,"name":"bug"},{"id":2,"name":"docs"}]"#)
+        });
+        let fake = Arc::new(testing::on_fn(fake, "GET", "/api/v1/orgs/o/labels", |c| {
+            testing::paged(c, r#"[{"id":11,"name":"org-only"}]"#)
+        }));
+        let writes =
+            || -> Vec<_> { fake.calls().into_iter().filter(|c| c.method != "GET").collect() };
+
+        let argv = ["issue", "edit", "4", "--add-label", "docs", "--remove-label", "nope"];
+        let err = testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap_err();
+        assert_eq!(err.exit_code(), 2, "{err}");
+        assert!(
+            err.to_string()
+                .contains(r#"o/r has no label named "nope"; it has: bug, docs, org-only"#),
+            "{err}"
+        );
+        assert!(writes().is_empty(), "wrote {:?}", writes());
+
+        // Not attached, but a label there is: nothing to remove, and nothing written.
+        for name in ["docs", "org-only"] {
+            let argv = ["issue", "edit", "4", "--remove-label", name];
+            testing::run_argv(&argv, fake.clone(), testing::checkout)
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert!(writes().is_empty(), "{name}: wrote {:?}", writes());
+        }
+    }
+
+    /// `@me` and your own login name one assignee, so adding one and removing the other is the
+    /// same contradiction. It is caught once `@me` is known, before anything is written.
+    #[test]
+    fn me_and_your_own_login_are_the_same_assignee() {
+        let fake = FakeTransport::new().fallback(Canned::json(200, "{}"));
+        let fake =
+            testing::on(fake, "GET", "/api/v1/user", Canned::json(200, r#"{"login":"tester"}"#));
+        let fake = Arc::new(testing::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/issues/4",
+            Canned::json(200, r#"{"number":4,"title":"t","state":"open"}"#),
+        ));
+        let argv = ["issue", "edit", "4", "--add-assignee", "@me", "--remove-assignee", "tester"];
+        let err = testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap_err();
+        assert_eq!(err.exit_code(), 2, "{err}");
+        assert!(err.to_string().contains("--remove-assignee tester` cancel out"), "{err}");
+        let writes: Vec<_> = fake.calls().into_iter().filter(|c| c.method != "GET").collect();
+        assert!(writes.is_empty(), "wrote {writes:?}");
+    }
+
+    /// A template is named by its title or its file name, ignoring case; a miss lists the
+    /// titles there are.
+    #[tokio::test]
+    async fn a_template_is_found_by_title_or_file_name() {
+        let fake = Arc::new(testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/perf3ct/fjo/issue_templates",
+            Canned::json(
+                200,
+                r#"[{"name":"Bug report","file_name":"bug.md"},{"name":"Feature","file_name":"feature.yaml"}]"#,
+            ),
+        ));
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let globals = GlobalOpts::default();
+        let cx = cx(fake, &buf, &globals, crate::output::Term::piped());
+        assert_eq!(pick_template(&cx, "bug REPORT").await.unwrap().file_name, "bug.md");
+        assert_eq!(pick_template(&cx, "FEATURE.yaml").await.unwrap().name, "Feature");
+        let err = pick_template(&cx, "docs").await.unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            r#"perf3ct/fjo has no issue template called "docs"; it has: Bug report, Feature"#
+        );
     }
 }

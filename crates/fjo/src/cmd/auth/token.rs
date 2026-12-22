@@ -9,7 +9,7 @@
 use std::io::Write;
 
 use clap::Args as ClapArgs;
-use forgejo_core::error::{Error, ErrorKind, Result};
+use forgejo_core::error::Result;
 
 use super::common::{self, Setup};
 use crate::cmd::support;
@@ -40,12 +40,12 @@ pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
     let mut creds = setup.credentials(&key, env_secrets_for);
     let token = crate::runtime::read_token(&mut creds, &mut setup.hosts, &key, login.as_deref())?;
     for kind in creds.take_warnings() {
-        common::warn(&kind);
+        common::warn(&forgejo_core::Error::new(kind));
     }
     crate::runtime::remember_store(&mut setup.hosts);
 
     let Some(token) = token else {
-        let none = || Error::new(ErrorKind::NotAuthenticated { host: key.to_string() });
+        let none = || setup.hosts.not_logged_in(&key);
         return Err(crate::runtime::job_token_elsewhere(&key, &setup.hosts, common::env())
             .unwrap_or_else(none));
     };

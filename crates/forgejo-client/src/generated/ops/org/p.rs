@@ -14,8 +14,8 @@ impl super::Org<'_> {
     pub async fn publicize_member(&self, org: &str, username: &str) -> Result<()> {
         let req = Request::put(format!(
             "/orgs/{}/public_members/{}",
-            encode::seg(org),
-            encode::seg(username)
+            encode::seg(org)?,
+            encode::seg(username)?
         ))
         .scope("write:organization");
         self.client.empty(req).await

@@ -49,3 +49,4 @@ pub mod generated;
 pub mod open_enum;
 
 pub use generated::*;
+pub use open_enum::OpenEnum;

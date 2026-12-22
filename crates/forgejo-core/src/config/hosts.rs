@@ -24,14 +24,14 @@
 use std::path::{Path, PathBuf};
 
 use secrecy::{ExposeSecret, SecretString};
-use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::secrets::CredentialStore;
-use super::{Env, HOSTS_FILE, write_atomic};
-use crate::error::{Error, ErrorKind, Result};
-use crate::http::redact;
-use crate::types::{RepoRef, Scope};
+use super::{Env, HOSTS_FILE, invalid_toml, write_atomic};
+use crate::dry_run::shell_word;
+use crate::error::{Error, ErrorKind, Result, SavedNameFix, local_failure, usage};
+use crate::http::encode::is_dot_segment;
+use crate::types::{RepoRef, Scope, TypedUrl};
 
 // ------------------------------------------------------------------------------ HostKey
 
@@ -55,44 +55,63 @@ use crate::types::{RepoRef, Scope};
 ///   token must not follow that;
 /// * a trailing `api/v1` is dropped, because pasting the API base URL into
 ///   `fjo auth login --host` is the single most common way to get this wrong.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+///
+/// **A saved host's name is the exception.** [`HostEntry::name`] is the name as `hosts.toml`
+/// saves it, kept as written for good: it is what the host's keyring entries and file tokens are
+/// filed under, and a host saved before the parser spelled internationalised names and IP
+/// addresses as it does now (`bücher.example`, `0x7f.1`) keeps its earlier spelling. Such a name
+/// is compared as it is only with a name typed exactly so; [`HostKey::same_host`] reads it
+/// first, [`Hosts::typed`] is how anything typed is matched to a saved host, and
+/// [`Hosts::find`] how anything seen (a remote, git's `host=`) is. Everything kept per host
+/// (credentials, `active`, a `config.toml` section) is kept under the saved name.
+///
+/// **No name is printed with credentials**: its [`Display`](std::fmt::Display) (and `Debug`) —
+/// what every message, hint and listing prints a host by — never shows one. A saved name written
+/// with them (`https://me:TOKEN@git.example.org`, by hand: fjo never saves one) is used as
+/// [`HostKey::parse`] reads it, `git.example.org` — the name fjo used for it, and filed its
+/// credentials under, before saved names were kept as written, so they are still found —
+/// and [`Hosts::load_at`] warns, once, to remove them from the file; any write saves it so. One
+/// that does not read as a host, where nothing can say where the credentials end, or that without
+/// them names an instance another entry is saved for (renamed, the two would be one name), is
+/// kept as written and printed masked, and [`Hosts::typed`] selects it by that masked form.
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct HostKey(String);
+
+impl std::fmt::Debug for HostKey {
+    /// As [`Display`](std::fmt::Display) prints it: a `--debug` transcript never shows a
+    /// credential a saved name was written with either.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("HostKey").field(&self.to_string()).finish()
+    }
+}
 
 impl HostKey {
     /// Parses and normalizes user input: a bare host, `host:port`, `host/subpath`, or a
     /// full URL.
     pub fn parse(input: &str) -> Result<Self> {
+        Self::read(input, Written::ByHand)
+    }
+
+    fn read(input: &str, written: Written) -> Result<Self> {
         let t = input.trim();
+        // Quoted masked: a host typed as a URL may carry a password, and a malformed one is
+        // exactly the case that is quoted back.
         let bad = |why: &str| {
-            // A password can be in front of a host without a scheme too, where only a URL is
-            // looked at for one.
-            let url = if t.contains("://") { t.to_owned() } else { format!("https://{t}") };
-            let shown = redact::url(&url);
-            let shown = if t.contains("://") { &*shown } else { &shown["https://".len()..] };
+            let shown = crate::http::redact::typed(input);
             Error::new(ErrorKind::Usage(format!("{shown:?} is not a usable host: {why}")))
         };
 
-        let (scheme, rest) = match t.split_once("://") {
-            Some((scheme, rest)) => (Some(scheme.to_ascii_lowercase()), rest),
-            None => (None, t),
+        // Read by the WHATWG standard, as the request will be; a value it reads otherwise than
+        // it was evidently meant (an `@` in the path, a `/` in a password) is refused. Beyond
+        // that the standard is permissive: a bare intranet name, an IP literal and a `.local`
+        // mDNS name are all hosts, and an unreachable one reports a DNS error, a far clearer
+        // diagnosis than a validation message from here.
+        let parsed = TypedUrl::parse_site(t).map_err(bad)?;
+        let port = match written {
+            Written::ByHand => parsed.port(),
+            Written::ByFjo => parsed.port_as_kept(),
         };
-        let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
-        // Userinfo ends at the last '@' of the authority; a password may contain ':' but
-        // not an unescaped '@', so `rsplit_once` is the safe split.
-        let authority = authority.rsplit_once('@').map_or(authority, |(_creds, a)| a);
-        let authority = authority.to_ascii_lowercase();
-
-        let (host, port) = split_port(&authority).map_err(bad)?;
-        if host.is_empty() {
-            return Err(bad("no host part"));
-        }
-        // Deliberately permissive beyond this: a hostname may be a bare intranet name, an
-        // IP literal, or a `.local` mDNS name, so anything stricter than "no whitespace"
-        // would reject setups that work. An unreachable host reports a DNS error, which is a
-        // far clearer diagnosis than a validation message from here.
-        if host.contains(' ') {
-            return Err(bad("contains a space"));
-        }
+        let (host, path) = (parsed.host(), parsed.path());
 
         let mut segments = split_segments(path);
         if segments.iter().any(|s| is_dot_segment(s)) {
@@ -103,10 +122,7 @@ impl HostKey {
         }
 
         let mut out = String::from(host);
-        let scheme = scheme.as_deref().unwrap_or_else(|| assumed_scheme(host, port));
-        if let Some(p) = port
-            && default_port(scheme) != Some(p)
-        {
+        if let Some(p) = port {
             out.push(':');
             out.push_str(&p.to_string());
         }
@@ -115,6 +131,33 @@ impl HostKey {
             out.push_str(s);
         }
         Ok(Self(out))
+    }
+
+    /// A name as `hosts.toml`, or a `config.toml` section, saves it: kept as written, unread,
+    /// unless it holds credentials ([`HostKey::without_credentials`]).
+    pub(crate) fn saved(name: &str) -> Self {
+        let written = Self(name.to_owned());
+        written.without_credentials().unwrap_or(written)
+    }
+
+    /// The name a saved one written with credentials in it is used under: as [`HostKey::parse`]
+    /// reads it, which leaves them out. `None` for a name without credentials, and for one that
+    /// does not read as a host, where no reading can say where they end: that one is kept as
+    /// written, and printed masked.
+    fn without_credentials(&self) -> Option<Self> {
+        if !self.holds_credentials() {
+            return None;
+        }
+        Self::parse(&self.0).ok()
+    }
+
+    /// Whether the name, as written, holds credentials: a userinfo, or, in a name that does not
+    /// read as a host, an `@`, which no host name has.
+    fn holds_credentials(&self) -> bool {
+        match TypedUrl::parse(&self.0) {
+            Ok(read) => read.has_credentials(),
+            Err(_) => self.0.contains('@'),
+        }
     }
 
     pub fn as_str(&self) -> &str {
@@ -140,15 +183,80 @@ impl HostKey {
         split_port(self.authority()).ok().and_then(|(_, p)| p)
     }
 
+    /// This name read as a host, by [`HostKey::parse`]: a saved name as the parser spells it now
+    /// (`https://Bücher.Example/forgejo/` is `xn--bcher-kva.example/forgejo`), or the name as it is
+    /// when it no longer reads as a host. What to take a saved name's parts from.
+    pub fn as_read(&self) -> HostKey {
+        Self::read(&self.0, Written::ByFjo).unwrap_or_else(|_| self.clone())
+    }
+
     /// The path prefix, without leading or trailing slashes. Empty for a root install.
+    ///
+    /// Of the name as it is; a saved one's is [`HostKey::as_read`]'s.
     pub fn subpath(&self) -> &str {
         self.0.split_once('/').map_or("", |(_, p)| p)
     }
+
+    /// The path prefix of a saved name: [`HostKey::subpath`] of [`HostKey::as_read`].
+    pub fn read_subpath(&self) -> String {
+        self.as_read().subpath().to_owned()
+    }
+
+    /// Whether `seen`, a host as some other source spells it (a git remote's, git's `host=`, a
+    /// typed URL's), names this host, compared by `part`.
+    ///
+    /// The one comparison of two hosts. Both sides are read as [`HostKey::parse`] reads a host
+    /// (the WHATWG standard: case-folded, IDNA-mapped, an IP address in its usual form), except
+    /// that a port is taken as written: `seen` and a saved name are what fjo or a parsed URL left,
+    /// where a port is there because it is not the default one. What someone typed is parsed
+    /// first. So `bücher.example` is
+    /// `xn--bcher-kva.example`, and `0x7f.1` is `127.0.0.1`. A saved name that no longer reads
+    /// as a host is the same host only as `seen` spelled exactly as it is saved.
+    pub fn same_host(&self, seen: &str, part: HostPart) -> bool {
+        let read = |host| Self::read(host, Written::ByFjo);
+        let (Ok(saved), Ok(seen)) = (read(&self.0), read(seen)) else {
+            return self.0 == seen.trim();
+        };
+        match part {
+            HostPart::Hostname => saved.host() == seen.host(),
+            HostPart::Authority => saved.authority() == seen.authority(),
+            HostPart::Site => saved == seen,
+        }
+    }
+}
+
+/// Who wrote a host that has no scheme, which decides what a default port in it means.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Written {
+    /// Someone typed it: `host:443` is `host`.
+    ByHand,
+    /// fjo did, or a URL was taken apart: `host:443` is an instance on that port over http.
+    ByFjo,
+}
+
+/// What two spellings of a host must share to name the same one, for [`HostKey::same_host`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostPart {
+    /// The hostname alone: an ssh remote's port is not the port the API listens on.
+    Hostname,
+    /// `host[:port]`: the server, whatever subpath it serves an instance under. A subpath is
+    /// matched afterwards, by [`longest_subpath_prefix`].
+    Authority,
+    /// `host[:port][/subpath]`: the instance.
+    Site,
 }
 
 impl std::fmt::Display for HostKey {
+    /// The one way a host is printed, in a message, a hint or a listing: the name, masked
+    /// ([`redact::typed`](crate::http::redact::typed)) when a saved one is kept with credentials
+    /// in it (see [`HostKey`]). [`Hosts::typed`] selects a saved host by this form too, so a
+    /// command printed with it runs.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        if self.holds_credentials() {
+            f.write_str(&crate::http::redact::typed(&self.0))
+        } else {
+            f.write_str(&self.0)
+        }
     }
 }
 
@@ -163,28 +271,6 @@ impl std::str::FromStr for HostKey {
 impl Serialize for HostKey {
     fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
         s.serialize_str(&self.0)
-    }
-}
-
-impl<'de> Deserialize<'de> for HostKey {
-    /// Normalizes on the way in, so a hand-edited `hosts.toml` with
-    /// `name = "https://Git.Example.Org/"` still matches a remote URL. What depends on the
-    /// scheme is settled by `HostsFile::settle_ports`, which has the entry's `url` to go by.
-    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
-        let s = String::deserialize(d)?;
-        let key = Self::parse(&s).map_err(D::Error::custom)?;
-        // As written: `host:443` is the default port or not depending on the scheme.
-        let port = match (s.contains("://"), key.port()) {
-            (false, None) => written_port(&s),
-            _ => None,
-        };
-        Ok(match port {
-            Some(port) => {
-                let subpath = key.0.strip_prefix(key.authority()).unwrap_or_default();
-                Self(format!("{}:{port}{subpath}", key.authority()))
-            }
-            None => key,
-        })
     }
 }
 
@@ -204,6 +290,9 @@ pub struct NamedHost {
     scheme: Option<&'static str>,
     /// The port as written, a default one included.
     port: Option<u16>,
+    /// What was written, without its scheme and any credentials: a saved name spelled exactly so
+    /// is the one meant, of two that name one instance.
+    typed: String,
 }
 
 impl NamedHost {
@@ -211,6 +300,9 @@ impl NamedHost {
     /// its API is reached.
     pub fn parse(input: &str) -> Result<Self> {
         let input = input.trim();
+        let typed = TypedUrl::parse_site(input)
+            .map(|t| format!("{}{}", t.authority_as_typed(), t.path().trim_end_matches('/')))
+            .unwrap_or_default();
         let (scheme, rest) = match input.split_once("://") {
             Some((scheme, rest)) if scheme.eq_ignore_ascii_case("http") => (Some("http"), rest),
             Some((scheme, rest)) if scheme.eq_ignore_ascii_case("https") => (Some("https"), rest),
@@ -218,11 +310,22 @@ impl NamedHost {
                 let key = HostKey::parse(rest)?;
                 let subpath = key.0.strip_prefix(key.authority()).unwrap_or_default();
                 let key = HostKey(format!("{}{subpath}", key.host()));
-                return Ok(Self { key, scheme: None, port: None });
+                return Ok(Self { key, scheme: None, port: None, typed });
             }
             None => (None, input),
         };
-        Ok(Self { key: HostKey::parse(input)?, scheme, port: written_port(rest) })
+        Ok(Self { key: HostKey::parse(input)?, scheme, port: written_port(rest), typed })
+    }
+
+    /// What was written, without its scheme and any credentials.
+    pub fn typed(&self) -> &str {
+        &self.typed
+    }
+
+    /// This host for a `--host` in a command to paste: as it was written when that says it all, so
+    /// exactly a saved name still selects its own entry, else with the scheme it needs.
+    pub fn as_flag(&self) -> String {
+        if self.scheme.is_none() { self.typed.clone() } else { self.to_string() }
     }
 
     /// The key this host has if fjo does not know it yet.
@@ -234,20 +337,26 @@ impl NamedHost {
         self.scheme.unwrap_or_else(|| assumed_scheme(self.key.host(), self.port))
     }
 
-    /// Whether `entry` is reached at the scheme, host and port this names; the path is not
+    /// Whether `at` is the scheme, host and port this names; the path is not
     /// compared. Without a scheme a port decides alone: `host:443` is port 443 of `host`, however
     /// fjo talks to it.
-    fn reaches(&self, entry: &HostEntry) -> bool {
-        let scheme = entry.scheme();
-        let port = entry.name.port().or_else(|| default_port(scheme));
-        self.key.host() == entry.name.host()
+    pub(super) fn reaches(&self, at: &Address) -> bool {
+        self.key.host() == at.name.host()
             && match (self.scheme, self.port) {
-                (None, None) => entry.name.port().is_none(),
-                (None, given) => given == port,
+                (None, None) => at.port == default_port(at.scheme),
+                (None, given) => given == at.port,
                 (Some(given), written) => {
-                    given == scheme && written.or_else(|| default_port(given)) == port
+                    given == at.scheme && written.or_else(|| default_port(given)) == at.port
                 }
             }
+    }
+}
+
+impl From<&HostKey> for NamedHost {
+    /// A saved host, by its saved name.
+    fn from(saved: &HostKey) -> Self {
+        let key = saved.as_read();
+        Self { scheme: None, port: key.port(), typed: saved.to_string(), key }
     }
 }
 
@@ -267,9 +376,7 @@ impl std::fmt::Display for NamedHost {
 
 /// The port `HOST` in a scheme-less `[user@]HOST[/subpath]` spells out, default or not.
 fn written_port(input: &str) -> Option<u16> {
-    let authority = input.trim().split('/').next()?;
-    let authority = authority.rsplit_once('@').map_or(authority, |(_creds, a)| a);
-    split_port(authority).ok()?.1
+    TypedUrl::parse(input).ok()?.written_port()
 }
 
 /// The port `scheme` implies when a URL names none.
@@ -279,6 +386,17 @@ pub(crate) fn default_port(scheme: &str) -> Option<u16> {
         "https" => Some(443),
         _ => None,
     }
+}
+
+/// A saved name, as written: see [`HostKey`]. A hand-edited `name = "https://Git.Example.Org/"`
+/// is still found by `git.example.org`, through [`Hosts::typed`]. Credentials in it are left
+/// out by [`Hosts::load_at`], the one place a name is read from the file, which warns about them.
+fn saved_name<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<HostKey, D::Error> {
+    String::deserialize(d).map(HostKey)
+}
+
+fn saved_active<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Option<HostKey>, D::Error> {
+    Option::<String>::deserialize(d).map(|o| o.map(HostKey))
 }
 
 /// Splits `host[:port]`, handling bracketed IPv6 literals.
@@ -411,6 +529,8 @@ mod opt_secret {
 /// A configured Forgejo instance.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct HostEntry {
+    /// The name as saved, for good: see [`HostKey`].
+    #[serde(deserialize_with = "saved_name")]
     pub name: HostKey,
     /// The instance base URL including scheme, e.g. `https://example.org/forgejo`. Stored
     /// rather than derived because the scheme is not recoverable from [`HostKey`], and
@@ -426,10 +546,21 @@ pub struct HostEntry {
     /// this host's scalar keys; TOML has no way to express a value after a sub-table.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub logins: Vec<Login>,
-    /// Adopted from the environment for this invocation ([`Hosts::adopt_env_host`]): never
-    /// written to disk, whatever else makes `hosts.toml` worth saving.
+    /// Where the entry came from, never itself saved: `hosts.toml`, or the environment, for this
+    /// run only ([`Hosts::adopt_env_host`]).
     #[serde(skip)]
-    adopted: bool,
+    pub origin: Origin,
+}
+
+/// Where a [`HostEntry`] came from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Origin {
+    /// Loaded from `hosts.toml`, or added to it by this run (a login).
+    #[default]
+    File,
+    /// Adopted for this run from a host and a token in the environment, and never saved: there
+    /// is nothing on disk to remove.
+    Env,
 }
 
 impl HostEntry {
@@ -445,7 +576,7 @@ impl HostEntry {
             active_login: None,
             credential_store: None,
             logins: Vec::new(),
-            adopted: false,
+            origin: Origin::File,
         })
     }
 
@@ -454,8 +585,18 @@ impl HostEntry {
         match self.url.split_once("://") {
             Some((scheme, _)) if scheme.eq_ignore_ascii_case("http") => "http",
             Some(_) => "https",
-            None => assumed_scheme(self.name.host(), self.name.port()),
+            None => {
+                let read = self.name.as_read();
+                assumed_scheme(read.host(), read.port())
+            }
         }
+    }
+
+    /// Where this host is, however its name is saved. Two entries with one address are one
+    /// instance saved twice.
+    pub(super) fn address(&self) -> Address {
+        let (scheme, name) = (self.scheme(), self.name.as_read());
+        Address { scheme, port: name.port().or_else(|| default_port(scheme)), name }
     }
 
     /// The REST base, e.g. `https://example.org/forgejo/api/v1`.
@@ -478,6 +619,23 @@ impl HostEntry {
     }
 }
 
+/// Where a saved host is: its scheme, its name as read now, and the port it is reached on.
+#[derive(Debug, Clone)]
+pub(super) struct Address {
+    scheme: &'static str,
+    port: Option<u16>,
+    name: HostKey,
+}
+
+impl Address {
+    pub(super) fn is(&self, other: &Self) -> bool {
+        self.scheme == other.scheme
+            && self.port == other.port
+            && self.name.host() == other.name.host()
+            && self.name.subpath() == other.name.subpath()
+    }
+}
+
 /// The scheme of `input`, or the assumed one when it carries none.
 fn scheme_for(input: &str) -> Result<&'static str> {
     let key = HostKey::parse(input)?;
@@ -493,7 +651,7 @@ fn scheme_for(input: &str) -> Result<&'static str> {
 /// `https` everywhere except port 80, which is HTTP's own, and loopback, where a bare
 /// `localhost:3000` is overwhelmingly a development or test instance served over plain HTTP;
 /// guessing `https` there produces a TLS handshake error that reads like a broken server.
-fn assumed_scheme(host: &str, port: Option<u16>) -> &'static str {
+pub(crate) fn assumed_scheme(host: &str, port: Option<u16>) -> &'static str {
     match (host, port) {
         ("localhost" | "127.0.0.1" | "[::1]", _) | (_, Some(80)) => "http",
         _ => "https",
@@ -502,55 +660,66 @@ fn assumed_scheme(host: &str, port: Option<u16>) -> &'static str {
 
 // -------------------------------------------------------------------------------- Hosts
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Default, Deserialize)]
 struct HostsFile {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "saved_active")]
     active: Option<HostKey>,
-    #[serde(default, skip_serializing_if = "none_kept", serialize_with = "kept_hosts")]
+    #[serde(default)]
     hosts: Vec<HostEntry>,
 }
 
 impl HostsFile {
-    /// Drop a port that is the default one of the entry's own scheme, which only its `url` says:
-    /// `name = "host:443"` is `host` over https and another instance over http. `active` names an
-    /// entry, so it is read with that entry's scheme, whichever of the two spells the port out.
+    /// Drop a port written out in a saved name that is the default one of the entry's own scheme,
+    /// which only its `url` says: `name = "host:443"` is `host` over https and another instance
+    /// over http. The one part of a saved name that is not kept as written, since the name without
+    /// it is the one fjo saves the same instance under; not when another entry has that name.
+    /// `active` names an entry, so it is read with that entry's scheme, whichever of the two
+    /// spells the port out.
     fn settle_ports(&mut self) {
+        // `key` without the default port it spells out; `None` when it spells none.
+        let settle = |scheme: &str, key: &HostKey| {
+            if key.holds_credentials() || key.as_str().contains("://") {
+                return None;
+            }
+            let settled = HostKey::parse(&format!("{scheme}://{key}")).ok()?;
+            (key.as_read().port() != settled.port()).then_some(settled)
+        };
         let written = self.active.clone();
         let named = written.as_ref().and_then(|a| self.hosts.iter().position(|h| &h.name == a));
-        for (i, entry) in self.hosts.iter_mut().enumerate() {
-            let scheme = entry.scheme();
-            let settle = |key: &HostKey| HostKey::parse(&format!("{scheme}://{key}")).ok();
-            let Some(settled) = settle(&entry.name) else { continue };
+        for i in 0..self.hosts.len() {
+            let scheme = self.hosts[i].scheme();
+            if let Some(settled) = settle(scheme, &self.hosts[i].name)
+                && !self.hosts.iter().any(|h| h.name == settled)
+            {
+                self.hosts[i].name = settled;
+            }
+            let name = &self.hosts[i].name;
             // An entry spelled exactly like `active` wins over one it merely comes to.
             let is_active = match named {
                 Some(at) => at == i,
-                None => written.as_ref().and_then(settle).as_ref() == Some(&settled),
+                None => written.as_ref().and_then(|a| settle(scheme, a)).as_ref() == Some(name),
             };
             if is_active {
-                self.active = Some(settled.clone());
+                self.active = Some(name.clone());
             }
-            entry.name = settled;
         }
     }
 }
 
-fn none_kept(hosts: &[HostEntry]) -> bool {
-    hosts.iter().all(|h| h.adopted)
-}
-
-/// Every host but those adopted from the environment.
-fn kept_hosts<S: serde::Serializer>(
-    hosts: &[HostEntry],
-    s: S,
-) -> std::result::Result<S::Ok, S::Error> {
-    s.collect_seq(hosts.iter().filter(|h| !h.adopted))
+/// What [`Hosts::save`] writes: [`HostsFile`] without the hosts adopted for one run.
+#[derive(Serialize)]
+struct SavedHosts<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    active: Option<&'a HostKey>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    hosts: Vec<&'a HostEntry>,
 }
 
 /// What a [`NamedHost`] is to the hosts fjo knows.
-enum Found {
-    Known(HostKey),
+enum Found<'a> {
+    Known(&'a HostEntry),
     /// Known, but reached over the other of `http` and `https`.
-    OtherScheme(HostKey),
+    OtherScheme(&'a HostEntry),
     Unknown,
 }
 
@@ -580,7 +749,7 @@ impl Hosts {
                 if let Some(w) = permission_warning(path) {
                     warnings.push(w);
                 }
-                toml::from_str::<HostsFile>(&text).map_err(|e| not_toml(path, &text, &e))?
+                toml::from_str::<HostsFile>(&text).map_err(|e| invalid_toml(path, &text, &e))?
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => HostsFile::default(),
             Err(e) => return Err(e.into()),
@@ -591,8 +760,80 @@ impl Hosts {
         for host in &mut data.hosts {
             // A password in an address would be printed wherever the address is, and fjo sends
             // the token it has for the host instead.
-            host.url = redact::without_userinfo(&host.url).into_owned();
+            host.url = crate::http::redact::without_userinfo(&host.url).into_owned();
             host.credential_store = host.credential_store.filter(|s| *s != CredentialStore::Env);
+        }
+        // A saved name with credentials in it that, without them, names an instance another
+        // entry is saved for is kept as written: renamed, the two would be one name, which
+        // every lookup and every removal would take for both.
+        let mut kept: Vec<HostKey> = Vec::new();
+        for (i, h) in data.hosts.iter().enumerate() {
+            let Some(clean) = h.name.without_credentials() else { continue };
+            let mut others = data.hosts.iter().enumerate().filter(|(j, _)| *j != i);
+            let Some((_, other)) =
+                others.find(|(_, o)| o.name.same_host(clean.as_str(), HostPart::Site))
+            else {
+                continue;
+            };
+            let masked = h.name.to_string();
+            warnings.push(ErrorKind::SavedHostName {
+                problem: format!(
+                    "hosts.toml saves the host '{masked}' with credentials in its name, and \
+                     without them it names the instance '{}' is saved for; fjo keeps it as \
+                     written",
+                    other.name.as_read()
+                ),
+                fix: SavedNameFix::RemoveCredentialsOrEntry {
+                    masked,
+                    path: path.to_owned(),
+                    logout: selecting_logouts(&data.hosts, h),
+                },
+            });
+            kept.push(h.name.clone());
+        }
+        // Credentials in any other name, saved or `active`: left out, with one warning per name,
+        // masked. `active` naming a name kept as written still names it.
+        let mut warned: Vec<HostKey> = Vec::new();
+        let names = data.hosts.iter_mut().map(|h| &mut h.name).chain(data.active.as_mut());
+        for name in names.filter(|n| !kept.contains(n)) {
+            let Some(clean) = name.without_credentials() else { continue };
+            if !warned.contains(&clean) {
+                let masked = name.to_string();
+                warnings.push(ErrorKind::SavedHostName {
+                    problem: format!(
+                        "hosts.toml saves the host '{masked}' with credentials in its name; fjo \
+                         uses it as '{clean}'"
+                    ),
+                    fix: SavedNameFix::RemoveCredentials {
+                        masked,
+                        host: clean.to_string(),
+                        path: path.to_owned(),
+                    },
+                });
+                warned.push(clean.clone());
+            }
+            *name = clean;
+        }
+        for h in &data.hosts {
+            if let Err(e) = HostKey::parse(h.name.as_str()) {
+                // Printed masked and alike with another, it cannot be selected: the file it is in
+                // is what to change.
+                let fix = match selecting_logouts(&data.hosts, h) {
+                    logout if logout.is_empty() => SavedNameFix::RemoveCredentialsOrEntry {
+                        masked: h.name.to_string(),
+                        path: path.to_owned(),
+                        logout,
+                    },
+                    logout => SavedNameFix::LogOut(logout),
+                };
+                warnings.push(ErrorKind::SavedHostName {
+                    problem: format!(
+                        "{e}; hosts.toml saves a host by that name, which only that exact name \
+                         selects"
+                    ),
+                    fix,
+                });
+            }
         }
         Ok(Self { path: path.to_owned(), data, warnings, dirty: false })
     }
@@ -611,8 +852,8 @@ impl Hosts {
         &self.path
     }
 
-    /// Non-fatal problems found while loading — currently only
-    /// [`ErrorKind::CredFilePermissions`]. The caller renders these as warnings; failing
+    /// Non-fatal problems found while loading: [`ErrorKind::CredFilePermissions`], and an
+    /// [`ErrorKind::SavedHostName`] for each saved name fjo can use only in part. The caller renders these as warnings; failing
     /// would lock a user out of their own tool over a file mode they can fix in one command.
     pub fn warnings(&self) -> &[ErrorKind] {
         &self.warnings
@@ -648,8 +889,14 @@ impl Hosts {
     /// from [`Hosts::warnings`] has a one-command remedy (`fjo auth switch`, or any command
     /// that touches the file).
     pub fn save(&mut self) -> Result<()> {
-        let text = toml::to_string_pretty(&self.data)
-            .map_err(|e| Error::new(ErrorKind::Usage(format!("cannot serialize hosts: {e}"))))?;
+        // Only what came from the file, or was added to it: a host adopted from the environment
+        // is for this run alone.
+        let saved = SavedHosts {
+            active: self.data.active.as_ref(),
+            hosts: self.data.hosts.iter().filter(|h| h.origin == Origin::File).collect(),
+        };
+        let text = toml::to_string_pretty(&saved)
+            .map_err(|e| local_failure("cannot serialize hosts", e))?;
         write_atomic(&self.path, &text, Some(0o600))?;
         self.dirty = false;
         Ok(())
@@ -691,53 +938,93 @@ impl Hosts {
     }
 
     /// Adds a host, or returns the existing one. Idempotent, because `auth login` against a
-    /// host you already have must add a login rather than a duplicate host. One named over another
-    /// scheme than it has takes that scheme from now on: this is how a host is moved to https.
+    /// host you already have must add a login rather than a duplicate host.
+    ///
+    /// A host already saved under any spelling of `input` ([`Hosts::typed`]) is that host,
+    /// under the name it is saved as; a new one is saved as [`HostKey::parse`] spells it. One
+    /// named over another scheme than it has takes that scheme from now on: this is how a host is
+    /// moved to https.
     pub fn add_host(&mut self, input: &str) -> Result<&mut HostEntry> {
-        let entry = HostEntry::from_input(input)?;
-        let known = match self.find(&NamedHost::parse(input)?) {
-            Found::Known(key) => Some(key),
-            Found::OtherScheme(key) => {
-                if let Some(host) = self.data.hosts.iter_mut().find(|h| h.name == key) {
-                    host.url.clone_from(&entry.url);
-                }
-                Some(key)
+        let found = match self.search_typed(input)? {
+            Found::Known(h) => Some((h.name.clone(), None)),
+            Found::OtherScheme(h) => {
+                Some((h.name.clone(), Some(HostEntry::from_input(input)?.url)))
             }
             Found::Unknown => None,
         };
         self.dirty = true;
-        let name = known.unwrap_or_else(|| {
-            let name = entry.name.clone();
-            self.data.hosts.push(entry);
-            // Sorted so the file's diff is stable across `auth login` runs.
-            self.data.hosts.sort_by(|a, b| a.name.cmp(&b.name));
-            name
-        });
+        let name = match found {
+            Some((name, moved)) => {
+                if let Some(url) = moved
+                    && let Some(host) = self.data.hosts.iter_mut().find(|h| h.name == name)
+                {
+                    host.url = url;
+                }
+                name
+            }
+            None => {
+                let entry = HostEntry::from_input(input)?;
+                let name = entry.name.clone();
+                self.data.hosts.push(entry);
+                // Sorted so the file's diff is stable across `auth login` runs.
+                self.data.hosts.sort_by(|a, b| a.name.cmp(&b.name));
+                name
+            }
+        };
         if self.data.active.is_none() {
             self.data.active = Some(name.clone());
         }
+        self.settle_active();
         let pos = self.data.hosts.iter().position(|h| h.name == name).expect("just inserted");
-        self.data.hosts[pos].adopted = false;
+        // One adopted for this run is saved from here on: something is being kept under it.
+        self.data.hosts[pos].origin = Origin::File;
         Ok(&mut self.data.hosts[pos])
     }
 
-    /// Removes a host and everything under it. Clears `active` if it pointed here, so the
-    /// file can never reference a host that is gone.
+    /// Removes a host, the one entry saved under `key`, and everything under it. Moves `active` on if it named this host, however
+    /// it spells it, so the file can never reference a host that is gone: to another name saved
+    /// for the same instance when there is one ([`HostKey::same_host`]), the instance that was
+    /// in use, else to the first host left.
     pub fn remove_host(&mut self, key: &HostKey) -> bool {
-        let before = self.data.hosts.len();
-        self.data.hosts.retain(|h| &h.name != key);
-        let removed = self.data.hosts.len() != before;
-        if removed {
-            self.dirty = true;
-            if self.data.active.as_ref() == Some(key) {
-                self.data.active = self.data.hosts.first().map(|h| h.name.clone());
-            }
+        // The one entry `key` names, as [`Hosts::get`] finds it, never every entry written with
+        // that name: removing a host is how one of two of them is logged out.
+        let Some(pos) = self.data.hosts.iter().position(|h| &h.name == key) else {
+            return false;
+        };
+        let was_active = matches!(self.active(), Ok(Some(a)) if a == key);
+        self.data.hosts.remove(pos);
+        self.dirty = true;
+        if was_active {
+            let hosts = &self.data.hosts;
+            let next = hosts
+                .iter()
+                .find(|h| h.name.same_host(key.as_str(), HostPart::Site))
+                .or_else(|| hosts.first());
+            self.data.active = next.map(|h| h.name.clone());
         }
-        removed
+        self.settle_active();
+        true
     }
 
-    pub fn active(&self) -> Option<&HostKey> {
-        self.data.active.as_ref()
+    /// The saved host `active` names, under its saved name, however `active` spells it
+    /// ([`Hosts::typed`]). `Ok(None)` when it is unset or names no saved host; refused when it
+    /// names an instance saved twice.
+    pub fn active(&self) -> Result<Option<&HostKey>> {
+        let Some(active) = &self.data.active else { return Ok(None) };
+        Ok(self.typed(active.as_str())?.map(|h| &h.name))
+    }
+
+    /// Rewrites `active` to the saved name of the host it names, on a write that already changes
+    /// the file (a login, a switch, a logout) and never on a load. Left as written when it names
+    /// no saved host, or an instance saved twice, which looking it up reports.
+    fn settle_active(&mut self) {
+        let Some(active) = &self.data.active else { return };
+        if let Ok(Some(h)) = self.typed(active.as_str())
+            && &h.name != active
+        {
+            self.data.active = Some(h.name.clone());
+            self.dirty = true;
+        }
     }
 
     pub fn set_active(&mut self, key: &HostKey) -> Result<()> {
@@ -854,6 +1141,7 @@ impl Hosts {
             if host.active_login.as_deref() == Some(user) {
                 host.active_login = host.logins.first().map(|l| l.user.clone());
             }
+            self.settle_active();
         }
         Ok(removed)
     }
@@ -873,6 +1161,7 @@ impl Hosts {
         }
         host.active_login = Some(user.to_owned());
         self.dirty = true;
+        self.settle_active();
         Ok(())
     }
 
@@ -884,7 +1173,8 @@ impl Hosts {
             return match host.login(u) {
                 Some(l) => Ok(l.user.clone()),
                 None => Err(Error::new(ErrorKind::Usage(format!(
-                    "no login {u:?} on {key}; run `fjo auth login --host {key}`"
+                    "no login {u:?} on {key}; run `{}`",
+                    crate::error::render::login_command(key.as_str(), "")
                 )))),
             };
         }
@@ -895,7 +1185,7 @@ impl Hosts {
         }
         match host.logins.as_slice() {
             [only] => Ok(only.user.clone()),
-            _ => Err(Error::new(ErrorKind::NotAuthenticated { host: key.to_string() })),
+            _ => Err(self.not_logged_in(key)),
         }
     }
 
@@ -917,11 +1207,9 @@ impl Hosts {
             .or_else(|| env.get("FORGEJO_HOST"));
 
         if let Some(given) = given {
-            return self.resolve(&NamedHost::parse(&given)?);
+            return self.lookup(&given);
         }
-        if let Some(a) = &self.data.active
-            && self.contains(a)
-        {
+        if let Some(a) = self.active()? {
             return Ok(a.clone());
         }
         match self.data.hosts.as_slice() {
@@ -962,11 +1250,8 @@ impl Hosts {
             return Ok(None);
         };
 
-        let named = NamedHost::parse(&given)?;
-        match self.find(&named) {
-            Found::Unknown => {}
-            Found::Known(_) => return Ok(None),
-            Found::OtherScheme(key) => return Err(self.other_scheme(&named.to_string(), &key)),
+        if self.typed(&given)?.is_some() {
+            return Ok(None);
         }
         if !super::secrets::env_holds_token(env) && !super::secrets::env_holds_web_session(env) {
             return Ok(None);
@@ -975,11 +1260,11 @@ impl Hosts {
         // `from_input` already chooses the scheme, and is tested for it, so that decision
         // stays in exactly one place.
         let mut entry = HostEntry::from_input(&given)?;
+        let key = entry.name.clone();
         // The login is unknown until we ask the API; the token carries its own identity.
         entry.active_login = None;
         entry.credential_store = Some(CredentialStore::Env);
-        entry.adopted = true;
-        let key = entry.name.clone();
+        entry.origin = Origin::Env;
         self.data.hosts.push(entry);
         // Deliberately NOT setting `dirty`: ephemeral means ephemeral.
         Ok(Some(key))
@@ -995,25 +1280,71 @@ impl Hosts {
     /// This runs **before** any `owner/name` split. The tempting shortcut — take the last
     /// two path segments — works by accident for subpath installs and breaks on trailing
     /// slashes and on nested groups.
+    ///
+    /// Refused, as [`Hosts::find`] refuses it, when the instance matched is saved twice.
     pub fn match_prefix<'a>(
         &'a self,
         authority: &str,
         path: &str,
-    ) -> Option<(&'a HostEntry, String)> {
-        let authority = authority.to_ascii_lowercase();
+    ) -> Result<Option<(&'a HostEntry, String)>> {
         let segments: Vec<&str> = split_segments(path);
-        let candidates = self.data.hosts.iter().filter(|h| h.name.authority() == authority);
-        let candidates = candidates.map(|h| (&h.name, h.name.subpath()));
+        let candidates =
+            self.data.hosts.iter().filter(|h| h.name.same_host(authority, HostPart::Authority));
+        let candidates = candidates.map(|h| (&h.name, h.name.read_subpath()));
 
-        let (key, skip) = longest_subpath_prefix(candidates, &segments)?;
-        Some((self.get(key)?, segments[skip..].join("/")))
+        let Some((key, skip)) = longest_subpath_prefix(candidates, &segments) else {
+            return Ok(None);
+        };
+        Ok(self.find(key.as_str())?.map(|h| (h, segments[skip..].join("/"))))
+    }
+
+    /// The saved host `input` names, as someone typed it (`--host`, `$FJO_HOST`, `active`,
+    /// `fjo config --host`): the host saved under exactly that name, else the one it names by
+    /// scheme, host, port and path ([`NamedHost`]). Refused when fjo reaches that host over
+    /// another scheme than the one typed.
+    ///
+    /// The one reading of a typed host. Exactly the saved name first, so every saved name
+    /// selects its own entry, the name the commands fjo prints carry: one that no longer reads
+    /// as a host, and either of two names saved for the one instance, which is how one of them
+    /// is logged out. Every per-host thing is then kept under the entry's
+    /// [`name`](HostEntry::name), as saved.
+    pub fn typed(&self, input: &str) -> Result<Option<&HostEntry>> {
+        match self.search_typed(input)? {
+            Found::Known(h) => Ok(Some(h)),
+            Found::OtherScheme(h) => Err(other_scheme(&crate::http::redact::typed(input), h)),
+            Found::Unknown => Ok(None),
+        }
+    }
+
+    fn search_typed(&self, input: &str) -> Result<Found<'_>> {
+        let exact = input.trim();
+        let saved = self.data.hosts.iter().find(|h| h.name.as_str() == exact);
+        if let Some(h) = saved.or_else(|| self.shown_as(exact)) {
+            return Ok(Found::Known(h));
+        }
+        NamedHost::parse(input).map_or(Ok(Found::Unknown), |named| self.search(&named))
+    }
+
+    /// What `named` is to the saved hosts. Of two hosts a port without a scheme reaches, the one
+    /// that has exactly this name, else the one this is the usual spelling of.
+    fn search(&self, named: &NamedHost) -> Result<Found<'_>> {
+        let hosts = self.data.hosts.iter();
+        let path = named.key.subpath();
+        let there = hosts.clone().filter(|h| h.name.as_read().subpath() == path);
+        let there: Vec<_> = there.filter(|h| named.reaches(&h.address())).collect();
+        let usual = there.iter().find(|h| h.name.as_read() == named.key);
+        if let Some(h) = usual.or_else(|| there.first()) {
+            return self.once(h).map(Found::Known);
+        }
+        let mut other = hosts.filter(|h| h.name.same_host(named.key.as_str(), HostPart::Site));
+        Ok(other.next().map_or(Found::Unknown, Found::OtherScheme))
     }
 
     /// The key of the known host `named` is.
     pub fn resolve(&self, named: &NamedHost) -> Result<HostKey> {
-        match self.find(named) {
-            Found::Known(key) => Ok(key),
-            Found::OtherScheme(key) => Err(self.other_scheme(&named.to_string(), &key)),
+        match self.search(named)? {
+            Found::Known(h) => Ok(h.name.clone()),
+            Found::OtherScheme(h) => Err(other_scheme(&named.to_string(), h)),
             Found::Unknown => Err(self.unknown_host(&named.to_string())),
         }
     }
@@ -1028,37 +1359,105 @@ impl Hosts {
         let Some(named) = &repo.host else { return Ok(None) };
         let mut segments = split_segments(named.key.subpath());
         segments.extend([repo.slug.owner.as_str(), repo.slug.name.as_str()]);
-        let there = |entry: &&HostEntry| named.reaches(entry);
-        let candidates = self.data.hosts.iter().filter(there).map(|h| (&h.name, h.name.subpath()));
+        let there = self.data.hosts.iter().filter(|h| named.reaches(&h.address()));
+        let candidates = there.clone().map(|h| (&h.name, h.name.read_subpath()));
         match longest_subpath_prefix(candidates, &segments) {
-            Some((key, skip)) if segments.len() == skip + 2 => Ok(Some(key.clone())),
-            Some((key, skip)) => Err(Error::new(ErrorKind::Usage(format!(
+            Some((key, skip)) if segments.len() != skip + 2 => Err(usage(format!(
                 "{repo} is not a repository on {key}: after that address comes {}, where \
                  owner/name belongs",
                 segments[skip..].join("/")
-            )))),
-            None => self.resolve(named).map(Some),
+            ))),
+            // Exactly a saved name is that entry, as for a typed host ([`Hosts::typed`]).
+            _ => match there.clone().find(|h| h.name.as_str() == named.typed) {
+                Some(h) => Ok(Some(h.name.clone())),
+                None => self.resolve(named).map(Some),
+            },
         }
     }
 
-    fn find(&self, named: &NamedHost) -> Found {
-        let mut hosts = self.data.hosts.iter();
-        let same_path = |h: &&HostEntry| h.name.subpath() == named.key.subpath();
-        if let Some(h) = hosts.clone().filter(same_path).find(|h| named.reaches(h)) {
-            return Found::Known(h.name.clone());
-        }
-        match hosts.find(|h| h.name == named.key) {
-            Some(h) => Found::OtherScheme(h.name.clone()),
-            None => Found::Unknown,
+    /// The one saved host kept with credentials in its name whose name, as printed (masked),
+    /// is `shown`: what the commands fjo prints for it carry. `None` when no host, or more
+    /// than one, prints so.
+    fn shown_as(&self, shown: &str) -> Option<&HostEntry> {
+        shown_as(&self.data.hosts, shown)
+    }
+
+    /// The saved host `seen` names, however either is spelled: `seen` (a remote's host, git's
+    /// `host=`, a host matched from one) and each saved name are compared through
+    /// [`HostKey::same_host`], so `bücher.example` finds a host saved as `xn--bcher-kva.example`
+    /// and `127.0.0.1` one saved as `0x7f.1`. The entry keeps its saved name, which is what
+    /// every credential is filed under. `Ok(None)` when no saved host is that one, `seen`
+    /// unreadable as a host among them. A typed host is read by [`Hosts::typed`], which
+    /// takes a saved name as it is before this.
+    ///
+    /// Two saved names for the one instance are refused here, when that instance is looked up,
+    /// and not on load: every other host still works, and a usage error naming both says how to
+    /// remove either. Picking one would reach the instance with whichever credentials came
+    /// first.
+    pub fn find(&self, seen: &str) -> Result<Option<&HostEntry>> {
+        let mut found = self.data.hosts.iter();
+        match found.find(|h| h.name.same_host(seen, HostPart::Site)) {
+            Some(first) => self.once(first).map(Some),
+            None => Ok(None),
         }
     }
 
-    fn other_scheme(&self, given: &str, key: &HostKey) -> Error {
-        let url = self.get(key).map_or("", |h| h.url.as_str());
-        Error::new(ErrorKind::Usage(format!(
-            "{given} is not how fjo reaches {key}, which it knows as {url}; name it {url} to use \
-             that address, or run `fjo auth login --host {given}` to change it"
+    /// Whether two saved names are for the same instance.
+    pub fn same_instance(&self, a: &HostKey, b: &HostKey) -> bool {
+        a == b
+            || matches!((self.get(a), self.get(b)), (Some(a), Some(b)) if a.address().is(&b.address()))
+    }
+
+    /// `host`, unless another saved name is for the same instance.
+    fn once<'a>(&'a self, host: &'a HostEntry) -> Result<&'a HostEntry> {
+        let at = host.address();
+        let other = self.data.hosts.iter().find(|h| h.name != host.name && h.address().is(&at));
+        let Some(second) = other else { return Ok(host) };
+        let named = |h: &HostEntry| h.name.to_string();
+        let (a, b) = (named(host), named(second));
+        Err(usage(format!(
+            "hosts.toml has both '{a}' and '{b}' for the same instance; keep either and \
+             log out every login of the other. To keep '{a}': {}. To keep '{b}': {}",
+            logout_every_login(second),
+            logout_every_login(host),
         )))
+    }
+
+    /// [`Hosts::typed`], with a host it does not find refused: as not a host when `given` does
+    /// not read as one, else as [`ErrorKind::UnknownHost`], which lists the saved ones.
+    pub fn lookup(&self, given: &str) -> Result<HostKey> {
+        match self.typed(given)? {
+            Some(h) => Ok(h.name.clone()),
+            None => Err(self.unknown_host(&NamedHost::parse(given)?.to_string())),
+        }
+    }
+
+    /// [`Hosts::find`], with a host it does not find refused as [`ErrorKind::UnknownHost`]: for
+    /// a host matched from a remote, which names the instance and so is refused when it is saved
+    /// twice, even when it is one of the saved names.
+    pub fn lookup_seen(&self, seen: &str) -> Result<HostKey> {
+        match self.find(seen)? {
+            Some(h) => Ok(h.name.clone()),
+            None => Err(self.unknown_host(seen)),
+        }
+    }
+
+    /// The name of `config.toml`'s per-host section for `input`, as typed: a saved host's name
+    /// as saved ([`Hosts::typed`]), so a setting written for it is the one read for it under
+    /// any spelling; for a host that is not saved, the name as [`HostKey::parse`] spells it.
+    pub fn config_key(&self, input: &str) -> Result<HostKey> {
+        match self.typed(input)? {
+            Some(h) => Ok(h.name.clone()),
+            None => HostKey::parse(input),
+        }
+    }
+
+    /// [`ErrorKind::NotAuthenticated`] for `key`, for a failure found before any request, whose
+    /// link to where a token is made is then to this host.
+    pub fn not_logged_in(&self, key: &HostKey) -> Error {
+        let mut e = Error::new(ErrorKind::NotAuthenticated { host: key.to_string() });
+        e.ctx.web_root = self.get(key).map(|h| crate::http::redact::without_credentials(&h.url));
+        e
     }
 
     fn unknown_host(&self, given: &str) -> Error {
@@ -1066,9 +1465,54 @@ impl Hosts {
     }
 }
 
-/// Whether a path segment is `.` or `..`, spelled with `%2e` or not: URL parsers resolve both.
-pub fn is_dot_segment(segment: &str) -> bool {
-    matches!(segment.to_ascii_lowercase().replace("%2e", ".").as_str(), "." | "..")
+/// A host named over a scheme that is not the one fjo reaches it over.
+fn other_scheme(given: &str, host: &HostEntry) -> Error {
+    let (key, url) = (&host.name, crate::http::redact::typed(&host.url));
+    usage(format!(
+        "{given} is not how fjo reaches {key}, which it knows as {url}; name it {url} to use that \
+         address, or run `{}` to change it",
+        crate::error::render::login_command(given, "")
+    ))
+}
+
+/// [`Hosts::shown_as`], over `hosts`.
+fn shown_as<'a>(hosts: &'a [HostEntry], shown: &str) -> Option<&'a HostEntry> {
+    let mut found =
+        hosts.iter().filter(|h| h.name.holds_credentials() && h.name.to_string() == shown);
+    match (found.next(), found.next()) {
+        (Some(h), None) => Some(h),
+        _ => None,
+    }
+}
+
+/// [`logout_commands`] for `entry`, one of `hosts`, when they select it: always, unless its name
+/// holds credentials and is printed masked alike with another's, which nothing typed can tell
+/// apart. Empty then.
+fn selecting_logouts(hosts: &[HostEntry], entry: &HostEntry) -> Vec<String> {
+    if entry.name.holds_credentials() && shown_as(hosts, &entry.name.to_string()).is_none() {
+        return Vec::new();
+    }
+    logout_commands(entry)
+}
+
+/// [`logout_commands`] in a sentence: each in backticks, `` and ``-joined.
+fn logout_every_login(entry: &HostEntry) -> String {
+    logout_commands(entry).iter().map(|c| format!("`{c}`")).collect::<Vec<_>>().join(" and ")
+}
+
+/// The commands that remove `entry`: one `fjo auth logout` per login, each naming its host and
+/// login quoted for a shell, the last login taking the entry with it; for an entry with no login,
+/// the one `fjo auth logout --host` that removes it. Never empty.
+fn logout_commands(entry: &HostEntry) -> Vec<String> {
+    let host = shell_word(&entry.name.to_string());
+    if entry.logins.is_empty() {
+        return vec![format!("fjo auth logout --host {host}")];
+    }
+    entry
+        .logins
+        .iter()
+        .map(|l| format!("fjo auth logout --host {host} --login {}", shell_word(&l.user)))
+        .collect()
 }
 
 /// Splits a URL path into non-empty segments.
@@ -1091,8 +1535,8 @@ pub fn split_segments(path: &str) -> Vec<&str> {
 ///
 /// A path with a `.` or `..` in it matches nothing: `forgejo/../other/o/r` starts with `forgejo`
 /// and is on the instance at `other`.
-pub fn longest_subpath_prefix<'a, T>(
-    candidates: impl IntoIterator<Item = (T, &'a str)>,
+pub fn longest_subpath_prefix<T, S: AsRef<str>>(
+    candidates: impl IntoIterator<Item = (T, S)>,
     segments: &[&str],
 ) -> Option<(T, usize)> {
     if segments.iter().any(|s| is_dot_segment(s)) {
@@ -1100,7 +1544,7 @@ pub fn longest_subpath_prefix<'a, T>(
     }
     let mut best: Option<(T, usize)> = None;
     for (key, subpath) in candidates {
-        let prefix = split_segments(subpath);
+        let prefix = split_segments(subpath.as_ref());
         if segments.len() < prefix.len() || segments[..prefix.len()] != prefix[..] {
             continue;
         }
@@ -1109,16 +1553,6 @@ pub fn longest_subpath_prefix<'a, T>(
         }
     }
     best
-}
-
-/// Says what is wrong with `hosts.toml` and on which line, not what the line says, as the parser
-/// does: that can be a token.
-fn not_toml(path: &Path, text: &str, e: &toml::de::Error) -> Error {
-    let before = e.span().and_then(|at| text.get(..at.start));
-    let line =
-        before.map_or(String::new(), |b| format!(" at line {}", b.matches('\n').count() + 1));
-    let why = e.message();
-    Error::new(ErrorKind::Usage(format!("{} is not valid TOML{line}: {why}", path.display())))
 }
 
 impl std::fmt::Debug for Hosts {
@@ -1249,13 +1683,78 @@ mod tests {
         assert_eq!(host.as_str(), "h.example");
     }
 
+    /// Bug this prevents: a remote on `http://host:443` matched to the host saved as `host`, whose
+    /// token would go to the other instance, and either name no longer finding its own.
+    #[test]
+    fn a_kept_port_tells_two_instances_apart_in_every_lookup() {
+        let mut hosts = Hosts::empty_at(Path::new("/nonexistent/hosts.toml"));
+        for url in ["https://a.example", "http://a.example:443"] {
+            hosts.add_host(url).unwrap();
+        }
+        for (seen, url) in
+            [("a.example", "https://a.example"), ("a.example:443", "http://a.example:443")]
+        {
+            let (by_prefix, _) = hosts.match_prefix(seen, "o/r").unwrap().unwrap();
+            assert_eq!(by_prefix.url, url, "{seen}");
+            assert_eq!(hosts.find(seen).unwrap().unwrap().url, url, "{seen}");
+            assert_eq!(hosts.typed(seen).unwrap().unwrap().url, url, "{seen}");
+        }
+        assert_eq!(hosts.typed("A.Example:443").unwrap().unwrap().url, "https://a.example");
+    }
+
     #[test]
     fn a_path_with_dot_segments_matches_no_host() {
         let mut hosts = Hosts::empty_at(Path::new("/nonexistent/hosts.toml"));
         hosts.add_host("https://example.org/forgejo").unwrap();
-        assert!(hosts.match_prefix("example.org", "forgejo/o/r").is_some());
+        assert!(hosts.match_prefix("example.org", "forgejo/o/r").unwrap().is_some());
         for path in ["forgejo/../other/o/r", "forgejo/%2e%2e/other/o/r", "forgejo/./o/r"] {
-            assert!(hosts.match_prefix("example.org", path).is_none(), "{path}");
+            assert!(hosts.match_prefix("example.org", path).unwrap().is_none(), "{path}");
+        }
+    }
+
+    /// Bug this prevents: a host that does not parse quoted back with the password typed in it.
+    #[test]
+    fn a_refused_host_is_quoted_without_its_credentials() {
+        for typed in ["https://user:hunter2-in-the-host@", "user:hunter2-in-the-host@:99999"] {
+            let e = HostKey::parse(typed).expect_err(typed).to_string();
+            assert!(!e.contains("hunter2"), "{e}");
+            assert!(e.contains("<redacted>@"), "{e}");
+        }
+    }
+
+    /// Bug this prevents: a password with an `@` or a `?` in it splitting the authority in the
+    /// wrong place, so part of it became the host; and one with a `/` in it read as a host and
+    /// a path. The whole userinfo is dropped. A password with a `?`, a `#` or a `/` in it is one
+    /// the standard reads as a port or a path, not what was typed, so it is refused and asked
+    /// for percent-encoded (these were once read past, by a reading of fjo's own that no URL
+    /// library shares); so is any `@` after the host, where a host has nothing to put one.
+    #[test]
+    fn host_key_drops_the_whole_userinfo_and_refuses_an_ambiguous_one() {
+        for typed in [
+            "https://u:P@ssW0rdQ@git.example.org",
+            "u:Kx3v:Lm8Ty@git.example.org",
+            "//u:Pq8x@ssW0rdQ@Git.Example.org/",
+            "https://u:S3cr%3FtZq@git.example.org/",
+        ] {
+            assert_eq!(HostKey::parse(typed).expect(typed).as_str(), "git.example.org", "{typed}");
+        }
+        for typed in [
+            "https://u:S3cr?tZq9@git.example.org/",
+            "https://u:Hj4m#Kp2Wz@git.example.org?x=1",
+            "https://u:Ab7k/Cd9Xy@git.example.org",
+            "https://u:Pw3d@Qs5x/Ry7z@git.example.org",
+            "https://Tk9Qm2/Xv7Lp@git.example.org",
+            "Ab3q/Cd4w/Ef5z@git.example.org",
+            "git.example.org/sub@x",
+        ] {
+            let e = HostKey::parse(typed).expect_err(typed).to_string();
+            assert!(e.contains("%2F"), "{e}");
+            for fragment in ["S3cr", "tZq9", "Hj4m", "Kp2Wz", "Ab7k", "Cd9Xy", "Pw3d", "Qs5x"] {
+                assert!(!e.contains(fragment), "{e}");
+            }
+            for fragment in ["Ry7z", "Tk9Qm2", "Xv7Lp", "Ab3q", "Cd4w", "Ef5z"] {
+                assert!(!e.contains(fragment), "{e}");
+            }
         }
     }
 
@@ -1333,6 +1832,22 @@ mod tests {
         }
     }
 
+    /// Bug this prevents: `https://your-instance/user/settings/applications` printed for a host
+    /// whose address is in `hosts.toml`.
+    #[test]
+    fn a_missing_login_links_to_the_hosts_own_token_page() {
+        let mut h = Hosts::empty_at(Path::new("/nonexistent/hosts.toml"));
+        let key = h.add_host("http://git.example.org:3000/f").unwrap().name.clone();
+        let said = crate::error::render::render(
+            &h.resolve_login(&key, None).unwrap_err(),
+            crate::error::render::Color::Never,
+        );
+        assert!(
+            said.contains("http://git.example.org:3000/f/user/settings/applications"),
+            "{said}"
+        );
+    }
+
     #[test]
     fn unknown_host_lists_the_known_ones() {
         // The point of UnknownHost::known: the message can suggest what the user meant.
@@ -1379,7 +1894,8 @@ mod tests {
         let mut h = Hosts::empty_at(&path);
         let env = MapEnv::new().with("FORGEJO_TOKEN", "tok");
 
-        h.adopt_env_host(Some("git.example.org"), &env).unwrap().expect("should adopt");
+        let key = h.adopt_env_host(Some("git.example.org"), &env).unwrap().expect("should adopt");
+        assert_eq!(h.get(&key).map(|e| e.origin), Some(Origin::Env), "and says so");
         h.save_if_dirty().unwrap();
 
         assert!(!path.exists(), "an ephemeral host must not create hosts.toml");
@@ -1449,15 +1965,434 @@ mod tests {
         h.add_host("https://example.org").unwrap();
         h.add_host("https://example.org/forgejo").unwrap();
 
-        let (host, rest) = h.match_prefix("example.org", "/forgejo/owner/repo").unwrap();
+        let (host, rest) = h.match_prefix("example.org", "/forgejo/owner/repo").unwrap().unwrap();
         assert_eq!(host.name.as_str(), "example.org/forgejo");
         assert_eq!(rest, "owner/repo");
 
-        let (host, rest) = h.match_prefix("example.org", "/owner/repo").unwrap();
+        let (host, rest) = h.match_prefix("example.org", "/owner/repo").unwrap().unwrap();
         assert_eq!(host.name.as_str(), "example.org");
         assert_eq!(rest, "owner/repo");
 
-        assert!(h.match_prefix("other.example", "/owner/repo").is_none());
+        assert!(h.match_prefix("other.example", "/owner/repo").unwrap().is_none());
+    }
+
+    /// Bug this prevents: git's `host=` compared with a saved host as typed, so a host git names
+    /// in Unicode or as another form of an IP address found no credential. Both are read by the
+    /// one reading of a host; a subpath install still matches only with its path.
+    #[test]
+    fn a_host_is_matched_however_it_is_spelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = Hosts::empty_at(&dir.path().join(HOSTS_FILE));
+        h.add_host("https://xn--bcher-kva.example").unwrap();
+        h.add_host("127.0.0.1:3000").unwrap();
+        h.add_host("h/forgejo").unwrap();
+
+        for (authority, saved) in [
+            ("bücher.example", "xn--bcher-kva.example"),
+            ("BÜCHER.example", "xn--bcher-kva.example"),
+            ("0x7f.1:3000", "127.0.0.1:3000"),
+            ("127.0.0.1:3000", "127.0.0.1:3000"),
+        ] {
+            let (host, rest) = h.match_prefix(authority, "o/r.git").unwrap().expect(authority);
+            assert_eq!((host.name.as_str(), rest.as_str()), (saved, "o/r.git"), "{authority}");
+        }
+        assert!(h.match_prefix("0x7f.1", "o/r").unwrap().is_none(), "the port is part of the host");
+
+        let (host, rest) = h.match_prefix("h", "forgejo/o/r.git").unwrap().unwrap();
+        assert_eq!((host.name.as_str(), rest.as_str()), ("h/forgejo", "o/r.git"));
+        assert!(h.match_prefix("h", "o/r.git").unwrap().is_none(), "only with the subpath");
+        assert!(h.match_prefix("h", "").unwrap().is_none(), "only with the subpath");
+    }
+
+    fn saved(dir: &Path, names: &[&str], active: Option<&str>) -> (PathBuf, String) {
+        let mut text = active.map(|a| format!("active = \"{a}\"\n\n")).unwrap_or_default();
+        for n in names {
+            text.push_str(&format!(
+                "[[hosts]]\nname = \"{n}\"\nurl = \"https://{n}\"\nactive_login = \"me\"\n\n\
+                 [[hosts.logins]]\nuser = \"me\"\n\n"
+            ));
+        }
+        let path = dir.join(HOSTS_FILE);
+        write_atomic(&path, &text, Some(0o600)).unwrap();
+        (path, text)
+    }
+
+    /// Bug this prevents: a host saved before the parser spelled internationalised names and IP
+    /// addresses as it does now (`bücher.example`, `0x7f.1`) answering to neither spelling, its
+    /// credentials, filed under the name as saved, lost; and a saved name the parser no longer
+    /// reads failing the whole file. A saved name is kept as written, for good, and found by the
+    /// host it reads as; one that no longer reads as a host loads, with a warning, and answers
+    /// only to itself. Loading never rewrites the file.
+    #[test]
+    fn a_saved_name_is_kept_as_written_and_found_however_the_host_is_spelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let names = ["bücher.example/forgejo", "0x7f.1:3000", "not a host"];
+        let (path, text) = saved(dir.path(), &names, Some("0x7f.1:3000"));
+        let mut h = Hosts::load_at(&path).unwrap();
+        let warnings = h.take_warnings();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        let ErrorKind::SavedHostName { problem, fix } = &warnings[0] else {
+            panic!("{warnings:?}")
+        };
+        assert!(problem.contains("not a host"), "{problem}");
+        assert_eq!(
+            fix,
+            &SavedNameFix::LogOut(vec![
+                "fjo auth logout --host 'not a host' --login me".to_owned()
+            ])
+        );
+        assert_eq!(h.keys().iter().map(HostKey::as_str).collect::<Vec<_>>(), names);
+
+        let env = super::super::MapEnv::new();
+        for (typed, want) in [
+            ("https://xn--bcher-kva.example/forgejo/", "bücher.example/forgejo"),
+            ("BÜCHER.example/forgejo", "bücher.example/forgejo"),
+            ("bücher.example/forgejo", "bücher.example/forgejo"),
+            ("127.0.0.1:3000", "0x7f.1:3000"),
+            ("not a host", "not a host"),
+        ] {
+            assert_eq!(h.resolve_host(Some(typed), &env).expect(typed).as_str(), want, "{typed}");
+        }
+        assert_eq!(h.resolve_host(None, &env).unwrap().as_str(), "0x7f.1:3000");
+        assert!(h.resolve_host(Some("bücher.example"), &env).is_err(), "the subpath counts");
+        assert!(h.resolve_host(Some("not  a host"), &env).is_err(), "only the exact name");
+
+        let (entry, rest) =
+            h.match_prefix("xn--bcher-kva.example", "forgejo/o/r.git").unwrap().unwrap();
+        assert_eq!((entry.name.as_str(), rest.as_str()), ("bücher.example/forgejo", "o/r.git"));
+        let (entry, _) = h.match_prefix("127.0.0.1:3000", "o/r.git").unwrap().unwrap();
+        assert_eq!(entry.name.as_str(), "0x7f.1:3000");
+
+        h.save_if_dirty().unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text, "a load writes nothing");
+        h.save().unwrap();
+        let after = Hosts::load_at(&path).unwrap();
+        assert_eq!(after.keys().iter().map(HostKey::as_str).collect::<Vec<_>>(), names);
+        assert_eq!(after.active().unwrap().map(HostKey::as_str), Some("0x7f.1:3000"));
+    }
+
+    /// Bug this prevents: two saved names that read as one instance silently resolving to
+    /// whichever came first, so a command reached the instance with the other name's
+    /// credentials. The instance is refused when it is looked up, naming both and how to remove
+    /// one; every other host still works, and the exact saved name still finds its entry for
+    /// that removal.
+    #[test]
+    fn two_names_for_one_instance_are_refused_only_when_it_is_looked_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, _) = saved(
+            dir.path(),
+            &["bücher.example", "xn--bcher-kva.example", "other.example"],
+            Some("https://bücher.example/"),
+        );
+        let mut h = Hosts::load_at(&path).unwrap();
+        assert!(h.take_warnings().is_empty(), "nothing is said until the host is looked up");
+        let env = super::super::MapEnv::new();
+
+        assert_eq!(h.resolve_host(Some("other.example"), &env).unwrap().as_str(), "other.example");
+        let (entry, _) = h.match_prefix("other.example", "o/r").unwrap().unwrap();
+        assert_eq!(entry.name.as_str(), "other.example");
+
+        let want = "hosts.toml has both 'bücher.example' and 'xn--bcher-kva.example' for the same \
+                    instance; keep either and log out every login of the other. To keep \
+                    'bücher.example': `fjo auth logout --host xn--bcher-kva.example --login me`. \
+                    To keep 'xn--bcher-kva.example': \
+                    `fjo auth logout --host 'bücher.example' --login me`";
+        for typed in [Some("BÜCHER.example"), Some("https://bücher.example/"), None] {
+            let e = h.resolve_host(typed, &env).expect_err("refused");
+            assert!(matches!(*e.kind, ErrorKind::Usage(_)), "{e:?}");
+            assert_eq!(e.to_string(), want, "{typed:?}");
+        }
+        let e = h.match_prefix("bücher.example", "o/r").expect_err("refused");
+        assert_eq!(e.to_string(), want);
+        assert!(h.add_host("BÜCHER.example").is_err(), "nor is a login added to either");
+
+        // Each saved name, exactly as saved, is its own entry: what the advice's commands name.
+        for name in ["bücher.example", "xn--bcher-kva.example"] {
+            assert_eq!(h.resolve_host(Some(name), &env).unwrap().as_str(), name);
+            assert_eq!(h.add_host(name).unwrap().name.as_str(), name);
+        }
+    }
+
+    /// Bug this prevents: the collision advice naming one entry, with a logout that removes only
+    /// the active login of a host that has two, so the entry, and the collision, stay. Either
+    /// entry can go, and every login of it is named.
+    #[test]
+    fn the_collision_advice_logs_out_every_login_of_either_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(HOSTS_FILE);
+        let text = "[[hosts]]\nname = \"0x7f.1:3000\"\nurl = \"http://0x7f.1:3000\"\n\n\
+                    [[hosts]]\nname = \"127.0.0.1:3000\"\nurl = \"http://127.0.0.1:3000\"\n\
+                    [[hosts.logins]]\nuser = \"ci bot\"\n[[hosts.logins]]\nuser = \"me\"\n";
+        write_atomic(&path, text, Some(0o600)).unwrap();
+        let h = Hosts::load_at(&path).unwrap();
+        let said = h.lookup("http://127.0.0.1:3000/").expect_err("refused").to_string();
+        assert!(
+            said.contains(
+                "To keep '0x7f.1:3000': `fjo auth logout --host 127.0.0.1:3000 --login 'ci bot'` \
+                 and `fjo auth logout --host 127.0.0.1:3000 --login me`."
+            ),
+            "{said}"
+        );
+        assert!(said.ends_with("To keep '127.0.0.1:3000': `fjo auth logout --host 0x7f.1:3000`"));
+    }
+
+    /// Bug this prevents: the advice to remove a saved name that no longer reads as a host
+    /// naming one `fjo auth logout --host`, which logs out only the active login of an entry with
+    /// two and leaves the entry. Every login is named; an entry with none is removed by one.
+    #[test]
+    fn the_advice_for_a_name_that_is_not_a_host_logs_out_every_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(HOSTS_FILE);
+        let text = "[[hosts]]\nname = \"not a host\"\nurl = \"https://h\"\n\
+                    [[hosts.logins]]\nuser = \"ci bot\"\n[[hosts.logins]]\nuser = \"me\"\n\n\
+                    [[hosts]]\nname = \"no:host\"\nurl = \"https://g\"\n";
+        write_atomic(&path, text, Some(0o600)).unwrap();
+        let fixes: Vec<SavedNameFix> = Hosts::load_at(&path)
+            .unwrap()
+            .take_warnings()
+            .into_iter()
+            .filter_map(|k| match k {
+                ErrorKind::SavedHostName { fix, .. } => Some(fix),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            fixes,
+            [
+                SavedNameFix::LogOut(vec![
+                    "fjo auth logout --host 'not a host' --login 'ci bot'".to_owned(),
+                    "fjo auth logout --host 'not a host' --login me".to_owned(),
+                ]),
+                SavedNameFix::LogOut(vec!["fjo auth logout --host no:host".to_owned()]),
+            ]
+        );
+    }
+
+    /// Bug this prevents: a name in `hosts.toml` written as a URL with credentials in it (by
+    /// hand) kept as written, so the token in it was printed wherever the host is named — `auth
+    /// status`, every hint and advice — and filed credentials under a name holding it. Such a name
+    /// is used as the parser reads it, without them (as fjo read every saved name before names
+    /// were kept as written, so a credential filed under it then is found), with one warning,
+    /// masked, to remove them from the file; `active` naming it follows it.
+    #[test]
+    fn a_saved_name_with_credentials_in_it_is_used_without_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let named = "https://me:s3cr3tT0k@Git.Example.org/";
+        let path = dir.path().join(HOSTS_FILE);
+        let text = format!(
+            "active = \"{named}\"\n\n[[hosts]]\nname = \"{named}\"\n\
+             url = \"https://git.example.org\"\nactive_login = \"me\"\n\
+             [[hosts.logins]]\nuser = \"me\"\n\n\
+             [[hosts]]\nname = \"other.example\"\nurl = \"https://other.example\"\n"
+        );
+        write_atomic(&path, &text, Some(0o600)).unwrap();
+        let mut h = Hosts::load_at(&path).unwrap();
+        let warnings = h.take_warnings();
+        let said: Vec<String> = warnings.iter().map(|k| format!("{k:?}")).collect();
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(!said[0].contains("s3cr3tT0k"), "{said:?}");
+        let ErrorKind::SavedHostName { problem, fix } = &warnings[0] else { panic!("{said:?}") };
+        assert!(problem.contains("as 'git.example.org'"), "{problem}");
+        assert_eq!(
+            fix,
+            &SavedNameFix::RemoveCredentials {
+                masked: "https://<redacted>@Git.Example.org/".to_owned(),
+                host: "git.example.org".to_owned(),
+                path: path.clone(),
+            }
+        );
+        assert_eq!(
+            h.keys().iter().map(HostKey::as_str).collect::<Vec<_>>(),
+            ["git.example.org", "other.example"]
+        );
+        let env = super::super::MapEnv::new();
+        assert_eq!(h.resolve_host(None, &env).unwrap().as_str(), "git.example.org");
+        assert_eq!(h.lookup("git.example.org").unwrap().as_str(), "git.example.org");
+        assert!(!format!("{h:?}").contains("s3cr3tT0k"));
+        h.save().unwrap();
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert!(!after.contains("s3cr3tT0k"), "a write leaves them out: {after}");
+    }
+
+    /// Bug this prevents: a saved name with credentials in it renamed to the name it reads as
+    /// when another entry is already saved for that instance, so the two became one name: every
+    /// lookup reached whichever came first, and a logout of it removed both. The entry is kept
+    /// under its name as written, printed masked, and its one warning names both fixes: remove
+    /// the credentials, or log the entry out, by the masked name the logout selects it by.
+    #[test]
+    fn a_name_with_credentials_is_kept_when_without_them_it_is_another_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let named = "https://me:s3cr3tT0k@Git.Example.org/";
+        let path = dir.path().join(HOSTS_FILE);
+        let text = format!(
+            "active = \"{named}\"\n\n\
+             [[hosts]]\nname = \"{named}\"\nurl = \"https://git.example.org\"\n\
+             [[hosts.logins]]\nuser = \"me\"\n\n\
+             [[hosts]]\nname = \"git.example.org\"\nurl = \"https://git.example.org\"\n\
+             [[hosts.logins]]\nuser = \"you\"\n"
+        );
+        write_atomic(&path, &text, Some(0o600)).unwrap();
+        let mut h = Hosts::load_at(&path).unwrap();
+        let warnings = h.take_warnings();
+        let said = format!("{warnings:?}{:?}{:?}", h.hosts(), h.known());
+        assert!(!said.contains("s3cr3tT0k"), "{said}");
+        let shown = "https://<redacted>@Git.Example.org/";
+        match warnings.as_slice() {
+            [ErrorKind::SavedHostName { problem, fix }] => {
+                assert!(problem.contains("'git.example.org'"), "{problem}");
+                assert_eq!(
+                    fix,
+                    &SavedNameFix::RemoveCredentialsOrEntry {
+                        masked: shown.to_owned(),
+                        path: path.clone(),
+                        logout: vec![format!("fjo auth logout --host '{shown}' --login me")],
+                    }
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            h.keys().iter().map(HostKey::as_str).collect::<Vec<_>>(),
+            [named, "git.example.org"]
+        );
+        let env = super::super::MapEnv::new();
+        assert_eq!(h.resolve_host(None, &env).unwrap().as_str(), named, "active follows it");
+        assert_eq!(h.lookup("git.example.org").unwrap().as_str(), "git.example.org");
+        let key = h.lookup(shown).unwrap();
+        assert_eq!(key.as_str(), named);
+        assert!(h.remove_host(&key));
+        assert_eq!(h.keys().iter().map(HostKey::as_str).collect::<Vec<_>>(), ["git.example.org"]);
+    }
+
+    /// Bug this prevents: two saved names with credentials in them that read as one host both
+    /// renamed to it, so they became one name, and removing it removed both. Neither is renamed;
+    /// each is warned about, masked. Printed alike, neither can be selected by what is printed,
+    /// so the fix is removing the credentials from the file; the instance is refused when it is
+    /// looked up, as any instance saved twice is.
+    #[test]
+    fn two_names_with_credentials_for_one_host_are_both_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let names = ["https://a:t0kenAAAA1@h.example", "https://b:t0kenBBBB2@h.example"];
+        let path = dir.path().join(HOSTS_FILE);
+        let text: String = names
+            .iter()
+            .map(|n| format!("[[hosts]]\nname = \"{n}\"\nurl = \"https://h.example\"\n\n"))
+            .collect();
+        write_atomic(&path, &text, Some(0o600)).unwrap();
+        let mut h = Hosts::load_at(&path).unwrap();
+        let warnings = h.take_warnings();
+        let said = format!("{warnings:?}{:?}", h.hosts());
+        assert!(!said.contains("t0ken"), "{said}");
+        let fix = SavedNameFix::RemoveCredentialsOrEntry {
+            masked: "https://<redacted>@h.example".to_owned(),
+            path: path.clone(),
+            logout: Vec::new(),
+        };
+        let fixes: Vec<&SavedNameFix> = warnings
+            .iter()
+            .filter_map(|k| match k {
+                ErrorKind::SavedHostName { fix, .. } => Some(fix),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(fixes, [&fix, &fix], "{warnings:?}");
+        assert_eq!(h.keys().iter().map(HostKey::as_str).collect::<Vec<_>>(), names);
+        let e = h.lookup("h.example").expect_err("saved twice").to_string();
+        assert!(e.contains("hosts.toml has both") && !e.contains("t0ken"), "{e}");
+    }
+
+    /// Bug this prevents: removing a host removing every entry saved under its name, so a
+    /// logout of one of two entries written with the same name took both, and their logins.
+    #[test]
+    fn removing_a_host_removes_one_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, _) = saved(dir.path(), &["dup.example", "dup.example", "other.example"], None);
+        let mut h = Hosts::load_at(&path).unwrap();
+        let key = h.lookup("dup.example").unwrap();
+        assert!(h.remove_host(&key));
+        assert_eq!(
+            h.keys().iter().map(HostKey::as_str).collect::<Vec<_>>(),
+            ["dup.example", "other.example"]
+        );
+    }
+
+    /// Bug this prevents: a saved name with credentials in it that does not read as a host (so
+    /// nothing can say where the credentials end) renamed to its masked form, a name no command
+    /// can type and no credential is filed under, and warned about twice. It is kept as written,
+    /// printed masked, and selected by that masked form; the one warning names the logouts that
+    /// remove it.
+    #[test]
+    fn a_name_with_credentials_that_is_not_a_host_is_kept_and_printed_masked() {
+        let dir = tempfile::tempdir().unwrap();
+        let named = "https://u:Ab7k/Cd9Xy@h.example";
+        let path = dir.path().join(HOSTS_FILE);
+        let text = format!(
+            "[[hosts]]\nname = \"{named}\"\nurl = \"https://h.example\"\n\
+             [[hosts.logins]]\nuser = \"me\"\n"
+        );
+        write_atomic(&path, &text, Some(0o600)).unwrap();
+        let mut h = Hosts::load_at(&path).unwrap();
+        let warnings = h.take_warnings();
+        let said = format!("{warnings:?}{:?}", h.hosts());
+        assert!(!said.contains("Ab7k") && !said.contains("Cd9Xy"), "{said}");
+        let shown = "https://<redacted>@h.example";
+        match warnings.as_slice() {
+            [ErrorKind::SavedHostName { fix, .. }] => assert_eq!(
+                fix,
+                &SavedNameFix::LogOut(vec![format!("fjo auth logout --host '{shown}' --login me")])
+            ),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(h.keys().iter().map(HostKey::as_str).collect::<Vec<_>>(), [named]);
+        assert_eq!(h.known(), [shown]);
+        let key = h.lookup(shown).unwrap();
+        assert_eq!((key.as_str(), key.to_string().as_str()), (named, shown));
+        assert!(h.remove_host(&key));
+        assert!(h.hosts().is_empty());
+    }
+
+    /// Bug this prevents: `active` written under another spelling of a saved host (by hand, or
+    /// by an older fjo) compared as written, so `auth status` marked no host active and logging
+    /// that host out left `active` naming a host that is gone. It names the saved host however it
+    /// is spelled, is rewritten to its saved name by a login, a switch or a logout, and is never
+    /// rewritten by a load.
+    #[test]
+    fn active_names_a_saved_host_however_it_is_spelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, text) =
+            saved(dir.path(), &["0x7f.1:3000", "other.example"], Some("127.0.0.1:3000"));
+        let mut h = Hosts::load_at(&path).unwrap();
+        let env = super::super::MapEnv::new();
+        assert_eq!(h.resolve_host(None, &env).unwrap().as_str(), "0x7f.1:3000");
+        h.save_if_dirty().unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text, "a load writes nothing");
+
+        let key = h.lookup("0x7f.1:3000").unwrap();
+        h.select_login(&key, "me").unwrap();
+        h.save_if_dirty().unwrap();
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert!(after.starts_with("active = \"0x7f.1:3000\""), "{after}");
+
+        let (path, _) =
+            saved(dir.path(), &["0x7f.1:3000", "other.example"], Some("127.0.0.1:3000"));
+        let mut h = Hosts::load_at(&path).unwrap();
+        assert!(h.remove_host(&key));
+        assert_eq!(h.resolve_host(None, &env).unwrap().as_str(), "other.example");
+        h.save_if_dirty().unwrap();
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert!(after.starts_with("active = \"other.example\""), "{after}");
+    }
+
+    /// A new host is saved as the parser spells it; a login on a host already saved under an
+    /// earlier spelling joins that entry rather than adding the instance a second time.
+    #[test]
+    fn a_new_host_is_saved_as_read_and_a_saved_one_is_joined() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, _) = saved(dir.path(), &["0x7f.1"], None);
+        let mut h = Hosts::load_at(&path).unwrap();
+        assert_eq!(h.add_host("http://127.0.0.1/").unwrap().name.as_str(), "0x7f.1");
+        assert_eq!(h.add_host("BÜCHER.example").unwrap().name.as_str(), "xn--bcher-kva.example");
+        assert_eq!(h.keys().len(), 2);
     }
 
     #[test]
@@ -1469,8 +2404,25 @@ mod tests {
         h.set_active(&a).unwrap();
         assert!(h.remove_host(&a));
         // Never leave `active` pointing at a host that is gone.
-        assert_ne!(h.active(), Some(&a));
-        assert!(h.active().is_some());
+        assert_ne!(h.active().unwrap(), Some(&a));
+        assert!(h.active().unwrap().is_some());
+    }
+
+    /// Bug this prevents: logging out one of two names saved for the one instance, while it was
+    /// active, making whichever host came first in the file active, rather than the other name
+    /// for the instance that was in use.
+    #[test]
+    fn removing_the_active_host_keeps_active_on_the_same_instance() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, _) = saved(
+            dir.path(),
+            &["a.example", "bücher.example", "xn--bcher-kva.example"],
+            Some("bücher.example"),
+        );
+        let mut h = Hosts::load_at(&path).unwrap();
+        let gone = h.lookup("bücher.example").unwrap();
+        assert!(h.remove_host(&gone));
+        assert_eq!(h.active().unwrap().map(HostKey::as_str), Some("xn--bcher-kva.example"));
     }
 
     #[test]

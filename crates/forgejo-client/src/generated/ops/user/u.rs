@@ -13,7 +13,7 @@ impl super::User<'_> {
     /// `PUT /user/unblock/{username}` — needs the `write:user` token scope.
     pub async fn unblock_user(&self, username: &str) -> Result<()> {
         let req =
-            Request::put(format!("/user/unblock/{}", encode::seg(username))).scope("write:user");
+            Request::put(format!("/user/unblock/{}", encode::seg(username)?)).scope("write:user");
         self.client.empty(req).await
     }
     /// Update avatar of the current user
@@ -44,7 +44,7 @@ impl super::User<'_> {
         secretname: &str,
         body: &forgejo_model::CreateOrUpdateSecretOption,
     ) -> Result<()> {
-        let req = Request::put(format!("/user/actions/secrets/{}", encode::seg(secretname)))
+        let req = Request::put(format!("/user/actions/secrets/{}", encode::seg(secretname)?))
             .scope("write:user")
             .json_body(body)?;
         self.client.empty(req).await
@@ -67,7 +67,7 @@ impl super::User<'_> {
         variablename: &str,
         body: &forgejo_model::UpdateVariableOption,
     ) -> Result<()> {
-        let req = Request::put(format!("/user/actions/variables/{}", encode::seg(variablename)))
+        let req = Request::put(format!("/user/actions/variables/{}", encode::seg(variablename)?))
             .scope("write:user")
             .json_body(body)?;
         self.client.empty(req).await

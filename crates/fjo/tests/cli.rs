@@ -647,3 +647,556 @@ fn variable_and_secret_scope_help_name_neither_noun_wrongly() {
     let help = String::from_utf8_lossy(&out.stdout);
     assert!(help.contains("--org") && help.contains("--user"), "secret list: {help}");
 }
+/// Every leaf whose flags are parsed into typed values rather than strings.
+///
+/// Typing a flag is meant to be invisible on the command line: the same names, the same
+/// `[possible values: ..]` list, the same defaults. A snapshot of each leaf's `--help` is what
+/// proves it, because clap renders a `ValueEnum`, a string list and a custom parser through three
+/// different paths and any one of them can quietly reorder, drop or add a value.
+const TYPED_LEAVES: &[&[&str]] = &[
+    &["admin", "adopt", "adopt"],
+    &["admin", "adopt", "delete"],
+    &["admin", "org", "create"],
+    &["admin", "quota", "group", "add-user"],
+    &["admin", "quota", "rule", "create"],
+    &["admin", "quota", "rule", "delete"],
+    &["admin", "repo", "list"],
+    &["admin", "runner", "delete"],
+    &["admin", "runner", "list"],
+    &["admin", "user", "create"],
+    &["admin", "user", "delete"],
+    &["admin", "user", "edit"],
+    &["admin", "user", "list"],
+    &["auth", "logout"],
+    &["ci", "logs"],
+    &["ci", "rerun"],
+    &["ci", "status"],
+    &["ci", "watch"],
+    &["ci"],
+    &["deploy-key", "delete"],
+    &["git-hook", "disable"],
+    &["issue", "create"],
+    &["issue", "delete"],
+    &["issue", "edit"],
+    &["issue", "list"],
+    &["label", "clone"],
+    &["label", "delete"],
+    &["milestone", "create"],
+    &["milestone", "delete"],
+    &["milestone", "edit"],
+    &["milestone", "issues"],
+    &["milestone", "list"],
+    &["mirror", "delete"],
+    &["notification", "list"],
+    &["org", "create"],
+    &["org", "delete"],
+    &["org", "edit"],
+    &["org", "member", "remove"],
+    &["package", "delete"],
+    &["package", "files"],
+    &["package", "list"],
+    &["package", "view"],
+    &["pr", "checkout"],
+    &["pr", "checks"],
+    &["pr", "close"],
+    &["pr", "comment"],
+    &["pr", "create"],
+    &["pr", "diff"],
+    &["pr", "edit"],
+    &["pr", "files"],
+    &["pr", "list"],
+    &["pr", "merge"],
+    &["pr", "ready"],
+    &["pr", "reopen"],
+    &["pr", "reply"],
+    &["pr", "resolve"],
+    &["pr", "review"],
+    &["pr", "status"],
+    &["pr", "threads"],
+    &["pr", "unresolve"],
+    &["pr", "view"],
+    &["project", "card", "add"],
+    &["project", "card", "move"],
+    &["project", "close"],
+    &["project", "column", "add"],
+    &["project", "column", "delete"],
+    &["project", "column", "edit"],
+    &["project", "column", "move"],
+    &["project", "create"],
+    &["project", "delete"],
+    &["project", "list"],
+    &["project", "reopen"],
+    &["project", "view"],
+    &["quota", "groups", "remove-user"],
+    &["quota", "rules", "create"],
+    &["quota", "rules", "edit"],
+    &["quota", "status"],
+    &["release", "delete"],
+    &["release", "delete-asset"],
+    &["repo", "archive"],
+    &["repo", "clone"],
+    &["repo", "create"],
+    &["repo", "edit"],
+    &["repo", "fork"],
+    &["repo", "rename"],
+    &["repo", "set-default"],
+    &["repo", "sync"],
+    &["repo", "unarchive"],
+    &["repo", "view"],
+    &["run", "delete"],
+    &["run", "list"],
+    &["run", "runners"],
+    &["search", "issues"],
+    &["search", "prs"],
+    &["search", "repos"],
+    &["secret", "delete"],
+    &["secret", "get"],
+    &["secret", "list"],
+    &["secret", "set"],
+    &["status"],
+    &["stopwatch", "cancel"],
+    &["team", "create"],
+    &["team", "delete"],
+    &["team", "edit"],
+    &["team", "repo", "add"],
+    &["team", "repo", "remove"],
+    &["times", "add"],
+    &["times", "delete"],
+    &["times", "list"],
+    &["times", "reset"],
+    &["transfer", "accept"],
+    &["transfer", "reject"],
+    &["transfer", "start"],
+    &["user", "follow"],
+    &["user", "gpg-key", "delete"],
+    &["user", "ssh-key", "delete"],
+    &["user", "star"],
+    &["user", "stars"],
+    &["user", "token", "delete"],
+    &["user", "unfollow"],
+    &["user", "unstar"],
+    &["user", "unwatch"],
+    &["user", "view"],
+    &["user", "watch"],
+    &["variable", "delete"],
+    &["variable", "get"],
+    &["variable", "list"],
+    &["variable", "set"],
+    &["webhook", "create"],
+    &["webhook", "delete"],
+    &["webhook", "edit"],
+    &["webhook", "list"],
+    &["webhook", "test"],
+    &["webhook", "view"],
+    &["wiki", "delete"],
+];
+
+/// Bug this prevents: retyping a flag changing what `--help` says about it.
+#[test]
+fn typed_leaves_keep_their_help() {
+    let dir = tmp();
+    for leaf in TYPED_LEAVES {
+        let out = cmd(dir.path())
+            .args(leaf.iter())
+            .arg("--help")
+            .env("COLUMNS", "100")
+            .output()
+            .expect("fjo runs");
+        assert!(out.status.success(), "{leaf:?} --help failed: {out:?}");
+        let help = String::from_utf8(out.stdout).expect("help is UTF-8");
+        insta::assert_snapshot!(format!("help__{}", leaf.join("_")), help);
+    }
+}
+
+/// Command lines whose values are refused before any request, with the refusal in `fjo`'s own
+/// words. Each runs against a host that cannot answer, so the refusal is the only possible output.
+const REFUSED_VALUES: &[(&str, &[&str])] = &[
+    ("ci_empty_target", &["ci", ""]),
+    ("ci_blank_target", &["ci", "logs", "  "]),
+    ("milestone_create_deadline", &["milestone", "create", "v1", "-d", "next tuesday"]),
+    ("milestone_edit_deadline", &["milestone", "edit", "v1", "-d", "nope"]),
+    ("times_add_duration", &["times", "add", "42", "90"]),
+    ("times_list_from", &["times", "list", "--from", "7"]),
+    ("repo_view_other_host", &["repo", "view", "other.example/o/r"]),
+    ("admin_adopt_bare_name", &["admin", "adopt", "adopt", "widget"]),
+];
+
+/// Bug this prevents: moving a value's parsing into clap changing how its refusal reads, in text
+/// or as `FJO_ERROR_FORMAT=json`.
+#[test]
+fn refused_values_keep_their_error() {
+    let dir = tmp();
+    for (name, argv) in REFUSED_VALUES {
+        for format in ["text", "json"] {
+            let out = cmd(dir.path())
+                .env("FJO_HOST", "http://127.0.0.1:1")
+                .env("FJO_TOKEN", "t")
+                .env("FJO_ERROR_FORMAT", format)
+                .args(["-R", "o/r"])
+                .args(argv.iter())
+                .output()
+                .expect("fjo runs");
+            let stderr = String::from_utf8(out.stderr).expect("stderr is UTF-8");
+            let shown = format!("exit {:?}\n{stderr}", out.status.code());
+            insta::assert_snapshot!(format!("refused__{name}__{format}"), shown);
+        }
+    }
+}
+
+/// Bug this prevents: `fjo user star other.example/o/r` dropping the host it was given and starring
+/// `o/r` on whichever instance the command talks to. A repository named on another host is refused
+/// before any request, as `repo view` always refused it.
+#[test]
+fn a_repository_on_another_host_is_refused() {
+    let dir = tmp();
+    let commands: &[&[&str]] = &[
+        &["user", "star", "other.example/o/r"],
+        &["user", "unwatch", "https://other.example/o/r"],
+        &["label", "clone", "other.example/o/r"],
+        &["team", "repo", "add", "acme", "devs", "other.example/acme/anvil"],
+    ];
+    for argv in commands {
+        let out = cmd(dir.path())
+            .env("FJO_HOST", "http://127.0.0.1:1")
+            .env("FJO_TOKEN", "t")
+            .args(["-R", "o/r"])
+            .args(argv.iter())
+            .output()
+            .expect("fjo runs");
+        let stderr = String::from_utf8(out.stderr).expect("stderr is UTF-8");
+        assert_eq!(out.status.code(), Some(2), "{argv:?}:\n{stderr}");
+        assert!(stderr.contains("names host other.example"), "{argv:?}:\n{stderr}");
+    }
+}
+
+/// Bug this prevents: git's credential request matched to a saved host by comparing the hosts as
+/// typed, so a subpath install on a host git spells in Unicode, or as another form of an IP
+/// address, found no credential. Both sides are read by the one reading of a host, and a subpath
+/// install matches only when git's `path=` starts with its subpath.
+#[test]
+fn the_credential_helper_reads_git_s_host_as_a_saved_host() {
+    let dir = tmp();
+    let host = |name: &str, user: &str| {
+        format!(
+            "[[hosts]]\nname = \"{name}\"\nurl = \"https://{name}\"\nactive_login = \"{user}\"\n\
+             [[hosts.logins]]\nuser = \"{user}\"\ntoken = \"{user}-token\"\n\n"
+        )
+    };
+    std::fs::write(
+        dir.path().join("hosts.toml"),
+        [
+            host("xn--mnchen-3ya.example", "alone"),
+            host("xn--bcher-kva.example", "root"),
+            host("xn--bcher-kva.example/forgejo", "sub"),
+            host("127.0.0.1:3000/forgejo", "ip"),
+        ]
+        .concat(),
+    )
+    .unwrap();
+    let get = |request: &str| {
+        let out = cmd(dir.path())
+            .env("FJO_CREDENTIAL_STORE", "file")
+            .args(["auth", "git-credential", "get"])
+            .write_stdin(request)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{request}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    for (request, user) in [
+        ("host=MÜNCHEN.example\n", "alone"),
+        ("host=bücher.example\npath=o/r.git\n", "root"),
+        ("host=BÜCHER.example\npath=forgejo/o/r.git\n", "sub"),
+        ("host=0x7f.1:3000\npath=forgejo/o/r.git\n", "ip"),
+    ] {
+        let said = get(&format!("protocol=https\n{request}\n"));
+        assert!(
+            said.contains(&format!("username={user}\npassword={user}-token\n")),
+            "{request}: {said}"
+        );
+    }
+    // Two instances are at the second host, so git has to say which it asks about.
+    for request in
+        ["host=bücher.example\n", "host=0x7f.1:3000\n", "host=127.0.0.1:3000\npath=o/r.git\n"]
+    {
+        assert_eq!(get(&format!("protocol=https\n{request}\n")), "", "{request}");
+    }
+}
+
+/// `hosts.toml` holding `(name, url, user)` hosts, each with a file-store token `<user>-token`.
+fn saved_hosts(dir: &std::path::Path, hosts: &[(&str, &str, &str)]) -> String {
+    let text: String = hosts
+        .iter()
+        .map(|(name, url, user)| {
+            format!(
+                "[[hosts]]\nname = \"{name}\"\nurl = \"{url}\"\nactive_login = \"{user}\"\n\
+                 [[hosts.logins]]\nuser = \"{user}\"\ntoken = \"{user}-token\"\n\n"
+            )
+        })
+        .collect();
+    let path = dir.join("hosts.toml");
+    std::fs::write(&path, &text).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    text
+}
+
+/// Bug this prevents: a host saved before the parser spelled internationalised names and IP
+/// addresses as it does now (`bücher.example`, `0x7f.1`) answering to no spelling of itself, its
+/// credentials, filed under the name as saved, out of reach. `--host`, git's credential request,
+/// a checkout's remote and `-R host/owner/name` all find the one entry, under its saved name, and
+/// nothing is renamed.
+#[test]
+fn a_host_saved_under_an_earlier_spelling_is_found_however_it_is_reached() {
+    let dir = tmp();
+    let text = saved_hosts(
+        dir.path(),
+        &[
+            ("bücher.example/forgejo", "https://bücher.example/forgejo", "sub"),
+            ("0x7f.1:2", "http://127.0.0.1:2", "ip"),
+        ],
+    );
+    let file = |c: &mut Command| {
+        c.env("FJO_CREDENTIAL_STORE", "file");
+    };
+
+    for (typed, user) in [
+        ("127.0.0.1:2", "ip"),
+        ("http://0x7F.1:2/", "ip"),
+        ("0x7f.1:2", "ip"),
+        ("xn--bcher-kva.example/forgejo", "sub"),
+        ("https://BÜCHER.example/forgejo/", "sub"),
+    ] {
+        let mut c = cmd(dir.path());
+        file(&mut c);
+        let out = c.args(["auth", "token", "--host", typed]).output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{typed}: {stderr}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), format!("{user}-token"), "{typed}");
+    }
+
+    for (request, user) in [
+        ("protocol=http\nhost=127.0.0.1:2\npath=them/proj.git\n", "ip"),
+        ("protocol=https\nhost=xn--bcher-kva.example\npath=forgejo/them/proj.git\n", "sub"),
+    ] {
+        let mut c = cmd(dir.path());
+        file(&mut c);
+        let out = c
+            .args(["auth", "git-credential", "get"])
+            .write_stdin(format!("{request}\n"))
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(said.contains(&format!("username={user}\npassword={user}-token\n")), "{said}");
+    }
+
+    let work = work_tree_with_remote("http://127.0.0.1:2/them/proj.git");
+    let elsewhere = tmp();
+    for (cwd, repo) in [(work.path(), None), (elsewhere.path(), Some("127.0.0.1:2/them/proj"))] {
+        let mut c = cmd(dir.path());
+        file(&mut c);
+        c.current_dir(cwd).args(["pr", "list", "--debug", "--no-retry"]);
+        if let Some(r) = repo {
+            c.args(["-R", r]);
+        }
+        let out = c.output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let line = debug_host_line(&stderr);
+        assert!(line.starts_with("debug: host 0x7f.1:2 (login ip)"), "{repo:?}: {line}");
+    }
+
+    assert_eq!(std::fs::read_to_string(dir.path().join("hosts.toml")).unwrap(), text);
+}
+
+/// Bug this prevents: two saved names for one instance resolving to whichever came first, so a
+/// command reached it with the other name's credentials. Any other spelling of it is refused,
+/// naming both and the commands that remove either; each saved name, exactly as saved, still
+/// selects its own entry, which is how one is logged out; every other host still works.
+#[test]
+fn two_saved_names_for_one_instance_are_refused_and_one_can_be_logged_out() {
+    let dir = tmp();
+    saved_hosts(
+        dir.path(),
+        &[
+            ("bücher.example", "https://bücher.example", "a"),
+            ("xn--bcher-kva.example", "https://xn--bcher-kva.example", "b"),
+            ("other.example", "https://other.example", "c"),
+        ],
+    );
+    let token = |host: &str| {
+        cmd(dir.path())
+            .env("FJO_CREDENTIAL_STORE", "file")
+            .args(["auth", "token", "--host", host])
+            .output()
+            .unwrap()
+    };
+
+    let out = token("other.example");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "c-token");
+
+    let out = token("BÜCHER.example");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains(
+            "hosts.toml has both 'bücher.example' and 'xn--bcher-kva.example' for the same \
+             instance; keep either and log out every login of the other."
+        ),
+        "{stderr}"
+    );
+    assert!(stderr.contains("`fjo auth logout --host 'bücher.example' --login a`"), "{stderr}");
+    assert!(out.stdout.is_empty());
+    assert_eq!(String::from_utf8_lossy(&token("bücher.example").stdout), "a-token");
+
+    let out = cmd(dir.path())
+        .env("FJO_CREDENTIAL_STORE", "file")
+        .args(["auth", "logout", "--host", "bücher.example", "--yes"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let after = std::fs::read_to_string(dir.path().join("hosts.toml")).unwrap();
+    assert!(!after.contains("\"bücher.example\""), "{after}");
+    assert!(after.contains("\"xn--bcher-kva.example\""), "{after}");
+
+    let out = token("bücher.example");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "b-token");
+}
+
+/// Bug this prevents: a saved host with no login left (written by hand, or by an older fjo) that
+/// `fjo auth logout --host` could not remove, refusing it for having no login to log out, while
+/// every advice to remove it named exactly that command. With no login, the entry itself goes.
+#[test]
+fn logging_out_a_host_with_no_login_removes_it() {
+    let dir = tmp();
+    let text = "active = \"bare.example\"\n\n[[hosts]]\nname = \"bare.example\"\n                url = \"https://bare.example\"\n\n";
+    let text = format!(
+        "{text}{}",
+        saved_hosts(dir.path(), &[("other.example", "https://other.example", "c")])
+    );
+    std::fs::write(dir.path().join("hosts.toml"), &text).unwrap();
+    let out = cmd(dir.path())
+        .env("FJO_CREDENTIAL_STORE", "file")
+        .args(["auth", "logout", "--host", "bare.example", "--yes"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        stdout.contains("bare.example had no logins and was removed from hosts.toml"),
+        "{stdout}"
+    );
+    let after = std::fs::read_to_string(dir.path().join("hosts.toml")).unwrap();
+    assert!(!after.contains("bare.example"), "{after}");
+    assert!(after.contains("active = \"other.example\""), "{after}");
+}
+
+/// Bug this prevents: `fjo pr reply` naming two comments (a comment URL and `--to`) with no
+/// `hosts.toml` reporting "no host set up", as though setting one up would make the command
+/// right. Which comment a reply answers is settled from the command line alone, so it is the
+/// usage error, exit 2, before any host is looked for or any request made.
+#[test]
+fn pr_reply_naming_two_comments_is_a_usage_error_before_any_host() {
+    let dir = tmp();
+    let out = cmd(dir.path())
+        .args([
+            "pr",
+            "reply",
+            "https://git.example.org/o/r/pulls/42#issuecomment-1",
+            "--to",
+            "2",
+            "-b",
+            "fixed",
+        ])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("a reply answers one comment"), "{stderr}");
+    assert!(!dir.path().join("hosts.toml").exists());
+}
+
+/// `hosts.toml` with one host, at `url`, that nothing answers for.
+fn silent_host(url: &str) -> tempfile::TempDir {
+    let dir = tmp();
+    let name = url.trim_start_matches("http://");
+    let hosts = format!("active = \"{name}\"\n[[hosts]]\nname = \"{name}\"\nurl = \"{url}\"\n");
+    std::fs::write(dir.path().join("hosts.toml"), hosts).unwrap();
+    dir
+}
+
+/// Bug this prevents: `auth token` and `auth status` with no login, or with one whose token is
+/// gone, linking to a page that is not there on an instance under a path or reached over http.
+#[test]
+fn a_missing_token_links_to_the_hosts_own_token_page() {
+    let dir = silent_host("http://127.0.0.1:1/forge");
+    let login =
+        "active_login = \"me\"\ncredential_store = \"file\"\n[[hosts.logins]]\nuser = \"me\"\n";
+    for more in ["", login] {
+        let hosts = dir.path().join("hosts.toml");
+        let text = std::fs::read_to_string(&hosts).unwrap() + more;
+        std::fs::write(&hosts, text).unwrap();
+        for command in ["token", "status"] {
+            let out = cmd(dir.path()).args(["auth", command]).assert().code(4);
+            let said = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
+            let page = "http://127.0.0.1:1/forge/user/settings/applications";
+            assert!(said.contains(page), "{command} {more}: {said}");
+        }
+    }
+}
+
+/// Bug this prevents: the retry a failed `issue create` prints creating the issue on whichever
+/// instance and repository the next directory is about.
+#[test]
+fn the_retry_of_an_issue_names_its_instance_and_repository() {
+    let (dir, drafts) = (silent_host("http://127.0.0.1:1"), tmp());
+    let mut c = cmd(dir.path());
+    c.env("FJO_TOKEN", "t").env("TMPDIR", drafts.path());
+    let out = c.args(["issue", "create", "--title", "x", "-b", "y", "-R", "o/r", "--no-retry"]);
+    let said = String::from_utf8_lossy(&out.assert().failure().get_output().stderr).into_owned();
+    let retry = said.split("retry with `").nth(1).and_then(|s| s.split('`').next());
+    let retry = retry.unwrap_or_else(|| panic!("{said}"));
+    assert!(retry.starts_with("fjo issue create --recover "), "{retry}");
+    assert!(retry.contains("--host 127.0.0.1:1") && retry.contains("-R o/r"), "{retry}");
+}
+
+/// Bug this prevents: `raw --debug` printing the password of a URL given as a name, which the
+/// request's path has percent-encoded.
+#[test]
+fn raw_debug_masks_a_url_given_as_a_name() {
+    let dir = silent_host("http://127.0.0.1:1");
+    let out = cmd(dir.path())
+        .env("FJO_TOKEN", "t")
+        .args(["raw", "repo", "get", "o", "https://me:s3cret@h.test/r", "--debug", "--no-retry"])
+        .assert()
+        .failure();
+    let said = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
+    assert!(said.contains("GET /repos/o/"), "the trace names the request: {said}");
+    assert!(!said.contains("s3cret"), "{said}");
+}
+
+/// Bug this prevents: runs of another directory's file of the same name shown for a workflow
+/// without a word.
+#[test]
+fn a_workflow_in_a_directory_forgejo_may_not_read_is_noted() {
+    let dir = silent_host("http://127.0.0.1:1");
+    let sha = "0123456789abcdef0123456789abcdef01234567";
+    for command in
+        [&["run", "list"][..], &["ci", "status", sha], &["ci", "logs", sha], &["ci", "watch", sha]]
+    {
+        for (given, noted) in [(".github/workflows/ci.yml", true), ("ci.yml", false)] {
+            let mut c = cmd(dir.path());
+            c.env("FJO_TOKEN", "t").args(command).args(["--workflow", given]);
+            let out = c.args(["-R", "o/r", "--no-retry"]).assert().failure();
+            let said = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
+            assert_eq!(
+                said.contains("note: Forgejo records"),
+                noted,
+                "{command:?} {given}: {said}"
+            );
+        }
+    }
+}

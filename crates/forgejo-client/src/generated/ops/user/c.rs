@@ -14,8 +14,8 @@ impl super::User<'_> {
     pub async fn check_following(&self, username: &str, target: &str) -> Result<()> {
         let req = Request::get(format!(
             "/users/{}/following/{}",
-            encode::seg(username),
-            encode::seg(target)
+            encode::seg(username)?,
+            encode::seg(target)?
         ))
         .scope("read:user");
         self.client.empty(req).await
@@ -55,7 +55,7 @@ impl super::User<'_> {
         username: &str,
         body: &forgejo_model::CreateAccessTokenOption,
     ) -> Result<forgejo_model::AccessToken> {
-        let req = Request::post(format!("/users/{}/tokens", encode::seg(username)))
+        let req = Request::post(format!("/users/{}/tokens", encode::seg(username)?))
             .scope("write:user")
             .json_body(body)?;
         self.client.json(req).await
@@ -68,7 +68,7 @@ impl super::User<'_> {
         variablename: &str,
         body: &forgejo_model::CreateVariableOption,
     ) -> Result<()> {
-        let req = Request::post(format!("/user/actions/variables/{}", encode::seg(variablename)))
+        let req = Request::post(format!("/user/actions/variables/{}", encode::seg(variablename)?))
             .scope("write:user")
             .json_body(body)?;
         self.client.empty(req).await
@@ -88,7 +88,7 @@ impl super::User<'_> {
     /// `GET /user/following/{username}` — needs the `read:user` token scope.
     pub async fn current_check_following(&self, username: &str) -> Result<()> {
         let req =
-            Request::get(format!("/user/following/{}", encode::seg(username))).scope("read:user");
+            Request::get(format!("/user/following/{}", encode::seg(username)?)).scope("read:user");
         self.client.empty(req).await
     }
     /// Whether the authenticated is starring the repo
@@ -96,7 +96,7 @@ impl super::User<'_> {
     /// `GET /user/starred/{owner}/{repo}` — needs the `read:user` token scope.
     pub async fn current_check_starring(&self, owner: &str, repo: &str) -> Result<()> {
         let req =
-            Request::get(format!("/user/starred/{}/{}", encode::seg(owner), encode::seg(repo)))
+            Request::get(format!("/user/starred/{}/{}", encode::seg(owner)?, encode::seg(repo)?))
                 .scope("read:user");
         self.client.empty(req).await
     }
@@ -110,8 +110,8 @@ impl super::User<'_> {
     ) -> Result<forgejo_model::WatchInfo> {
         let req = Request::get(format!(
             "/repos/{}/{}/subscription",
-            encode::seg(owner),
-            encode::seg(repo)
+            encode::seg(owner)?,
+            encode::seg(repo)?
         ))
         .scope("read:repository");
         self.client.json(req).await
@@ -120,7 +120,7 @@ impl super::User<'_> {
     ///
     /// `DELETE /user/following/{username}` — needs the `write:user` token scope.
     pub async fn current_delete_follow(&self, username: &str) -> Result<()> {
-        let req = Request::delete(format!("/user/following/{}", encode::seg(username)))
+        let req = Request::delete(format!("/user/following/{}", encode::seg(username)?))
             .scope("write:user");
         self.client.empty(req).await
     }
@@ -142,9 +142,12 @@ impl super::User<'_> {
     ///
     /// `DELETE /user/starred/{owner}/{repo}` — needs the `write:user` token scope.
     pub async fn current_delete_star(&self, owner: &str, repo: &str) -> Result<()> {
-        let req =
-            Request::delete(format!("/user/starred/{}/{}", encode::seg(owner), encode::seg(repo)))
-                .scope("write:user");
+        let req = Request::delete(format!(
+            "/user/starred/{}/{}",
+            encode::seg(owner)?,
+            encode::seg(repo)?
+        ))
+        .scope("write:user");
         self.client.empty(req).await
     }
     /// Unwatch a repo
@@ -153,8 +156,8 @@ impl super::User<'_> {
     pub async fn current_delete_subscription(&self, owner: &str, repo: &str) -> Result<()> {
         let req = Request::delete(format!(
             "/repos/{}/{}/subscription",
-            encode::seg(owner),
-            encode::seg(repo)
+            encode::seg(owner)?,
+            encode::seg(repo)?
         ))
         .scope("write:repository");
         self.client.empty(req).await
@@ -188,11 +191,9 @@ impl super::User<'_> {
         &self,
         query: &crate::query::UserCurrentListFollowersQuery,
     ) -> ItemStream<forgejo_model::User> {
-        let req = crate::stream_request(
-            query.apply(Request::get("/user/followers").scope("read:user")),
-            "page",
-        );
-        self.client.items(req)
+        crate::items(self.client, "page", || {
+            Ok(query.apply(Request::get("/user/followers").scope("read:user")))
+        })
     }
     /// List the authenticated user's followers
     ///
@@ -227,11 +228,9 @@ impl super::User<'_> {
         &self,
         query: &crate::query::UserCurrentListFollowingQuery,
     ) -> ItemStream<forgejo_model::User> {
-        let req = crate::stream_request(
-            query.apply(Request::get("/user/following").scope("read:user")),
-            "page",
-        );
-        self.client.items(req)
+        crate::items(self.client, "page", || {
+            Ok(query.apply(Request::get("/user/following").scope("read:user")))
+        })
     }
     /// List the users that the authenticated user is following
     ///
@@ -266,11 +265,9 @@ impl super::User<'_> {
         &self,
         query: &crate::query::UserCurrentListGpgKeysQuery,
     ) -> ItemStream<forgejo_model::GpgKey> {
-        let req = crate::stream_request(
-            query.apply(Request::get("/user/gpg_keys").scope("read:user")),
-            "page",
-        );
-        self.client.items(req)
+        crate::items(self.client, "page", || {
+            Ok(query.apply(Request::get("/user/gpg_keys").scope("read:user")))
+        })
     }
     /// List the authenticated user's GPG keys
     ///
@@ -305,11 +302,9 @@ impl super::User<'_> {
         &self,
         query: &crate::query::UserCurrentListKeysQuery,
     ) -> ItemStream<forgejo_model::PublicKey> {
-        let req = crate::stream_request(
-            query.apply(Request::get("/user/keys").scope("read:user")),
-            "page",
-        );
-        self.client.items(req)
+        crate::items(self.client, "page", || {
+            Ok(query.apply(Request::get("/user/keys").scope("read:user")))
+        })
     }
     /// List the authenticated user's public keys
     ///
@@ -342,11 +337,9 @@ impl super::User<'_> {
         &self,
         query: &crate::query::UserCurrentListReposQuery,
     ) -> ItemStream<forgejo_model::Repository> {
-        let req = crate::stream_request(
-            query.apply(Request::get("/user/repos").scope("read:user")),
-            "page",
-        );
-        self.client.items(req)
+        crate::items(self.client, "page", || {
+            Ok(query.apply(Request::get("/user/repos").scope("read:user")))
+        })
     }
     /// List the repos that the authenticated user owns
     ///
@@ -381,11 +374,9 @@ impl super::User<'_> {
         &self,
         query: &crate::query::UserCurrentListStarredQuery,
     ) -> ItemStream<forgejo_model::Repository> {
-        let req = crate::stream_request(
-            query.apply(Request::get("/user/starred").scope("read:user")),
-            "page",
-        );
-        self.client.items(req)
+        crate::items(self.client, "page", || {
+            Ok(query.apply(Request::get("/user/starred").scope("read:user")))
+        })
     }
     /// The repos that the authenticated user has starred
     ///
@@ -420,11 +411,9 @@ impl super::User<'_> {
         &self,
         query: &crate::query::UserCurrentListSubscriptionsQuery,
     ) -> ItemStream<forgejo_model::Repository> {
-        let req = crate::stream_request(
-            query.apply(Request::get("/user/subscriptions").scope("read:user")),
-            "page",
-        );
-        self.client.items(req)
+        crate::items(self.client, "page", || {
+            Ok(query.apply(Request::get("/user/subscriptions").scope("read:user")))
+        })
     }
     /// List repositories watched by the authenticated user
     ///
@@ -469,7 +458,7 @@ impl super::User<'_> {
     /// `PUT /user/following/{username}` — needs the `write:user` token scope.
     pub async fn current_put_follow(&self, username: &str) -> Result<()> {
         let req =
-            Request::put(format!("/user/following/{}", encode::seg(username))).scope("write:user");
+            Request::put(format!("/user/following/{}", encode::seg(username)?)).scope("write:user");
         self.client.empty(req).await
     }
     /// Star the given repo
@@ -477,7 +466,7 @@ impl super::User<'_> {
     /// `PUT /user/starred/{owner}/{repo}` — needs the `write:user` token scope.
     pub async fn current_put_star(&self, owner: &str, repo: &str) -> Result<()> {
         let req =
-            Request::put(format!("/user/starred/{}/{}", encode::seg(owner), encode::seg(repo)))
+            Request::put(format!("/user/starred/{}/{}", encode::seg(owner)?, encode::seg(repo)?))
                 .scope("write:user");
         self.client.empty(req).await
     }
@@ -491,8 +480,8 @@ impl super::User<'_> {
     ) -> Result<forgejo_model::WatchInfo> {
         let req = Request::put(format!(
             "/repos/{}/{}/subscription",
-            encode::seg(owner),
-            encode::seg(repo)
+            encode::seg(owner)?,
+            encode::seg(repo)?
         ))
         .scope("write:repository");
         self.client.json(req).await
@@ -512,11 +501,9 @@ impl super::User<'_> {
         &self,
         query: &crate::query::UserCurrentTrackedTimesQuery,
     ) -> ItemStream<forgejo_model::TrackedTime> {
-        let req = crate::stream_request(
-            query.apply(Request::get("/user/times").scope("read:user")),
-            "page",
-        );
-        self.client.items(req)
+        crate::items(self.client, "page", || {
+            Ok(query.apply(Request::get("/user/times").scope("read:user")))
+        })
     }
     /// List the current user's tracked times
     ///

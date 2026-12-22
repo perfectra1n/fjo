@@ -21,12 +21,15 @@
 
 use clap::Args as ClapArgs;
 use forgejo_core::context::{
-    RESOLVED_BASE, RESOLVED_NONE, RESOLVED_SUFFIX, remote_score, resolved_key,
+    RESOLVED_BASE, RESOLVED_NONE, RESOLVED_SUFFIX, RemoteOn, remote_score, resolved_key,
 };
+use forgejo_core::http::redact;
 use forgejo_core::types::RepoSlug;
-use forgejo_core::{Error, ErrorKind, Result};
+use forgejo_core::{Error, Result};
 
+use crate::args::{DefaultOwner, RepoArg};
 use crate::cmd::support;
+use crate::cmd::support::usage;
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -43,7 +46,7 @@ repository. The picker also lets you disable automatic selection for this checko
 pub struct Args {
     /// The repository to record. It should be one this checkout has a remote for
     #[arg(value_name = "REPOSITORY")]
-    pub repo: Option<String>,
+    pub repo: Option<RepoArg>,
 
     /// Print what fjo currently resolves, and why
     #[arg(long, conflicts_with_all = ["unset", "repo"])]
@@ -58,16 +61,31 @@ pub struct Args {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Candidate {
     pub remote: String,
-    pub slug: Option<RepoSlug>,
     pub url: String,
     pub score: u8,
+    /// Whether it is on the instance the choice is about.
+    pub on: RemoteOn,
+    /// What its URLs alone, with no `--host`, say it is on that instance: what `base` stands for.
+    pub base: Option<RepoSlug>,
 }
 
 impl Candidate {
+    /// The repository it is on the instance.
+    fn slug(&self) -> Option<&RepoSlug> {
+        match &self.on {
+            RemoteOn::This(slug) => slug.as_ref(),
+            RemoteOn::Unsaid(_) | RemoteOn::Another(_) => None,
+        }
+    }
+
     fn label(&self) -> String {
-        match &self.slug {
+        match self.slug() {
             Some(slug) => format!("{slug}  ({})", self.remote),
-            None => format!("{}  ({} — not a repository URL on this host)", self.url, self.remote),
+            None => format!(
+                "{}  ({} — not a repository URL on this host)",
+                redact::typed(&self.url),
+                self.remote
+            ),
         }
     }
 }
@@ -90,7 +108,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         match &args.repo {
             Some(arg) => {
                 let api = support::api(&rt);
-                let slug = super::slug_from_arg(&rt, &api, arg).await?;
+                let slug = arg.complete(rt.host(), &api, DefaultOwner::Me).await?;
                 record(&rt, &candidates, &slug)
             }
             None => pick(&rt, &candidates),
@@ -125,16 +143,16 @@ fn unset(rt: &Runtime) -> Result<()> {
 
 /// Every remote, with the repository its URL names, best-scoring first.
 fn candidates(rt: &Runtime) -> Result<Vec<Candidate>> {
-    use forgejo_core::context::remote_url;
-    let keys = [rt.host().clone()];
     let mut out: Vec<Candidate> = Vec::new();
     for remote in rt.git().remotes()? {
         let url = remote.fetch.clone().or_else(|| remote.push.clone()).unwrap_or_default();
-        let slug = remote.urls().find_map(|u| match remote_url::resolve(u, &keys) {
-            remote_url::Resolution::Matched { slug, .. } => Some(slug),
-            _ => None,
+        out.push(Candidate {
+            score: remote_score(&remote.name),
+            on: rt.host().remote_on(&remote),
+            base: rt.base_of(&remote),
+            remote: remote.name,
+            url,
         });
-        out.push(Candidate { score: remote_score(&remote.name), remote: remote.name, slug, url });
     }
     // Same ordering as the resolver's, so the picker's first entry is the one that would have been
     // chosen automatically. A picker that offered them in a different order would quietly teach the
@@ -146,12 +164,14 @@ fn candidates(rt: &Runtime) -> Result<Vec<Candidate>> {
 /// Write the choice for `slug`, using the narrowest form that works.
 ///
 /// `base` when a remote's URL already names the repository — self-maintaining, because it keeps
-/// working after `git remote set-url`. The literal `owner/name` only when no remote's URL parses,
-/// which is the SSH-alias case; then it goes on the best-scoring remote, because the resolver walks
-/// remotes in score order and would otherwise never reach it.
+/// working after `git remote set-url`. Else the name goes on a remote that is on this instance, or
+/// on one whose URL does not say where it is, which is the SSH-alias case. Of several, the
+/// best-scoring one, because the resolver walks remotes in score order. `owner/name` alone is
+/// looked up on the instance a command here is about without `--host`, so when that is another
+/// one it is `host/owner/name`. A checkout with remotes on other instances only is refused.
 pub(crate) fn record(rt: &Runtime, candidates: &[Candidate], slug: &RepoSlug) -> Result<()> {
     let git = rt.git();
-    if let Some(c) = candidates.iter().find(|c| c.slug.as_ref() == Some(slug)) {
+    if let Some(c) = candidates.iter().find(|c| c.base.as_ref() == Some(slug)) {
         git.config_set_local(&resolved_key(&c.remote), RESOLVED_BASE)?;
         support::note(
             rt.term(),
@@ -160,20 +180,33 @@ pub(crate) fn record(rt: &Runtime, candidates: &[Candidate], slug: &RepoSlug) ->
         return Ok(());
     }
 
-    let Some(fallback) = candidates.first() else {
-        return Err(Error::new(ErrorKind::Usage(format!(
+    if candidates.is_empty() {
+        return Err(usage(format!(
             "this checkout has no Git remotes. Add one or pass -R {slug} with each command."
-        ))));
+        )));
+    }
+    let this = candidates.iter().find(|c| matches!(c.on, RemoteOn::This(_)));
+    let unsaid = || candidates.iter().find(|c| matches!(c.on, RemoteOn::Unsaid(_)));
+    let Some(fallback) = this.or_else(unsaid) else {
+        return Err(no_remote_there(rt.host(), candidates, slug));
     };
-    git.config_set_local(&resolved_key(&fallback.remote), &slug.to_string())?;
+    let value =
+        if rt.is_the_checkouts_host() { slug.to_string() } else { format!("{}/{slug}", rt.host()) };
+    git.config_set_local(&resolved_key(&fallback.remote), &value)?;
     support::note(
         rt.term(),
         &format!(
             "{slug} saved for remote {}.\n\
-             The repository name is stored explicitly because the remote URL could not be resolved.",
+             The repository name is stored explicitly because no remote's URL gives it.",
             fallback.remote
         ),
     );
+    if !candidates.iter().any(|c| c.on.is(slug)) {
+        support::warn(&format!(
+            "warning: no remote of this checkout is {slug}, so commands that go by the branch \
+             checked out here (`fjo pr view`, `fjo ci`) will ask for the branch or number instead"
+        ));
+    }
     Ok(())
 }
 
@@ -185,14 +218,14 @@ pub(crate) fn record(rt: &Runtime, candidates: &[Candidate], slug: &RepoSlug) ->
 /// re-listing the same candidates.
 fn pick(rt: &Runtime, candidates: &[Candidate]) -> Result<()> {
     if !support::can_prompt(rt) {
-        return Err(Error::new(ErrorKind::Usage(format!(
+        return Err(usage(format!(
             "fjo cannot show a picker ({}); name the repository \
              (`fjo repo set-default owner/name`), or use --view / --unset",
             support::interact::why_not_asked_rt(rt)
-        ))));
+        )));
     }
     if candidates.is_empty() {
-        return Err(Error::new(ErrorKind::Usage("this checkout has no Git remotes".to_owned())));
+        return Err(usage("this checkout has no Git remotes".to_owned()));
     }
 
     let mut labels: Vec<String> = candidates.iter().map(Candidate::label).collect();
@@ -216,15 +249,39 @@ fn pick(rt: &Runtime, candidates: &[Candidate]) -> Result<()> {
         );
         return Ok(());
     }
-    match &candidates[chosen].slug {
+    match candidates[chosen].slug() {
         Some(slug) => record(rt, candidates, slug),
-        None => Err(Error::new(ErrorKind::Usage(format!(
-            "remote {} ({}) does not identify a repository on {}. Run `fjo repo set-default owner/name`.",
-            candidates[chosen].remote,
-            candidates[chosen].url,
-            rt.host()
-        )))),
+        None => Err(no_repository(&candidates[chosen], rt.host())),
     }
+}
+
+fn no_remote_there(
+    host: &forgejo_core::config::HostKey,
+    candidates: &[Candidate],
+    slug: &RepoSlug,
+) -> Error {
+    let theirs: Vec<String> = candidates
+        .iter()
+        .filter_map(|c| match &c.on {
+            RemoteOn::Another(there) => Some(format!("{} is on {there}", c.remote)),
+            RemoteOn::This(_) | RemoteOn::Unsaid(_) => None,
+        })
+        .collect();
+    let each = forgejo_core::error::render::command("<command>", Some(host.as_str()), Some(slug));
+    usage(format!(
+        "no remote of this checkout is on {host} ({}), so {slug} there cannot be its default; add \
+         a remote for it, or name it with each command, as in `{each}`",
+        theirs.join(", ")
+    ))
+}
+
+fn no_repository(chosen: &Candidate, host: &forgejo_core::config::HostKey) -> Error {
+    usage(format!(
+        "remote {} ({}) does not identify a repository on {host}. Run `fjo repo set-default \
+         owner/name`.",
+        chosen.remote,
+        redact::typed(&chosen.url)
+    ))
 }
 
 #[cfg(test)]
@@ -234,9 +291,21 @@ mod tests {
     fn candidate(remote: &str, slug: Option<&str>) -> Candidate {
         Candidate {
             remote: remote.to_owned(),
-            slug: slug.map(|s| s.parse().expect("a slug")),
             url: format!("https://git.example.org/{}", slug.unwrap_or("weird/thing")),
             score: remote_score(remote),
+            on: RemoteOn::This(slug.map(|s| s.parse().expect("a slug"))),
+            base: slug.map(|s| s.parse().expect("a slug")),
+        }
+    }
+
+    /// Bug this prevents: the picker printing the password in a remote's URL.
+    #[test]
+    fn a_candidate_is_named_without_its_password() {
+        let url = "https://me:12\"s3cret@git.example.org/weird".to_owned();
+        let chosen = Candidate { url, ..candidate("origin", None) };
+        let host = forgejo_core::config::HostKey::parse("git.example.org").unwrap();
+        for said in [chosen.label(), no_repository(&chosen, &host).to_string()] {
+            assert!(said.contains("@git.example.org/weird") && !said.contains("s3cret"), "{said}");
         }
     }
 

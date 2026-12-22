@@ -75,11 +75,10 @@ impl Triad {
     }
 
     /// Compile the triad for output that no field table describes — `fjo api` and `fjo web`
-    /// answer for endpoints this build may not know, and the project board views are assembled
-    /// from web routes. `--json a,b` selects those keys as typed, and a bare `--json` selects
-    /// nothing away: the whole document.
+    /// answer for endpoints this build may not know. `--json a,b` selects those keys as typed,
+    /// and a bare `--json` selects nothing away: the whole document.
     ///
-    /// The one place such a list is split, so the three callers cannot disagree about what bare
+    /// The one place such a list is split, so the callers cannot disagree about what bare
     /// `--json` means (they did: one projected everything away and printed `{}`).
     pub fn untabled(globals: &GlobalOpts) -> Result<Self> {
         let fields = globals.json.as_deref().map(split_fields).filter(|f| !f.is_empty());

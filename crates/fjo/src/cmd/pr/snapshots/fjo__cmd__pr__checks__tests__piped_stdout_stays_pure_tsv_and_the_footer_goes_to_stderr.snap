@@ -1,6 +1,6 @@
 ---
 source: crates/fjo/src/cmd/pr/checks.rs
-assertion_line: 730
+assertion_line: 739
 expression: "format!(\"== stdout\\n{out}== stderr\\n{err}\")"
 ---
 == stdout
@@ -9,4 +9,4 @@ ci / test	failure		/them/proj/actions/runs/6442/jobs/0
 lint	pending		https://ci.example.org/lint
 == stderr
 1 passed, 1 failed, 1 pending, 0 skipped
-next: fjo ci logs 42
+next: fjo ci logs 42 --host forgejo.example.org -R them/proj

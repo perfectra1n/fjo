@@ -138,6 +138,15 @@ fn labelled_body(
     }
 }
 
+/// Whether `op` takes its owner or its repository from the context, because `m` does not give
+/// it. One given in full does not ask which repository this is about.
+pub fn wants_context(op: &'static OpMeta, m: &ArgMatches) -> bool {
+    op.params.iter().filter(|p| p.ctx_fill.is_some()).any(|p| {
+        matched_one::<String>(m, &path_flag_id(p.flag)).is_none()
+            && matched_one::<String>(m, &path_pos_id(p.flag)).is_none()
+    })
+}
+
 /// Turn one leaf command's matches into a request description.
 ///
 /// `ctx` is the *already resolved* repository, passed in rather than resolved here: resolution
@@ -212,8 +221,8 @@ fn render_path(op: &'static OpMeta, m: &ArgMatches, ctx: Option<&RepoSlug>) -> R
         })?;
         let value = resolve_path_param(op, p, m, ctx)?;
         out.push_str(&match p.encoding {
-            PathEncoding::Segment => encode::seg(&value),
-            PathEncoding::PathLike => encode::path_like(&value),
+            PathEncoding::Segment => encode::seg(&value)?,
+            PathEncoding::PathLike => encode::path_like(&value)?,
         });
         rest = &rest[close + 1..];
     }

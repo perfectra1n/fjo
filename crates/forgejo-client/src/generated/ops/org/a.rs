@@ -12,7 +12,7 @@ impl super::Org<'_> {
     ///
     /// `PUT /teams/{id}/members/{username}` — needs the `write:organization` token scope.
     pub async fn add_team_member(&self, id: i64, username: &str) -> Result<()> {
-        let req = Request::put(format!("/teams/{}/members/{}", id, encode::seg(username)))
+        let req = Request::put(format!("/teams/{}/members/{}", id, encode::seg(username)?))
             .scope("write:organization");
         self.client.empty(req).await
     }
@@ -20,9 +20,13 @@ impl super::Org<'_> {
     ///
     /// `PUT /teams/{id}/repos/{org}/{repo}` — needs the `write:organization` token scope.
     pub async fn add_team_repository(&self, id: i64, org: &str, repo: &str) -> Result<()> {
-        let req =
-            Request::put(format!("/teams/{}/repos/{}/{}", id, encode::seg(org), encode::seg(repo)))
-                .scope("write:organization");
+        let req = Request::put(format!(
+            "/teams/{}/repos/{}/{}",
+            id,
+            encode::seg(org)?,
+            encode::seg(repo)?
+        ))
+        .scope("write:organization");
         self.client.empty(req).await
     }
 }

@@ -23,9 +23,8 @@ use std::path::Path;
 use clap::ArgMatches;
 use fjo_raw::PlannedRequest;
 use forgejo_client::meta_types::{self, OpMeta, Produces};
-use forgejo_core::error::{Error, ErrorKind, Result};
+use forgejo_core::error::{Result, usage};
 use forgejo_core::http::{Accept, Body, Part, Request};
-use forgejo_core::types::RepoSlug;
 use futures::StreamExt;
 use serde_json::Value;
 
@@ -74,10 +73,10 @@ pub fn parse(
     };
     match (group, leaf) {
         (Some(group), Some(leaf)) if crate::cli::is_unknown(&refused, "--page") => {
-            Err(Error::new(ErrorKind::Usage(format!(
+            Err(forgejo_core::error::usage(format!(
                 "`fjo raw {group} {leaf}` has its own --page, the server's page number, so it \
                  goes after the operation: `fjo raw {group} {leaf} --page 2`"
-            )))
+            ))
             .into())
         }
         _ => Err(refused.into()),
@@ -114,7 +113,7 @@ pub fn run(globals: &GlobalOpts, op: &'static OpMeta, m: &ArgMatches) -> Result<
     // and a dry run of one operation promises to send and write nothing. Where the request
     // would go is worked out from the configuration and the checkout alone.
     if let Some(dry_run) = crate::session::dry_run() {
-        let place = crate::runtime::Located::find(globals, needs_context(op))?;
+        let place = crate::runtime::Located::find(globals, fjo_raw::wants_context(op, m))?;
         let plan = fjo_raw::bind(op, m, place.repo.as_ref(), &mut std::io::stdin())?;
         dry_run.log().withhold(plan.withheld(place.api_base.as_deref().unwrap_or("")));
         return Ok(());
@@ -127,16 +126,12 @@ pub fn run(globals: &GlobalOpts, op: &'static OpMeta, m: &ArgMatches) -> Result<
         // can use one. A resolution failure is swallowed on purpose: `bind`'s own message names
         // every way to supply the value ("pass it as <OWNER> or --owner, or -R owner/repo, or
         // run inside a clone"), which is more useful here than the resolver's list of attempts.
-        let slug: Option<RepoSlug> =
-            if needs_context(op) { rt.repo(globals).ok().map(|c| c.slug.clone()) } else { None };
-
-        let plan = fjo_raw::bind(op, m, slug.as_ref(), &mut std::io::stdin())?;
+        // One that was named and cannot be used, or that contradicts `--host`, is the answer
+        // when the operation needs it, and is not asked for when every value was given.
+        let repo = if fjo_raw::wants_context(op, m) { rt.repo_if_any(globals)? } else { None };
+        let plan = fjo_raw::bind(op, m, repo.map(|r| &r.slug), &mut std::io::stdin())?;
         execute(&rt, globals, &plan, selected.as_deref()).await
     })
-}
-
-fn needs_context(op: &'static OpMeta) -> bool {
-    op.params.iter().any(|p| p.ctx_fill.is_some())
 }
 
 async fn execute(
@@ -146,7 +141,11 @@ async fn execute(
     fields: Option<&[String]>,
 ) -> Result<()> {
     let req = build_request(plan)?;
-    rt.trace(&format!("{} {}", plan.method(), plan.path_and_query()));
+    rt.trace(&format!(
+        "{} {}",
+        plan.method(),
+        forgejo_core::http::redact::url(&plan.path_and_query())
+    ));
 
     let triad = Triad::compile(globals, fields.map(<[String]>::to_vec))?;
     let pipeline = triad.pipeline();
@@ -356,10 +355,6 @@ fn inner_of(kind: &'static meta_types::FieldKind) -> &'static project::FieldKind
         G::DateTime => &O::DateTime,
         _ => &O::Json,
     }
-}
-
-fn usage(msg: String) -> Error {
-    Error::new(ErrorKind::Usage(msg))
 }
 
 #[cfg(test)]

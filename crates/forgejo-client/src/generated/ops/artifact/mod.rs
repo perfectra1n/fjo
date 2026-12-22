@@ -28,8 +28,8 @@ impl<'a> Artifact<'a> {
     pub async fn delete(&self, owner: &str, repo: &str, artifact_id: i64) -> Result<()> {
         let req = Request::delete(format!(
             "/repos/{}/{}/actions/artifacts/{}",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             artifact_id
         ))
         .scope("write:repository");
@@ -46,8 +46,8 @@ impl<'a> Artifact<'a> {
     ) -> Result<(Mime, ByteStream)> {
         let req = Request::get(format!(
             "/repos/{}/{}/actions/artifacts/{}/zip",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             artifact_id
         ))
         .scope("read:repository")
@@ -71,18 +71,16 @@ impl<'a> Artifact<'a> {
         repo: &str,
         query: &crate::query::ListActionArtifactsQuery,
     ) -> ItemStream<forgejo_model::ActionArtifact> {
-        let req = crate::stream_request(
-            query.apply(
+        crate::items(self.client, "page", || {
+            Ok(query.apply(
                 Request::get(format!(
                     "/repos/{}/{}/actions/artifacts",
-                    encode::seg(owner),
-                    encode::seg(repo)
+                    encode::seg(owner)?,
+                    encode::seg(repo)?
                 ))
                 .scope("read:repository"),
-            ),
-            "page",
-        );
-        self.client.items(req)
+            ))
+        })
     }
     /// List a repository's artifacts
     ///
@@ -102,8 +100,8 @@ impl<'a> Artifact<'a> {
             query.apply(
                 Request::get(format!(
                     "/repos/{}/{}/actions/artifacts",
-                    encode::seg(owner),
-                    encode::seg(repo)
+                    encode::seg(owner)?,
+                    encode::seg(repo)?
                 ))
                 .scope("read:repository"),
             ),
@@ -122,8 +120,8 @@ impl<'a> Artifact<'a> {
     ) -> Result<forgejo_model::ActionArtifact> {
         let req = Request::get(format!(
             "/repos/{}/{}/actions/artifacts/{}",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             artifact_id
         ))
         .scope("read:repository");

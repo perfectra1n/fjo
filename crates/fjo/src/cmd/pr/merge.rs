@@ -27,13 +27,13 @@
 //! has somewhere to put it.
 
 use clap::Args as ClapArgs;
-use clap::builder::{PossibleValuesParser, TypedValueParser};
 use forgejo_core::context::git::{Checkout, FetchSpec, GitCtx};
 use forgejo_core::types::{AbbrevSha, CommitSha, RepoSlug};
 use forgejo_core::{Error, ErrorKind, Result};
 use forgejo_model::{MergePullRequestOption, MergeStyle, PullRequest};
 
 use super::common;
+use crate::args::{PrSelector, known_enum};
 use crate::cmd::support;
 use crate::global::GlobalOpts;
 use crate::output::Term;
@@ -58,15 +58,10 @@ must allow it first: fjo raw repo edit --allow-manual-merge
 pub struct Args {
     /// Pull request number, URL, or branch. Defaults to the branch you are on
     #[arg(value_name = "PR")]
-    pub pr: Option<String>,
+    pub pr: Option<PrSelector>,
 
     /// Merge style
-    #[arg(
-        short = 's',
-        long,
-        value_name = "STYLE",
-        value_parser = PossibleValuesParser::new(STYLES).map(|s| MergeStyle::from(s.as_str())),
-    )]
+    #[arg(short = 's', long, value_name = "STYLE", value_parser = known_enum::<MergeStyle>())]
     pub style: Option<MergeStyle>,
 
     /// Alias for `-s merge`
@@ -103,7 +98,7 @@ pub struct Args {
 
     /// The commit on the base branch that already contains this pull request's changes
     /// (required with -s manually-merged)
-    #[arg(long, value_name = "SHA")]
+    #[arg(value_parser = crate::args::refusing::<AbbrevSha>, long, value_name = "SHA")]
     pub commit: Option<AbbrevSha>,
 }
 
@@ -167,9 +162,8 @@ impl Strategy<AbbrevSha> {
             (MergeStyle::ManuallyMerged, _) if args.delete_branch => Err(support::usage(
                 "-d does not apply to -s manually-merged: Forgejo deletes no branch on that \
                      path, and deleting it from here would close any pull request based on it; \
-                     drop -d, retarget those, then delete the head yourself with \
-                     `git push origin --delete <head>` or \
-                     `fjo api -X DELETE repos/{owner}/{repo}/branches/<head>`",
+                     drop -d, retarget those, then delete the head branch yourself, with \
+                     `git push <remote> --delete <head>` for one",
             )),
             (MergeStyle::ManuallyMerged, Some(commit)) => Ok(Self::ManuallyMerged(commit.clone())),
             (MergeStyle::ManuallyMerged, None) => Err(support::usage(
@@ -200,6 +194,32 @@ impl Strategy<AbbrevSha> {
             }
         }
     }
+}
+
+/// Whether the only thing wrong with a manual merge is that it is to delete the head branch.
+fn deletes_a_head_by_hand(args: &Args) -> bool {
+    let otherwise = args.auto || args.subject.is_some() || args.body.is_some();
+    args.delete_branch && !otherwise && style_of(args) == MergeStyle::ManuallyMerged
+}
+
+/// The command that deletes the head branch of `pr` on `host`: the repository the branch is in,
+/// a fork's for a pull request from one, and the branch by name. `None` when the pull request
+/// does not say, or has no branch.
+fn delete_head_command(pr: &PullRequest, host: &str) -> Option<String> {
+    let head = pr.head.as_ref()?;
+    let slug: RepoSlug = head.repo.as_ref()?.full_name.parse().ok()?;
+    let branch = forgejo_core::http::encode::seg(&head.r#ref).ok()?;
+    if branch.is_empty() || head.r#ref.starts_with("refs/") {
+        return None;
+    }
+    let path = forgejo_core::dry_run::shell_word(&format!("repos/{slug}/branches/{branch}"));
+    let words = format!("api -X DELETE {path}");
+    Some(forgejo_core::error::render::command(&words, Some(host), None))
+}
+
+/// The command that deletes the local branch `branch`, which git lets hold `;`, `&` and `$`.
+fn delete_by_hand(branch: &str) -> String {
+    format!("git branch -D {}", forgejo_core::dry_run::shell_word(branch))
 }
 
 /// Hex digits in a full SHA-1 id; anything shorter is an abbreviation.
@@ -300,19 +320,28 @@ fn explain_refused_commit(e: Error, strategy: &Strategy, pr: &PullRequest) -> Er
     .with_ctx(*e.ctx)
 }
 
-/// The styles `-s` accepts, taken from the generated enum so a spec bump grows the list.
-///
-/// `MergeStyle::KNOWN` rather than a hand-written array: the values are the API's own, and a
-/// hand-written copy is a list that goes stale silently.
-const STYLES: &[&str] = MergeStyle::KNOWN;
-
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     // Before the runtime, so a contradiction is refused without a credential lookup or a request.
-    let strategy = Strategy::resolve(args)?;
+    let strategy = match Strategy::resolve(args) {
+        Ok(strategy) => strategy,
+        // How to delete that branch by hand takes the pull request to say.
+        Err(refused) if deletes_a_head_by_hand(args) => {
+            return Err(crate::runtime::block_on_value(async {
+                let Ok(rt) = Runtime::new(globals) else { return refused };
+                let api = support::api(&rt);
+                let found = common::find(&rt, globals, &api, args.pr.as_ref()).await;
+                match found.ok().and_then(|f| delete_head_command(&f.pr, &rt.host().to_string())) {
+                    Some(command) => refused.with_hint(format!("to delete it: `{command}`")),
+                    None => refused,
+                }
+            }));
+        }
+        Err(e) => return Err(e),
+    };
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
         let api = support::api(&rt);
-        let found = common::find(&rt, globals, &api, args.pr.as_deref()).await?;
+        let found = common::find(&rt, globals, &api, args.pr.as_ref()).await?;
         // Before the merge request: an unknown or ambiguous id is refused with nothing recorded.
         let strategy = strategy.expand(&api, &found.slug).await?;
         if let Strategy::ManuallyMerged(commit) = &strategy {
@@ -416,15 +445,16 @@ fn prune_local(git: &dyn GitCtx, term: &Term, found: &common::Found, remote: Opt
     if !head_commit_available(git, pr, remote) {
         support::warn(&format!(
             "warning: kept local branch {branch}: could not fetch the pull request's head commit \
-             to check it against; delete it with `git branch -D {branch}` if nothing on it is \
-             unpushed"
+             to check it against; delete it with `{}` if nothing on it is unpushed",
+            delete_by_hand(branch)
         ));
         return;
     }
     if !git.is_ancestor(&local, &head.sha).unwrap_or(false) {
         support::warn(&format!(
             "warning: kept local branch {branch}: it has commits that are not in the merged pull \
-             request; delete it with `git branch -D {branch}` once they are safe"
+             request; delete it with `{}` once they are safe",
+            delete_by_hand(branch)
         ));
         return;
     }
@@ -486,6 +516,13 @@ mod tests {
         <Harness as clap::Parser>::try_parse_from(words)
             .unwrap_or_else(|e| panic!("{words:?}: {e}"))
             .args
+    }
+
+    /// Bug this prevents: advice that, pasted, runs what somebody called a branch.
+    #[test]
+    fn the_advised_branch_deletion_is_one_word_for_the_branch() {
+        assert_eq!(delete_by_hand("fix/7"), "git branch -D fix/7");
+        assert_eq!(delete_by_hand("x;reboot"), "git branch -D 'x;reboot'");
     }
 
     /// Bug this prevents: `--squash` being accepted and ignored, so a repository's history gains a
@@ -841,13 +878,39 @@ mod tests {
                 .expect_err("no deletion on the manual path");
         assert_eq!(err.exit_code(), 2);
         let ErrorKind::Usage(m) = err.kind() else { panic!("{err:?}") };
-        assert!(m.contains("git push origin --delete"), "{m}");
+        assert!(m.contains("git push <remote> --delete"), "{m}");
         let Strategy::Merge { delete_head, .. } =
             Strategy::resolve(&args(&["fjo", "--squash", "-d"])).expect("a real merge")
         else {
             panic!("a real merge")
         };
         assert!(delete_head, "-d still reaches a real merge");
+    }
+
+    /// Bug this prevents: `fjo api -X DELETE repos/{owner}/{repo}/branches/<head>` advised, which
+    /// deletes from whatever repository it is pasted in, and not from the fork the head is in.
+    #[test]
+    fn the_command_to_delete_a_head_names_its_repository_branch_and_host() {
+        let pull =
+            r#"{"number":7,"head":{"ref":"feat/a b","sha":"1","repo":{"full_name":"fork/proj"}}}"#;
+        let fake = Arc::new(testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/them/proj/pulls/7",
+            Canned::json(200, pull),
+        ));
+        let argv =
+            ["pr", "merge", "7", "-R", "them/proj", "-s", "manually-merged", "--commit", SHA, "-d"];
+        let err = testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap_err();
+        assert_eq!(err.exit_code(), 2, "{err}");
+        let hint = err.ctx.hint.as_deref().unwrap_or_default();
+        assert!(
+            hint.contains(
+                "fjo api -X DELETE repos/fork/proj/branches/feat%2Fa%20b --host forge.test"
+            ),
+            "{hint}"
+        );
+        assert!(fake.calls().iter().all(|c| c.method == *"GET"), "{:?}", fake.calls());
     }
 
     const HEAD_SHA: &str = "1111111111111111111111111111111111111111";

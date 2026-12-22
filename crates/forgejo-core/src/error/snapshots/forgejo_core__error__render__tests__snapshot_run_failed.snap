@@ -1,6 +1,7 @@
 ---
 source: crates/forgejo-core/src/error/render.rs
-expression: "snap(ErrorKind::RunFailed\n{\n    slug: Some(\"perf3ct/fjo\".into()), run: \"918\".into(), conclusion:\n    \"failure\".into(), failed_jobs: vec![\"test (ubuntu-latest)\".into()], url:\n    Some(\"https://git.example.org/perf3ct/fjo/actions/runs/918\".into()),\n}, c)"
+assertion_line: 3550
+expression: "snap(ErrorKind::RunFailed\n{\n    repo: Some(RepoSlug::new(\"perf3ct\", \"fjo\").into()), run: \"918\".into(),\n    conclusion: \"failure\".into(), failed_jobs:\n    vec![\"test (ubuntu-latest)\".into()], url:\n    Some(\"https://git.example.org/perf3ct/fjo/actions/runs/918\".into()),\n}, c)"
 ---
 error: workflow run 918 ended in failure
 
@@ -16,4 +17,5 @@ what to do:
   1. fjo run view 918 -R perf3ct/fjo --log-failed  (only the steps that failed)
   2. fjo run logs 918 -R perf3ct/fjo  (full logs)
   note: cancelled or timed-out runs may not have started. Check runner
-        availability with fjo run runners.
+        availability:
+        fjo run runners -R perf3ct/fjo

@@ -31,7 +31,7 @@
 // over. The fix, if one is ever wanted, belongs in `ir/doc.rs` rather than here.
 #![allow(rustdoc::broken_intra_doc_links, rustdoc::bare_urls)]
 
-use forgejo_core::http::{Client, Paging, Request};
+use forgejo_core::http::{Client, ItemStream, Paging, Request};
 use futures::StreamExt;
 
 pub use forgejo_core::{Error, Result};
@@ -119,14 +119,29 @@ pub(crate) async fn text(client: &Client, req: Request) -> Result<String> {
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
-/// Prepare a request for `Client::items`, which walks the whole collection.
+/// Walk the collection `req` builds, with `Client::items`.
+///
+/// The request is built by a closure because building it can fail before anything is sent — a
+/// path value [`encode::seg`] refuses — and a stream method has no `Result` to return that
+/// through; the stream yields the error as its one item instead.
 ///
 /// The page parameter is dropped: the paginator owns it, and a value left over from a query
 /// struct would make the walk start at page 5 and then continue at page 2 — silently skipping and
 /// then repeating items. A caller who wants one specific page wants the `_page` method.
-pub(crate) fn stream_request(mut req: Request, page_param: &str) -> Request {
-    req.query.retain(|(k, _)| k.as_ref() != page_param);
-    req
+///
+/// [`encode::seg`]: forgejo_core::http::encode::seg
+pub(crate) fn items<T: serde::de::DeserializeOwned + Send + 'static>(
+    client: &Client,
+    page_param: &str,
+    req: impl FnOnce() -> Result<Request>,
+) -> ItemStream<T> {
+    match req() {
+        Ok(mut req) => {
+            req.query.retain(|(k, _)| k.as_ref() != page_param);
+            client.items(req)
+        }
+        Err(e) => ItemStream::failed(e),
+    }
 }
 
 /// Apply a [`Paging`] to a single-page request.

@@ -48,6 +48,7 @@ use forgejo_client::Api;
 use forgejo_client::forgejo_model::{EditGitHookOption, GitHook};
 use forgejo_core::error::Result;
 
+use crate::args::YesArg;
 use crate::cmd::support::{self, Emit, Json};
 use crate::global::GlobalOpts;
 use crate::output::Table;
@@ -130,9 +131,8 @@ pub struct Disable {
     #[arg(value_name = "HOOK")]
     pub hook: String,
 
-    /// Skip the confirmation
-    #[arg(long)]
-    pub yes: bool,
+    #[command(flatten)]
+    pub yes: YesArg,
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
@@ -234,7 +234,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 // for something that is not about to happen.
                 support::confirm_term(
                     emit.term(),
-                    a.yes,
+                    a.yes.given(),
                     &format!("empty the {} git hook on {slug}, so it stops running", a.hook),
                 )?;
                 api.repo().delete_git_hook(&slug.owner, &slug.name, &a.hook).await?;

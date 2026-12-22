@@ -8,12 +8,12 @@
 //! answers for the whole instance and an ordinary token answers only for what it can see. That
 //! difference is worth knowing, so the help says it: with a non-admin token this is a search of
 //! *your* repositories, and it will not error to tell you so.
-
 use clap::{Args as ClapArgs, Subcommand};
 use forgejo_client::forgejo_model::{CreateRepoOption, Repository};
 use forgejo_client::{Api, query};
 use forgejo_core::error::Result;
 
+use crate::args::{RepoSort, UserArg, open_enum};
 use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
 use crate::output::Table;
@@ -44,7 +44,7 @@ pub struct List {
 
     /// Only repositories owned by this account or organization
     #[arg(long, value_name = "OWNER")]
-    pub owner: Option<String>,
+    pub owner: Option<UserArg>,
 
     /// Only archived repositories, or with --no-archived only live ones
     #[arg(long)]
@@ -55,19 +55,19 @@ pub struct List {
     pub no_archived: bool,
 
     /// Ordering field: alpha, created, updated, size, id
-    #[arg(long, value_name = "FIELD")]
-    pub sort: Option<String>,
+    #[arg(long, value_name = "FIELD", value_parser = open_enum::<RepoSort>(), hide_possible_values = true)]
+    pub sort: Option<RepoSort>,
 }
 
 #[derive(Debug, ClapArgs)]
 pub struct Create {
     /// The repository name
-    #[arg(value_name = "NAME")]
+    #[arg(value_name = "NAME", value_parser = crate::args::repo::new_name)]
     pub name: String,
 
     /// The account or organization that will own it
     #[arg(long, value_name = "OWNER")]
-    pub owner: String,
+    pub owner: UserArg,
 
     /// One-line description
     #[arg(short = 'd', long, value_name = "TEXT")]
@@ -82,7 +82,7 @@ pub struct Create {
     pub auto_init: bool,
 
     /// Name of the first branch
-    #[arg(long, value_name = "BRANCH")]
+    #[arg(long, value_name = "BRANCH", value_parser = crate::args::ref_name)]
     pub default_branch: Option<String>,
 
     /// Licence to add, by name, when --auto-init is given
@@ -113,13 +113,14 @@ pub fn writes(cmd: &Cmd) -> bool {
 pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Cmd) -> Result<()> {
     match cmd {
         Cmd::List(a) => {
+            let owner = UserArg::resolve_opt(a.owner.as_ref(), api).await?;
             let mut q = forgejo_client::query::RepoSearchQuery::default().with_private(true);
             if let Some(text) = &a.query {
                 q = q.with_q(text);
             }
             // The API scopes a search by the owner's id, and counts what others own and they can
             // reach unless `exclusive` is set.
-            if let Some(owner) = &a.owner {
+            if let Some(owner) = &owner {
                 q = q.with_uid(api.user().get(owner).await?.id.get()).with_exclusive(true);
             }
             if a.archived {
@@ -129,7 +130,7 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Cmd
                 q = q.with_archived(false);
             }
             if let Some(sort) = &a.sort {
-                q = q.with_sort(sort);
+                q = q.with_sort(sort.as_str());
             }
             let window = support::Window::new(globals);
             let (repos, total) = window
@@ -166,8 +167,9 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Cmd
                 template: Some(a.template),
                 trust_model: Default::default(),
             };
-            let repo = api.admin().create_repo(&a.owner, &body).await?;
-            emit.done(&format!("created {} for {}", repo.full_name, a.owner));
+            let owner = a.owner.resolve(api).await?;
+            let repo = api.admin().create_repo(&owner, &body).await?;
+            emit.done(&format!("created {} for {owner}", repo.full_name));
             emit.one(&repo, |t| detail(t, &repo))
         }
     }
@@ -261,7 +263,7 @@ mod tests {
         let api = testing::api(fake.clone());
         let globals = GlobalOpts::default();
         let mut args = list_args();
-        args.owner = Some("acme".to_owned());
+        args.owner = Some("acme".parse::<UserArg>().unwrap());
         let mut buf: Vec<u8> = Vec::new();
         {
             let mut emit =
@@ -289,7 +291,7 @@ mod tests {
         let api = testing::api(fake.clone());
         let args = Create {
             name: "widget".into(),
-            owner: "acme".into(),
+            owner: "acme".parse::<UserArg>().unwrap(),
             description: None,
             private: true,
             auto_init: true,

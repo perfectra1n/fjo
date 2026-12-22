@@ -8,11 +8,6 @@
 //! usable across all of someone's repositories without copying a token into each one. So it is
 //! exposed as a first-class `--user` flag rather than left to `fjo raw`.
 //!
-//! The user scope is also **asymmetric**: Forgejo has `PUT` and `DELETE` for
-//! `/user/actions/secrets/{secretname}` and *no* `GET` for the collection. So `--user` can set
-//! and delete but not list, and `list --user` says exactly that instead of printing an empty
-//! table that would read as "you have none".
-//!
 //! # The value is never echoed
 //!
 //! Not on success, not in an error, not under `--debug`. It is read from `-b`, from a file, from
@@ -27,12 +22,14 @@
 
 use clap::{Args as ClapArgs, Subcommand};
 use forgejo_client::{Api, query};
-use forgejo_core::error::{Error, ErrorKind, Result};
+use forgejo_core::error::{Error, Result};
 use forgejo_core::types::RepoSlug;
 use forgejo_model::CreateOrUpdateSecretOption;
 
+use crate::args::YesArg;
 use crate::cmd::support;
 use crate::cmd::support::listing::{self as emit, Fields, Listing};
+use crate::cmd::support::usage;
 use crate::global::GlobalOpts;
 use crate::output::Term;
 use crate::runtime::Runtime;
@@ -46,7 +43,7 @@ use crate::runtime::Runtime;
 pub struct ScopeArgs {
     // The help below is shown by `fjo variable` too, so it names neither secrets nor variables.
     /// Act on this organization's instead of the repository's
-    #[arg(long, value_name = "ORG", conflicts_with = "user")]
+    #[arg(long, value_name = "ORG", value_parser = crate::args::account_name, conflicts_with = "user")]
     pub org: Option<String>,
     /// Act on your own user-level ones instead of the repository's (GitHub Actions has no
     /// equivalent)
@@ -134,9 +131,8 @@ pub struct DeleteArgs {
     pub name: String,
     #[command(flatten)]
     pub scope: ScopeArgs,
-    /// Skip the confirmation
-    #[arg(long)]
-    pub yes: bool,
+    #[command(flatten)]
+    pub yes: YesArg,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -175,16 +171,9 @@ fn fields_for(cmd: &Cmd) -> Fields {
 
 /// The one honest answer to `fjo secret get`.
 fn cannot_read(name: &str) -> Error {
-    Error::new(ErrorKind::Usage(format!(
-        "secret {name} cannot be read back. Use `fjo secret list` to list names or `fjo secret set {name}` to replace it. Workflows access it as ${{{{ secrets.{name} }}}}. Use `fjo variable` for readable values."
-    )))
-}
-
-/// Why `secret list --user` cannot work.
-fn user_list_unsupported() -> Error {
-    Error::new(ErrorKind::Usage(
-        "user-level secrets cannot be listed. Use `fjo secret set --user` or `fjo secret delete --user` to manage them. To list repository or organization secrets, run in a checkout or pass --org <name>."
-            .to_owned(),
+    usage(format!(
+        "secret {name} cannot be read back. Use `fjo secret list` to list names or `fjo secret set {}` to replace it. Workflows access it as ${{{{ secrets.{name} }}}}. Use `fjo variable` for readable values.",
+        forgejo_core::dry_run::shell_word(name)
     ))
 }
 
@@ -200,14 +189,15 @@ async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) ->
             let q = query::OrgListActionsSecretsQuery::default();
             window.drain(api.org().list_actions_secrets(org, &q)).await?
         }
-        // Not an empty list: an empty list would read as "you have no user secrets", which is a
-        // claim this API cannot support either way.
-        Scope::User => return Err(user_list_unsupported()),
+        Scope::User => {
+            let q = query::UserListActionsSecretsQuery::default();
+            window.drain(api.user().list_actions_secrets(&q)).await?
+        }
     };
 
     let listing = Listing {
         fields: Fields::Op("repoListActionsSecrets"),
-        value: serde_json::to_value(&secrets).map_err(encode_failed)?,
+        value: support::to_value(&secrets)?,
         count: secrets.len(),
         total: None,
         window,
@@ -243,7 +233,7 @@ async fn delete(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &DeleteArgs
     let scope = args.scope.resolve(rt, globals)?;
     support::confirm_runtime(
         rt,
-        args.yes,
+        args.yes.given(),
         &format!("delete the secret {} from {scope}", args.name),
     )?;
     match &scope {
@@ -278,10 +268,7 @@ fn read_value(term: &Term, may_prompt: bool, args: &SetArgs) -> Result<String> {
     }
     if let Some(path) = &args.body_file {
         let bytes = if path == "-" {
-            let mut buf = Vec::new();
-            std::io::Read::read_to_end(&mut std::io::stdin(), &mut buf)
-                .map_err(|e| support::usage(format!("--body-file -: could not read stdin: {e}")))?;
-            buf
+            support::read_stdin_bytes("--body-file -", &mut std::io::stdin())?
         } else {
             std::fs::read(path).map_err(|e| support::usage(format!("--body-file {path}: {e}")))?
         };
@@ -313,10 +300,6 @@ fn read_value(term: &Term, may_prompt: bool, args: &SetArgs) -> Result<String> {
 
 /// Shared with [`crate::cmd::variable`] so the two commands treat a piped value identically.
 pub(crate) use crate::cmd::support::interact::strip_one_newline;
-
-fn encode_failed(e: serde_json::Error) -> Error {
-    Error::new(ErrorKind::Usage(format!("could not serialise the response: {e}")))
-}
 
 #[cfg(test)]
 mod tests {
@@ -464,18 +447,23 @@ mod tests {
         assert!(msg.contains("cannot be read back"), "{msg}");
         assert!(msg.contains("fjo secret list"), "{msg}");
         assert!(msg.contains("fjo variable"), "{msg}");
+        let typed = cannot_read("a;b").to_string();
+        assert!(typed.contains("`fjo secret set 'a;b'`"), "{typed}");
     }
 
-    /// `list --user` must say the route does not exist rather than print an empty table that
-    /// reads as "you have no user secrets".
+    /// Bug this prevents: `list --user` refused as something Forgejo cannot do, which it can.
     #[test]
-    fn listing_user_secrets_says_the_api_cannot() {
-        let e = user_list_unsupported();
-        let msg = e.to_string();
-        assert!(msg.contains("user-level secrets cannot be listed"), "{msg}");
-        // And it names what *does* work, so the user is not left at a dead end.
-        assert!(msg.contains("fjo secret set --user"), "{msg}");
-        assert!(msg.contains("--org"), "{msg}");
+    fn listing_user_secrets_reads_the_users_own() {
+        use crate::cmd::support::testing;
+        let fake = std::sync::Arc::new(testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/user/actions/secrets",
+            testing::one_page(r#"[{"name":"TOKEN","created_at":"2026-09-01T00:00:00Z"}]"#),
+        ));
+        testing::run_argv(&["secret", "list", "--user"], fake.clone(), testing::checkout)
+            .expect("the listing");
+        assert_eq!(testing::calls(&fake, "GET", "/api/v1/user/actions/secrets").len(), 1);
     }
 
     #[test]

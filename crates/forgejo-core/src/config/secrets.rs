@@ -458,6 +458,13 @@ impl FakeKeyring {
     pub fn is_empty(&self) -> bool {
         self.entries.borrow().is_empty()
     }
+
+    /// The keyring with `secret` already filed for `login` on the host saved as `host`, spelled
+    /// exactly so: a credential an earlier `fjo` stored.
+    pub fn holding(self, host: &str, login: &str, slot: Slot, secret: &str) -> Self {
+        self.entries.borrow_mut().insert(format!("{}{login}@{host}", slot.prefix()), secret.into());
+        self
+    }
 }
 
 impl CredStore for FakeKeyring {
@@ -1127,6 +1134,41 @@ mod tests {
             "an API token must not be offered as a web session"
         );
         assert!(creds.secret(&mut hosts, &key, "perf3ct", Slot::Api).unwrap().is_some());
+    }
+
+    /// Bug this prevents: a host saved before the parser spelled internationalised names and IP
+    /// addresses as it does now losing the keyring credentials filed under its name as saved.
+    /// Whatever spelling names the host, the credentials are read under that saved name, and
+    /// nothing is renamed or moved.
+    #[test]
+    fn a_host_saved_under_an_earlier_spelling_keeps_its_keyring_credentials() {
+        for (saved, typed) in [
+            ("bücher.example", "xn--bcher-kva.example"),
+            ("bücher.example", "https://BÜCHER.example/"),
+            ("0x7f.1", "127.0.0.1"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("hosts.toml");
+            let text = format!(
+                "active = \"{saved}\"\n\n[[hosts]]\nname = \"{saved}\"\nurl = \"https://{saved}\"\n\
+                 active_login = \"me\"\ncredential_store = \"keyring\"\n\n[[hosts.logins]]\n\
+                 user = \"me\"\n"
+            );
+            crate::config::write_atomic(&path, &text, Some(0o600)).unwrap();
+            let mut hosts = Hosts::load_at(&path).unwrap();
+            let env = MapEnv::new();
+            let key = hosts.resolve_host(Some(typed), &env).expect(typed);
+            assert_eq!(key.as_str(), saved, "{typed}");
+
+            let keyring = FakeKeyring::new().holding(saved, "me", Slot::Api, "tok-old");
+            let mut creds = Credentials::new(&env).with_keyring(Box::new(keyring));
+            let got = creds.token(&mut hosts, &key, "me").unwrap().expect(typed);
+            assert_eq!(got.expose(), "tok-old", "{typed}");
+            assert!(creds.warnings().is_empty(), "{typed}: {:?}", creds.warnings());
+
+            hosts.save_if_dirty().unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text, "{typed}: nothing renamed");
+        }
     }
 
     #[test]

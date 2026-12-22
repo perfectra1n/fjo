@@ -175,7 +175,8 @@ fn a_failed_push_run_is_reported_and_logged_through_fjo_ci() {
         );
         // The rerun advice names the command that reruns exactly what failed, for this target.
         let err = &status.stderr;
-        assert!(err.contains(&format!("fjo ci rerun {branch} -R {slug}")), "{err}");
+        assert!(err.contains(&format!("fjo ci rerun {branch} --host ")), "{err}");
+        assert!(err.contains(&format!(" -R {slug}  (rerun only the failed jobs)")), "{err}");
     }
 
     let json = inst.fjo(["ci", &branch, "--json", "id,status", "-R", &slug]);
@@ -200,7 +201,8 @@ fn a_failed_push_run_is_reported_and_logged_through_fjo_ci() {
     rerun.assert_ok("fjo ci rerun on a failed run");
     assert!(rerun.stderr.contains(&format!("reran bad of ci.yml (run {id})")), "{}", rerun.stderr);
     assert!(
-        rerun.stdout.contains(&format!("next: fjo ci watch {branch} -R {slug}")),
+        rerun.stdout.contains(&format!("next: fjo ci watch {branch} --host "))
+            && rerun.stdout.contains(&format!(" -R {slug}\n")),
         "{}",
         rerun.stdout
     );
@@ -329,8 +331,10 @@ fn a_pull_request_run_with_no_branch_is_found_by_pr_number_and_by_branch() {
         inst.fjo(["run", "list", "--ref", &full_ref, "--event", "pull_request", "-R", &slug]);
     piped.assert_ok("fjo run list --ref, piped");
     assert!(piped.stdout.trim().is_empty(), "nothing listed:\n{}", piped.stdout);
+    // On this instance and repository, as every hint names them, from wherever it is pasted.
     assert!(
-        piped.stderr.contains(&format!("`fjo ci {branch}` finds them by commit")),
+        piped.stderr.contains(&format!("`fjo ci {branch} --host "))
+            && piped.stderr.contains(&format!(" -R {slug}` finds them by commit")),
         "the empty listing points at fjo ci:\n{}",
         piped.stderr
     );

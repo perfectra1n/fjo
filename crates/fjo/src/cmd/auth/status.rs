@@ -142,7 +142,7 @@ struct Row {
 impl Row {
     fn to_json(&self) -> Value {
         json!({
-            "host": self.host.as_str(),
+            "host": self.host.to_string(),
             "url": self.url,
             "login": self.login,
             "active": self.active,
@@ -158,7 +158,7 @@ impl Row {
                 "expires_at": until,
             })),
             "is_admin": self.outcome.as_ref().ok().copied().unwrap_or(false),
-            "error": self.outcome.as_ref().err().map(|e| render::headline(&e.kind)),
+            "error": self.outcome.as_ref().err().map(render::error_headline),
         })
     }
 }
@@ -385,7 +385,7 @@ fn plan_host(setup: &mut Setup, key: &HostKey, which: &Which<'_>, tls: TlsPolicy
         let store = creds.effective_store(&setup.hosts, key);
         let token = crate::runtime::read_token(&mut creds, &mut setup.hosts, key, login.as_deref());
         for kind in creds.take_warnings() {
-            common::warn(&kind);
+            common::warn(&forgejo_core::Error::new(kind));
         }
 
         // Deliberately read after the API token, and deliberately not network-checked; see the
@@ -406,17 +406,12 @@ fn plan_host(setup: &mut Setup, key: &HostKey, which: &Which<'_>, tls: TlsPolicy
                     .map(|c| (source, c.remember_expires_at.strftime("%Y-%m-%d").to_string()))
             });
         for kind in web_creds.take_warnings() {
-            common::warn(&kind);
+            common::warn(&forgejo_core::Error::new(kind));
         }
 
         let (source, kind, expires_at, check) = match token {
             Err(e) => (None, None, None, Err(e)),
-            Ok(None) => (
-                None,
-                None,
-                None,
-                Err(Error::new(ErrorKind::NotAuthenticated { host: key.to_string() })),
-            ),
+            Ok(None) => (None, None, None, Err(setup.hosts.not_logged_in(key))),
             Ok(Some(t)) => {
                 let source = t.source().clone();
                 // The credential is read here and never outlives this expression: what crosses
@@ -464,7 +459,7 @@ fn plan_host(setup: &mut Setup, key: &HostKey, which: &Which<'_>, tls: TlsPolicy
             kind: None,
             expires_at: None,
             web: None,
-            check: Err(Error::new(ErrorKind::NotAuthenticated { host: key.to_string() })),
+            check: Err(setup.hosts.not_logged_in(key)),
         });
     }
     rows
@@ -505,7 +500,7 @@ fn write_human(rows: &[Row], term: &Term, out: &mut dyn Write) -> std::io::Resul
                         login => format!(" account {login}"),
                     }
                 )?;
-                writeln!(out, "  - Reason: {}", render::headline(&e.kind))?;
+                writeln!(out, "  - Reason: {}", render::error_headline(e))?;
             }
         }
         writeln!(out, "  - Active account: {}", row.active && row.active_host)?;

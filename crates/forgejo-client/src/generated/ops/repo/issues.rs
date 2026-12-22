@@ -18,8 +18,8 @@ impl super::Repo<'_> {
     ) -> Result<Vec<forgejo_model::Issue>> {
         let req = Request::get(format!(
             "/repos/{}/{}/issues/pinned",
-            encode::seg(owner),
-            encode::seg(repo)
+            encode::seg(owner)?,
+            encode::seg(repo)?
         ))
         .scope("read:repository");
         Ok(self.client.json::<Option<Vec<forgejo_model::Issue>>>(req).await?.unwrap_or_default())

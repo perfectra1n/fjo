@@ -13,7 +13,7 @@ impl super::Org<'_> {
     /// `GET /orgs/{org}/members/{username}` — needs the `read:organization` token scope.
     pub async fn is_member(&self, org: &str, username: &str) -> Result<()> {
         let req =
-            Request::get(format!("/orgs/{}/members/{}", encode::seg(org), encode::seg(username)))
+            Request::get(format!("/orgs/{}/members/{}", encode::seg(org)?, encode::seg(username)?))
                 .scope("read:organization");
         self.client.empty(req).await
     }
@@ -23,8 +23,8 @@ impl super::Org<'_> {
     pub async fn is_public_member(&self, org: &str, username: &str) -> Result<()> {
         let req = Request::get(format!(
             "/orgs/{}/public_members/{}",
-            encode::seg(org),
-            encode::seg(username)
+            encode::seg(org)?,
+            encode::seg(username)?
         ))
         .scope("read:organization");
         self.client.empty(req).await

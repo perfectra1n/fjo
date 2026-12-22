@@ -28,6 +28,7 @@
 // See `fjo::output::stdout`.
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 
+use forgejo_core::error::usage;
 use std::ffi::OsString;
 use std::process::ExitCode;
 
@@ -125,10 +126,10 @@ fn layer2(argv: &[OsString], group: Option<&str>, leaf: Option<&str>) -> Result<
         // Unreachable in practice: the subtree was built from this very table, so anything clap
         // accepted is in it. A wrong answer here would be a table sorted differently from what
         // `lookup::op`'s binary search assumes, which is worth naming rather than unwrapping.
-        forgejo_core::Error::new(forgejo_core::ErrorKind::Usage(format!(
+        usage(format!(
             "`{group_name} {command_name}` parsed but is not in the operation table; \
              this is a bug in fjo — please report it"
-        )))
+        ))
     })?;
 
     // Globals may appear at any of four depths: `fjo --host x raw repo get`,
