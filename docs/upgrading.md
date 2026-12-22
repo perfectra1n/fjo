@@ -12,7 +12,7 @@ What to check in scripts and habits when you move to a new version. [CHANGELOG.m
 - **`git` over HTTPS uses the login you chose** with `--login` or `FJO_USER`. It used to get the token of the active one.
 - **`fjo` stops where it cannot tell which server is meant**: two saved hosts with one hostname, or remotes of equal rank on different instances. Name it with `--host`, or run `fjo repo set-default OWNER/NAME --host HOST` once. This includes `repo create` and `repo clone OWNER/NAME`.
 - **A pasted URL is acted on at the server it names.** Its host used to be ignored.
-- **A redirect to another server is refused** for writes and API reads, because the token would go along.
+- **A redirect to another server is refused** for writes and API reads, since the answer would not be your server's. Downloads still follow one.
 
 ### Exit codes
 
