@@ -67,6 +67,7 @@ mod rerun;
 pub(crate) mod run_ref;
 mod runners;
 mod view;
+mod wait;
 mod watch;
 
 pub(crate) use list::or_actions_are_off;
@@ -234,9 +235,16 @@ pub struct LogsArgs {
 pub struct WatchArgs {
     /// The run: an id (6442), a run number (#3623), or the run's URL; omit to pick one
     pub run: Option<RunRef>,
-    /// Seconds between polls
-    #[arg(short = 'i', long, value_name = "SECONDS", default_value = "3")]
+    /// How long to wait between polls (`5`, `5s`, `1m`)
+    #[arg(short = 'i', long, value_name = "SECONDS", default_value = watch::INTERVAL)]
     pub interval: support::Interval,
+    /// Stop waiting after this long, exiting 8 (`10m`, `1h`; `0` waits for ever)
+    #[arg(long, value_name = "DURATION")]
+    pub timeout: Option<support::Timeout>,
+    /// Refuse, exiting 1, unless the run is of this commit: a SHA, short or whole, or a revision
+    /// such as `HEAD`
+    #[arg(long = "expect-head", value_name = "REV")]
+    pub expect_head: Option<LocalRev>,
     /// Exit non-zero unless the run passed (success or skipped)
     #[arg(long = "exit-status")]
     pub exit_status: bool,

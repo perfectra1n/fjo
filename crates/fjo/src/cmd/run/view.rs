@@ -99,7 +99,7 @@ pub(super) async fn view(
 
     // Only when something is actually stuck, because it costs a request.
     if jobs.iter().any(|j| j.run_status().is_queued()) {
-        for line in diagnose_waiting(api, slug, &jobs).await? {
+        for line in diagnose_waiting(api, slug, &jobs).await {
             support::note(rt.term(), &line);
         }
     }

@@ -159,6 +159,36 @@ fn an_offline_runner_is_reported_as_offline() {
     assert!(line.contains("nightly"), "{line}");
 }
 
+/// A job held back by the jobs it needs is not one a runner is too busy for.
+#[test]
+fn a_blocked_job_names_the_jobs_it_needs() {
+    let needs = |status: &str| ActionRunJob {
+        needs: vec!["build".into(), "lint".into()],
+        ..job("deploy", &["docker"], status)
+    };
+    let runners = [runner("x86", &["docker"], "idle")];
+    let line = explain_job(&needs("blocked"), &runners);
+    assert_eq!(line, "job deploy waits for the jobs it needs: build, lint");
+    assert!(explain_job(&needs("waiting"), &runners).contains("could take it"));
+    assert!(explain_job(&needs("blocked"), &[]).contains("wait indefinitely"));
+}
+
+/// Bug this prevents: "no runner is visible to this repository, the job will wait indefinitely"
+/// told to everybody who may not list its runners, which only its administrators may.
+#[tokio::test]
+async fn a_refused_runner_listing_claims_nothing_about_runners() {
+    use crate::cmd::support::testing::on;
+    let path = "/api/v1/repos/o/r/actions/runners";
+    let refused = Canned::json(403, r#"{"message":"must be an administrator"}"#);
+    let api = api_for(Arc::new(on(FakeTransport::new(), "GET", path, refused)));
+    let jobs = [job("build", &["docker"], "waiting"), job("lint", &["docker"], "success")];
+    let lines = diagnose_waiting(&api, &RepoSlug::new("o", "r"), &jobs).await;
+    let [line] = lines.as_slice() else { panic!("{lines:?}") };
+    assert!(line.contains("job build is waiting and wants runs-on docker"), "{line}");
+    assert!(line.contains("is not known"), "{line}");
+    assert!(!line.contains("indefinitely"), "{line}");
+}
+
 /// `--exit-status` must be non-zero for a failed run and zero for a successful one, and must
 /// not claim a still-running run failed.
 ///

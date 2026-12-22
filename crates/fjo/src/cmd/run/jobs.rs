@@ -41,7 +41,7 @@ pub(super) async fn jobs(
         }
     })?;
     if jobs.iter().any(|j| j.run_status().is_queued()) {
-        for line in diagnose_waiting(api, slug, &jobs).await? {
+        for line in diagnose_waiting(api, slug, &jobs).await {
             support::note(rt.term(), &line);
         }
     }

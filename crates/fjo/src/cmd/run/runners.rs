@@ -7,7 +7,7 @@ use forgejo_model::{ActionRunJob, ActionRunner, ActionRunnerStatus};
 use futures::{StreamExt, TryStreamExt};
 
 use super::{RunnersArgs, labels, slug};
-use crate::args::{ActionsOutcome, OwnerScope};
+use crate::args::{ActionsOutcome, OwnerScope, RunStatus};
 use crate::cmd::support::{self, Emit, Shown};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
@@ -82,6 +82,9 @@ pub(super) fn runner_scope(r: &ActionRunner) -> String {
     }
 }
 
+/// How many runners a diagnosis reads: more than any instance is likely to show one repository.
+const MOST_RUNNERS: usize = 1_000;
+
 /// Explain, in words, why each waiting job is waiting.
 ///
 /// This is the command group's reason to exist. Forgejo will not tell you that a job's
@@ -91,27 +94,33 @@ pub(super) fn runner_scope(r: &ActionRunner) -> String {
 ///
 /// A runner can take a job only if it carries **every** label the job asks for, which is why the
 /// check is a superset test rather than an intersection.
+///
+/// Only an administrator of the repository may list its runners. When the listing is refused, or
+/// fails, nothing is known about them and each line says only what its job asks for.
 pub(crate) async fn diagnose_waiting(
     api: &Api,
     slug: &RepoSlug,
     jobs: &[ActionRunJob],
-) -> Result<Vec<String>> {
+) -> Vec<String> {
     let q = query::GetRepoRunnersQuery { visible: Some(true), ..Default::default() };
-    let runners: Vec<ActionRunner> = api
+    let runners: Result<Vec<ActionRunner>> = api
         .repo()
         .get_repo_runners(&slug.owner, &slug.name, &q)
-        .take(100)
+        .take(MOST_RUNNERS)
         .try_collect()
-        .await
-        // A diagnosis is a courtesy: if listing runners is refused (a token without
-        // `read:repository`, an older instance), the caller still gets its real output.
-        .unwrap_or_default();
-
-    let mut lines = Vec::new();
-    for job in jobs.iter().filter(|j| j.run_status().is_queued()) {
-        lines.push(explain_job(job, &runners));
-    }
-    Ok(lines)
+        .await;
+    jobs.iter()
+        .filter(|j| j.run_status().is_queued())
+        .map(|job| match &runners {
+            Ok(runners) => explain_job(job, runners),
+            Err(e) => format!(
+                "job {} is {} and wants runs-on {}; which runners could take it is not known ({e})",
+                job.name,
+                job.status,
+                labels(&job.runs_on)
+            ),
+        })
+        .collect()
 }
 
 pub(super) fn explain_job(job: &ActionRunJob, runners: &[ActionRunner]) -> String {
@@ -143,6 +152,9 @@ pub(super) fn explain_job(job: &ActionRunJob, runners: &[ActionRunner]) -> Strin
             labels(wanted),
             matching.iter().map(|r| r.name.as_str()).collect::<Vec<_>>().join(", ")
         );
+    }
+    if job.run_status() == RunStatus::Blocked && !job.needs.is_empty() {
+        return format!("job {} waits for the jobs it needs: {}", job.name, job.needs.join(", "));
     }
     format!(
         "job {} wants runs-on {} and {} could take it; it is queued behind other work",
