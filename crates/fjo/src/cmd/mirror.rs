@@ -38,7 +38,7 @@ use forgejo_core::types::RepoSlug;
 use forgejo_model::{PushMirror, Repository};
 use futures::StreamExt;
 
-use crate::args::{YesArg, duration};
+use crate::args::{MirrorInterval, YesArg, credential_risks};
 use crate::cmd::support::render::YesNo;
 use crate::cmd::support::steps::Steps;
 use crate::cmd::support::{self, Emit, FieldTable, Prepared, Shown, Window};
@@ -61,7 +61,7 @@ A pull mirror is read-only and must be set up when creating the repository:
 `fjo repo create NAME --mirror-from URL`. Once created, use `mirror sync`
 and `mirror status` to manage it.
 
-  fjo repo create <name> --mirror-from <url>
+  fjo repo create NAME --mirror-from URL
   fjo mirror list
   fjo mirror add https://github.com/me/proj.git --username me --interval 8h
   fjo mirror add https://codeberg.org/me/proj.git --branch-filter 'main, release/*'
@@ -97,8 +97,9 @@ Syncs force-push this repository to the remote. Commits that exist only on the
 remote will be lost. Without --branch-filter, all branches, tags, and deletions
 are mirrored. Use comma-separated globs to filter branches.
 
-Pass --username and enter the password at the prompt. Passwords in URLs can be
-saved in shell history and Forgejo's stored remote. Use HTTPS for LFS support.
+Pass --username and enter the password at the prompt. Forgejo refuses an http
+address with a user or password in it, and your shell keeps it in its history.
+Use HTTPS for LFS support.
 
   fjo mirror add https://github.com/me/proj.git --username me
   fjo mirror add git@codeberg.org:me/proj.git --ssh
@@ -110,7 +111,7 @@ pub struct AddArgs {
 
     /// How often to sync: 8h, 30m, 10m0s. `0` disables scheduled syncing
     #[arg(long, value_name = "DURATION")]
-    pub interval: Option<String>,
+    pub interval: Option<MirrorInterval>,
 
     /// Comma-separated globs; omit to mirror every branch and tag
     #[arg(long, value_name = "GLOBS")]
@@ -244,8 +245,11 @@ async fn add(
     args: &AddArgs,
     emit: &mut Emit,
 ) -> Result<()> {
-    if let Some(warning) = credentials_in_address(&args.address) {
-        support::note(rt.term(), &warning);
+    // Forgejo refuses a user in an http address, and stores the rest of any address as typed and
+    // shows it to every administrator of the repository. `--username`/`--password` keep a
+    // credential out of that and out of the shell's history.
+    for risk in credential_risks(&args.address) {
+        support::note(rt.term(), &format!("note: {}.", risk.advice()));
     }
     if args.ssh {
         // Said before the call, not after: someone mirroring an LFS repository as a backup needs
@@ -256,10 +260,6 @@ async fn add(
         );
     }
 
-    let interval = match &args.interval {
-        Some(text) => Some(go_interval(text)?),
-        None => None,
-    };
     let password = match (&args.username, &args.password) {
         (Some(user), None) => Some(ask_secret(
             rt,
@@ -271,7 +271,7 @@ async fn add(
 
     let body = forgejo_model::CreatePushMirrorOption {
         branch_filter: args.branch_filter.clone(),
-        interval,
+        interval: args.interval.map(MirrorInterval::as_go),
         remote_address: Some(args.address.clone()),
         remote_password: password,
         remote_username: args.username.clone(),
@@ -297,50 +297,6 @@ async fn add(
     );
     // The note above is the human's answer; the document is a machine's.
     if emit.machine() { emit.json(&mirror) } else { Ok(()) }
-}
-
-/// A warning when the address embeds credentials.
-///
-/// Forgejo stores the remote address verbatim, so a password in the URL is persisted server-side
-/// *and* is now in the user's shell history. `--username`/`--password` keep it out of both.
-fn credentials_in_address(address: &str) -> Option<String> {
-    // `git@host:owner/name` is SSH's own syntax and carries no secret; a colon before the `@` is
-    // what makes it a password. Read as the masking reads it, so a note is never missing where
-    // the masking would hide something.
-    let userinfo = forgejo_core::http::redact::userinfo(address.trim())?;
-    if !userinfo.contains(':') {
-        return None;
-    }
-    Some(
-        "note: this URL contains a password that may be saved in shell history and Forgejo. Use --username and enter the password at the prompt instead."
-            .to_owned(),
-    )
-}
-
-/// Validate an interval and render it the way Go's `time.ParseDuration` reads back.
-///
-/// Forgejo parses the field with `time.ParseDuration` and rejects anything below its configured
-/// `MIN_INTERVAL` (ten minutes by default). Reusing the [`duration`] grammar means `--interval 8h`
-/// and `--interval 30m` both work, and re-emitting the canonical `8h0m0s` form avoids depending on
-/// which spellings that parser accepts.
-fn go_interval(text: &str) -> Result<String> {
-    let nanos = duration::parse_nanos(text)?;
-    let seconds = i64::try_from(nanos / 1_000_000_000)
-        .map_err(|_| support::usage(format!("a mirror interval of {text} is too long")))?;
-    if seconds == 0 && nanos > 0 {
-        return Err(support::usage(format!(
-            "a mirror interval of {text} is less than a second; write 0 for no schedule"
-        )));
-    }
-    if seconds == 0 {
-        // Forgejo reads an empty interval as "never on a schedule"; `0` is how a user asks for
-        // that, and `0s` is what Go's parser accepts for it.
-        return Ok("0s".to_owned());
-    }
-    if seconds < 0 {
-        return Err(support::usage("a mirror interval cannot be negative"));
-    }
-    Ok(format!("{}h{}m{}s", seconds / 3_600, seconds % 3_600 / 60, seconds % 60))
 }
 
 // ------------------------------------------------------------------------------------ delete
@@ -755,7 +711,7 @@ mod tests {
         let api = testing::api(fake.clone());
         let body = forgejo_model::CreatePushMirrorOption {
             branch_filter: Some("main, release/*".to_owned()),
-            interval: Some(go_interval("30m").unwrap()),
+            interval: Some("30m".parse::<MirrorInterval>().unwrap().as_go()),
             remote_address: Some("https://github.com/me/proj.git".to_owned()),
             remote_password: Some("hunter2".to_owned()),
             remote_username: Some("me".to_owned()),
@@ -854,36 +810,6 @@ mod tests {
         assert_eq!(branches(""), "(all, --mirror)");
         assert_eq!(branches("   "), "(all, --mirror)");
         assert_eq!(branches("main, release/*"), "main, release/*");
-    }
-
-    #[test]
-    fn an_interval_is_validated_and_re_emitted_in_gos_own_form() {
-        assert_eq!(go_interval("8h").unwrap(), "8h0m0s");
-        assert_eq!(go_interval("30m").unwrap(), "0h30m0s");
-        assert_eq!(go_interval("10m0s").unwrap(), "0h10m0s");
-        assert_eq!(go_interval("1h30m").unwrap(), "1h30m0s");
-        // `0` disables scheduled syncing, which is a real thing to ask for — so unlike a tracked
-        // time it must not be refused.
-        assert_eq!(go_interval("0").unwrap(), "0s");
-        // Bug this prevents: `500ms` sent as `0s`, which stops the schedule, and an interval
-        // past what an `i64` counts sent as some other one.
-        assert!(go_interval("500ms").is_err());
-        assert!(go_interval("99999999999999999h").is_err());
-        assert!(go_interval("soon").is_err());
-        assert!(go_interval("8").is_err(), "a bare number is as ambiguous here as anywhere");
-    }
-
-    /// Bug this prevents: a password pasted into the address being stored server-side and left in
-    /// the user's shell history with nothing said about it. `git@host:owner/name` must not trip
-    /// the warning, because that is ordinary SSH syntax with no secret in it.
-    #[test]
-    fn a_password_in_the_address_is_warned_about_and_plain_ssh_is_not() {
-        assert!(credentials_in_address("https://me:hunter2@github.com/me/proj.git").is_some());
-        assert!(credentials_in_address("git@codeberg.org:me/proj.git").is_none());
-        assert!(credentials_in_address("https://me@github.com/me/proj.git").is_none());
-        assert!(credentials_in_address("https://github.com/me/proj.git").is_none());
-        // A colon in the *path* is not a password.
-        assert!(credentials_in_address("https://github.com/me/proj:x.git").is_none());
     }
 
     fn rendered(e: &Error) -> String {
