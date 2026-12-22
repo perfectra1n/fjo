@@ -528,9 +528,6 @@ pub fn headline(kind: &ErrorKind) -> String {
             0 | 1 => format!("CI is still running for commit {}", sha.short()),
             n => format!("{n} workflow runs are still running for commit {}", sha.short()),
         },
-        StillPending { what, waited, .. } => {
-            format!("{what} is still pending after {}", span(*waited))
-        }
         PaginationDidNotTerminate { pages, .. } => {
             format!("pagination stopped after {pages} pages without reaching the end")
         }
@@ -1231,8 +1228,7 @@ fn served_root(url: &str) -> Option<&str> {
     path.find("/api/v1/").map(|at| &url[..at])
 }
 
-/// A `fjo` command a variant carries ([`ErrorKind::StillPending`]'s resume,
-/// [`ErrorKind::TargetsFailed`]'s retry), on the instance the command ran against: one that names
+/// A `fjo` command a variant carries ([`ErrorKind::TargetsFailed`]'s retry), on the instance the command ran against: one that names
 /// no host gets `--host <instance>`, as every command [`command`] builds does, through
 /// [`Command::with_host`], which spells the host as [`command`] does ([`spell_host_as`]) and keeps
 /// it before any `--` that ends the flags. One that names a host keeps it.
@@ -1297,16 +1293,6 @@ fn failed_run_line(run: &FailedRun) -> String {
         line.push_str(&format!(" — {u}"));
     }
     line
-}
-
-/// A wait's length as the duration grammar writes it, so it can be passed back as a
-/// `--timeout`: `45s`, `10m`, `1h30m`, `2h0m5s` reads `2h5s`. Whole seconds; zero is `0s`.
-fn span(d: std::time::Duration) -> String {
-    let secs = d.as_secs();
-    let parts = [(secs / 3600, "h"), (secs / 60 % 60, "m"), (secs % 60, "s")];
-    let text: String =
-        parts.iter().filter(|(n, _)| *n > 0).map(|(n, unit)| format!("{n}{unit}")).collect();
-    if text.is_empty() { "0s".to_owned() } else { text }
 }
 
 fn quoted(server_message: &str) -> String {
@@ -2510,13 +2496,6 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 ))
         }
 
-        // The loop knows what it waited on and how to resume; nothing has failed, so the one
-        // remedy is to wait again, from where it stopped.
-        StillPending { resume, .. } => a
-            .todo(Line::text("nothing has failed yet; it needs more time."))
-            .todo(Line::step(1, reaching(ctx, resume)).and_text("  (keep waiting)"))
-            .todo(Line::note("still pending returns exit code 8. Rate limits also use this code.")),
-
         // The content of this advice is load-bearing: `http::paginate`'s rule-(f) test asserts
         // that the rendering names the page count, a `?page`-ignoring instance, a
         // header-stripping proxy, and something actionable. That is the contract, not decoration.
@@ -3223,7 +3202,6 @@ mod tests {
             RunFailed { .. } => "RunFailed",
             CiFailed { .. } => "CiFailed",
             CiPending { .. } => "CiPending",
-            StillPending { .. } => "StillPending",
             RateLimited { .. } => "RateLimited",
             Forbidden { .. } => "Forbidden",
             ServerError { .. } => "ServerError",
@@ -3721,11 +3699,6 @@ mod tests {
                 sha: "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".parse().expect("a whole commit id"),
                 workflow: None,
                 pending: vec![],
-            },
-            StillPending {
-                what: "run 6442".into(),
-                waited: Duration::from_secs(600),
-                resume: Command::new("run watch 6442 -R perf3ct/fjo --timeout 10m"),
             },
             PaginationDidNotTerminate { pages: 10_000, items: 500_000 },
             RateLimited {
@@ -5065,31 +5038,6 @@ mod tests {
 
     /// A wait that reached its deadline: the headline says what and for how long, in the
     /// duration grammar, and the remedy is the command that resumes it.
-    #[test]
-    fn snapshot_still_pending() {
-        let out = snap(
-            ErrorKind::StillPending {
-                what: "run 6442".into(),
-                waited: Duration::from_secs(3_900),
-                resume: Command::new("run watch 6442 -R perf3ct/fjo --timeout 1h5m"),
-            },
-            RequestCtx::default(),
-        );
-        assert!(out.contains("run 6442 is still pending after 1h5m"), "{out}");
-        assert!(out.contains("fjo run watch 6442 -R perf3ct/fjo --timeout 1h5m"), "{out}");
-        insta::assert_snapshot!(out);
-    }
-
-    #[test]
-    fn a_span_is_written_as_a_duration_flag_takes_it() {
-        let secs = |n| span(Duration::from_secs(n));
-        assert_eq!(secs(0), "0s");
-        assert_eq!(secs(45), "45s");
-        assert_eq!(secs(600), "10m");
-        assert_eq!(secs(5_400), "1h30m");
-        assert_eq!(secs(7_205), "2h5s");
-    }
-
     /// Every line of git's stderr survives, one physical line each.
     #[test]
     fn snapshot_git_failed_keeps_every_line_of_stderr() {

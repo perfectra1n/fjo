@@ -220,7 +220,6 @@ impl std::error::Error for Error {
             | RunFailed { .. }
             | CiFailed { .. }
             | CiPending { .. }
-            | StillPending { .. }
             | PaginationDidNotTerminate { .. }
             | RateLimited { .. }
             | Forbidden { .. }
@@ -1196,23 +1195,6 @@ pub enum ErrorKind {
         /// commit, not only the one the user was looking at.
         workflow: Option<String>,
     },
-    /// A wait gave up at its deadline: what it waited on has not finished, and nothing has
-    /// failed.
-    ///
-    /// The one "still pending" for every watch or follow loop that reaches its `--timeout`
-    /// (`fjo run watch`, `fjo run logs --follow`, `fjo pr checks --watch`), so a script reads
-    /// all of them the same way: exit 8, as pending checks and pending CI are, and the advice is
-    /// the command that resumes the wait. A loop with a richer verdict of its own
-    /// ([`ErrorKind::ChecksPending`], [`ErrorKind::CiPending`]) may keep it.
-    StillPending {
-        /// What is pending, as a sentence's subject: `run 6442`, `the checks on pull request 42`.
-        what: String,
-        /// How long the command waited before giving up.
-        waited: Duration,
-        /// The command that resumes the wait. The rendering adds `--host` for the instance the
-        /// command ran against when it names none.
-        resume: render::Command,
-    },
     /// Pagination hit its own ceiling: every page came back full and the instance never once
     /// said the collection had ended.
     ///
@@ -1434,8 +1416,6 @@ impl ErrorKind {
     /// [`ErrorKind::CiFailed`] and [`ErrorKind::CiPending`] are **1 and 8**, the same pair as
     /// [`ErrorKind::ChecksFailed`] and [`ErrorKind::ChecksPending`], so a script written against
     /// `fjo pr checks` reads `fjo ci` the same way: 1 means look at a log, 8 means wait.
-    /// [`ErrorKind::StillPending`] is 8 for the same reason: a wait reached its deadline with
-    /// nothing failed, and the remedy is to wait longer.
     ///
     pub fn exit_code(&self) -> i32 {
         use ErrorKind::*;
@@ -1474,7 +1454,7 @@ impl ErrorKind {
                 FetchFailure::Other => 1,
             },
 
-            RateLimited { .. } | ChecksPending { .. } | CiPending { .. } | StillPending { .. } => 8,
+            RateLimited { .. } | ChecksPending { .. } | CiPending { .. } => 8,
 
             Cancelled => 130,
 
@@ -1673,7 +1653,6 @@ impl ErrorKind {
             | RunFailed { .. }
             | CiFailed { .. }
             | CiPending { .. }
-            | StillPending { .. }
             | NotAGitRepo
             | RepoNotResolved { .. }
             | AmbiguousRemote { .. }

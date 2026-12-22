@@ -281,7 +281,6 @@ fn transport_retryable(kind: &ErrorKind) -> bool {
         | RunFailed { .. }
         | CiFailed { .. }
         | CiPending { .. }
-        | StillPending { .. }
         | Usage(_)
         | UnknownJsonField { .. }
         | JqCompile { .. }

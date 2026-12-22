@@ -14,9 +14,8 @@
 //! - It is a list that drains through `support::page::Window`: add it to [`PAGED`].
 //! - It waits for something behind a flag: `--follow` (id `follow`) is refused already; a flag
 //!   with another id (`--watch`) gets its own `DRY_RUN_REFUSED_FLAGS` entry. A dry run of a
-//!   write withholds what the wait would watch, so it would never finish;
-//!   `support::poll::Ticker::start` refuses as a backstop. A leaf that only reads and watches
-//!   (`run watch`) needs nothing: its dry run is the read.
+//!   write withholds what the wait would watch, so it would never finish. A leaf that only
+//!   reads and watches (`run watch`) needs nothing: its dry run is the read.
 
 use clap::ArgMatches;
 use clap::parser::ValueSource;
