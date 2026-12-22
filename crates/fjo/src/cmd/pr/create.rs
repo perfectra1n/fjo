@@ -572,18 +572,19 @@ fn replay(args: &Args, head: Option<&str>) -> String {
 /// means by "just use my commit". Several commits mean the subjects become a list, because gluing
 /// four commit messages together produces something no human would have written.
 fn fill(git: &dyn GitCtx, args: &Args, range: &str) -> Result<Filled> {
-    let subjects = git.commit_subjects(range)?;
-    let commits = subjects.len();
-
+    // Counted and chosen from the same records: the commits with a subject.
+    let records = git.commit_records(range)?;
+    let with_subject: Vec<_> = records.iter().filter(|m| !m.subject.is_empty()).collect();
+    let commits = with_subject.len();
+    let first = with_subject.first().ok_or_else(|| empty_range(range))?;
+    let title = first.subject.clone();
     if args.fill_first || commits == 1 {
-        let first = git.first_commit_message(range)?.ok_or_else(|| empty_range(range))?;
-        return Ok(Filled { draft: Draft { title: first.subject, body: first.body }, commits });
+        return Ok(Filled { draft: Draft { title, body: first.body.clone() }, commits });
     }
-    if commits == 0 {
-        return Err(empty_range(range));
-    }
-    let body = subjects.iter().map(|s| format!("* {s}")).collect::<Vec<_>>().join("\n") + "\n";
-    Ok(Filled { draft: Draft { title: subjects[0].clone(), body }, commits })
+    let body =
+        with_subject.iter().map(|m| format!("* {}", m.subject)).collect::<Vec<_>>().join("\n")
+            + "\n";
+    Ok(Filled { draft: Draft { title, body }, commits })
 }
 
 /// What [`fill`] produced, and from how many commits.

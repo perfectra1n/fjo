@@ -86,6 +86,55 @@ pub struct Remote {
     pub push: Option<String>,
 }
 
+/// A local branch: `refs/heads/<name>`, the commit at its tip, and the remote it tracks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalBranch {
+    pub name: String,
+    /// The full object id at the branch's tip.
+    pub tip: String,
+    /// `branch.<name>.remote`, when the branch tracks one.
+    pub remote: Option<String>,
+    /// The branch it tracks on that remote (`main` for `origin/main`; for remote `.`, the local
+    /// branch it tracks), when it tracks one.
+    pub upstream: Option<String>,
+}
+
+/// [`GitCtx::local_branches`]: the `for-each-ref` lines (name and tip, NUL-separated), with
+/// each branch's upstream from its configuration (`config --get-regexp ^branch\.`).
+///
+/// The upstream is `branch.<name>.merge` on `branch.<name>.remote`, read as configured rather
+/// than through `%(upstream)`, which maps the merge ref through the remote's fetch refspec and
+/// is empty when the refspec does not cover it (a single-branch clone tracking another branch).
+/// The name is what lies between `branch.` and the last `.`, so `release.1.x` is one name.
+pub(crate) fn parse_local_branches(refs: &str, config: &[(String, String)]) -> Vec<LocalBranch> {
+    let setting = |name: &str, key: &str| {
+        config
+            .iter()
+            .find(|(k, _)| {
+                k.strip_prefix("branch.")
+                    .and_then(|rest| rest.rsplit_once('.'))
+                    .is_some_and(|(n, var)| n == name && var.eq_ignore_ascii_case(key))
+            })
+            .map(|(_, v)| v.as_str())
+            .filter(|v| !v.is_empty())
+    };
+    refs.lines()
+        .filter_map(|line| {
+            let mut parts = line.split('\0');
+            let name = parts.next().filter(|n| !n.is_empty())?.to_owned();
+            let tip = parts.next().unwrap_or_default().to_owned();
+            let remote = setting(&name, "remote").map(str::to_owned);
+            let upstream = remote
+                .as_ref()
+                .and_then(|_| setting(&name, "merge"))
+                .and_then(|merge| merge.strip_prefix("refs/heads/"))
+                .filter(|u| !u.is_empty())
+                .map(str::to_owned);
+            Some(LocalBranch { name, tip, remote, upstream })
+        })
+        .collect()
+}
+
 impl Remote {
     /// The URLs to try, fetch first.
     ///
@@ -198,8 +247,25 @@ pub trait GitCtx {
     }
 
     /// `git status --porcelain`, trimmed. Empty means a clean work tree.
+    ///
+    /// Untracked files are asked for explicitly: with `status.showUntrackedFiles=no` a plain
+    /// `status` hides them, and a caller about to move a branch under `-f` would take a tree
+    /// with untracked files in it for a clean one.
     fn porcelain_status(&self) -> Result<String> {
-        Ok(self.run(&["status", "--porcelain"])?.stdout.trim().to_owned())
+        let out = self.run(&["status", "--porcelain", "--untracked-files=normal"])?;
+        Ok(out.stdout.trim().to_owned())
+    }
+
+    /// Every local branch, by name, with its tip and the remote and branch it tracks
+    /// (`git for-each-ref refs/heads`, and the branch configuration: no network).
+    fn local_branches(&self) -> Result<Vec<LocalBranch>> {
+        let refs = self.stdout_of(&[
+            "for-each-ref",
+            "--format=%(refname:lstrip=2)%00%(objectname)",
+            "refs/heads",
+        ])?;
+        let config = self.config_get_regexp("^branch\\.")?;
+        Ok(parse_local_branches(&refs, &config))
     }
 
     /// Whether the work tree has no uncommitted changes.
@@ -207,26 +273,48 @@ pub trait GitCtx {
         Ok(self.porcelain_status()?.is_empty())
     }
 
-    /// Subject lines of `<range>`, oldest first — what `pr create --fill` reads.
+    /// Whether no *tracked* file has uncommitted changes. Untracked files do not count: a
+    /// checkout or merge leaves them alone (git refuses one it would overwrite itself). Not before
+    /// a `-f` that moves the branch, which promises a clean tree: ask [`is_clean`] there.
     ///
-    /// `%s` and not `%B`: the body of every commit concatenated is not a pull request
-    /// description, and `--fill` exists to produce something a human would have typed.
-    fn commit_subjects(&self, range: &str) -> Result<Vec<String>> {
-        let out =
-            self.stdout_of(&["log", "--reverse", "--no-merges", "--pretty=format:%s", range])?;
-        Ok(out.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned).collect())
+    /// [`is_clean`]: GitCtx::is_clean
+    fn tracked_clean(&self) -> Result<bool> {
+        let out = self.run(&["status", "--porcelain", "--untracked-files=no"])?;
+        Ok(out.stdout.trim().is_empty())
     }
 
-    /// Subject and body of the *first* commit in `<range>` — `--fill-first`.
-    fn first_commit_message(&self, range: &str) -> Result<Option<CommitMessage>> {
-        let out =
-            self.stdout_of(&["log", "--reverse", "--no-merges", "--pretty=format:%B%x00", range])?;
-        let Some(first) = out.split('\0').next().map(str::trim) else { return Ok(None) };
-        if first.is_empty() {
-            return Ok(None);
-        }
-        let (subject, body) = first.split_once('\n').unwrap_or((first, ""));
-        Ok(Some(CommitMessage { subject: subject.trim().to_owned(), body: body.trim().to_owned() }))
+    /// Subject lines of `<range>`, oldest first, the commits with one: what `pr create --fill`
+    /// lists. Read from the same records as [`GitCtx::commit_records`], so a count of subjects
+    /// and a choice of message never disagree.
+    fn commit_subjects(&self, range: &str) -> Result<Vec<String>> {
+        Ok(self
+            .commit_records(range)?
+            .into_iter()
+            .map(|m| m.subject)
+            .filter(|s| !s.is_empty())
+            .collect())
+    }
+
+    /// Subject and body of every commit in `<range>`, oldest first — `--fill-verbose`, which has
+    /// nothing to say for a commit with an empty message, and leaves it out.
+    fn commit_messages(&self, range: &str) -> Result<Vec<CommitMessage>> {
+        Ok(self
+            .commit_records(range)?
+            .into_iter()
+            .filter(|m| !m.subject.is_empty() || !m.body.is_empty())
+            .collect())
+    }
+
+    /// Every commit in `<range>`, oldest first, one record each, an empty message kept: what the
+    /// two readings above, and `--fill-first`, choose from.
+    fn commit_records(&self, range: &str) -> Result<Vec<CommitMessage>> {
+        Ok(message_records(&self.log_messages(range)?))
+    }
+
+    /// `git log` of every message in `<range>`, oldest first, each followed by a NUL.
+    #[doc(hidden)]
+    fn log_messages(&self, range: &str) -> Result<String> {
+        self.stdout_of(&["log", "--reverse", "--no-merges", "--pretty=format:%B%x00", range, "--"])
     }
 
     // ----------------------------------------------------------------------------- remotes
@@ -326,6 +414,21 @@ pub trait GitCtx {
         Ok(self.exec(&what.argv(), GitIo::Capture)?.ok)
     }
 
+    /// `git show-ref --verify --hash <refname>`: the id `refname` (a full ref name) points at, or
+    /// `None` when there is no such ref.
+    fn ref_id(&self, refname: &str) -> Result<Option<String>> {
+        let out = self.try_run(&["show-ref", "--verify", "--hash", refname])?;
+        Ok(out.ok.then(|| out.stdout.trim().to_owned()).filter(|id| !id.is_empty()))
+    }
+
+    /// `git update-ref <refname> <new> <old>`: move `refname` to `new` only if it is still at
+    /// `old` (with `None`, only if it does not exist yet) — a compare-and-swap, so a ref someone
+    /// moved meanwhile is refused rather than overwritten.
+    fn update_ref(&self, refname: &str, new: &str, old: Option<&str>) -> Result<()> {
+        self.checked(&to_argv(&["update-ref", refname, new, old.unwrap_or("")]), GitIo::Capture)
+            .map(|_| ())
+    }
+
     /// `git branch [-f] <name> [<start-point>]` — create a branch without switching to it.
     fn create_branch(&self, name: &str, start_point: Option<&str>, force: bool) -> Result<()> {
         let mut args: Vec<&str> = vec!["branch"];
@@ -349,7 +452,95 @@ pub trait GitCtx {
 
     /// `git merge --ff-only <target>`, reporting "it would not fast-forward" as `false`.
     fn merge_ff_only(&self, target: &str) -> Result<bool> {
-        self.succeeds(&["merge", "--ff-only", target])
+        let args = ["merge", "--ff-only", "--no-overwrite-ignore", target];
+        let out = self.try_run(&args)?;
+        // Untracked or ignored files in the way, or that the move would remove, are not a
+        // divergence: the caller says which.
+        if !out.ok
+            && (files_in_the_way(&out.stderr).is_some()
+                || files_git_would_remove(&out.stderr).is_some())
+        {
+            return Err(failed(&args, &out, self.unverified()));
+        }
+        Ok(out.ok)
+    }
+
+    /// The branches checked out in any worktree of this clone, the main one included (`git
+    /// worktree list --porcelain`): what git refuses to check out a second time, and whose ref
+    /// moves a work tree when it moves.
+    fn checked_out_branches(&self) -> Result<Vec<String>> {
+        let out = self.stdout_of(&["worktree", "list", "--porcelain"])?;
+        Ok(out
+            .lines()
+            .filter_map(|l| l.strip_prefix("branch refs/heads/"))
+            .map(str::to_owned)
+            .collect())
+    }
+
+    /// The worktree of this clone `branch` is checked out in, the main one included, if any: its
+    /// path, from `git worktree list --porcelain`. What a refusal over a branch git will not check
+    /// out twice names.
+    fn worktree_of(&self, branch: &str) -> Result<Option<PathBuf>> {
+        let out = self.stdout_of(&["worktree", "list", "--porcelain"])?;
+        let mut path = None;
+        for line in out.lines() {
+            if let Some(p) = line.strip_prefix("worktree ") {
+                path = Some(PathBuf::from(p));
+            } else if line.strip_prefix("branch refs/heads/") == Some(branch) {
+                return Ok(path);
+            }
+        }
+        Ok(None)
+    }
+
+    /// The worktree `branch` is in use in, if any, by git's own reckoning (`find_shared_symref`):
+    /// checked out there, or the branch a rebase stopped there will move (`rebase-merge` or
+    /// `rebase-apply`'s `head-name`), or the one a bisect there started from (`BISECT_START`).
+    /// A rebase or a bisect leaves `HEAD` detached, so [`GitCtx::worktree_of`] misses them, and
+    /// git still refuses to move or delete the branch. What every refusal over a branch another
+    /// worktree holds asks.
+    fn branch_in_use(&self, branch: &str) -> Result<Option<PathBuf>> {
+        let out = self.stdout_of(&["worktree", "list", "--porcelain"])?;
+        let full = format!("refs/heads/{branch}");
+        let mut worktrees: Vec<PathBuf> = Vec::new();
+        for line in out.lines() {
+            if let Some(p) = line.strip_prefix("worktree ") {
+                worktrees.push(PathBuf::from(p));
+            } else if line.strip_prefix("branch ") == Some(full.as_str()) {
+                return Ok(worktrees.last().cloned());
+            }
+        }
+        let read = |path: PathBuf| std::fs::read_to_string(path).unwrap_or_default();
+        for worktree in worktrees {
+            let Some(at) = worktree.to_str() else { continue };
+            let dir = self.try_run(&["-C", at, "rev-parse", "--absolute-git-dir"])?;
+            if !dir.ok {
+                continue;
+            }
+            let git_dir = PathBuf::from(dir.stdout.trim_end());
+            let rebasing = ["rebase-merge/head-name", "rebase-apply/head-name"]
+                .iter()
+                .any(|f| read(git_dir.join(f)).trim() == full);
+            // `rebase --update-refs` lists every other branch it will move, a line each.
+            let updating =
+                read(git_dir.join("rebase-merge/update-refs")).lines().any(|l| l.trim() == full);
+            let bisecting = read(git_dir.join("BISECT_START")).trim() == branch;
+            if rebasing || updating || bisecting {
+                return Ok(Some(worktree));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Whether a cherry-pick is stopped in this work tree: one commit's (`CHERRY_PICK_HEAD`), or
+    /// a sequence's, which a pick that stopped before it began a commit (an untracked file in
+    /// the way) leaves with no `CHERRY_PICK_HEAD` at all, only the `sequencer` directory.
+    fn cherry_pick_in_progress(&self) -> Result<bool> {
+        if self.rev_exists("CHERRY_PICK_HEAD")? {
+            return Ok(true);
+        }
+        let dir = self.try_run(&["rev-parse", "--absolute-git-dir"])?;
+        Ok(dir.ok && Path::new(dir.stdout.trim_end()).join("sequencer").is_dir())
     }
 
     /// `git reset --hard <target>`. Destroys uncommitted work — check [`GitCtx::is_clean`]
@@ -397,6 +588,76 @@ pub trait GitCtx {
             return Err(failed(argv, &out, self.unverified()));
         }
         Ok(out)
+    }
+}
+
+/// The commits of [`GitCtx::log_messages`]' output, one per NUL-ended record, empty ones kept:
+/// git separates the records with a newline, and the text after the last NUL is not a record.
+fn message_records(out: &str) -> Vec<CommitMessage> {
+    if out.is_empty() {
+        return Vec::new();
+    }
+    let mut records: Vec<&str> = out.split('\0').collect();
+    if out.ends_with('\0') {
+        records.pop();
+    }
+    records
+        .into_iter()
+        .map(|message| {
+            // The subject is the first paragraph, its lines joined by spaces, as `%s` reads it;
+            // the body is everything after the first blank line.
+            let message = message.trim().replace("\r\n", "\n");
+            let (subject, body) = message.split_once("\n\n").unwrap_or((&message, ""));
+            let subject = subject.lines().map(str::trim).collect::<Vec<_>>().join(" ");
+            CommitMessage { subject: subject.trim().to_owned(), body: body.trim().to_owned() }
+        })
+        .collect()
+}
+
+/// The files git refused to overwrite, from its stderr: `checkout` and `merge` stop with "The
+/// following untracked working tree files would be overwritten by …" and the paths, one per
+/// tab-indented line. With `--no-overwrite-ignore` that includes ignored files, which git would
+/// otherwise replace without a word. `None` when git stopped for another reason, or for
+/// another reason as well: refused over local changes too, moving the files aside would not be
+/// enough, and git's own error says both. Files git would *remove* are
+/// [`files_git_would_remove`]'s.
+pub fn files_in_the_way(stderr: &str) -> Option<Vec<String>> {
+    refused_files(stderr, "untracked working tree files would be overwritten by")
+}
+
+/// The untracked files git refused to *remove* (a branch that deletes a directory an
+/// untracked file sits in): "The following untracked working tree files would be removed by
+/// …". `None` otherwise, or when local changes stopped it too.
+pub fn files_git_would_remove(stderr: &str) -> Option<Vec<String>> {
+    refused_files(stderr, "untracked working tree files would be removed by")
+}
+
+/// The tab-indented paths under git's refusal line containing `marker`, when that is the whole
+/// of why it stopped.
+fn refused_files(stderr: &str, marker: &str) -> Option<Vec<String>> {
+    if stderr.contains("Your local changes to the following files would be overwritten") {
+        return None;
+    }
+    let mut lines = stderr.lines().skip_while(|l| !l.contains(marker));
+    lines.next()?;
+    let paths: Vec<String> = lines.map_while(|l| l.strip_prefix('\t')).map(str::to_owned).collect();
+    (!paths.is_empty()).then_some(paths)
+}
+
+/// [`files_in_the_way`] for a failed git command: the paths when `err` is git refusing to
+/// overwrite untracked or ignored files.
+pub fn in_the_way(err: &Error) -> Option<Vec<String>> {
+    match err.kind() {
+        ErrorKind::GitFailed { stderr, .. } => files_in_the_way(stderr),
+        _ => None,
+    }
+}
+
+/// [`files_git_would_remove`] for a failed git command.
+pub fn removed_in_the_way(err: &Error) -> Option<Vec<String>> {
+    match err.kind() {
+        ErrorKind::GitFailed { stderr, .. } => files_git_would_remove(stderr),
+        _ => None,
     }
 }
 

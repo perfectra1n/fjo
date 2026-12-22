@@ -297,21 +297,22 @@ pub enum Checkout {
     /// Detach HEAD onto a revision. For reading and testing: it leaves no branch behind.
     Detach(String),
     /// Create a branch and switch to it. `force` is `-B` rather than `-b`, which resets a
-    /// branch that already exists.
-    NewBranch { branch: String, start_point: Option<String>, force: bool },
+    /// branch that already exists; `track: false` is `--no-track`, which leaves the branch's
+    /// upstream as it is configured, where a remote-tracking start point would rewrite it.
+    NewBranch { branch: String, start_point: Option<String>, force: bool, track: bool },
 }
 
 impl Checkout {
     /// `git checkout -b <branch> [<start>]`.
     pub fn new_branch(branch: impl Into<String>) -> Self {
-        Self::NewBranch { branch: branch.into(), start_point: None, force: false }
+        Self::NewBranch { branch: branch.into(), start_point: None, force: false, track: true }
     }
 
     #[must_use]
     pub fn from_point(self, start_point: impl Into<String>) -> Self {
         match self {
-            Self::NewBranch { branch, force, .. } => {
-                Self::NewBranch { branch, start_point: Some(start_point.into()), force }
+            Self::NewBranch { branch, force, track, .. } => {
+                Self::NewBranch { branch, start_point: Some(start_point.into()), force, track }
             }
             other => other,
         }
@@ -320,22 +321,42 @@ impl Checkout {
     #[must_use]
     pub fn forced(self, force: bool) -> Self {
         match self {
-            Self::NewBranch { branch, start_point, .. } => {
-                Self::NewBranch { branch, start_point, force }
+            Self::NewBranch { branch, start_point, track, .. } => {
+                Self::NewBranch { branch, start_point, force, track }
             }
             other => other,
         }
     }
 
+    /// `--no-track`: the branch keeps the upstream it has (or none), whatever the start point.
+    #[must_use]
+    pub fn no_track(self) -> Self {
+        match self {
+            Self::NewBranch { branch, start_point, force, .. } => {
+                Self::NewBranch { branch, start_point, force, track: false }
+            }
+            other => other,
+        }
+    }
+
+    /// The arguments, with `--no-overwrite-ignore` always: git otherwise replaces an ignored
+    /// file the target tracks without a word, and lets git itself refuse instead, naming it.
+    ///
+    /// They end with `--`, so every name before it is a revision: without it, `git checkout
+    /// docs` with no branch `docs` reads `docs` as a path and silently replaces the edits under
+    /// it with the index's copy.
     pub fn argv(&self) -> Vec<OsString> {
-        let mut argv: Vec<OsString> = vec!["checkout".into()];
+        let mut argv: Vec<OsString> = vec!["checkout".into(), "--no-overwrite-ignore".into()];
         match self {
             Self::Rev(rev) => argv.push(OsString::from(rev)),
             Self::Detach(rev) => {
                 argv.push("--detach".into());
                 argv.push(OsString::from(rev));
             }
-            Self::NewBranch { branch, start_point, force } => {
+            Self::NewBranch { branch, start_point, force, track } => {
+                if !track {
+                    argv.push("--no-track".into());
+                }
                 argv.push(if *force { "-B".into() } else { OsString::from("-b") });
                 argv.push(OsString::from(branch));
                 if let Some(start) = start_point {
@@ -343,6 +364,7 @@ impl Checkout {
                 }
             }
         }
+        argv.push("--".into());
         argv
     }
 }
@@ -420,17 +442,37 @@ mod tests {
         let render = |c: Checkout| -> Vec<String> {
             c.argv().iter().map(|a| a.to_string_lossy().into_owned()).collect()
         };
-        assert_eq!(render(Checkout::Rev("main".into())), ["checkout", "main"]);
+        assert_eq!(
+            render(Checkout::Rev("main".into())),
+            ["checkout", "--no-overwrite-ignore", "main", "--"]
+        );
         assert_eq!(
             render(Checkout::Detach("FETCH_HEAD".into())),
-            ["checkout", "--detach", "FETCH_HEAD"]
+            ["checkout", "--no-overwrite-ignore", "--detach", "FETCH_HEAD", "--"]
         );
         assert_eq!(
             render(Checkout::new_branch("pr/7").from_point("FETCH_HEAD")),
-            ["checkout", "-b", "pr/7", "FETCH_HEAD"]
+            ["checkout", "--no-overwrite-ignore", "-b", "pr/7", "FETCH_HEAD", "--"]
+        );
+        assert_eq!(
+            render(
+                Checkout::new_branch("main").from_point("upstream/main").forced(true).no_track()
+            ),
+            [
+                "checkout",
+                "--no-overwrite-ignore",
+                "--no-track",
+                "-B",
+                "main",
+                "upstream/main",
+                "--"
+            ]
         );
         // `-B` and not `-b --force`: the latter is not a thing, and would fail at runtime.
-        assert_eq!(render(Checkout::new_branch("pr/7").forced(true)), ["checkout", "-B", "pr/7"]);
+        assert_eq!(
+            render(Checkout::new_branch("pr/7").forced(true)),
+            ["checkout", "--no-overwrite-ignore", "-B", "pr/7", "--"]
+        );
     }
 
     /// Bug this prevents: an error that printed nothing because `git merge --ff-only` put its

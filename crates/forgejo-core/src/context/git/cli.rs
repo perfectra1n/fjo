@@ -296,6 +296,7 @@ pub(super) fn parse_remote_v(out: &str) -> Vec<Remote> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::context::git::{Checkout, in_the_way};
 
     fn args_of(git: &GitCli) -> Vec<String> {
         git.command(&[OsString::from("fetch"), OsString::from("origin")])
@@ -322,6 +323,286 @@ mod tests {
                 "origin"
             ]
         );
+    }
+
+    /// `git` in `dir`, which must succeed.
+    fn git_ok(dir: &Path, args: &[&str]) {
+        let out = fjo_testenv::git()
+            .current_dir(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.org"])
+            .args(args)
+            .output()
+            .expect("git runs");
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    /// A repository on `main` whose branch `other` tracks `local.toml` and `dir/f`, while the
+    /// work tree holds an ignored `local.toml` and an ignored *file* named `dir`, where `other`
+    /// needs a directory. Answers its root.
+    fn ignored_in_the_way_of_other() -> tempfile::TempDir {
+        let repo = tempfile::tempdir().expect("a scratch directory");
+        let root = repo.path();
+        git_ok(root, &["init", "-q", "-b", "main"]);
+        std::fs::create_dir(root.join("sub")).expect("a subdirectory");
+        std::fs::write(root.join("sub/keep.txt"), "k\n").expect("a tracked file");
+        git_ok(root, &["add", "."]);
+        git_ok(root, &["commit", "-q", "-m", "base"]);
+        git_ok(root, &["checkout", "-q", "-b", "other"]);
+        std::fs::create_dir(root.join("dir")).expect("dir/");
+        std::fs::write(root.join("dir/f"), "theirs\n").expect("the target's dir/f");
+        std::fs::write(root.join("local.toml"), "theirs\n").expect("the target's file");
+        git_ok(root, &["add", "."]);
+        git_ok(root, &["commit", "-q", "-m", "track local.toml and dir/f"]);
+        git_ok(root, &["checkout", "-q", "main"]);
+        std::fs::write(root.join(".git/info/exclude"), "local.toml\ndir\n").expect("ignore");
+        std::fs::write(root.join("local.toml"), "mine\n").expect("the ignored file");
+        std::fs::write(root.join("dir"), "mine\n").expect("a file where a directory goes");
+        repo
+    }
+
+    /// Bug this prevents: git replacing ignored files a checkout or a fast-forward brings in,
+    /// which a guard predicting it missed from a subdirectory, under `diff.relative`, or for a
+    /// file where the target needs a directory. git itself refuses now, naming every one, from
+    /// wherever fjo runs, and nothing is touched.
+    #[test]
+    fn git_refuses_to_overwrite_ignored_files_from_anywhere() {
+        let repo = ignored_in_the_way_of_other();
+        let root = repo.path();
+        git_ok(root, &["config", "diff.relative", "true"]);
+        for dir in [root.to_path_buf(), root.join("sub")] {
+            let git = GitCli::in_dir(&dir);
+            let e = git.checkout(&Checkout::Rev("other".into())).expect_err("in the way");
+            assert_eq!(in_the_way(&e).unwrap(), ["dir", "local.toml"], "from {dir:?}");
+            let e = git.merge_ff_only("other").expect_err("in the way, not diverged");
+            assert_eq!(in_the_way(&e).unwrap(), ["dir", "local.toml"], "from {dir:?}");
+            let reset = Checkout::new_branch("main").from_point("other").forced(true);
+            let e = git.checkout(&reset).expect_err("in the way");
+            assert_eq!(in_the_way(&e).unwrap(), ["dir", "local.toml"], "from {dir:?}");
+        }
+        assert_eq!(std::fs::read_to_string(root.join("local.toml")).unwrap(), "mine\n");
+        assert_eq!(std::fs::read_to_string(root.join("dir")).unwrap(), "mine\n");
+        let git = GitCli::in_dir(root);
+        assert_eq!(git.current_branch().unwrap().as_deref(), Some("main"));
+        // Moved aside, the same commands go through.
+        std::fs::remove_file(root.join("local.toml")).expect("move it aside");
+        std::fs::remove_file(root.join("dir")).expect("move it aside");
+        assert!(git.merge_ff_only("other").unwrap(), "a fast-forward");
+    }
+
+    /// Bug this prevents: a fast-forward git refused because it would remove untracked files
+    /// (`f`, deleted from the index and kept on disk, which the target deletes) read as a
+    /// divergence, so the caller could not name them. It is git's failure, naming them.
+    #[test]
+    fn a_fast_forward_that_would_remove_untracked_files_is_refused_naming_them() {
+        let repo = tempfile::tempdir().expect("a scratch directory");
+        let root = repo.path();
+        git_ok(root, &["init", "-q", "-b", "main"]);
+        std::fs::write(root.join("f"), "mine\n").expect("f");
+        git_ok(root, &["add", "."]);
+        git_ok(root, &["commit", "-q", "-m", "base"]);
+        git_ok(root, &["checkout", "-q", "-b", "other"]);
+        git_ok(root, &["rm", "-q", "f"]);
+        git_ok(root, &["commit", "-q", "-m", "no f"]);
+        git_ok(root, &["checkout", "-q", "main"]);
+        git_ok(root, &["rm", "-q", "--cached", "f"]);
+        let git = GitCli::in_dir(root);
+        let e = git.merge_ff_only("other").expect_err("f would be removed");
+        assert_eq!(super::super::removed_in_the_way(&e).unwrap(), ["f"]);
+        assert_eq!(std::fs::read_to_string(root.join("f")).unwrap(), "mine\n");
+    }
+
+    /// A repository on `main` with a branch `src` of two commits, `one` and `two`, each adding
+    /// that file; committer identity set in the repository, so a pick needs nothing from the
+    /// environment (CI has no global identity, and a pick git cannot commit stops elsewhere).
+    fn two_to_pick() -> tempfile::TempDir {
+        let repo = tempfile::tempdir().expect("a scratch directory");
+        let root = repo.path();
+        git_ok(root, &["init", "-q", "-b", "main"]);
+        git_ok(root, &["config", "user.name", "t"]);
+        git_ok(root, &["config", "user.email", "t@example.org"]);
+        std::fs::write(root.join("a"), "a\n").expect("a");
+        git_ok(root, &["add", "a"]);
+        git_ok(root, &["commit", "-q", "-m", "a"]);
+        git_ok(root, &["checkout", "-q", "-b", "src"]);
+        for name in ["one", "two"] {
+            std::fs::write(root.join(name), "x\n").expect("a file");
+            git_ok(root, &["add", name]);
+            git_ok(root, &["commit", "-q", "-m", name]);
+        }
+        git_ok(root, &["checkout", "-q", "main"]);
+        repo
+    }
+
+    /// A cherry-pick sequence is in progress however it stopped, whatever state files this git
+    /// leaves for it: before a commit began (an untracked file in the way, where git keeps only
+    /// the sequence), and on a commit (a conflict, where it keeps the commit being picked too).
+    /// Either way `cherry-pick --abort` ends it.
+    #[test]
+    fn a_stopped_cherry_pick_sequence_is_in_progress_however_it_stopped() {
+        // Stopped on an untracked file in the way of `two`.
+        let repo = two_to_pick();
+        let root = repo.path();
+        std::fs::write(root.join("two"), "mine\n").expect("untracked, in the way");
+        let git = GitCli::in_dir(root);
+        assert!(!git.cherry_pick_in_progress().unwrap());
+        let picked = git.try_run(&["cherry-pick", "src~1", "src"]).unwrap();
+        assert!(!picked.ok, "stopped on two");
+        assert!(git.cherry_pick_in_progress().unwrap(), "the sequence is in progress");
+        assert!(git.run(&["cherry-pick", "--abort"]).is_ok());
+        assert!(!git.cherry_pick_in_progress().unwrap());
+
+        // Stopped on a conflict in `two`.
+        let repo = two_to_pick();
+        let root = repo.path();
+        std::fs::write(root.join("two"), "mine\n").expect("a clashing file");
+        git_ok(root, &["add", "two"]);
+        git_ok(root, &["commit", "-q", "-m", "mine"]);
+        let git = GitCli::in_dir(root);
+        let picked = git.try_run(&["cherry-pick", "src~1", "src"]).unwrap();
+        assert!(!picked.ok, "stopped on two");
+        assert!(git.cherry_pick_in_progress().unwrap(), "the conflicted pick is in progress");
+        assert!(git.run(&["cherry-pick", "--abort"]).is_ok());
+        assert!(!git.cherry_pick_in_progress().unwrap());
+    }
+
+    /// Bug this prevents: `repo sync -f` in a fork clone moving `main` with `checkout -B main
+    /// upstream/main`, which rewrites `main`'s upstream to the parent, so the next `git push`
+    /// went there. `--no-track` leaves `branch.main.remote` and `.merge` as they were.
+    #[test]
+    fn a_no_track_reset_keeps_the_branch_upstream() {
+        let repo = tempfile::tempdir().expect("a scratch directory");
+        let root = repo.path();
+        git_ok(root, &["init", "-q", "-b", "main"]);
+        std::fs::write(root.join("a"), "a\n").expect("a");
+        git_ok(root, &["add", "a"]);
+        git_ok(root, &["commit", "-q", "-m", "a"]);
+        git_ok(root, &["update-ref", "refs/remotes/upstream/main", "HEAD"]);
+        git_ok(root, &["config", "remote.upstream.url", "https://example.org/parent.git"]);
+        git_ok(root, &["config", "remote.upstream.fetch", "+refs/heads/*:refs/remotes/upstream/*"]);
+        git_ok(root, &["config", "branch.main.remote", "origin"]);
+        git_ok(root, &["config", "branch.main.merge", "refs/heads/main"]);
+        let git = GitCli::in_dir(root);
+        let reset = Checkout::new_branch("main").from_point("upstream/main").forced(true);
+        git.checkout(&reset.clone().no_track()).expect("the reset");
+        assert_eq!(git.config_get("branch.main.remote").unwrap().as_deref(), Some("origin"));
+        assert_eq!(
+            git.config_get("branch.main.merge").unwrap().as_deref(),
+            Some("refs/heads/main")
+        );
+        // Without it, git rewrites the upstream: the bug.
+        git.checkout(&reset).expect("the reset");
+        assert_eq!(git.config_get("branch.main.remote").unwrap().as_deref(), Some("upstream"));
+    }
+
+    /// A branch a rebase is stopped on in another worktree has a detached `HEAD` there, so it
+    /// is checked out nowhere by `worktree list`, and yet git refuses to move or delete it:
+    /// `branch_in_use` finds it as git's own check does (the rebase's `head-name`, or the
+    /// branch a bisect started from), naming that worktree.
+    #[test]
+    fn a_branch_a_rebase_is_stopped_on_elsewhere_is_in_use() {
+        let repo = tempfile::tempdir().expect("a scratch directory");
+        let root = repo.path().join("main");
+        std::fs::create_dir(&root).unwrap();
+        git_ok(&root, &["init", "-q", "-b", "main"]);
+        git_ok(&root, &["config", "user.name", "t"]);
+        git_ok(&root, &["config", "user.email", "t@example.org"]);
+        std::fs::write(root.join("a"), "a\n").unwrap();
+        git_ok(&root, &["add", "a"]);
+        git_ok(&root, &["commit", "-q", "-m", "a"]);
+        git_ok(&root, &["branch", "topic"]);
+        std::fs::write(root.join("a"), "main\n").unwrap();
+        git_ok(&root, &["commit", "-q", "-am", "main"]);
+        let other = repo.path().join("other");
+        git_ok(&root, &["worktree", "add", "-q", other.to_str().unwrap(), "topic"]);
+        std::fs::write(other.join("a"), "topic\n").unwrap();
+        git_ok(&other, &["commit", "-q", "-am", "topic"]);
+        let rebase = fjo_testenv::git()
+            .current_dir(&other)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.org", "rebase", "main"])
+            .output()
+            .unwrap();
+        assert!(!rebase.status.success(), "stopped on the conflict");
+        let git = GitCli::in_dir(&root);
+        assert_eq!(git.worktree_of("topic").unwrap(), None, "HEAD is detached there");
+        let at = git.branch_in_use("topic").unwrap().map(|p| p.canonicalize().unwrap());
+        assert_eq!(at, Some(other.canonicalize().unwrap()));
+        assert_eq!(
+            git.branch_in_use("main").unwrap().map(|p| p.canonicalize().unwrap()),
+            Some(root.canonicalize().unwrap())
+        );
+        assert_eq!(git.branch_in_use("nothing").unwrap(), None);
+        // `--update-refs` moves other branches too, and git keeps the list of them there.
+        let dir = git.stdout_of(&[
+            "-C",
+            at.unwrap().to_str().unwrap(),
+            "rev-parse",
+            "--absolute-git-dir",
+        ]);
+        let list = Path::new(dir.unwrap().trim_end()).join("rebase-merge/update-refs");
+        std::fs::write(list, "refs/heads/stacked\n0000\n0000\n").unwrap();
+        assert!(git.branch_in_use("stacked").unwrap().is_some());
+    }
+
+    /// A checkout names a revision, never a path: `docs`, with no branch of that name but a
+    /// directory, is refused rather than read as a pathspec that would replace the edits in it.
+    #[test]
+    fn a_checkout_of_a_name_that_is_only_a_path_is_refused() {
+        let repo = tempfile::tempdir().expect("a scratch directory");
+        let root = repo.path();
+        git_ok(root, &["init", "-q", "-b", "main"]);
+        std::fs::create_dir(root.join("docs")).unwrap();
+        std::fs::write(root.join("docs/x"), "original\n").unwrap();
+        git_ok(root, &["add", "docs/x"]);
+        git_ok(root, &["commit", "-q", "-m", "a"]);
+        std::fs::write(root.join("docs/x"), "my edit\n").unwrap();
+        let git = GitCli::in_dir(root);
+        assert!(git.checkout(&Checkout::Rev("docs".into())).is_err(), "no branch docs");
+        assert!(git.checkout(&Checkout::Detach("docs".into())).is_err());
+        assert_eq!(std::fs::read_to_string(root.join("docs/x")).unwrap(), "my edit\n");
+    }
+
+    /// A ref moved only from where it was read: `update_ref` refuses one that has moved since
+    /// (or, with no old id, one that exists), and `ref_id` reads where one is.
+    #[test]
+    fn update_ref_is_a_compare_and_swap() {
+        let repo = tempfile::tempdir().expect("a scratch directory");
+        let root = repo.path().to_path_buf();
+        git_ok(&root, &["init", "-q", "-b", "main"]);
+        git_ok(&root, &["commit", "-q", "--allow-empty", "-m", "a"]);
+        git_ok(&root, &["commit", "-q", "--allow-empty", "-m", "b"]);
+        let git = GitCli::in_dir(&root);
+        let b = git.ref_id("refs/heads/main").unwrap().expect("main is somewhere");
+        let a = git.stdout_of(&["rev-parse", "HEAD~1"]).unwrap();
+        assert_eq!(git.ref_id("refs/heads/x").unwrap(), None);
+        git.update_ref("refs/heads/x", &format!("{a}^{{commit}}"), None).expect("x is new");
+        assert!(git.update_ref("refs/heads/x", &b, None).is_err(), "x exists now");
+        assert!(git.update_ref("refs/heads/x", &b, Some(&b)).is_err(), "x is not at b");
+        git.update_ref("refs/heads/x", &b, Some(&a)).expect("x is at a");
+        assert_eq!(git.ref_id("refs/heads/x").unwrap().as_deref(), Some(b.as_str()));
+    }
+
+    /// Every branch checked out in any worktree of the clone, the main one included, from
+    /// `git worktree list --porcelain`; a detached worktree has none.
+    #[test]
+    fn checked_out_branches_cover_every_worktree() {
+        let repo = tempfile::tempdir().expect("a scratch directory");
+        let root = repo.path().join("main");
+        std::fs::create_dir(&root).unwrap();
+        git_ok(&root, &["init", "-q", "-b", "main"]);
+        std::fs::write(root.join("a"), "a\n").expect("a");
+        git_ok(&root, &["add", "a"]);
+        git_ok(&root, &["commit", "-q", "-m", "a"]);
+        let other = repo.path().join("other");
+        let detached = repo.path().join("detached");
+        git_ok(&root, &["worktree", "add", "-q", "-b", "feature/x", other.to_str().unwrap()]);
+        git_ok(&root, &["worktree", "add", "-q", "--detach", detached.to_str().unwrap()]);
+        let git = GitCli::in_dir(&root);
+        assert_eq!(git.checked_out_branches().unwrap(), ["main", "feature/x"]);
+        // And where each is: what a refusal names.
+        let at = |b: &str| git.worktree_of(b).unwrap().map(|p| p.canonicalize().unwrap());
+        assert_eq!(at("feature/x"), Some(other.canonicalize().unwrap()));
+        assert_eq!(at("main"), Some(root.canonicalize().unwrap()));
+        assert_eq!(at("feature"), None, "a prefix of a checked-out branch is not one");
     }
 
     #[test]
