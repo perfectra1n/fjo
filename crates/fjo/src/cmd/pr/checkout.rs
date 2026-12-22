@@ -48,8 +48,9 @@ pub struct Args {
     #[arg(value_name = "PR")]
     pub pr: Option<PrSelector>,
 
-    /// Local branch name. Defaults to the head branch of a pull request from this repository,
-    /// otherwise (a fork's, an AGit one, or a head named like the base) `pr/<number>`
+    /// Local branch name. Defaults to the head branch of a pull request from this repository.
+    /// For a fork's or an AGit one, and where git here can have no branch of that name beside the
+    /// others or it is that of the base or the default branch, it is `pr/<number>`
     #[arg(short = 'b', long, value_name = "NAME", value_parser = crate::args::ref_name)]
     pub branch: Option<String>,
 
@@ -110,7 +111,7 @@ fn checkout(
         return post(rt, git, args);
     }
 
-    let branch = local_branch(args, slug, pr)?;
+    let branch = local_branch(git, args, slug, pr)?;
     if let Some(path) = &args.worktree {
         let placed = into_worktree(git, remote, pr, &branch, args.force, &again, path)?;
         if placed == Placed::Branch {
@@ -491,7 +492,12 @@ fn post(rt: &Runtime, git: &dyn GitCtx, args: &Args) -> Result<()> {
 /// `patch-1` very much is not: a fork's `main` taken for the local `main` would move it onto the
 /// fork's unmerged commits. A head in this repository named like the base or the default branch
 /// ([`super::record::protected_name`]) is `pr/<number>` too; only `-b` names one of those.
-pub(crate) fn local_branch(args: &Args, slug: &RepoSlug, pr: &PullRequest) -> Result<BranchName> {
+fn local_branch(
+    git: &dyn GitCtx,
+    args: &Args,
+    slug: &RepoSlug,
+    pr: &PullRequest,
+) -> Result<BranchName> {
     if let Some(name) = &args.branch {
         return BranchName::new(name);
     }
@@ -499,7 +505,7 @@ pub(crate) fn local_branch(args: &Args, slug: &RepoSlug, pr: &PullRequest) -> Re
         Some(head)
             if common::head_in_repo(slug, pr)
                 && !head.r#ref.is_empty()
-                && !head.r#ref.contains('/')
+                && !head.r#ref.starts_with("refs/")
                 && !super::record::protected_name(&head.r#ref, pr) =>
         {
             // The server may have a name that git here takes for something else, such as `-f`.
@@ -507,13 +513,32 @@ pub(crate) fn local_branch(args: &Args, slug: &RepoSlug, pr: &PullRequest) -> Re
         }
         _ => None,
     };
-    own.map_or_else(|| BranchName::new(format!("pr/{}", pr.number)), Ok)
+    let numbered = BranchName::new(format!("pr/{}", pr.number))?;
+    Ok(match own {
+        Some(own) if !own.as_str().contains('/') || is_free(git, &own, &numbered)? => own,
+        _ => numbered,
+    })
+}
+
+/// Whether the pull request can be checked out as `own`, a name with a slash in it.
+///
+/// git keeps branches as files, so there is no `fix/a` beside a branch `fix`, or beside a
+/// `fix/a/b`. And a pull request that is checked out as `numbered` already goes on there.
+fn is_free(git: &dyn GitCtx, own: &BranchName, numbered: &BranchName) -> Result<bool> {
+    let under =
+        |name: &str, dir: &str| name.strip_prefix(dir).is_some_and(|rest| rest.starts_with('/'));
+    let own = own.as_str();
+    Ok(git.local_branches()?.iter().all(|other| {
+        let other = other.name.as_str();
+        other != numbered.as_str() && !under(own, other) && !under(other, own)
+    }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::cmd::support::testing::{branch, git_in};
+    use forgejo_core::context::git::FakeGit;
     use forgejo_core::types::ids::IssueIndex;
     use forgejo_model::{PrBranchInfo, Repository};
 
@@ -561,10 +586,31 @@ mod tests {
     #[test]
     fn the_local_branch_is_the_head_branch_when_there_is_one() {
         let at = |words: &[&str], p: &PullRequest| {
-            local_branch(&args(words), &base(), p).unwrap().to_string()
+            local_branch(&FakeGit::repo(), &args(words), &base(), p).unwrap().to_string()
         };
         assert_eq!(at(&["fjo"], &pr("tabs", Some("them/proj"), 0)), "tabs");
         assert_eq!(at(&["fjo", "-b", "mine"], &pr("tabs", None, 0)), "mine");
+    }
+
+    /// Bug this prevents: `feat/tabs` of the repository itself checked out as `pr/42`, against the
+    /// help of `-b`.
+    #[test]
+    fn a_head_branch_with_a_slash_keeps_its_name_where_git_has_room_for_it() {
+        let with = |name: &str| FakeGit::repo().with_local_branch(name, "1", None);
+        for (there, name) in [
+            ("main", "feat/tabs"),
+            ("feat/other", "feat/tabs"),
+            ("feat/tabs", "feat/tabs"),
+            ("feat/tabs2", "feat/tabs"),
+            ("feat", "pr/42"),
+            ("feat/tabs/more", "pr/42"),
+            // As an earlier checkout named it.
+            ("pr/42", "pr/42"),
+        ] {
+            let p = pr("feat/tabs", Some("them/proj"), 0);
+            let own = local_branch(&with(there), &args(&["fjo"]), &base(), &p).unwrap();
+            assert_eq!(own.as_str(), name, "beside {there}");
+        }
     }
 
     /// Bug this prevents: a fork's pull request from its own `main` checked out as the local
@@ -574,7 +620,7 @@ mod tests {
     #[test]
     fn a_forks_head_or_a_protected_name_is_never_the_local_branch() {
         let at = |words: &[&str], p: &PullRequest| {
-            local_branch(&args(words), &base(), p).unwrap().to_string()
+            local_branch(&FakeGit::repo(), &args(words), &base(), p).unwrap().to_string()
         };
         assert_eq!(at(&["fjo"], &pr("main", Some("alice/proj"), 0)), "pr/42");
         assert_eq!(at(&["fjo"], &pr("patch-1", Some("alice/proj"), 0)), "pr/42");
@@ -597,13 +643,17 @@ mod tests {
     #[test]
     fn an_agit_pull_request_gets_a_pr_number_branch() {
         assert_eq!(
-            local_branch(&args(&["fjo"]), &base(), &pr("", None, 1)).unwrap().as_str(),
+            local_branch(&FakeGit::repo(), &args(&["fjo"]), &base(), &pr("", None, 1))
+                .unwrap()
+                .as_str(),
             "pr/42"
         );
         // A head "ref" with a slash in it is not a branch we should reuse either.
         let named_like_a_ref = pr("refs/pull/42/head", Some("them/proj"), 0);
         assert_eq!(
-            local_branch(&args(&["fjo"]), &base(), &named_like_a_ref).unwrap().as_str(),
+            local_branch(&FakeGit::repo(), &args(&["fjo"]), &base(), &named_like_a_ref)
+                .unwrap()
+                .as_str(),
             "pr/42"
         );
     }
@@ -1353,7 +1403,7 @@ mod tests {
         let git = GitCli::in_dir(&here);
         for (words, name) in [(&["fjo"][..], "pr/42"), (&["fjo", "-b", "x"][..], "x")] {
             let p = pr("-f", Some("them/proj"), 0);
-            let branch = local_branch(&args(words), &base(), &p).unwrap();
+            let branch = local_branch(&FakeGit::repo(), &args(words), &base(), &p).unwrap();
             assert_eq!(branch.as_str(), name);
             update_branch(&git, "origin", &p, &branch, false, AGAIN).unwrap();
             place(&testing_term(), &git, "origin", &base(), &p, &branch, None).unwrap();
@@ -1361,8 +1411,12 @@ mod tests {
             assert_eq!(std::fs::read_to_string(here.join("a")).unwrap(), "mine\n");
         }
         for typed in ["-f", "@{-1}", "HEAD"] {
-            let e =
-                local_branch(&args(&["fjo", &format!("-b{typed}")]), &base(), &pr("x", None, 0));
+            let e = local_branch(
+                &FakeGit::repo(),
+                &args(&["fjo", &format!("-b{typed}")]),
+                &base(),
+                &pr("x", None, 0),
+            );
             assert_eq!(e.unwrap_err().exit_code(), 2, "{typed}");
         }
     }
