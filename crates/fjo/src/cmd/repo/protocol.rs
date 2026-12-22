@@ -56,8 +56,9 @@ impl ProtocolArgs {
 
 /// The URL a remote for `repo` should carry.
 ///
-/// SSH falls back to HTTPS when the instance advertises no `ssh_url` (`[server] DISABLE_SSH`):
-/// cloning "" would fail with a baffling message instead. With the host's `ssh_host` set, the SSH
+/// An answer with no `ssh_url` gets HTTPS: cloning "" would fail with a baffling message instead.
+/// Forgejo always sends one, with `[server] DISABLE_SSH` too, and says nowhere in its API that SSH
+/// is off, so on such an instance the SSH URL is given and git reports the refused connection. With the host's `ssh_host` set, the SSH
 /// URL goes by that name (`git@work-forge:o/r.git`), so it reaches the instance through the user's
 /// `~/.ssh/config` and resolves back to the host.
 ///
@@ -132,7 +133,7 @@ mod tests {
             remote_url(&repo(), GitProtocol::Ssh, None),
             "git@git.example.org:them/proj.git"
         );
-        // An instance with SSH disabled sends an empty `ssh_url`.
+        // Forgejo sends an `ssh_url` even with SSH disabled; an answer without one is not cloned.
         let no_ssh = Repository { ssh_url: String::new(), ..repo() };
         let alias: SshHost = "work-forge".parse().unwrap();
         assert_eq!(

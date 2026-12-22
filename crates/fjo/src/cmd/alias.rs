@@ -1014,9 +1014,10 @@ mod tests {
         assert!(c.aliases().is_empty());
     }
 
-    /// `--all` needs `--yes` when nobody can answer, and NAME and --all exclude each other.
+    /// NAME and --all exclude each other. That --all asks first is `tests/setup.rs`'s, on the
+    /// command itself.
     #[test]
-    fn delete_all_needs_yes_without_a_prompt() {
+    fn delete_takes_names_or_all_and_not_both() {
         #[derive(clap::Parser)]
         struct Harness {
             #[command(flatten)]
@@ -1032,12 +1033,6 @@ mod tests {
         let all = parse(&["--all"]).unwrap();
         assert!(all.all && !all.yes.given());
         assert_eq!(parse(&["a", "b"]).unwrap().names, ["a", "b"]);
-
-        crate::session::begin(&GlobalOpts { no_input: true, ..GlobalOpts::default() });
-        let e = support::confirm(all.yes, Action::Fragment("delete all 2 aliases")).unwrap_err();
-        crate::session::begin(&GlobalOpts::default());
-        assert_eq!(e.exit_code(), 2);
-        assert!(e.to_string().contains("--yes"), "{e}");
     }
 
     /// Bug this prevents: `alias list`'s `--json` field table drifting from the object it emits.

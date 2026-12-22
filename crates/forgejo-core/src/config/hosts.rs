@@ -1448,10 +1448,9 @@ impl Hosts {
                 if token.is_some() {
                     l.token = token;
                 }
-                // Another kind of credential (a token's `kind` was not always recorded) has
-                // nothing of the one it replaces: an SSH key has no scopes.
-                let replaced = kind.is_some_and(|k| k != l.kind.as_deref().unwrap_or("pat"));
-                if replaced || !scopes.is_empty() {
+                // A new credential has nothing of the one it replaces: `kind` is said of it, and
+                // scopes nobody named are not known, so the old token's do not stand for them.
+                if kind.is_some() || !scopes.is_empty() {
                     l.scopes = scopes;
                 }
                 if kind.is_some() {
@@ -2226,15 +2225,16 @@ mod tests {
         assert_eq!(entry.login("b").unwrap().scopes.len(), 1);
     }
 
-    /// Bug this prevents: a login by SSH key, which can do all the account can, listed with the
-    /// scopes of the token it replaced.
+    /// Bug this prevents: a new token, or an SSH key, which can do all the account can, listed with
+    /// the scopes of the token it replaced; or a web session beside a token clearing its scopes.
     #[test]
-    fn another_kind_of_credential_keeps_no_scopes() {
+    fn a_new_credential_keeps_no_scopes_of_the_old_one() {
         let mut h = Hosts::empty_at(Path::new("/x/hosts.toml"));
         let key = h.add_host("git.example.org").unwrap().name.clone();
         let scoped = || vec![Scope::from("read:repository")];
         h.add_login(&key, "a", None, scoped(), None).unwrap();
-        for (kind, left) in [(None, 1), (Some("pat"), 1), (Some("ssh-signature"), 0)] {
+        for (kind, left) in [(None, 1), (Some("pat"), 0), (Some("ssh-signature"), 0)] {
+            h.add_login(&key, "a", None, scoped(), None).unwrap();
             h.add_login(&key, "a", None, vec![], kind).unwrap();
             assert_eq!(h.get(&key).unwrap().login("a").unwrap().scopes.len(), left, "{kind:?}");
         }

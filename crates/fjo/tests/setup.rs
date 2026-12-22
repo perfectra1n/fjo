@@ -1397,6 +1397,7 @@ fn alias_delete_takes_several_names_or_all() {
     assert_eq!(names(), "[{\"name\":\"c\"}]\n");
 
     cmd(dir.path()).args(["alias", "delete", "--all"]).assert().code(2).stderr(contains("--yes"));
+    assert_eq!(names(), "[{\"name\":\"c\"}]\n", "nothing deleted unasked");
     cmd(dir.path()).args(["alias", "delete", "--all", "--yes"]).assert().success();
     assert_eq!(names(), "[]\n");
     // Nothing left is not an error.
