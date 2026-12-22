@@ -83,7 +83,7 @@ pub use page::{
     DEFAULT_LIMIT, Fetched, Walked, Window, banner, envelope, fetch, limit, plural_s,
     truncation_banner,
 };
-pub use poll::Interval;
+pub use poll::{Interval, Outage, Tick, Ticker, Timeout};
 pub use set_edit::{Compare, SetEdit};
 pub use value_file::{FileArg, Shape};
 pub use web::{ListPage, WebUrl, left_behind};
