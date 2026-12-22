@@ -611,6 +611,9 @@ mod tests {
             "x*.txt",
             "xy.txt",
             "a/b.iso",
+            "scan1.pdf",
+            "a{x}b.gz",
+            r"c\d.gz",
         ]
         .into_iter()
         .zip(1..)
@@ -635,6 +638,11 @@ mod tests {
             // The brackets of a name are not a class, in whatever case it is typed.
             (&["Report[1].PDF"], &["report[1].pdf"]),
             (&["x\\*.t?t"], &["x*.txt"]),
+            // As docs/gh-differences.md says to write them.
+            (&["*[1].pdf"], &["scan1.pdf"]),
+            (&[r"*\[1\].pdf"], &["report[1].pdf"]),
+            (&[r"a\{x\}*"], &["a{x}b.gz"]),
+            (&[r"c\\d*"], &[r"c\d.gz"]),
             // One that cannot be read is no more a failure than one that picks nothing.
             (&["fjo-[ab.zip", "*.deb"], &["fjo.deb"]),
         ] {

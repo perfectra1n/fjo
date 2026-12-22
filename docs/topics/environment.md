@@ -178,7 +178,8 @@ taking the active one. `--host`, `FJO_HOST` or `-R HOST/OWNER/NAME` say which fo
 
 A checkout with two remotes of the same rank (neither is `upstream`, `forgejo`, `codeberg` or
 `origin`, say) on two instances is treated the same way: `--host` says which for one command, and
-`fjo repo set-default OWNER/NAME --host HOST` for good.
+`fjo repo set-default OWNER/NAME --host HOST` for good. That goes for `fjo repo create`,
+`fjo repo clone OWNER/NAME` and `fjo repo view OWNER/NAME` as well.
 
 A header value written `$NAME` (or `${NAME}`) is read from the environment variable NAME
 each time fjo runs, and is never written to disk; put it in single quotes, or the shell

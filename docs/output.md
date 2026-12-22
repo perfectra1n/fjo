@@ -175,7 +175,7 @@ fjo upgrade --check; case $? in 0) ;; 3) fjo upgrade ;; *) echo "could not check
 
 A check that fails keeps the ordinary codes — 6 when github.com could not be reached, 8 when GitHub rate-limited the request, 1 otherwise — and is never reported as "up to date".
 
-`SIGPIPE` is restored to its default disposition at startup, so `fjo pr list | head -1` exits 0 silently instead of panicking with "failed printing to stdout".
+`SIGPIPE` is restored to its default disposition at startup, so `fjo pr list | head -1` exits 0 silently instead of panicking with "failed printing to stdout". A command that made something and then met a failure reports that failure, with its exit code, even when what it made could not be printed: a reader that has gone away, or a `--jq` that fails on it.
 
 ## `--output`
 
