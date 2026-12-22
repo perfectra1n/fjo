@@ -7,27 +7,57 @@
 //! `\Q.\E`, `v{` and `[[a]`, which are fine.
 //!
 //! Not checked: whether Go's table, which grows, has the name in a `\p{Name}`, and the limits on
-//! the memory an expression takes. Newer versions of Go take that name in lower case too, which is
-//! refused here.
+//! the memory an expression takes.
 
 type Checked<T> = Result<T, &'static str>;
 
 /// Go refuses more repetitions than this, those of a repeated group multiplied with its own.
 const MOST_REPEATS: u32 = 1000;
 
+/// Go refuses an expression whose parts are nested deeper than this, a group, what it holds in a
+/// row, its alternatives and its repetition counting one each.
+const DEEPEST: u32 = 1000;
+
 const POSIX: [&str; 14] = [
     "alnum", "alpha", "ascii", "blank", "cntrl", "digit", "graph", "lower", "print", "punct",
     "space", "upper", "word", "xdigit",
 ];
+
+/// What has been read of a group, or of the whole expression.
+#[derive(Debug, Clone, Copy, Default)]
+struct Level {
+    /// The largest count of repetitions in it.
+    most: u32,
+    /// How deep the deepest thing in it is.
+    deepest: u32,
+    /// How many things it holds, and whether they are alternatives.
+    things: u32,
+    alternatives: bool,
+}
+
+impl Level {
+    /// How deep a group with this in it is, at most: Go leaves out some of the levels.
+    fn height(self) -> u32 {
+        self.deepest.max(1) + u32::from(self.things > 1) + u32::from(self.alternatives) + 1
+    }
+
+    fn holds(&mut self, height: u32) {
+        self.deepest = self.deepest.max(height);
+        self.things += 1;
+    }
+}
 
 /// What is wrong with `expr`, in words that end a sentence.
 pub fn readable(expr: &str) -> Checked<()> {
     let mut p = Parser { rest: expr };
     // How often the last thing is repeated, inside itself: `None` where there is none for a `*`.
     let mut last: Option<u32> = None;
-    // For each open group: the largest count seen in it, and in what comes after it.
-    let mut groups: Vec<u32> = Vec::new();
-    let mut most = 1;
+    // The groups that are open around `here`.
+    let mut groups: Vec<Level> = Vec::new();
+    let empty = Level { most: 1, ..Level::default() };
+    let mut here = empty;
+    // How deep the last thing is.
+    let mut height = 1;
     let mut after_repeat = false;
     while let Some(c) = p.next() {
         let mut repeat = None;
@@ -38,15 +68,22 @@ pub fn readable(expr: &str) -> Checked<()> {
                     after_repeat = false;
                     continue;
                 }
-                groups.push(most);
-                (most, last) = (1, None);
+                groups.push(here);
+                (here, last) = (empty, None);
             }
             ')' => {
                 let outside = groups.pop().ok_or("a ')' closes no group")?;
-                last = Some(most);
-                most = most.max(outside);
+                last = Some(here.most);
+                height = here.height();
+                here = Level { most: here.most.max(outside.most), ..outside };
+                here.holds(height);
+                after_repeat = false;
+                if height > DEEPEST {
+                    return Err(TOO_DEEP);
+                }
+                continue;
             }
-            '|' => last = None,
+            '|' => (last, here.alternatives) = (None, true),
             '[' => {
                 p.class()?;
                 last = Some(1);
@@ -85,14 +122,25 @@ pub fn readable(expr: &str) -> Checked<()> {
                 return Err(TOO_OFTEN);
             }
             last = Some(count);
-            most = most.max(count);
+            here.most = here.most.max(count);
+            height += 1;
+            here.deepest = here.deepest.max(height);
+        } else if last.is_some() {
+            height = 1;
+            here.holds(height);
         }
         after_repeat = repeat.is_some();
     }
-    if groups.is_empty() { Ok(()) } else { Err("a '(' is never closed") }
+    match groups.is_empty() {
+        false => Err("a '(' is never closed"),
+        // The whole is no group.
+        true if here.height() > DEEPEST + 1 => Err(TOO_DEEP),
+        true => Ok(()),
+    }
 }
 
 const TOO_OFTEN: &str = "it repeats more than 1000 times";
+const TOO_DEEP: &str = "its groups are nested too deeply";
 const NO_SUCH_ESCAPE: &str = "a '\\' is before a letter or digit that has no meaning there";
 const OPEN_CLASS: &str = "a '[' is never closed; '\\[' is the character itself";
 
@@ -221,14 +269,16 @@ impl Parser<'_> {
         if self.eat("{") {
             let (name, rest) = self.rest.split_once('}').ok_or(NO_SUCH_SET)?;
             let name = name.strip_prefix('^').unwrap_or(name);
-            let letters = name.chars().all(|c| c == '_' || c.is_ascii_alphabetic());
-            if !letters || !name.starts_with(|c: char| c.is_ascii_uppercase()) {
+            // Read ignoring case, and without what may stand between two words.
+            let between = |c: char| matches!(c, '_' | ' ' | '-');
+            let mut letters = name.chars().filter(|c| !between(*c)).peekable();
+            if letters.peek().is_none() || !letters.all(|c| c.is_ascii_alphabetic()) {
                 return Err(NO_SUCH_SET);
             }
             self.rest = rest;
             return Ok(true);
         }
-        match self.next() {
+        match self.next().map(|c| c.to_ascii_uppercase()) {
             Some('C' | 'L' | 'M' | 'N' | 'P' | 'S' | 'Z') => Ok(true),
             _ => Err(NO_SUCH_SET),
         }
@@ -314,6 +364,7 @@ mod tests {
             "\\Q.*\\E+",
             "\\Q(",
             "\\pL\\p{Greek}\\P{^Lu}",
+            "\\pl\\p{greek}\\p{lowercase_letter}\\p{Lowercase-Letter}[\\p{^LU}]",
             "\\_\\/\\<",
             "\\0\\12\\x41\\x{0041}",
             "[\\d\\pN-z]",
@@ -353,10 +404,33 @@ mod tests {
             ("[\\b]", "no meaning"),
             ("\\pX", "no such '\\p'"),
             ("\\p{2}", "no such '\\p'"),
+            ("\\p{}", "no such '\\p'"),
+            ("\\p{_}", "no such '\\p'"),
             ("[[:nope:]]", "of that name"),
         ] {
             let said = readable(bad).expect_err(bad);
             assert!(said.contains(why), "{bad}: {said}");
         }
+    }
+    /// Bug this prevents: a rule nested too deeply for Go, kept, and every tag failing after it.
+    #[test]
+    fn an_expression_nested_too_deeply_for_go_is_refused() {
+        let nested = |n: usize, open: &str, close: &str| {
+            readable(&format!("{}a{}", open.repeat(n), close.repeat(n)))
+        };
+        // Each last one Go takes, and the first it does not.
+        for (open, close, most) in [
+            ("(", ")", 999),
+            ("(b", ")", 499),
+            ("(", ")*", 499),
+            ("(b", ")*", 333),
+            ("(b", "|x*y)*", 249),
+        ] {
+            assert_eq!(nested(most, open, close), Ok(()), "{most} {open}{close}");
+            let said = nested(most + 2, open, close).expect_err("too deep");
+            assert!(said.contains("nested too deeply"), "{said}");
+        }
+        assert!(nested(1000, "(", ")").is_err());
+        assert_eq!(readable(&"(a)".repeat(3000)), Ok(()), "in a row is not nested");
     }
 }

@@ -771,6 +771,8 @@ fn the_patterns_fjo_refuses_are_the_ones_forgejo_cannot_read() {
         "**",
         "{a,b}",
         "/",
+        "//",
+        "//v/",
         "/v[/",
         "/(v/",
         "/v)/",
@@ -785,6 +787,8 @@ fn the_patterns_fjo_refuses_are_the_ones_forgejo_cannot_read() {
         "/v{1001}/",
         "/[[a]/",
         r"/\pL/",
+        r"/\p{greek}\pl/",
+        r"/\p{nosuch1}/",
     ];
     for (n, glob) in patterns.iter().enumerate() {
         let body = serde_json::json!({"name_pattern": glob, "whitelist_usernames": [inst.user]});
