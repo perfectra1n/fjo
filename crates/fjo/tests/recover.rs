@@ -139,3 +139,27 @@ fn the_retry_a_failed_create_prints_works_as_printed() {
         assert!(second.1.contains("My title") && second.1.contains("[7]"), "{second:?}");
     }
 }
+
+/// Bug this prevents: a draft an older fjo saved said not to be there, or posted to a repository
+/// it was not written for.
+#[test]
+fn a_draft_an_older_fjo_saved_is_named_and_not_used() {
+    let server = Server::start();
+    let (_dir, home) = home(&server);
+    let old = home.join("config/recover/pr-create-a-b-c.json");
+    std::fs::create_dir_all(old.parent().expect("a directory")).expect("mkdir");
+    std::fs::write(&old, r#"{"title":"private","body":"text"}"#).expect("the draft");
+    for (repo, named) in [("a-b/c", true), ("a/b-c", true), ("o/r", false)] {
+        let refused = hermetic(fjo(), &home)
+            .args(["pr", "create", "--recover", "--head", "x", "--base", "main"])
+            .args(["--host", &server.url, "-R", repo])
+            .env("FORGEJO_HOST", &server.url)
+            .assert()
+            .code(2);
+        // Wrapped for the terminal, and the path may be broken at its space.
+        let said = String::from_utf8_lossy(&refused.get_output().stderr).replace(['\n', ' '], "");
+        assert_eq!(said.contains("pr-create-a-b-c.json"), named, "{repo}: {said}");
+        assert!(!said.contains("private"), "{said}");
+    }
+    assert!(server.created.lock().expect("the log").is_empty());
+}

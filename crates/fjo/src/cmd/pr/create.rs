@@ -343,13 +343,28 @@ fn recovery_path(rt: &Runtime, slug: &RepoSlug) -> PathBuf {
     rt.config().dir().join("recover").join(support::drafts::file_name("pr-create", rt.host(), slug))
 }
 
+/// Where fjo 0.3 kept it: under a name two repositories may share, and none for the instance.
+fn older_recovery_path(rt: &Runtime, slug: &RepoSlug) -> PathBuf {
+    let safe: String =
+        slug.to_string().chars().map(|c| if c.is_alphanumeric() { c } else { '-' }).collect();
+    rt.config().dir().join("recover").join(format!("pr-create-{safe}.json"))
+}
+
 fn load(rt: &Runtime, slug: &RepoSlug) -> Result<Draft> {
     let path = recovery_path(rt, slug);
     if !path.exists() {
-        return Err(usage(format!(
-            "--recover found nothing saved for {slug} at {}",
-            path.display()
-        )));
+        let e = usage(format!("--recover found nothing saved for {slug} at {}", path.display()));
+        let old = older_recovery_path(rt, slug);
+        return Err(if old.exists() {
+            e.with_hint(format!(
+                "an older fjo saved a draft at {}. It does not say which repository or instance \
+                 it is for, so it is not used: read it, and pass what is yours with --title and \
+                 --body",
+                old.display()
+            ))
+        } else {
+            e
+        });
     }
     support::drafts::load(&path, rt.host(), slug)
 }
