@@ -1430,6 +1430,24 @@ fn login_at(address: &str) -> Command {
     Command::new("auth login").with_host(address)
 }
 
+/// The step that gives `host` a certificate file it is reached with: the setting, or for a login
+/// the flag, since an instance is not saved, and has no settings, until a login to it works.
+fn reach_with(ctx: &RequestCtx, host: &str, lead: &str, key: InstanceKey) -> Line {
+    let (setting, flag) = match key {
+        InstanceKey::ClientCert => {
+            ("config set client_cert /path/to/cert.pem", "--client-cert /path/to/cert.pem")
+        }
+        _ => ("config set ca_file /path/to/ca.pem", "--ca-file /path/to/ca.pem"),
+    };
+    let line = Line::text(lead);
+    let line = if ctx.logging_in {
+        line.and_again("run it again with ").and_cmd(flag)
+    } else {
+        line.and_cmd(here(ctx, Some(host), setting, None))
+    };
+    line.hang(3)
+}
+
 /// `n. run it again with <flag>`, for a remedy that is the user's own command and one more flag.
 fn again_with(n: usize, flag: &str) -> Line {
     Line::text(format!("{n}. ")).and_again("run it again with ").and_cmd(flag)
@@ -1696,11 +1714,12 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                     .todo(Line::text(
                         "1. add the CA certificate to the system trust store, then retry",
                     ))
-                    .todo(
-                        Line::text("2. or trust it for this instance only: ")
-                            .and_cmd(here(ctx, Some(host), "config set ca_file /path/to/ca.pem", None))
-                            .hang(3),
-                    )
+                    .todo(reach_with(
+                        ctx,
+                        host,
+                        "2. or trust it for this instance only: ",
+                        InstanceKey::CaFile,
+                    ))
                     .todo(Line::note(
                         "use a trusted CA certificate. Disabling verification leaves the connection unverified.",
                     )),
@@ -1725,14 +1744,17 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                             .hang(3),
                     )
                     .todo(Line::text("   ").and_cmd(client_ca_command(host)))
-                    .todo(
-                        Line::text("2. have fjo present one: ")
-                            .and_cmd(here(ctx, Some(host), "config set client_cert /path/to/cert.pem", None))
-                            .hang(3),
-                    )
-                    .todo(Line::note(
-                        "if the key is not in the same file, set client_key to the one it is in, unencrypted.",
-                    )),
+                    .todo(reach_with(
+                        ctx,
+                        host,
+                        "2. have fjo present one: ",
+                        InstanceKey::ClientCert,
+                    ))
+                    .todo(Line::note(if ctx.logging_in {
+                        "if the key is not in the same file, name the one it is in with --client-key, unencrypted."
+                    } else {
+                        "if the key is not in the same file, set client_key to the one it is in, unencrypted."
+                    })),
                 // The port answered — it just answered in HTTP. Telling the reader to check the
                 // port here would send them to change the one thing that is already correct.
                 TlsProblem::Plaintext => a
@@ -3491,6 +3513,7 @@ mod tests {
             withheld_body: None,
             batch: None,
             unsent: false,
+            logging_in: false,
             route: crate::error::Route::Api,
         }
     }
@@ -5785,6 +5808,27 @@ mod tests {
         // Bug this prevents: steps that read "see which authorities the server takes client
         // certificates from" and "a proxy that presents it", with no "it" to present.
         insta::assert_snapshot!(out);
+    }
+
+    /// Bug this prevents: a first login to an instance behind a private CA told to run
+    /// `config set ca_file … --host H`, which refuses a host that has no login yet.
+    #[test]
+    fn a_login_is_told_the_flag_not_the_setting() {
+        for (problem, flag, setting) in [
+            (TlsProblem::UntrustedIssuer, "--ca-file /path/to/ca.pem", "config set ca_file"),
+            (
+                TlsProblem::ClientCertificate,
+                "--client-cert /path/to/cert.pem",
+                "config set client_cert",
+            ),
+        ] {
+            let kind = || ErrorKind::Tls { host: "h.test".into(), cause: "x".into(), problem };
+            let said = snap(kind(), RequestCtx::default());
+            assert!(said.contains(setting) && !said.contains(flag), "{said}");
+            let logging_in = RequestCtx { logging_in: true, ..RequestCtx::default() };
+            let said = snap(kind(), logging_in);
+            assert!(said.contains(flag) && !said.contains(setting), "{said}");
+        }
     }
 
     /// The two branches must not converge: telling someone to check the port when the port is

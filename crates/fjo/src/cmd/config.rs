@@ -388,21 +388,28 @@ fn set(globals: &GlobalOpts, args: &SetArgs) -> Result<()> {
             hosts.save()?;
             support::note(&term, &format!("{k} set for {host}"));
             if k == InstanceKey::CaFile {
-                support::warn(&forgejo_core::context::git::GitTls::ca_file_note(host.as_str()));
+                say_ca_file_for_git(&host);
             }
             say_cleared(&host, k, &cleared);
-            if k == InstanceKey::Headers {
-                say_stored_header(&args.value);
+            if k == InstanceKey::Headers
+                && let Ok(spec) = args.value.parse()
+            {
+                say_stored_header(&spec);
             }
         }
     }
     Ok(())
 }
 
+/// git takes a `ca_file` in place of the system's CAs, which its owner has to know.
+pub(crate) fn say_ca_file_for_git(host: &HostKey) {
+    support::warn(&forgejo_core::context::git::GitTls::ca_file_note(host.as_str()));
+}
+
 /// The note for a header whose value was given as it is rather than as `$NAME`: it now sits in
 /// `hosts.toml`, and was in the arguments for `ps` and the shell's history to see.
-fn say_stored_header(spec: &str) {
-    if let Ok(HeaderSpec { key, value: Some(HeaderValueSpec::Literal(_)) }) = spec.parse() {
+pub(crate) fn say_stored_header(spec: &HeaderSpec) {
+    if let HeaderSpec { key, value: Some(HeaderValueSpec::Literal(_)) } = spec {
         support::warn(&format!(
             "note: the value of {key} is now stored in hosts.toml (mode 0600), and arguments show \
              in `ps` and the shell history; for a secret, name a variable instead, in single \

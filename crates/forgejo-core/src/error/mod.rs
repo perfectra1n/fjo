@@ -54,7 +54,23 @@ impl Error {
         let withheld_body = ctx.withheld_body.or_else(|| self.ctx.withheld_body.take());
         let batch = ctx.batch.or_else(|| self.ctx.batch.take());
         let unsent = ctx.unsent || self.ctx.unsent;
-        self.ctx = Box::new(RequestCtx { hint, instance, withheld_body, batch, unsent, ..ctx });
+        let logging_in = ctx.logging_in || self.ctx.logging_in;
+        self.ctx = Box::new(RequestCtx {
+            hint,
+            instance,
+            withheld_body,
+            batch,
+            unsent,
+            logging_in,
+            ..ctx
+        });
+        self
+    }
+
+    /// Record that this failure ended an `auth login`. The instance may not be saved yet, so a
+    /// remedy that changes how it is reached is a flag on the login, not a stored setting.
+    pub fn while_logging_in(mut self) -> Self {
+        self.ctx.logging_in = true;
         self
     }
 
@@ -433,6 +449,8 @@ pub struct RequestCtx {
     pub batch: Option<Box<Batch>>,
     /// Whether the connection never opened, from [`Error::unsent`]. See [`Error::never_sent`].
     pub unsent: bool,
+    /// Whether the command was `auth login`, from [`Error::while_logging_in`].
+    pub logging_in: bool,
     /// Which root the request was sent under: what decides whether a remedy can name a
     /// `fjo api` command for it.
     pub route: Route,

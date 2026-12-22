@@ -210,7 +210,7 @@ Tokens are stored in the OS keyring when available. Without a keyring, use `FORG
 An instance behind a private CA, one that requires a client certificate, or one behind an access proxy that wants headers is set up once, and every later command (API, web and git) uses the settings:
 
 ```bash
-fjo config set ca_file corp-ca.pem --host git.internal
+fjo auth login --host git.internal --ca-file corp-ca.pem --with-token < token.txt
 fjo config set client_cert ~/me.pem --host git.internal
 fjo config set headers 'CF-Access-Client-Secret: $CF_SECRET' --host git.example.org
 ```

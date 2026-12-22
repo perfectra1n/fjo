@@ -1,0 +1,358 @@
+//! `fjo auth login` against a loopback instance, driven as a process: what is sent where, what is
+//! saved, and what is said.
+//!
+//! The server keeps every request whole, so a test can say that a secret was in one and in no
+//! other. Several instances can share its address, each under a path prefix, which is where a
+//! credential matched by host name alone goes to the wrong one.
+
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use assert_cmd::Command;
+use predicates::prelude::PredicateBooleanExt;
+use predicates::str::contains;
+
+/// One request as it arrived.
+#[derive(Debug, Clone, Default)]
+struct Asked {
+    method: String,
+    /// The path and query.
+    path: String,
+    /// Names in lower case.
+    headers: Vec<(String, String)>,
+    body: String,
+}
+
+impl Asked {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str())
+    }
+
+    /// Everything the request carried, to look for a secret in.
+    fn whole(&self) -> String {
+        format!("{self:?}")
+    }
+}
+
+/// What the server answers with: a status, extra headers and a JSON body.
+struct Answer(u16, Vec<(&'static str, String)>, String);
+
+impl Answer {
+    fn ok(body: impl Into<String>) -> Self {
+        Self(200, Vec::new(), body.into())
+    }
+
+    fn to(location: impl Into<String>) -> Self {
+        Self(302, vec![("Location", location.into())], String::new())
+    }
+
+    /// `GET /user`'s answer for `login`.
+    fn user(login: &str) -> Self {
+        Self::ok(format!(r#"{{"id":1,"login":"{login}"}}"#))
+    }
+}
+
+/// A loopback server that answers as told and keeps every request.
+struct Server {
+    /// `http://127.0.0.1:PORT`.
+    base: String,
+    seen: Arc<Mutex<Vec<Asked>>>,
+}
+
+impl Server {
+    /// Detached: every test is its own process under nextest, and the thread dies with it.
+    fn start(answer: impl Fn(&Asked) -> Answer + Send + 'static) -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let base = format!("http://{}", listener.local_addr().expect("an address"));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let Ok(clone) = stream.try_clone() else { continue };
+                let asked = read(&mut BufReader::new(clone));
+                // Before the answer, so it is here by the time the command that asked has exited.
+                log.lock().expect("the log").push(asked.clone());
+                let Answer(status, headers, body) = answer(&asked);
+                let extra: String = headers.iter().map(|(n, v)| format!("{n}: {v}\r\n")).collect();
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status} X\r\nConnection: close\r\nContent-Type: application/json\r\n\
+                     {extra}Content-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        Self { base, seen }
+    }
+
+    /// An instance that knows one account, whoever asks.
+    fn of(login: &'static str) -> Self {
+        Self::start(move |_| Answer::user(login))
+    }
+
+    /// The requests since the last call.
+    fn take(&self) -> Vec<Asked> {
+        std::mem::take(&mut *self.seen.lock().expect("the log"))
+    }
+}
+
+fn read(from: &mut impl BufRead) -> Asked {
+    let mut asked = Asked::default();
+    let mut line = String::new();
+    if from.read_line(&mut line).is_ok() {
+        let mut words = line.split_whitespace();
+        asked.method = words.next().unwrap_or_default().to_owned();
+        asked.path = words.next().unwrap_or_default().to_owned();
+    }
+    loop {
+        line.clear();
+        if from.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            asked.headers.push((name.to_ascii_lowercase(), value.trim().to_owned()));
+        }
+    }
+    let length = asked.header("content-length").and_then(|n| n.parse().ok()).unwrap_or(0);
+    let mut body = vec![0u8; length];
+    if from.read_exact(&mut body).is_ok() {
+        asked.body = String::from_utf8_lossy(&body).into_owned();
+    }
+    asked
+}
+
+/// `fjo` with a configuration directory of its own and nothing of the developer's: no keyring, no
+/// token, no ssh-agent.
+fn cmd(dir: &Path) -> Command {
+    let mut c = Command::cargo_bin("fjo").expect("the fjo binary is built for its own tests");
+    c.current_dir(dir)
+        .env("FJO_CONFIG_DIR", dir)
+        .env("HOME", dir)
+        .env("FJO_CREDENTIAL_STORE", "file")
+        .env("FJO_PROMPT_DISABLED", "1")
+        .env("NO_COLOR", "1");
+    for var in [
+        "FJO_HOST",
+        "FORGEJO_HOST",
+        "FJO_TOKEN",
+        "FORGEJO_TOKEN",
+        "GITHUB_TOKEN",
+        "FJO_USER",
+        "FORGEJO_USER",
+        "FORGEJO_SERVER_URL",
+        "GITHUB_SERVER_URL",
+        "GITHUB_ACTIONS",
+        "FORGEJO_ACTIONS",
+        "XDG_CONFIG_HOME",
+        "FJO_FORCE_TTY",
+        "CLICOLOR_FORCE",
+        "SSH_AUTH_SOCK",
+    ] {
+        c.env_remove(var);
+    }
+    c.timeout(Duration::from_secs(60));
+    c
+}
+
+fn tmp() -> tempfile::TempDir {
+    tempfile::tempdir().expect("a temporary directory")
+}
+
+fn hosts_toml(dir: &Path) -> String {
+    std::fs::read_to_string(dir.join("hosts.toml")).unwrap_or_default()
+}
+
+/// The TLS fixtures forgejo-core's tests use: a test CA, and certificates with their keys.
+fn tls_fixture(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../forgejo-core/tests/fixtures/tls").join(name)
+}
+
+// ----------------------------------------------------------------------------- connection flags
+
+/// Bug this prevents: `--header` sent on the checking request and not after, sent to another
+/// instance on the same address (by its own command, or by a redirect), or its `$NAME` written to
+/// `hosts.toml` as the secret it stands for.
+#[test]
+fn a_login_header_is_for_its_instance_and_its_secret_is_never_written() {
+    const SECRET: &str = "proxy-secret-value";
+    let server = Server::start(|asked| match asked.path.as_str() {
+        "/one/api/v1/away" => Answer::to("/two/api/v1/user"),
+        _ => Answer::user("me"),
+    });
+    let dir = tmp();
+    let fjo = |args: &[&str]| {
+        let out = cmd(dir.path())
+            .env("PROXY_SECRET", SECRET)
+            .args(args)
+            .write_stdin("tok\n")
+            .output()
+            .unwrap();
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.status.success(), "fjo {args:?}: {said}");
+        assert!(!said.contains(SECRET), "fjo {args:?} printed the header's value: {said}");
+        server.take()
+    };
+    let (one, two) = (format!("{}/one", server.base), format!("{}/two", server.base));
+
+    let login = ["auth", "login", "--with-token", "--host"];
+    let asked = fjo(&[&login[..], &[&one, "--header", "X-Proxy: $PROXY_SECRET"]].concat());
+    assert!(asked.iter().all(|a| a.header("x-proxy") == Some(SECRET)), "{asked:?}");
+    let asked = fjo(&[&login[..], &[&two]].concat());
+    assert!(!asked.is_empty() && !asked[0].whole().contains(SECRET), "{asked:?}");
+    let saved = hosts_toml(dir.path());
+    assert!(saved.contains("$PROXY_SECRET") && !saved.contains(SECRET), "{saved}");
+
+    let asked = fjo(&["api", "user", "--host", &one, "--debug"]);
+    assert_eq!(asked[0].header("x-proxy"), Some(SECRET), "a later command sends it");
+    let asked = fjo(&["api", "user", "--host", &two, "--debug"]);
+    assert_eq!(asked[0].header("x-proxy"), None, "another instance never gets it");
+    let asked = fjo(&["api", "away", "--host", &one]);
+    let there = asked.iter().find(|a| a.path.starts_with("/two/")).expect("the redirect");
+    assert!(!there.whole().contains(SECRET) && !there.whole().contains("tok"), "{there:?}");
+}
+
+/// A header given by its value works, and is said to be stored now.
+#[test]
+fn a_login_header_given_by_value_is_said_to_be_stored() {
+    let server = Server::of("me");
+    let dir = tmp();
+    cmd(dir.path())
+        .args(["auth", "login", "--host", &server.base, "--with-token", "--header", "X-A: hush"])
+        .write_stdin("tok\n")
+        .assert()
+        .success()
+        .stderr(contains("stored in hosts.toml"))
+        .stderr(contains("hush").not());
+}
+
+/// Bug this prevents: `auth login --client-cert` clearing the old certificate's `client_key`
+/// without a word, where `config set client_cert` says so; or clearing it when the certificate
+/// named is the one already stored, which the key still belongs to.
+#[test]
+fn a_login_with_a_new_client_cert_says_the_old_key_was_cleared() {
+    let dir = tmp();
+    let server = Server::of("me");
+    let pem = |f: &str| tls_fixture(f).to_str().unwrap().to_owned();
+    let login = |cert: &str, key: Option<&str>| {
+        let mut c = cmd(dir.path());
+        c.args(["auth", "login", "--host", &server.base, "--with-token", "--client-cert", cert]);
+        if let Some(k) = key {
+            c.args(["--client-key", k]);
+        }
+        c.write_stdin("tok\n").assert().success()
+    };
+    login(&pem("client.pem"), Some(&pem("client.key")))
+        .stderr(contains("client_key cleared").not());
+    // The same certificate again: its key still belongs to it, and stays.
+    login(&pem("client.pem"), None).stderr(contains("client_key cleared").not());
+    let text = hosts_toml(dir.path());
+    assert!(text.contains("client.key"), "{text}");
+    // Another certificate, holding its own key: the old key goes, said as `config set` says it.
+    let both = dir.path().join("both.pem");
+    let read = |f: &str| std::fs::read_to_string(tls_fixture(f)).unwrap();
+    std::fs::write(&both, read("server.pem") + &read("server.key")).unwrap();
+    login(both.to_str().unwrap(), None).stderr(contains("client_key cleared"));
+    let text = hosts_toml(dir.path());
+    assert!(!text.contains("client.key"), "{text}");
+}
+
+/// Bug this prevents: a client certificate renewed in place (the same path, a new key) refused
+/// by `config set client_cert` because the old key no longer fits it, and refused by
+/// `auth login --client-cert --client-key` because the certificate was checked against the old
+/// key before the new one was set.
+#[test]
+fn a_certificate_renewed_in_place_is_taken_by_config_set_and_by_login() {
+    let dir = tmp();
+    let server = Server::of("me");
+    let copy = |from: &str, to: &str| {
+        std::fs::copy(tls_fixture(from), dir.path().join(to)).unwrap();
+    };
+    let at = |f: &str| dir.path().join(f).to_str().unwrap().to_owned();
+    let login = |cert: &str, key: &str| {
+        cmd(dir.path())
+            .args(["auth", "login", "--host", &server.base, "--with-token"])
+            .args(["--client-cert", cert, "--client-key", key])
+            .write_stdin("tok\n")
+            .assert()
+            .success()
+    };
+    copy("client.pem", "me.pem");
+    copy("client.key", "old.key");
+    login(&at("me.pem"), &at("old.key"));
+    // Renewed in place, its new key beside it: one login sets the pair, said as no clearing.
+    copy("server.pem", "me.pem");
+    copy("server.key", "new.key");
+    login(&at("me.pem"), &at("new.key")).stderr(contains("client_key cleared").not());
+    let text = hosts_toml(dir.path());
+    assert!(text.contains("new.key") && !text.contains("old.key"), "{text}");
+    // Renewed again, through config set: the key it no longer fits is cleared, and said.
+    copy("client.pem", "me.pem");
+    cmd(dir.path())
+        .args(["config", "set", "client_cert", &at("me.pem"), "--host", &server.base])
+        .assert()
+        .success()
+        .stderr(contains("client_key cleared"));
+}
+
+/// Bug this prevents: a login that failed leaving its connection flags behind in `hosts.toml`, or
+/// a bad file accepted and only failing the next command.
+#[test]
+fn login_flags_are_saved_only_on_success() {
+    let dir = tmp();
+    let refusing = Server::start(|_| Answer(401, Vec::new(), r#"{"message":"no"}"#.into()));
+    let login = |flag: &str, value: &str| {
+        cmd(dir.path())
+            .args(["auth", "login", "--host", &refusing.base, "--with-token", flag, value])
+            .write_stdin("tok\n")
+            .assert()
+    };
+    login("--header", "X-A: 1").code(4);
+    let ca = tls_fixture("ca.pem");
+    login("--ca-file", ca.to_str().unwrap()).code(4);
+    assert!(!dir.path().join("hosts.toml").exists());
+    refusing.take();
+
+    let junk = dir.path().join("junk.pem");
+    std::fs::write(&junk, "not a certificate").unwrap();
+    login("--ca-file", junk.to_str().unwrap()).code(2).stderr(contains("ca_file"));
+    login("--header", "Cookie: x").code(2).stderr(contains("cannot be configured"));
+    assert!(refusing.take().is_empty(), "refused before anything was sent");
+}
+
+/// `--ca-file` is kept for later commands, and says what git makes of it.
+#[test]
+fn a_login_keeps_its_ca_file_and_says_what_git_makes_of_it() {
+    let dir = tmp();
+    let server = Server::of("me");
+    let ca = tls_fixture("ca.pem");
+    cmd(dir.path())
+        .args(["auth", "login", "--host", &server.base, "--with-token", "--ca-file"])
+        .arg(&ca)
+        .write_stdin("tok\n")
+        .assert()
+        .success()
+        .stderr(contains("git").and(contains("alone")));
+    assert!(hosts_toml(dir.path()).contains("ca_file = "));
+}
+
+/// Bug this prevents: `--insecure-skip-tls-verify` on a login turned into a setting that skips
+/// certificate checks for good.
+#[test]
+fn a_login_without_certificate_checks_does_not_store_that() {
+    let dir = tmp();
+    let server = Server::of("me");
+    cmd(dir.path())
+        .args(["auth", "login", "--host", &server.base, "--with-token"])
+        .arg("--insecure-skip-tls-verify")
+        .write_stdin("tok\n")
+        .assert()
+        .success()
+        .stderr(contains("fjo config set ca_file /path/to/ca.pem --host"));
+    assert!(!hosts_toml(dir.path()).contains("insecure"));
+}

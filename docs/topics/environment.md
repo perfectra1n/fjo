@@ -126,6 +126,10 @@ repositories. Set one with `fjo config set KEY VALUE --host HOST`:
     headers        "Name: value" sent with every API and web request (never to git)
     insecure       true: skip certificate checks for this instance (prefer ca_file)
 
+`fjo auth login` takes `--ca-file`, `--client-cert`, `--client-key` and `--header` for
+the first login, which already needs them, and stores them when it succeeds. A `$NAME` in
+a header is read from the environment by each command and is never written to disk.
+
 They are the instance's alone, by the rule for its token above: another instance on the
 same address gets none of them, and a redirect that leaves the instance is followed
 without the headers and the client certificate, trusting the system's CAs only. git

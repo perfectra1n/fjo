@@ -1,15 +1,19 @@
 //! `fjo auth login` — the command every authentication error tells the user to run.
 
 use std::io::Write;
+use std::path::{Path, PathBuf};
 
 use clap::Args as ClapArgs;
-use forgejo_core::config::{EnvSecrets, Grant, HostEntry, HostKey};
+use forgejo_core::config::{EnvSecrets, Grant, HeaderSpec, HostEntry, HostKey, InstanceKey};
+use forgejo_core::error::render::Command;
 use forgejo_core::error::{ErrorKind, Result, TokenSource, WarningFix};
 use forgejo_core::http::Connection;
 use forgejo_core::types::Scope;
 
 use super::common::{self, Setup};
 use super::{web_login, web_password};
+use crate::args::Refusal;
+use crate::cmd::config::{say_ca_file_for_git, say_cleared, say_stored_header};
 use crate::cmd::support;
 use crate::cmd::support::Emit;
 use crate::global::GlobalOpts;
@@ -70,6 +74,29 @@ pub struct Args {
     /// Seconds to wait for the browser to come back
     #[arg(long, value_name = "SECONDS", requires = "web", default_value_t = 120)]
     pub timeout: u64,
+
+    /// PEM CA certificate(s) to trust for this instance beside the system's, kept for later
+    /// commands (git trusts it alone, so for git it must hold every CA needed)
+    #[arg(long, value_name = "FILE")]
+    pub ca_file: Option<PathBuf>,
+
+    /// PEM client certificate for an instance that requires one, kept for later commands
+    #[arg(long, value_name = "FILE")]
+    pub client_cert: Option<PathBuf>,
+
+    /// Unencrypted PEM key for --client-cert (default: the key inside --client-cert)
+    #[arg(long, value_name = "FILE", requires = "client_cert")]
+    pub client_key: Option<PathBuf>,
+
+    /// "Name: value" to send with every request to this instance; a value of $NAME is read from
+    /// the environment each time (repeatable)
+    #[arg(long = "header", value_name = "NAME: VALUE", value_parser = header_spec)]
+    pub headers: Vec<HeaderSpec>,
+}
+
+/// `--header`'s value parser: [`HeaderSpec`]'s refusal, reported as fjo's usage error.
+fn header_spec(s: &str) -> std::result::Result<HeaderSpec, Refusal> {
+    s.parse().map_err(|e: forgejo_core::Error| Refusal::new(e.to_string()))
 }
 
 const LONG_HELP: &str = "\
@@ -88,7 +115,16 @@ not expire, which is what CI should use.
   fjo auth login --host codeberg.org --web
   fjo auth login --host git.example.org --web --no-browser
   fjo auth login --host git.example.org --with-token < token.txt
-  echo $TOKEN | fjo auth login --host git.example.org --with-token";
+  echo $TOKEN | fjo auth login --host git.example.org --with-token
+
+An instance behind a private CA, one that asks for a client certificate, or one
+behind an access proxy that wants headers: the settings are kept for the host
+and used by every later command (change them with `fjo config set --host`).
+
+  fjo auth login --host git.internal --ca-file ca.pem --with-token < token.txt
+  fjo auth login --host git.internal --client-cert me.pem --client-key me.key
+  fjo auth login --host git.example.org --header 'CF-Access-Client-Id: $CF_ID' \\
+      --header 'CF-Access-Client-Secret: $CF_SECRET'";
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     // Everything decidable locally is decided before the network is touched, so a missing token
@@ -117,8 +153,49 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     };
     common::same_host(globals, &setup.hosts, &key)?;
     crate::runtime::settle_on(&setup.hosts, &key);
+    // The connection flags apply to the verifying request too, so they are on the entry before
+    // any client is built; like everything else here, they reach disk only on success.
+    let cleared = apply_settings(&mut setup, &key, args)?;
     let connection = crate::runtime::connection(globals, &setup.config, setup.hosts.get(&key))?;
+    let target = Target { key: key.clone(), url, settings_url, interactive, connection };
+    login_with(globals, args, setup, term, target)
+        .map_err(forgejo_core::Error::while_logging_in)?;
 
+    // Said once the settings are saved, as `config set` says it.
+    if args.ca_file.is_some() {
+        say_ca_file_for_git(&key);
+    }
+    say_cleared(&key, InstanceKey::ClientCert, &cleared);
+    args.headers.iter().for_each(say_stored_header);
+    if globals.insecure_skip_tls_verify && args.ca_file.is_none() {
+        // Never stored by the flag: a one-off relaxation must not become a permanent one.
+        support::warn(&format!(
+            "note: certificate checks were skipped for this login only; later commands check the \
+             certificate. Trust the instance's CA for them with `{}`",
+            Command::new("config set ca_file /path/to/ca.pem").with_host(key.as_str())
+        ));
+    }
+    Ok(())
+}
+
+/// The host a login is for, as [`run`] settled it.
+struct Target {
+    key: HostKey,
+    url: String,
+    /// Where a token is created, for the paste prompt's hint.
+    settings_url: String,
+    interactive: bool,
+    connection: Connection,
+}
+
+/// The login proper, by method, once the host and its connection are settled.
+fn login_with(
+    globals: &GlobalOpts,
+    args: &Args,
+    setup: Setup,
+    term: Term,
+    target: Target,
+) -> Result<()> {
     if args.with_password {
         if !args.scopes.is_empty() {
             support::note(
@@ -126,6 +203,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 "note: --scopes is ignored for --with-password; a web session is not scoped",
             );
         }
+        let Target { key, url, interactive, connection, .. } = target;
         return web_password::run(
             globals,
             setup,
@@ -150,6 +228,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                  OAuth token",
             );
         }
+        let Target { key, url, interactive, connection, .. } = target;
         return web_login::run(
             setup,
             web_login::Ctx {
@@ -167,8 +246,48 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         );
     }
 
-    let token = read_token(args, &settings_url, interactive, &term)?;
-    store_token(globals, args, setup, &key, &url, &connection, &token)
+    let token = read_token(args, &target.settings_url, target.interactive, &term)?;
+    store_token(globals, args, setup, &target, &token)
+}
+
+/// `--ca-file`, `--client-cert`, `--client-key` and `--header` onto `key`'s entry, validated the
+/// way `fjo config set` validates them. A login without them keeps what the host has; a new
+/// `--client-cert` drops a stored `client_key`, which belonged to the old certificate; with
+/// `--client-key` the two are checked and set as a pair. Returns the settings dropped, to be
+/// said.
+fn apply_settings(setup: &mut Setup, key: &HostKey, args: &Args) -> Result<Vec<InstanceKey>> {
+    let cwd = std::env::current_dir()?;
+    let text = |flag: &str, p: &Path| {
+        p.to_str().map(str::to_owned).ok_or_else(|| {
+            support::usage(format!("{flag} {}: the path is not valid UTF-8", p.display()))
+        })
+    };
+    let mut cleared = Vec::new();
+    if let Some(ca) = &args.ca_file {
+        setup.hosts.instance_set(key, InstanceKey::CaFile, &text("--ca-file", ca)?, &cwd)?;
+    }
+    if let Some(cert) = &args.client_cert {
+        let cert = text("--client-cert", cert)?;
+        match &args.client_key {
+            // Checked and set as a pair, whatever key was stored: a certificate renewed in
+            // place with its new key is one step.
+            Some(k) => {
+                let k = text("--client-key", k)?;
+                setup.hosts.instance_set_identity(key, &cert, &k, &cwd)?;
+            }
+            // A new certificate clears a stored key, which belonged to the old one; the
+            // certificate alone may lack the key, and the pair is checked when the key is set.
+            None => {
+                cleared = setup.hosts.instance_set(key, InstanceKey::ClientCert, &cert, &cwd)?;
+            }
+        }
+    }
+    if let Some(entry) = setup.hosts.get_mut(key) {
+        for header in &args.headers {
+            entry.settings.headers.set(header.clone());
+        }
+    }
+    Ok(cleared)
 }
 
 /// `--host`, or the question when one may be asked.
@@ -188,16 +307,15 @@ fn store_token(
     globals: &GlobalOpts,
     args: &Args,
     mut setup: Setup,
-    key: &HostKey,
-    url: &str,
-    connection: &Connection,
+    target: &Target,
     token: &str,
 ) -> Result<()> {
+    let key = &target.key;
     let scopes: Vec<Scope> = args.scopes.iter().map(|s| Scope::from(s.trim())).collect();
     crate::runtime::block_on(async move {
-        let entry = HostEntry::from_input(url)?;
+        let entry = HostEntry::from_input(&target.url)?;
         let client =
-            common::client_for(&setup.hosts, &entry, token, TokenSource::Flag, connection)?;
+            common::client_for(&setup.hosts, &entry, token, TokenSource::Flag, &target.connection)?;
         // The one call that makes this command trustworthy.
         let me = common::whoami(&client).await?;
 
@@ -350,6 +468,10 @@ mod tests {
             no_browser: false,
             client_id: None,
             timeout: 120,
+            ca_file: None,
+            client_cert: None,
+            client_key: None,
+            headers: Vec::new(),
         };
         let e = read_token(&args, "https://h/user/settings/applications", false, &Term::piped())
             .unwrap_err();

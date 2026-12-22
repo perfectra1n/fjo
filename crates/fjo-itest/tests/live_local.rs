@@ -467,6 +467,90 @@ fn logout_removes_the_token_from_disk_and_says_the_environment_still_has_one() {
     no_token_anywhere(&status, &inst.token, "fjo auth status with a token in the environment");
 }
 
+/// The claim `--header` and `config set headers` make: the header reaches the server, on every
+/// request, from the setting alone.
+///
+/// The oracle is the harness's reverse-proxy authentication (see
+/// `fjo_itest::PROXY_AUTH_HEADER`): a request with no token that carries the header comes back
+/// as the named user, and one without it is a 401. So the stored token is removed first —
+/// by editing the token line out of `hosts.toml`, because `auth logout` would remove the host and
+/// its settings with it — and `FJO_TOKEN` is emptied; whatever authenticates after that is the
+/// header.
+#[test]
+fn a_configured_header_reaches_the_api_and_persists() {
+    let inst = instance_or_skip!();
+    let Some(header) = inst.proxy_auth_header() else {
+        eprintln!("skipping: the instance was not started by this harness");
+        return;
+    };
+    cover!(
+        porcelain: ["auth login", "config get", "config set", "config unset"],
+        hits: ["userGetCurrent"]
+    );
+
+    let cfg = Config::new("header");
+    let spec = format!("{header}: {}", inst.user);
+    let run = inst.fjo_env(
+        Path::new("."),
+        &cfg.env(),
+        ["auth", "login", "--host", &inst.base_url, "--token", &inst.token, "--header", &spec],
+    );
+    run.assert_ok("fjo auth login --header");
+    no_token_anywhere(&run, &inst.token, "fjo auth login --header");
+
+    let shown = inst.fjo_env(
+        Path::new("."),
+        &cfg.env(),
+        ["config", "get", "headers", "--host", &inst.base_url],
+    );
+    shown.assert_ok("fjo config get headers");
+    assert_eq!(shown.stdout.trim(), "x-fjo-itest-user: <set>", "the value must not print");
+
+    // No credential left but the header.
+    let hosts = cfg.read("hosts.toml");
+    let stripped: String = hosts
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("token"))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    assert_ne!(stripped.len(), hosts.len(), "the file store held no token line to remove");
+    std::fs::write(cfg.dir.join("hosts.toml"), stripped).expect("rewrite hosts.toml");
+    let mut env = cfg.env();
+    env.push(("FJO_TOKEN", ""));
+
+    let me = inst.fjo_env(Path::new("."), &env, ["api", "/user"]);
+    me.assert_ok("fjo api /user with only the configured header");
+    assert_eq!(me.json()["login"].as_str(), Some(inst.user.as_str()), "{}", me.stdout);
+
+    // Removing it is `"Name:"`, and then nothing authenticates the request.
+    let removed = format!("{header}:");
+    inst.fjo_env(
+        Path::new("."),
+        &cfg.env(),
+        ["config", "set", "headers", &removed, "--host", &inst.base_url],
+    )
+    .assert_ok("fjo config set headers 'Name:'");
+    let anon = inst.fjo_env(Path::new("."), &env, ["api", "/user"]);
+    assert_eq!(anon.code, Some(4), "without the header the request is anonymous: {}", anon.stderr);
+
+    // And `config set` adds it back, which is the same as the login flag.
+    inst.fjo_env(
+        Path::new("."),
+        &cfg.env(),
+        ["config", "set", "headers", &spec, "--host", &inst.base_url],
+    )
+    .assert_ok("fjo config set headers");
+    inst.fjo_env(Path::new("."), &env, ["api", "/user"])
+        .assert_ok("fjo api /user, header re-added");
+    inst.fjo_env(
+        Path::new("."),
+        &cfg.env(),
+        ["config", "unset", "headers", "--host", &inst.base_url],
+    )
+    .assert_ok("fjo config unset headers");
+    assert!(!cfg.read("hosts.toml").contains("x-fjo-itest-user"));
+}
+
 /// The end-to-end claim `auth setup-git` makes: after it, `git` clones a **private** repository
 /// over HTTP with no token anywhere in the URL.
 ///
