@@ -594,7 +594,7 @@ fn encoded_userinfo_spans(value: &str) -> Vec<Range<usize>> {
         // A path's own `/` is not encoded, so a URL that keeps its own is split at them: the
         // userinfo then starts this part, two after the one that ends in the scheme.
         let opened = value[..start].strip_suffix("//").is_some_and(|before| {
-            before.len() >= 3 && before[before.len() - 3..].eq_ignore_ascii_case("%3A")
+            before.as_bytes().last_chunk::<3>().is_some_and(|b| b.eq_ignore_ascii_case(b"%3A"))
         });
         let part = part.trim_end_matches(['/', '?', '&', '#']);
         let (text, at) = decoded(part);
@@ -999,6 +999,38 @@ pub fn text<'a>(s: &'a str, secrets: &[&str]) -> Cow<'a, str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: a crash on a path with a character of several bytes before a `//`, as
+    /// in `fjo api 'repos/o/r/contents/日本a//b%20c'`. Everything here cuts strings at places it
+    /// found, so every mix of what it looks for with what is several bytes wide is tried.
+    #[test]
+    fn no_masking_function_panics_on_any_text() {
+        const PARTS: [&str; 16] = [
+            "日", "é", "🦀", "a", "%", "%3A", "%2F", "%e6", "//", "/", "@", ":", "https://", "?",
+            "token=", " ",
+        ];
+        let try_all = |s: &str| {
+            let _ = (url(s), name(s), typed(s), userinfo(s), urls_in_text(s), url_or_urls_in(s));
+            let _ = (without_credentials(s), without_userinfo(s), text(s, &["é"]));
+            let _ = (header_value("location", s), is_actions_secret_route(s), is_single_url(s));
+            let _ = (is_sensitive_query(s, s), is_sensitive_body_key(s, Some(s)));
+        };
+        try_all("repos/o/r/contents/日本a//b%20c");
+        // Every string of four parts, and as many longer ones from a fixed sequence.
+        let n = PARTS.len();
+        for i in 0..n.pow(4) {
+            let part = |power: u32| PARTS[i / n.pow(power) % n];
+            try_all(&[part(0), part(1), part(2), part(3)].concat());
+        }
+        let mut state = 1u32;
+        for _ in 0..20_000 {
+            let mut next = || {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                PARTS[(state >> 24) as usize % n]
+            };
+            try_all(&(0..12).map(|_| next()).collect::<String>());
+        }
+    }
 
     /// Checks that four times the input takes about four times as long; quadratic code takes
     /// sixteen. How long either takes says more about the machine than about the code. The best of
