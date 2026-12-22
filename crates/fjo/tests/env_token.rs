@@ -721,6 +721,24 @@ fn a_repository_on_another_instance_than_the_named_one_is_refused_before_any_req
     c.current_dir(world.checkout.path()).assert().success();
     assert_eq!(world.receivers(), [On::Active]);
     // Given in full, the operation does not ask which repository this is about.
+    // Nor does a preview of it, which refuses what the real run refuses and nothing else.
+    for from in ["FJO_REPO", "-R"] {
+        for (words, accepted) in [(&["o", "r"][..], true), (&[], false)] {
+            for dry_run in [false, true] {
+                let mut c = command(&["raw", "repo", "get"]);
+                c.args(words).args(dry_run.then_some("--dry-run"));
+                match from {
+                    "-R" => c.args(["-R", &named]),
+                    var => c.env(var, &named),
+                };
+                let out = c.output().expect("runs");
+                let said = String::from_utf8_lossy(&out.stderr).into_owned();
+                assert_eq!(out.status.success(), accepted, "{c:?}: {said}");
+                let asked = if accepted && !dry_run { vec![On::Active] } else { vec![] };
+                assert_eq!(world.receivers(), asked, "{c:?}");
+            }
+        }
+    }
     let mut c = command(&["raw", "repo", "get", "o", "r"]);
     c.env("FJO_REPO", &named).assert().success();
     assert_eq!(world.receivers(), [On::Active]);

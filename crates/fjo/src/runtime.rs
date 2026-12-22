@@ -540,7 +540,8 @@ pub struct Located {
 }
 
 impl Located {
-    /// `want_repo` is whether the repository is worth resolving (it costs `git` subprocesses).
+    /// `want_repo` is whether the operation takes the repository from here. Only then is one
+    /// that cannot be used, or that contradicts the host, an error, as in the real run.
     pub fn find(globals: &GlobalOpts, want_repo: bool) -> Result<Self> {
         let env: &dyn Env = SYS_ENV;
         let flagged = globals.repo.as_ref().map(|r| r.slug.clone());
@@ -558,7 +559,7 @@ impl Located {
         };
         let resolved = match resolved {
             Some(ctx) => Some(ctx),
-            None if want_repo || flagged.is_some() => {
+            None if want_repo => {
                 let job = job_host(&mut hosts, env).ok().flatten();
                 // A checkout that says nothing leaves the parameter for `bind` to ask for.
                 unless_unsaid(repo_for(globals, &hosts, job.as_ref(), &git, env), globals, env)?

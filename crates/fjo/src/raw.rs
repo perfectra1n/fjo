@@ -113,7 +113,7 @@ pub fn run(globals: &GlobalOpts, op: &'static OpMeta, m: &ArgMatches) -> Result<
     // and a dry run of one operation promises to send and write nothing. Where the request
     // would go is worked out from the configuration and the checkout alone.
     if let Some(dry_run) = crate::session::dry_run() {
-        let place = crate::runtime::Located::find(globals, needs_context(op))?;
+        let place = crate::runtime::Located::find(globals, fjo_raw::wants_context(op, m))?;
         let plan = fjo_raw::bind(op, m, place.repo.as_ref(), &mut std::io::stdin())?;
         dry_run.log().withhold(plan.withheld(place.api_base.as_deref().unwrap_or("")));
         return Ok(());
@@ -127,20 +127,11 @@ pub fn run(globals: &GlobalOpts, op: &'static OpMeta, m: &ArgMatches) -> Result<
         // every way to supply the value ("pass it as <OWNER> or --owner, or -R owner/repo, or
         // run inside a clone"), which is more useful here than the resolver's list of attempts.
         // One that was named and cannot be used, or that contradicts `--host`, is the answer
-        // when the operation needs it, and nothing when every value was given.
-        let named = if needs_context(op) { rt.repo_if_any(globals) } else { Ok(None) };
-        let (slug, refused) = match named {
-            Ok(ctx) => (ctx.map(|c| c.slug.clone()), None),
-            Err(e) => (None, Some(e)),
-        };
-        let plan = fjo_raw::bind(op, m, slug.as_ref(), &mut std::io::stdin())
-            .map_err(|e| refused.unwrap_or(e))?;
+        // when the operation needs it, and is not asked for when every value was given.
+        let repo = if fjo_raw::wants_context(op, m) { rt.repo_if_any(globals)? } else { None };
+        let plan = fjo_raw::bind(op, m, repo.map(|r| &r.slug), &mut std::io::stdin())?;
         execute(&rt, globals, &plan, selected.as_deref()).await
     })
-}
-
-fn needs_context(op: &'static OpMeta) -> bool {
-    op.params.iter().any(|p| p.ctx_fill.is_some())
 }
 
 async fn execute(
