@@ -6,7 +6,7 @@
 
 /// Why a number was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum DecimalError {
+pub enum DecimalError {
     /// Not digits with at most one `.` among them.
     Malformed,
     /// More units than an `i128` counts.
@@ -18,7 +18,7 @@ pub(super) enum DecimalError {
 const FRACTION_DIGITS: usize = 18;
 
 /// `text` (`10`, `1.5`, `.5`) times `unit`, rounded to the nearest whole number.
-pub(super) fn times(text: &str, unit: i128) -> Result<i128, DecimalError> {
+pub fn times(text: &str, unit: i128) -> Result<i128, DecimalError> {
     let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
     let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
     if whole.len() + fraction.len() == 0 || !digits(whole) || !digits(fraction) {

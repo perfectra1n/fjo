@@ -20,8 +20,9 @@
 
 use std::str::FromStr;
 
+use forgejo_core::types::decimal::{self, DecimalError};
+
 use super::Refusal;
-use super::decimal::{self, DecimalError};
 
 /// "no limit", as Forgejo spells it.
 pub const UNLIMITED: i64 = -1;

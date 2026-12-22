@@ -12,7 +12,6 @@
 pub mod actions;
 pub mod bytes;
 pub mod color;
-mod decimal;
 pub mod duration;
 pub mod open_enum;
 pub mod refusal;
