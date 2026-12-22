@@ -17,7 +17,7 @@
 
 use clap::Args as ClapArgs;
 use forgejo_client::Api;
-use forgejo_core::context::git::{BranchName, Checkout, FetchSpec, GitCtx, Refspec, Rev};
+use forgejo_core::context::git::{BranchName, Checkout, GitCtx, Rev};
 use forgejo_core::types::RepoSlug;
 use forgejo_core::{Error, Result};
 use forgejo_model::SyncForkInfo;
@@ -170,48 +170,32 @@ async fn local_sync(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &Args) 
         None => support::resolve::current_branch(rt.git(), "-b BRANCH")?,
     })?;
 
-    let current = rt.git().current_branch()?;
-    if current.as_deref() == Some(branch.as_str()) {
-        // Fetching into the *checked-out* branch's ref is what git refuses outright, so this path
-        // fetches the remote's tip and then moves HEAD, and the other path updates the ref
-        // directly.
-        return fast_forward(rt, git, &remote, &branch, args.force);
-    }
-    // `<branch>:<branch>` updates the local ref without checking anything out. Non-fast-forward is
-    // refused by git unless forced, which is the behaviour we want and is why `--force` is threaded
-    // through rather than always passed.
-    git.fetch(
-        &FetchSpec::new(&remote).with_refspec(Refspec::same_name(&branch)).forced(args.force),
-    )?;
-    support::note(rt.term(), &format!("Updated local {branch} from {remote}/{branch}"));
-    Ok(())
-}
-
-/// Fast-forward the checked-out branch, or explain what to do about a divergence.
-fn fast_forward(
-    rt: &Runtime,
-    git: &dyn GitCtx,
-    remote: &str,
-    branch: &BranchName,
-    force: bool,
-) -> Result<()> {
-    let done = move_branch(git, remote, branch, force)?;
+    let done = move_branch(git, &remote, &branch, args.force)?;
     support::note(rt.term(), &done);
     Ok(())
 }
 
-/// [`fast_forward`]'s git half, answering what it did. It moves to the commit the remote has
-/// for `branch` ([`tree_moves::fetch_remote_tip`]), by id: `<remote>/<branch>` may be stale. Both
-/// moves leave ignored files to git (`--no-overwrite-ignore`), which refuses, naming them, rather
+/// Bring `branch` to where `remote` has it, or say why not, and answer what was done. That is the
+/// commit the remote has for it now ([`tree_moves::fetch_remote_tip`]), by id:
+/// `<remote>/<branch>` may be stale.
+///
+/// A branch that is not checked out is a ref to move, and only from where it was read. The one that
+/// is has a work tree, which goes along: both moves leave ignored files to git (`--no-overwrite-ignore`), which refuses, naming them, rather
 /// than replacing one the target tracks; `reset --hard` would replace it without a word, so `-f`
 /// moves the branch with `checkout -B`, the same move on the clean tree it requires.
 fn move_branch(git: &dyn GitCtx, remote: &str, branch: &BranchName, force: bool) -> Result<String> {
     let target = format!("{remote}/{branch}");
     let tip = tree_moves::fetch_remote_tip(git, remote, branch.as_str(), false)?
         .ok_or_else(|| usage(format!("{remote} has no branch {branch} to sync from")))?;
-    // git calls a merge of what is already there a success too.
-    if git.is_ancestor(&tip, &branch.full())? {
+    let here = git.current_branch()?.as_deref() == Some(branch.as_str());
+    let old = git.ref_id(&branch.full())?;
+    // git calls a merge of what is already there a success too, and `-f` is for a branch that
+    // cannot follow otherwise: commits that are only here are dropped for nothing else.
+    if (here || old.is_some()) && git.is_ancestor(&tip, &branch.full())? {
         return Ok(format!("{branch} already has everything in {target}"));
+    }
+    if !here {
+        return move_ref(git, branch, (old.as_deref(), &tip), &target, force);
     }
     match tree_moves::fast_forward_to(git, branch.as_str(), &tip)? {
         Forwarded::Done => return Ok(format!("Fast-forwarded {branch} to {target}")),
@@ -224,12 +208,7 @@ fn move_branch(git: &dyn GitCtx, remote: &str, branch: &BranchName, force: bool)
         Forwarded::Diverged => {}
     }
     if !force {
-        return Err(usage(format!(
-            "{branch} cannot be fast-forwarded to {target}: it has commits {target} does not.\n\
-             pass -f to reset {branch} to {target} and lose them, or rebase them yourself with \
-             `{}`",
-            steps::git(None, &["rebase", &target])
-        )));
+        return Err(diverged(branch, &target, &["rebase", &target]));
     }
     // Refusing to throw away *uncommitted* work even under `-f`: the flag is about the branch's
     // history, and nobody types `-f` meaning "and also delete the file I am editing".
@@ -247,6 +226,43 @@ fn move_branch(git: &dyn GitCtx, remote: &str, branch: &BranchName, force: bool)
         Checkout::new_branch(branch.clone()).from_point(Rev::new(&*tip)?).forced(true).no_track();
     tree_moves::in_the_way(git.checkout(&reset), "checkout")?;
     Ok(format!("Reset {branch} to {target}"))
+}
+
+/// [`move_branch`] for a branch that is not checked out here, from `old`, `None` when there is none
+/// yet, to `tip`.
+fn move_ref(
+    git: &dyn GitCtx,
+    branch: &BranchName,
+    (old, tip): (Option<&str>, &str),
+    target: &str,
+    force: bool,
+) -> Result<String> {
+    let full = branch.full();
+    // Moved from here, it would leave the files of that worktree behind.
+    if let Some(path) = git.branch_in_use(branch.as_str())? {
+        return Err(usage(format!(
+            "{branch} is in use (checked out, or held by a rebase or bisect) in the worktree at \
+             {}; sync it there",
+            path.display()
+        )));
+    }
+    let said = match old {
+        None => format!("Created {branch} at {target}"),
+        Some(_) if git.is_ancestor(&full, tip)? => format!("Fast-forwarded {branch} to {target}"),
+        Some(_) if force => format!("Reset {branch} to {target}"),
+        Some(_) => return Err(diverged(branch, target, &["rebase", target, branch.as_str()])),
+    };
+    git.update_ref(&full, tip, old)?;
+    Ok(said)
+}
+
+/// The refusal of a branch that only `-f` moves to `target`.
+fn diverged(branch: &BranchName, target: &str, rebase: &[&str]) -> Error {
+    usage(format!(
+        "{branch} cannot be fast-forwarded to {target}: it has commits {target} does not.\n\
+         pass -f to reset {branch} to {target} and lose them, or rebase them yourself with `{}`",
+        steps::git(None, rebase)
+    ))
 }
 
 /// No remote in this checkout points at `base`.
@@ -513,6 +529,52 @@ mod tests {
         std::fs::remove_file(here.join("ignored")).unwrap();
         assert_eq!(sync(true).unwrap(), "Reset main to origin/main");
         assert_eq!(git_in(&here, &["rev-parse", "HEAD"]), git_in(&up, &["rev-parse", "HEAD"]));
+    }
+
+    /// Bug this prevents: `repo sync -b X -f`, with another branch checked out, dropping the commits
+    /// of an `X` that was only ahead, as the fetch was forced whatever there was to bring.
+    #[test]
+    fn a_branch_that_is_not_checked_out_moves_by_the_same_rules() {
+        use crate::cmd::support::testing::git_in;
+        use forgejo_core::context::git::GitCli;
+        let dir = tempfile::tempdir().unwrap();
+        let (up, here) = (dir.path().join("up"), dir.path().join("here"));
+        std::fs::create_dir(&up).unwrap();
+        let more = |repo: &std::path::Path| {
+            let whose = repo.to_str().unwrap();
+            git_in(repo, &["commit", "-q", "--allow-empty", "-m", whose]);
+            git_in(repo, &["rev-parse", "HEAD"])
+        };
+        git_in(&up, &["init", "-q", "-b", "topic"]);
+        more(&up);
+        git_in(dir.path(), &["clone", "-q", up.to_str().unwrap(), "here"]);
+        let own = more(&here);
+        git_in(&here, &["checkout", "-q", "-b", "elsewhere"]);
+        let git = GitCli::in_dir(&here);
+        let sync =
+            |force| move_branch(&git, "origin", &branch("topic"), force).map_err(|e| e.to_string());
+        let at = || git_in(&here, &["rev-parse", "refs/heads/topic"]);
+
+        for force in [false, true] {
+            assert!(sync(force).unwrap().contains("already has everything"));
+            assert_eq!(at(), own, "only ahead");
+        }
+        let theirs = more(&up);
+        assert!(sync(false).unwrap_err().contains("git rebase origin/topic topic"));
+        assert_eq!(at(), own);
+        let second = dir.path().join("second");
+        git_in(&here, &["worktree", "add", "-q", second.to_str().unwrap(), "topic"]);
+        assert!(sync(true).unwrap_err().contains("second"));
+        assert_eq!(at(), own);
+        git_in(&here, &["worktree", "remove", second.to_str().unwrap()]);
+        assert_eq!(sync(true).unwrap(), "Reset topic to origin/topic");
+        assert_eq!(at(), theirs);
+        let theirs = more(&up);
+        assert_eq!(sync(false).unwrap(), "Fast-forwarded topic to origin/topic");
+        assert_eq!(at(), theirs);
+        git_in(&here, &["branch", "-qD", "topic"]);
+        assert_eq!(sync(false).unwrap(), "Created topic at origin/topic");
+        assert_eq!(at(), theirs);
     }
 
     /// Bug this prevents: advice that, pasted, runs what a branch is called.
