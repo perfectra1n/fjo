@@ -1153,6 +1153,74 @@ impl Drop for QuotaGroup<'_> {
 /// admin — the account every other test binary acts as — into a group.
 const GENEROUS_LIMIT: i64 = 1_073_741_824;
 
+/// What the warnings and the help say, seen on the server: a group refuses its members whatever
+/// none of its rules covers, so an empty group and one with a rule on LFS alone refuse a push, and
+/// a rule on `size:all` beside the narrow one lets it through.
+#[test]
+fn a_group_refuses_its_members_what_none_of_its_rules_covers() {
+    let inst = instance_or_skip!();
+    let user = inst.scoped_user("q-refused", &["all"]).expect("an account of its own");
+    let me = user.name.as_str();
+    let (code, body) =
+        inst.api_as(&user.token, "POST", "user/repos", Some(r#"{"name":"r","auto_init":true}"#));
+    assert_eq!(code, 201, "{body}");
+    let [narrow, whole] = ["q-narrow", "q-whole"].map(|name| QuotaRule::reserve(inst, name));
+    let group = QuotaGroup::reserve(inst, "q-gap");
+
+    let dir = tempfile::tempdir().expect("a scratch directory");
+    let at = inst.base_url.replacen("://", &format!("://{me}:{}@", user.token), 1);
+    fjo_itest::git(dir.path(), &["clone", "-q", &format!("{at}/{me}/r.git"), "r"]);
+    let checkout = dir.path().join("r");
+    let who = ["-c", "user.name=q", "-c", "user.email=q@example.invalid"];
+    let push = || {
+        let commit = ["commit", "-q", "--allow-empty", "-m", "more"];
+        fjo_itest::git(&checkout, &[&who[..], &commit].concat());
+        let mut git = fjo_testenv::git();
+        let out = git.current_dir(&checkout).args(["push", "-q", "origin", "HEAD"]).output();
+        let out = out.expect("git runs");
+        (out.status.success(), String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+    let upload = |name: &str| {
+        let path = format!("repos/{me}/r/contents/{name}");
+        inst.api_as(&user.token, "POST", &path, Some(r#"{"content":"eA==","message":"m"}"#)).0
+    };
+    assert!(push().0, "an account in no group may push");
+
+    let everything = "everything that takes storage";
+    inst.fjo(["quota", "groups", "create", &group.name])
+        .assert_ok("create")
+        .assert_says(everything);
+    inst.fjo(["quota", "groups", "add-user", &group.name, me])
+        .assert_ok("add-user")
+        .assert_says(everything);
+    let (pushed, said) = push();
+    assert!(!pushed && said.contains("Quota exceeded"), "a group without rules: {said}");
+    assert_eq!(upload("empty"), 413);
+    inst.fjo_as(&user.token, ["quota", "status"]).assert_ok("status").assert_says(everything);
+
+    let lfs = ["--bytes", "1GiB", "--subject", "size:git:lfs"];
+    inst.fjo([&["quota", "rules", "create", &narrow.name][..], &lfs].concat())
+        .assert_ok("create")
+        .assert_says("pushes and new repositories, merges");
+    inst.fjo(["quota", "groups", "add-rule", &group.name, &narrow.name])
+        .assert_ok("add-rule")
+        .assert_says("pushes and new repositories, merges");
+    let (pushed, said) = push();
+    assert!(!pushed && said.contains("Quota exceeded"), "a rule on LFS alone: {said}");
+    assert_eq!(upload("narrow"), 413);
+
+    let all = ["--bytes", "unlimited", "--subject", "size:all"];
+    inst.fjo([&["quota", "rules", "create", &whole.name][..], &all].concat()).assert_ok("create");
+    let added = inst.fjo(["quota", "groups", "add-rule", &group.name, &whole.name]);
+    added.assert_ok("add-rule");
+    assert!(!added.stderr.contains("refuses"), "{}", added.stderr);
+    let (pushed, said) = push();
+    assert!(pushed, "a rule on size:all as well: {said}");
+    assert_eq!(upload("whole"), 201);
+    let removed = inst.fjo(["quota", "rules", "delete", &whole.name, "--yes"]);
+    removed.assert_ok("delete").assert_says(&format!("group {}", group.name));
+}
+
 /// `admin quota rule edit` promises to change "a rule's limit or subjects, leaving the other
 /// alone", and that promise is the whole risk in this command: it is a `PATCH` assembled from
 /// whichever flags were given, so a body that serialised its whole struct would reset the field
