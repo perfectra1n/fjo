@@ -176,8 +176,8 @@ mod tests {
             (r#""has_wiki":false"#, "`fjo repo edit o/r --host forge.test --enable-wiki`"),
             (r#""has_wiki":true"#, "The wiki has no pages"),
             (
-                r#""has_wiki":true,"external_wiki":{"external_wiki_url":"https://docs.example/r"}"#,
-                "https://docs.example/r",
+                r#""has_wiki":true,"external_wiki":{"external_wiki_url":"https://me:s3cret@docs.example/r"}"#,
+                "docs.example/r",
             ),
         ] {
             let (result, git) = cloned(&["-R", "o/r"], &repo(fields), none());
@@ -189,6 +189,7 @@ mod tests {
             );
             assert!(shown.contains(says), "{fields}: {shown}");
             assert!(!shown.contains("identifier"), "{fields}: {shown}");
+            assert!(!shown.contains("s3cret"), "{fields}: {shown}");
             assert_eq!(git, "", "{fields}");
         }
     }

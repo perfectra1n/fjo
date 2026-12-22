@@ -261,4 +261,20 @@ mod tests {
         let err = t::run_argv(&argv, server(&broken, true, false), t::checkout).unwrap_err();
         assert_eq!(err.exit_code(), 7, "{err}");
     }
+
+    /// Bug this prevents: "watching o/r" for a watch that Forgejo answered with success and did
+    /// not take.
+    #[test]
+    fn a_watch_that_is_not_taken_is_a_failure() {
+        for (subscribed, code) in [(true, 0), (false, 1)] {
+            let answer = Canned::json(200, format!(r#"{{"subscribed":{subscribed}}}"#));
+            let fake = Arc::new(t::on(t::transport(), "PUT", WATCH, answer));
+            let said = t::run_both(&["user", "watch", "o/r"], &fake, t::checkout);
+            assert_eq!(said.result.as_ref().map_or_else(|e| e.exit_code(), |()| 0), code);
+            if let Err(e) = said.result {
+                let shown = forgejo_core::error::render::render(&e, Default::default());
+                assert!(shown.contains("user watch") && shown.contains("--check"), "{shown}");
+            }
+        }
+    }
 }

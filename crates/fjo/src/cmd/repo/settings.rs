@@ -410,7 +410,9 @@ pub(super) async fn rename_wiki_branch(
             "{slug} is archived, and Forgejo renames no wiki branch there; unarchive it first"
         )));
     }
-    if now.empty || now.wiki_branch == to || now.default_branch == to {
+    // Forgejo makes another branch the default before it gets to the wiki's.
+    let stays = args.default_branch.as_deref().is_none_or(|default| default == now.default_branch);
+    if now.empty || now.wiki_branch == to || (stays && now.default_branch == to) {
         return Ok(false);
     }
     if !has_pages(api, slug, now).await? {
@@ -425,18 +427,15 @@ pub(super) async fn rename_wiki_branch(
     Ok(true)
 }
 
-/// How to undo what [`rename_wiki_branch`] asks about. The default branch sent as it is changes nothing.
+/// How to undo what [`rename_wiki_branch`] asks about. The default branch sent as it is changes
+/// nothing.
 pub(super) fn how_to_restore_head(slug: &RepoSlug, default_branch: &str) -> String {
-    let edit = |branch: &str| {
-        support::command("repo edit")
-            .operand(&slug.to_string())
-            .flag_value("--default-branch", branch)
-    };
+    let back = support::command("repo edit")
+        .operand(&slug.to_string())
+        .flag_value("--default-branch", default_branch);
     format!(
         "note: the HEAD of {slug} is no longer {default_branch}. To put it back, make another \
-         branch the default and then this one again: `{}`, `{}`",
-        edit("OTHER"),
-        edit(default_branch)
+         branch the default, and then run `{back}`"
     )
 }
 
@@ -673,6 +672,11 @@ mod tests {
         assert_eq!(sent, Some(json!({"wiki_branch": "pages"})));
         assert!(said.err.contains("--default-branch main"), "{}", said.err);
 
+        // Another branch is made the default first, and then the HEAD is pointed at the wiki's.
+        let both = ["--wiki-branch", "main", "--default-branch", "other"];
+        let said = refused(&both, json!({"has_wiki_contents": true, "wiki_branch": "pages"}));
+        assert!(said.contains("HEAD of o/r"), "{said}");
+
         // Nothing moves for an empty repository, nor where the default branch has that name.
         for before in [
             json!({"has_wiki_contents": true, "empty": true}),
@@ -681,6 +685,22 @@ mod tests {
             let (said, sent) = edit(&argv, before, after());
             said.result.unwrap();
             assert_eq!((sent, said.err.as_str()), (Some(json!({"wiki_branch": "pages"})), ""));
+        }
+    }
+
+    /// Bug this prevents: a password in the address of a tracker printed by --debug.
+    #[test]
+    fn a_password_in_an_address_is_never_shown() {
+        for more in ["--debug", "--dry-run"] {
+            let argv = ["--external-tracker", "https://me:s3cret@bugs.test", more];
+            let (said, _) = edit(&argv, json!({}), json!({}));
+            let error = said.result.map_or_else(
+                |e| forgejo_core::error::render::render(&e, Default::default()),
+                |()| String::new(),
+            );
+            let all = format!("{}{}{error}", said.out, said.err);
+            assert!(!all.contains("s3cret"), "{more}: {all}");
+            assert!(more == "--dry-run" || all.contains("sets external_tracker"), "{all}");
         }
     }
 

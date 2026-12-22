@@ -257,7 +257,7 @@ pub async fn run(
             .await
             .map_err(|e| settings::halfway(e, &sending))?,
     };
-    if head_moves {
+    if head_moves && body.wiki_branch.as_ref() != Some(&repo.default_branch) {
         support::warn(&settings::how_to_restore_head(&slug, &repo.default_branch));
     }
     let ended = applied::check(&slug, body, before.as_ref(), &repo);
@@ -515,10 +515,11 @@ pub(crate) async fn patch_repo(
     slug: &RepoSlug,
     body: &EditRepoOption,
 ) -> Result<Repository> {
-    rt.trace(&format!(
-        "PATCH {slug} {}",
-        serde_json::to_string(body).unwrap_or_else(|e| format!("<unserialisable: {e}>"))
-    ));
+    // The names only: the address of a tracker, a wiki or a website may hold a password.
+    if let Ok(serde_json::Value::Object(fields)) = serde_json::to_value(body) {
+        let names: Vec<&str> = fields.keys().map(String::as_str).collect();
+        rt.trace(&format!("PATCH {slug} sets {}", names.join(", ")));
+    }
     api.repo().edit(&slug.owner, &slug.name, body).await
 }
 
