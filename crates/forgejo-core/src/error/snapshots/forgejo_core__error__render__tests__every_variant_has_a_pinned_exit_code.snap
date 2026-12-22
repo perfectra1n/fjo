@@ -44,6 +44,8 @@ InsufficientScope            4
 InsufficientScope            4
 InsufficientScope            4
 TwoFactorRequired            4
+BasicAuthRefused             4
+PasswordRequired             4
 SignatureNotAccepted         4
 SshSigning                   4
 SshSigning                   4

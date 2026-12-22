@@ -78,7 +78,7 @@ use std::borrow::Cow;
 
 use http::HeaderMap;
 
-use super::{ErrorKind, FieldError, Resource};
+use super::{BasicRefusal, ErrorKind, FieldError, Resource};
 use crate::http::redact;
 use crate::types::RepoSlug;
 use crate::types::scope::{Access, Scope};
@@ -115,6 +115,29 @@ pub enum Presented {
     /// The signature of an SSH key. Forgejo treats one it does not accept as nothing, so a `401`
     /// is all that says so.
     Signature,
+    /// A login and password, with a two-factor code or without. A `401` is about them, never
+    /// about a token.
+    Password { with_otp: bool },
+}
+
+/// What Forgejo's 401 to a login and password is about, by its message
+/// (`services/auth/method/basic.go`). One 401 can join the refusals of several methods, so the
+/// words are looked for anywhere in it.
+fn password_refused(msg: &str, with_otp: bool, host: String) -> ErrorKind {
+    let m = msg.to_ascii_lowercase();
+    let reason = if m.contains("basic authorization is not allowed while") {
+        BasicRefusal::SecurityKeyEnrolled
+    } else if m.contains("invalid provided otp") {
+        if !with_otp {
+            return ErrorKind::TwoFactorRequired { host };
+        }
+        BasicRefusal::InvalidOtp
+    } else if m.contains("basic authentication by username & password is disabled") {
+        BasicRefusal::Disabled
+    } else {
+        BasicRefusal::NotAccepted
+    };
+    ErrorKind::BasicAuthRefused { host, reason, server_message: non_empty(msg) }
 }
 
 /// Everything classification needs that is not in the response itself.
@@ -391,6 +414,15 @@ pub fn classify(status: u16, headers: &HeaderMap, body: &[u8], ctx: &ClassifyCtx
         },
 
         401 => {
+            if let Presented::Password { with_otp } = ctx.presented {
+                return password_refused(&msg, with_otp, ctx.host.clone());
+            }
+            // `reqBasicAuth`: said to a token however good it is.
+            if ctx.presented != Presented::Nothing
+                && msg.eq_ignore_ascii_case("auth method not allowed")
+            {
+                return ErrorKind::PasswordRequired { host: ctx.host.clone() };
+            }
             // A 2FA-enabled account using basic auth gets a 401 that says so. Treating it as a
             // rejected token would send the user to regenerate a perfectly good credential.
             if mentions_two_factor(&msg) {
@@ -399,7 +431,7 @@ pub fn classify(status: u16, headers: &HeaderMap, body: &[u8], ctx: &ClassifyCtx
             let host = ctx.host.clone();
             match ctx.presented {
                 Presented::Nothing => ErrorKind::NotAuthenticated { host },
-                Presented::Token => ErrorKind::TokenRejected {
+                Presented::Token | Presented::Password { .. } => ErrorKind::TokenRejected {
                     host,
                     login: ctx.login.clone(),
                     settings_url: ctx.settings_url.clone(),
@@ -1189,6 +1221,51 @@ mod tests {
             classify(401, &json(), body, &ctx()),
             ErrorKind::TwoFactorRequired { .. }
         ));
+    }
+
+    /// Bug this prevents: a password that is refused reported as a rejected token, whose advice
+    /// (make a new one) is no way out; a code being asked for reported as one refused, or the
+    /// other way round, since Forgejo says the same of both; and a login that holds "otp"
+    /// (`hotpink`) told that it needs a code.
+    #[test]
+    fn a_refused_password_says_what_was_refused() {
+        use BasicRefusal::*;
+        let refused = |with_otp, message: &str| {
+            let c = ClassifyCtx { presented: Presented::Password { with_otp }, ..ctx() };
+            let body = serde_json::json!({ "message": message }).to_string();
+            classify(401, &json(), body.as_bytes(), &c)
+        };
+        for (message, want) in [
+            (
+                "Basic authorization is not allowed while having security keys enrolled",
+                SecurityKeyEnrolled,
+            ),
+            ("invalid provided OTP", InvalidOtp),
+            ("basic authentication by username & password is disabled", Disabled),
+            ("user's password is invalid [uid: 3, name: hotpink]", NotAccepted),
+            // Several methods' refusals joined, each on its line.
+            ("access token does not exist\ninvalid provided OTP", InvalidOtp),
+        ] {
+            let kind = refused(true, message);
+            let ErrorKind::BasicAuthRefused { reason, server_message, .. } = kind else {
+                panic!("{message}: {kind:?}")
+            };
+            assert_eq!(reason, want, "{message}");
+            assert_eq!(server_message.as_deref(), Some(message));
+        }
+        let asked = refused(false, "invalid provided OTP");
+        assert!(matches!(asked, ErrorKind::TwoFactorRequired { .. }), "{asked:?}");
+    }
+
+    /// Bug this prevents: a good token called rejected because the route (`/users/{u}/tokens`)
+    /// takes a password alone. `reqBasicAuth` answers it 401, like a token that is wrong.
+    #[test]
+    fn a_route_that_takes_a_password_does_not_reject_the_token() {
+        for presented in [Presented::Token, Presented::Signature] {
+            let c = ClassifyCtx { presented, ..ctx() };
+            let kind = classify(401, &json(), br#"{"message":"auth method not allowed"}"#, &c);
+            assert!(matches!(kind, ErrorKind::PasswordRequired { .. }), "{kind:?}");
+        }
     }
 
     /// When the server names the scope, use its answer rather than our inference.

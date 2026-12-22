@@ -467,6 +467,106 @@ fn logout_removes_the_token_from_disk_and_says_the_environment_still_has_one() {
     no_token_anywhere(&status, &inst.token, "fjo auth status with a token in the environment");
 }
 
+/// Run `fjo` with `stdin` piped in and this test's configuration, the way [`Instance::fjo_env`]
+/// runs it otherwise. For the commands that read a password from a pipe.
+fn fjo_stdin(inst: &fjo_itest::Instance, env: &[(&str, &str)], stdin: &str, args: &[&str]) -> Run {
+    use std::io::Write as _;
+    use std::process::Stdio;
+    let mut cmd = Command::new(fjo_itest::fjo_bin());
+    cmd.args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    for (k, v) in inst.child_env() {
+        cmd.env(k, v);
+    }
+    for k in fjo_itest::Instance::HOSTILE_ENV {
+        cmd.env_remove(k);
+    }
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn().expect("the fjo binary should be executable");
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin was piped")
+        .write_all(stdin.as_bytes())
+        .expect("writing to fjo's stdin");
+    let out = child.wait_with_output().expect("fjo should finish");
+    Run {
+        code: out.status.code(),
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+    }
+}
+
+/// `--with-password --create-token` against the server that decides: a password becomes a stored
+/// token with the scopes asked for plus `read:user`, made for the account's login when an email
+/// address signed in, and a wrong password is said to be one.
+#[test]
+fn a_password_mints_a_working_scoped_token() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["auth login", "auth status"], hits: ["userCreateToken", "userGetCurrent"]);
+
+    let name = format!("minter{}", std::process::id());
+    let password = "fjo-itest-minter-3";
+    let (code, body) = inst.api(
+        "POST",
+        "admin/users",
+        Some(&format!(
+            r#"{{"username":"{name}","email":"{name}@example.invalid","password":"{password}","must_change_password":false}}"#
+        )),
+    );
+    assert!((200..300).contains(&code) || code == 422, "could not create {name}: {code}: {body}");
+
+    let cfg = Config::new("mint");
+    let mut env = cfg.env();
+    // Nothing but the minted token may authenticate what follows.
+    env.push(("FJO_TOKEN", ""));
+    let login = |user: &str, password: &str, extra: &[&str]| {
+        let mut args = vec!["auth", "login", "--host", inst.base_url.as_str()];
+        args.extend(["--with-password", "--create-token", "--login", user]);
+        args.extend_from_slice(extra);
+        fjo_stdin(inst, &env, &format!("{password}\n"), &args)
+    };
+
+    let wrong = login(&name, "not-the-password", &[]);
+    wrong.assert_code(4, "fjo auth login --create-token with a wrong password");
+    wrong.assert_says("did not accept the login and password");
+
+    let first = login(&name, password, &["--scope", "read:repository", "--token-name", "ci"]);
+    first.assert_ok("fjo auth login --with-password --create-token");
+    first.assert_says("read:user is added");
+    first.assert_says(&format!("as {name}"));
+    // The token is stored, never printed.
+    let made = inst.fjo_env(Path::new("."), &env, ["auth", "token"]);
+    made.assert_ok("fjo auth token");
+    no_token_anywhere(&first, made.stdout.trim(), "fjo auth login --create-token");
+
+    let status = inst.fjo_env(Path::new("."), &env, ["auth", "status", "--json", "login,scopes"]);
+    status.assert_ok("fjo auth status --json");
+    let row = &status.json()[0];
+    assert_eq!(row["login"].as_str(), Some(name.as_str()), "{row}");
+    assert_eq!(row["scopes"], serde_json::json!(["read:repository", "read:user"]), "{row}");
+    let write =
+        inst.fjo_env(Path::new("."), &env, ["api", "-X", "POST", "/user/repos", "-f", "name=x"]);
+    write.assert_code(4, "a write outside the token's scopes");
+    // The route takes no token, whatever its scopes, and that is not the token's fault.
+    login(&name, password, &[]).assert_ok("a token with the default scopes and name");
+    let another = format!("/users/{name}/tokens");
+    let refused =
+        inst.fjo_env(Path::new("."), &env, ["api", "-X", "POST", &another, "-f", "name=y"]);
+    refused.assert_code(4, "fjo api POST /users/{name}/tokens with a token");
+    refused.assert_says("takes a password for this");
+
+    let again = login(&name, password, &["--token-name", "ci"]);
+    again.assert_code(2, "a name the account has used");
+    again.assert_says("--token-name");
+
+    let by_email = login(&format!("{name}@example.invalid"), password, &[]);
+    by_email.assert_ok("fjo auth login --create-token --login <email>");
+    by_email.assert_says(&format!("saved as {name}"));
+    inst.api("DELETE", &format!("admin/users/{name}?purge=true"), None);
+}
+
 /// The claim `--header` and `config set headers` make: the header reaches the server, on every
 /// request, from the setting alone.
 ///

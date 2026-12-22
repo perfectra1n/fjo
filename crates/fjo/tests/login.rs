@@ -507,3 +507,177 @@ fn a_signing_login_has_no_token_to_hand_out() {
     assert!(server.take().is_empty(), "nothing goes out as nobody's");
     cmd(dir.path()).args(["config", "list"]).assert().success();
 }
+
+// ------------------------------------------------------------------------ a token by a password
+
+/// An instance, at the root and under `/forge`, that makes tokens as Forgejo does: for `ada`'s
+/// password alone, with her two-factor `code` when she has one, and never for a token.
+fn token_maker(code: Option<&'static str>) -> Server {
+    Server::start(move |asked| {
+        let no = |message: &str| Answer(401, Vec::new(), format!(r#"{{"message":"{message}"}}"#));
+        let auth = asked.header("authorization").unwrap_or_default();
+        // `ada:hunter2` and `ada@example.org:hunter2`.
+        let known = ["Basic YWRhOmh1bnRlcjI=", "Basic YWRhQGV4YW1wbGUub3JnOmh1bnRlcjI="];
+        if auth.starts_with("Basic ") {
+            if !known.contains(&auth) {
+                return no("user's password is invalid [uid: 1, name: ada]");
+            }
+            if code.is_some() && asked.header("x-forgejo-otp") != code {
+                return no("invalid provided OTP");
+            }
+        }
+        match (asked.method.as_str(), asked.path.trim_start_matches("/forge")) {
+            ("GET", "/api/v1/user") if !auth.is_empty() => Answer::user("ada"),
+            ("POST", "/api/v1/users/ada/tokens") if !auth.starts_with("Basic ") => {
+                no("auth method not allowed")
+            }
+            ("POST", "/api/v1/users/ada/tokens") if asked.body.contains("taken") => Answer(
+                400,
+                Vec::new(),
+                r#"{"message":"access token name has been used already"}"#.into(),
+            ),
+            ("POST", "/api/v1/users/ada/tokens") => {
+                Answer(201, Vec::new(), r#"{"id":7,"name":"n","sha1":"made-token"}"#.into())
+            }
+            _ => Answer(404, Vec::new(), r#"{"message":"no"}"#.into()),
+        }
+    })
+}
+
+/// Bug this prevents: the password sent anywhere but to the instance being logged in to, or with
+/// anything after the token is made; the password or the token printed (`--debug` included), or
+/// the password saved.
+#[test]
+fn a_password_makes_a_token_and_goes_nowhere_else() {
+    let server = token_maker(Some("123456"));
+    let other = Server::of("ada");
+    let dir = tmp();
+    // Another instance is saved, active, and on the same host name.
+    cmd(dir.path())
+        .args(["auth", "login", "--host", &other.base, "--with-token"])
+        .write_stdin("tok\n")
+        .assert()
+        .success();
+    other.take();
+
+    let host = format!("{}/forge", server.base);
+    let out = cmd(dir.path())
+        .args(["auth", "login", "--host", &host, "--with-password", "--create-token"])
+        // The account's address signs in as well; the token is made and saved for its login.
+        .args(["--login", "ada@example.org", "--otp", "123456", "--debug"])
+        .args(["--scope", "write:repository", "--token-name", "ci"])
+        .write_stdin("hunter2\n")
+        .output()
+        .unwrap();
+    let said =
+        format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success(), "{said}");
+    let basic = "YWRhQGV4YW1wbGUub3JnOmh1bnRlcjI=";
+    for secret in ["hunter2", "made-token", "123456", basic] {
+        assert!(!said.contains(secret), "{secret} was printed: {said}");
+    }
+    assert!(said.contains("as ada") && said.contains("saved as ada"), "{said}");
+    assert!(said.contains("read:user is added") && said.contains("named ci"), "{said}");
+
+    let asked = server.take();
+    assert!(asked.iter().all(|a| a.path.starts_with("/forge/api/v1/")), "{asked:?}");
+    let body = &asked.iter().find(|a| a.method == "POST").expect("a token made").body;
+    assert_eq!(body, r#"{"name":"ci","scopes":["write:repository","read:user"]}"#);
+    let last = asked.last().unwrap();
+    assert_eq!(last.header("authorization"), Some("token made-token"), "checked with the token");
+    assert!(!last.whole().contains(basic) && !last.whole().contains("123456"), "{last:?}");
+    assert!(other.take().is_empty());
+
+    let saved = hosts_toml(dir.path());
+    assert!(saved.contains("made-token") && !saved.contains("hunter2"), "{saved}");
+    assert!(saved.contains("read:user") && !saved.contains("ada@example.org"), "{saved}");
+}
+
+/// Bug this prevents: a refused password sent on (or again), a token already made made again,
+/// and a refusal reported as a token's, with advice to make the one the account cannot.
+#[test]
+fn a_password_that_makes_no_token_says_why_and_saves_nothing() {
+    let dir = tmp();
+    let login = |server: &Server, extra: &[&str], password: &str| {
+        cmd(dir.path())
+            .args(["auth", "login", "--host", &server.base, "--with-password", "--create-token"])
+            .args(["--login", "ada"])
+            .args(extra)
+            .write_stdin(format!("{password}\n"))
+            .assert()
+    };
+    let server = token_maker(None);
+    login(&server, &[], "wrong")
+        .code(4)
+        .stderr(contains("did not accept the login and password"))
+        .stderr(contains("wrong").not());
+    assert_eq!(server.take().len(), 1, "a refused password is not sent again");
+    login(&server, &["--token-name", "taken"], "hunter2").code(2).stderr(contains("--token-name"));
+
+    let two_factors = token_maker(Some("123456"));
+    login(&two_factors, &[], "hunter2").code(2).stderr(contains("--otp"));
+    login(&two_factors, &["--otp", "000000"], "hunter2")
+        .code(4)
+        .stderr(contains("did not accept the two-factor code"));
+    assert!(two_factors.take().iter().all(|a| a.method == "GET"), "no token was made");
+    assert!(!dir.path().join("hosts.toml").exists());
+
+    // Made, and then not checkable: it is on the account, so it is said where to delete it.
+    let broken = Server::start(|asked| match asked.header("authorization") {
+        Some(auth) if auth.starts_with("token ") => Answer(403, Vec::new(), "{}".into()),
+        _ if asked.method == "POST" => Answer(201, Vec::new(), r#"{"sha1":"made-token"}"#.into()),
+        _ => Answer::user("ada"),
+    });
+    login(&broken, &["--token-name", "ci"], "hunter2")
+        .failure()
+        .stderr(contains("the token ci was made"))
+        .stderr(contains("/user/settings/applications"))
+        .stderr(contains("made-token").not());
+    assert!(!dir.path().join("hosts.toml").exists());
+}
+
+/// Bug this prevents: a flag that means nothing alone ignored, or `--scope`, the spelling `user
+/// token create` has, refused or dropping what `--scopes` named.
+#[test]
+fn create_token_wants_a_password_and_takes_either_spelling_of_scopes() {
+    let server = token_maker(None);
+    let dir = tmp();
+    let login = |args: &[&str]| {
+        cmd(dir.path())
+            .args(["auth", "login", "--host", &server.base])
+            .args(args)
+            .write_stdin("hunter2\n")
+            .assert()
+    };
+    login(&["--create-token"]).code(2).stderr(contains("--with-password"));
+    login(&["--with-password", "--create-token"]).code(2).stderr(contains("--login"));
+    let by_password = ["--with-password", "--create-token", "--login", "ada"];
+    login(&[&by_password[..], &["--token-name", " "]].concat()).code(2);
+    assert!(server.take().is_empty());
+
+    login(&[&by_password[..], &["--scope", "read:user", "--scopes", "read:issue,all"]].concat())
+        .success();
+    let asked = server.take();
+    let body = &asked.iter().find(|a| a.method == "POST").unwrap().body;
+    assert!(body.contains(r#"["read:user","read:issue","all"]"#), "{body}");
+    login(&by_password).success().stderr(contains("no --scopes given; the token gets write:"));
+}
+
+/// Bug this prevents: a good token called rejected because Forgejo takes only a password for
+/// the route, which sends its owner to make another.
+#[test]
+fn a_route_that_takes_a_password_leaves_the_token_its_good_name() {
+    let server = token_maker(None);
+    let dir = tmp();
+    cmd(dir.path())
+        .args(["auth", "login", "--host", &server.base, "--with-token"])
+        .write_stdin("tok\n")
+        .assert()
+        .success();
+    cmd(dir.path())
+        .args(["api", "-X", "POST", "users/ada/tokens", "-f", "name=x"])
+        .assert()
+        .code(4)
+        .stderr(contains("takes a password for this"))
+        .stderr(contains("rejected").not());
+}

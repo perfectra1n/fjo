@@ -263,6 +263,8 @@ fn transport_retryable(kind: &ErrorKind) -> bool {
         | TwoFactorRequired { .. }
         | SignatureNotAccepted { .. }
         | SshSigning { .. }
+        | BasicAuthRefused { .. }
+        | PasswordRequired { .. }
         | KeyringUnavailable { .. }
         | CredFilePermissions { .. }
         | Warning { .. }

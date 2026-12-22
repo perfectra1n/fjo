@@ -1168,7 +1168,7 @@ impl Client {
             host: self.inner.host.clone(),
             method: req.method.to_string(),
             path: req.path.clone(),
-            presented: self.inner.creds.auth.presented(),
+            presented: self.inner.creds.presented(),
             login: self.inner.login.clone(),
             // Filled immediately below from the operation identity the request carries.
             needed_scope: Vec::new(),

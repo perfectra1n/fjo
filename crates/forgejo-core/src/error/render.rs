@@ -27,10 +27,10 @@ use anstyle::{AnsiColor, Style};
 
 use super::read_back::{ReadBack, read_back};
 use super::{
-    AgitRemedy, Attempt, CallbackFailure, CredentialKind, Error, ErrorKind, FailedCheck, FailedRun,
-    FetchFailure, FieldError, KeyringCause, Phase, Proof, RedirectRefusal, RemoteCandidate,
-    RequestCtx, Resource, SignFailure, StepFailure, TargetsPhase, TlsProblem, TokenSource,
-    UpgradeProblem, WarningFix, WebAnswer,
+    AgitRemedy, Attempt, BasicRefusal, CallbackFailure, CredentialKind, Error, ErrorKind,
+    FailedCheck, FailedRun, FetchFailure, FieldError, KeyringCause, Phase, Proof, RedirectRefusal,
+    RemoteCandidate, RequestCtx, Resource, SignFailure, StepFailure, TargetsPhase, TlsProblem,
+    TokenSource, UpgradeProblem, WarningFix, WebAnswer,
 };
 use crate::config::{HostFlag, InstanceKey};
 use crate::context::git::RedirectsOff;
@@ -547,6 +547,23 @@ pub fn headline(kind: &ErrorKind) -> String {
         TokenRejected { host, .. } => format!("{host} refused your token (HTTP 401)"),
         InsufficientScope { .. } => "token is missing a required scope (HTTP 403)".to_owned(),
         TwoFactorRequired { host } => format!("{host} requires a two-factor code"),
+        PasswordRequired { host } => {
+            format!("{host} takes a password for this, not a token (HTTP 401)")
+        }
+        BasicAuthRefused { host, reason, .. } => match reason {
+            BasicRefusal::SecurityKeyEnrolled => {
+                format!("{host} takes no password for an account with a security key (HTTP 401)")
+            }
+            BasicRefusal::InvalidOtp => {
+                format!("{host} did not accept the two-factor code (HTTP 401)")
+            }
+            BasicRefusal::Disabled => {
+                format!("{host} takes no password on its API (HTTP 401)")
+            }
+            BasicRefusal::NotAccepted => {
+                format!("{host} did not accept the login and password (HTTP 401)")
+            }
+        },
         SignatureNotAccepted { host, .. } => {
             format!("{host} did not accept the signature of your SSH key (HTTP 401)")
         }
@@ -864,6 +881,8 @@ fn credential_relevant(kind: &ErrorKind) -> bool {
             | NotAuthenticated { .. }
             | TwoFactorRequired { .. }
             | SignatureNotAccepted { .. }
+            | BasicAuthRefused { .. }
+            | PasswordRequired { .. }
             | Forbidden { .. }
             | RepoNotFound { .. }
             | OauthStateMismatch { .. }
@@ -2189,6 +2208,42 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(Line::note(
                 "Forgejo scopes use read:<area> and write:<area>.",
             )),
+
+        PasswordRequired { host } => a.fact("host", host).todo(Line::text(
+            "your login is fine. Forgejo takes only the account's password for access tokens; \
+             the user token commands ask for it:",
+        ))
+        .todo(Line::step(1, "fjo user token --help")),
+
+        BasicAuthRefused { host, reason, server_message } => {
+            let a = a
+                .fact("host", host)
+                .fact("server says", server_message.as_deref().unwrap_or_default());
+            let (first, a) = match reason {
+                BasicRefusal::InvalidOtp => {
+                    return a.todo(Line::text(
+                        "a code lasts 30 seconds: run it again with the current one in --otp.",
+                    ));
+                }
+                BasicRefusal::NotAccepted => (
+                    2,
+                    a.todo(Line::text(
+                        "1. check the login (or the account's email address) and the password",
+                    ).hang(3)),
+                ),
+                BasicRefusal::SecurityKeyEnrolled | BasicRefusal::Disabled => {
+                    (1, a.todo(Line::text("log in another way:")))
+                }
+            };
+            a.todo(
+                Line::step(first, sign_in(ctx, host).flag("--web")).and_text("  (in your browser)"),
+            )
+            .todo(
+                Line::text(format!("{}. or create a token at ", first + 1))
+                    .and_url(settings_hint(ctx))
+                    .hang(3),
+            )
+        }
 
         SignatureNotAccepted { host, login } => a
             .fact("host", host)
@@ -3721,6 +3776,8 @@ mod tests {
             OauthEntropyUnavailable { .. } => "OauthEntropyUnavailable",
             InsufficientScope { .. } => "InsufficientScope",
             TwoFactorRequired { .. } => "TwoFactorRequired",
+            BasicAuthRefused { .. } => "BasicAuthRefused",
+            PasswordRequired { .. } => "PasswordRequired",
             SignatureNotAccepted { .. } => "SignatureNotAccepted",
             SshSigning { .. } => "SshSigning",
             KeyringUnavailable { .. } => "KeyringUnavailable",
@@ -4042,6 +4099,12 @@ mod tests {
                 settings_url: "https://git.example.org/user/settings/applications".into(),
             },
             TwoFactorRequired { host: "git.example.org".into() },
+            BasicAuthRefused {
+                host: "git.example.org".into(),
+                reason: BasicRefusal::NotAccepted,
+                server_message: None,
+            },
+            PasswordRequired { host: "git.example.org".into() },
             SignatureNotAccepted { host: "git.example.org".into(), login: Some("perf3ct".into()) },
             SshSigning {
                 host: "git.example.org".into(),
@@ -5678,6 +5741,34 @@ mod tests {
         }
     }
 
+    /// Each refusal of a password with its own way out, none of them a new password or token when
+    /// the account can have neither.
+    #[test]
+    fn a_refused_password_says_what_to_do_instead() {
+        let host = || "git.example.org".to_owned();
+        let refused = |reason, says: Option<&str>| ErrorKind::BasicAuthRefused {
+            host: host(),
+            reason,
+            server_message: says.map(str::to_owned),
+        };
+        let kinds = [
+            refused(BasicRefusal::NotAccepted, Some("user is not allowed login [name: ada]")),
+            refused(BasicRefusal::InvalidOtp, None),
+            refused(BasicRefusal::SecurityKeyEnrolled, None),
+            refused(BasicRefusal::Disabled, None),
+            ErrorKind::PasswordRequired { host: host() },
+        ];
+        let ctx = || RequestCtx {
+            web_root: Some("https://git.example.org".into()),
+            ..RequestCtx::default()
+        };
+        let out: Vec<String> = kinds
+            .into_iter()
+            .map(|k| render(&Error { kind: Box::new(k), ctx: Box::new(ctx()) }, Color::Never))
+            .collect();
+        insta::assert_snapshot!(out.join("\n"));
+    }
+
     /// Bug this prevents: a signing login told to make a token, or to give one a scope, or a
     /// remedy that does not paste.
     #[test]
@@ -6592,6 +6683,7 @@ mod tests {
     const HOST_FREE: &[&str] = &[
         "fjo auth ",
         "fjo --help",
+        "fjo user token --help",
         "fjo raw search",
         "fjo repo set-default",
         "fjo alias ",

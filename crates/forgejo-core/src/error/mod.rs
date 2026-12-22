@@ -252,6 +252,8 @@ impl std::error::Error for Error {
             | TwoFactorRequired { .. }
             | SignatureNotAccepted { .. }
             | SshSigning { .. }
+            | BasicAuthRefused { .. }
+            | PasswordRequired { .. }
             | KeyringUnavailable { .. }
             | CredFilePermissions { .. }
             | Warning { .. }
@@ -494,6 +496,20 @@ pub enum CredentialKind {
     Oauth2,
     /// No token at all: each API request is signed with an SSH key.
     SshSignature,
+}
+
+/// Why Forgejo did not accept a login and password (`services/auth/method/basic.go`). A code
+/// refused when none was sent is one being asked for: [`ErrorKind::TwoFactorRequired`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BasicRefusal {
+    /// The account has a security key, and then no password signs in to the API.
+    SecurityKeyEnrolled,
+    /// The two-factor code.
+    InvalidOtp,
+    /// The instance takes no password on its API (`ENABLE_BASIC_AUTHENTICATION = false`).
+    Disabled,
+    /// The login, the password, or an account that may not sign in: Forgejo's message says which.
+    NotAccepted,
 }
 
 /// Why a request could not be signed with an SSH key: a local problem, found before or while
@@ -1099,6 +1115,17 @@ pub enum ErrorKind {
     TwoFactorRequired {
         host: String,
     },
+    /// A login and password were not accepted for a request that takes nothing else.
+    BasicAuthRefused {
+        host: String,
+        reason: BasicRefusal,
+        server_message: Option<String>,
+    },
+    /// A request that takes a login and password was sent with a token or a signature, which may
+    /// be as good as ever.
+    PasswordRequired {
+        host: String,
+    },
     /// A request signed with the login's SSH key was answered as nobody's: Forgejo did not take
     /// the signature, which it says in no other way.
     SignatureNotAccepted {
@@ -1666,6 +1693,8 @@ impl ErrorKind {
             | TwoFactorRequired { .. }
             | SignatureNotAccepted { .. }
             | SshSigning { .. }
+            | BasicAuthRefused { .. }
+            | PasswordRequired { .. }
             | NoHostConfigured
             | UnknownHost { .. }
             | OauthNotSupported { .. }
@@ -1848,6 +1877,8 @@ impl ErrorKind {
             | TwoFactorRequired { .. }
             | SignatureNotAccepted { .. }
             | SshSigning { .. }
+            | BasicAuthRefused { .. }
+            | PasswordRequired { .. }
             | NoHostConfigured
             | UnknownHost { .. }
             | JobTokenElsewhere { .. }

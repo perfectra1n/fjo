@@ -118,10 +118,11 @@ impl Auth {
     }
 
     /// What a `401` to a request with this credential is about.
-    pub(crate) fn presented(&self) -> Presented {
+    fn presented(&self, with_otp: bool) -> Presented {
         match self {
             Auth::None => Presented::Nothing,
-            Auth::Token(_) | Auth::Bearer(_) | Auth::Basic { .. } => Presented::Token,
+            Auth::Token(_) | Auth::Bearer(_) => Presented::Token,
+            Auth::Basic { .. } => Presented::Password { with_otp },
             Auth::Signed(_) => Presented::Signature,
         }
     }
@@ -215,6 +216,11 @@ impl Credentials {
     pub fn with_sudo_style(mut self, style: SudoStyle) -> Self {
         self.sudo_style = style;
         self
+    }
+
+    /// What a `401` to a request with these is about.
+    pub(crate) fn presented(&self) -> Presented {
+        self.auth.presented(self.otp.is_some())
     }
 
     pub fn with_otp(mut self, code: impl Into<String>) -> Self {

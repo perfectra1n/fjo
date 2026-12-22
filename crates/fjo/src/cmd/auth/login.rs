@@ -9,8 +9,10 @@ use forgejo_core::error::render::Command;
 use forgejo_core::error::{ErrorKind, Proof, Result, TokenSource, WarningFix};
 use forgejo_core::http::Connection;
 use forgejo_core::types::Scope;
+use secrecy::{ExposeSecret, SecretString};
 
 use super::common::{self, Setup};
+use super::mint::{self, TokenName};
 use super::ssh_login::{self, AgentChoice};
 use super::{web_login, web_password};
 use crate::args::Refusal;
@@ -46,8 +48,10 @@ pub struct Args {
     pub insecure_storage: bool,
 
     /// Scopes the token was created with, recorded so a 403 can say what it has
-    #[arg(long, value_name = "SCOPES", value_delimiter = ',')]
-    pub scopes: Vec<String>,
+    ///
+    /// With --create-token, the scopes the token gets.
+    #[arg(long, visible_alias = "scope", value_name = "SCOPES", value_delimiter = ',')]
+    pub scopes: Vec<Scope>,
 
     // Long-only on purpose, and not a doc comment because this is a note to the next person
     // editing this file rather than to a user reading --help. Every other `-w` in fjo means
@@ -63,6 +67,14 @@ pub struct Args {
     /// this is the only way to reach the features it never gave an API.
     #[arg(long, conflicts_with_all = ["with_token", "token", "web"])]
     pub with_password: bool,
+
+    /// With --with-password, make an API token and store it instead of a web session
+    #[arg(long, requires = "with_password")]
+    pub create_token: bool,
+
+    /// The name --create-token gives the token (default: fjo, this machine's name and the time)
+    #[arg(long, value_name = "NAME", requires = "create_token")]
+    pub token_name: Option<TokenName>,
 
     /// Sign API requests with this ed25519 private key instead of sending a token
     #[arg(
@@ -136,6 +148,13 @@ not expire, which is what CI should use.
   fjo auth login --host git.example.org --web --no-browser
   fjo auth login --host git.example.org --with-token < token.txt
   echo $TOKEN | fjo auth login --host git.example.org --with-token
+
+With --with-password --create-token, fjo signs in with your password (and --otp
+code), makes an API token and stores it like a pasted one. --scopes chooses what
+it may do; without it, write on every area but admin.
+
+  printf '%s' \"$PASS\" | fjo auth login --host git.example.org --login bot \\
+      --with-password --create-token --scopes write:repository
 
 With --ssh-key or --ssh-agent-key there is no token: fjo signs every API request
 with an SSH key that is on your account (ed25519; RSA through ssh-agent only).
@@ -211,7 +230,7 @@ pub(super) struct Target {
     pub(super) key: HostKey,
     pub(super) url: String,
     /// Where a token is created, for the paste prompt's hint.
-    settings_url: String,
+    pub(super) settings_url: String,
     pub(super) interactive: bool,
     pub(super) connection: Connection,
 }
@@ -224,6 +243,10 @@ fn login_with(
     term: Term,
     target: Target,
 ) -> Result<()> {
+    if args.create_token {
+        return mint::run(globals, args, setup, &target);
+    }
+
     if args.with_password {
         if !args.scopes.is_empty() {
             support::note(
@@ -286,7 +309,8 @@ fn login_with(
     }
 
     let token = read_token(args, &target.settings_url, target.interactive, &term)?;
-    store_token(globals, args, setup, &target, &token)
+    let scopes = args.scopes.clone();
+    store_token(globals, args, setup, &target, &token.into(), scopes, globals.login.as_deref())
 }
 
 /// `--ca-file`, `--client-cert`, `--client-key` and `--header` onto `key`'s entry, validated the
@@ -341,29 +365,35 @@ fn host_input(globals: &GlobalOpts, interactive: bool) -> Result<String> {
     }
 }
 
-/// Verify `token` against the server, then file it under the account it authenticates as.
-fn store_token(
+/// Verify `token` against the server, then file it, with its `scopes`, under the account it
+/// authenticates as; `asked` is the account it was meant to be for, if one was named.
+pub(super) fn store_token(
     globals: &GlobalOpts,
     args: &Args,
     mut setup: Setup,
     target: &Target,
-    token: &str,
+    token: &SecretString,
+    scopes: Vec<Scope>,
+    asked: Option<&str>,
 ) -> Result<()> {
     let key = &target.key;
-    let scopes: Vec<Scope> = args.scopes.iter().map(|s| Scope::from(s.trim())).collect();
     crate::runtime::block_on(async move {
         let entry = HostEntry::from_input(&target.url)?;
-        let client =
-            common::client_for(&setup.hosts, &entry, token, TokenSource::Flag, &target.connection)?;
+        let client = common::client_for(
+            &setup.hosts,
+            &entry,
+            token.expose_secret(),
+            TokenSource::Flag,
+            &target.connection,
+        )?;
         // The one call that makes this command trustworthy.
         let me = common::whoami(&client).await?;
 
-        say_whose(globals.login.as_deref(), &me.login, key, Proof::Token);
+        say_whose(asked, &me.login, key, Proof::Token);
 
         let mut creds =
             setup.credentials(key, EnvSecrets::default()).insecure_storage(args.insecure_storage);
-        let source =
-            creds.store(&mut setup.hosts, key, &me.login, &token.into(), Grant::pat(scopes))?;
+        let source = creds.store(&mut setup.hosts, key, &me.login, token, Grant::pat(scopes))?;
 
         setup.hosts.set_active(key)?;
         setup.hosts.select_login(key, &me.login)?;
@@ -511,6 +541,8 @@ mod tests {
             scopes: Vec::new(),
             web: false,
             with_password: false,
+            create_token: false,
+            token_name: None,
             ssh_key: None,
             ssh_agent_key: None,
             no_browser: false,
