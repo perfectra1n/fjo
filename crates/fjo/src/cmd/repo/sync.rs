@@ -220,6 +220,9 @@ fn move_branch(git: &dyn GitCtx, remote: &str, branch: &BranchName, force: bool)
     if !here {
         return move_ref(git, branch, (old.as_deref(), &tip), &target, force);
     }
+    // git stops before a merge that is in progress for want of a clean tree, and to stash that
+    // would lose the merge.
+    tree_moves::refuse_amid(git, None)?;
     match tree_moves::fast_forward_to(git, branch.as_str(), &tip)? {
         Forwarded::Done => return Ok(format!("Fast-forwarded {branch} to {target}")),
         Forwarded::Uncommitted => {
@@ -233,7 +236,6 @@ fn move_branch(git: &dyn GitCtx, remote: &str, branch: &BranchName, force: bool)
     if !force {
         return Err(diverged(branch, &target, &["rebase", &target]));
     }
-    tree_moves::refuse_amid(git, None)?;
     // Refusing to throw away *uncommitted* work even under `-f`: the flag is about the branch's
     // history, and nobody types `-f` meaning "and also delete the file I am editing".
     let dirty = git.porcelain_status()?;
@@ -402,6 +404,40 @@ mod tests {
         let said = move_branch(&git, "upstream", &branch("main"), true).unwrap();
         assert_eq!(said, "main already has everything in upstream/main");
         assert!(!git.command_lines().iter().any(|l| l.starts_with("merge ")));
+    }
+
+    /// Bug this prevents: `git stash` advised in the middle of a merge, which loses what it was a
+    /// merge of.
+    #[test]
+    fn a_merge_in_progress_is_to_be_finished_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let here = dir.path().join("here");
+        std::fs::create_dir(&here).unwrap();
+        let sh = |args: &[&str]| {
+            let mut git = fjo_testenv::git();
+            git.current_dir(&here).args(["-c", "user.name=t", "-c", "user.email=t@example.org"]);
+            git.args(args).output().unwrap().status.success()
+        };
+        let commit = |text: &str| {
+            std::fs::write(here.join("f"), text).unwrap();
+            assert!(sh(&["add", "f"]) && sh(&["commit", "-q", "-m", text]));
+        };
+        assert!(sh(&["init", "-q", "--bare", "../up.git"]) && sh(&["init", "-q", "-b", "main"]));
+        assert!(sh(&["remote", "add", "origin", "../up.git"]));
+        commit("a");
+        assert!(sh(&["checkout", "-q", "-b", "side"]));
+        commit("side");
+        assert!(sh(&["checkout", "-q", "main"]));
+        commit("main");
+        // The remote is one further.
+        commit("on");
+        assert!(sh(&["push", "-q", "origin", "main"]) && sh(&["reset", "-q", "--hard", "HEAD~1"]));
+        assert!(!sh(&["merge", "-q", "side"]), "a conflict");
+        let git = forgejo_core::context::git::GitCli::in_dir(&here);
+        for force in [false, true] {
+            let e = move_branch(&git, "origin", &branch("main"), force).unwrap_err().to_string();
+            assert!(e.contains("a merge is in progress") && !e.contains("stash"), "{e}");
+        }
     }
 
     /// Bug this prevents: `repo sync` on the checked-out branch replacing an ignored file the
