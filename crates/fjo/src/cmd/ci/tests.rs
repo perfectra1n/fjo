@@ -1215,6 +1215,15 @@ async fn an_auth_failure_stops_the_reruns_and_keeps_the_ones_before_it() {
         let err =
             reruns.into_result(&resolved(None), None, None).expect_err("the second run's failure");
         assert_eq!(err.exit_code(), exit, "{status}: {err}");
+        // The rerun before it is said, and so is what is left.
+        let ErrorKind::PartlyDone { what, failed, retry, .. } = err.kind() else {
+            panic!("{status}: {err:?}")
+        };
+        assert_eq!(what, "job build of run 6442 was rerun", "{status}");
+        assert_eq!(failed[0].0, "rerun docs.yml (run 6445)", "{status}");
+        assert!(retry[0].to_string().starts_with("fjo ci rerun "), "{status}: {retry:?}");
+        let batch = err.ctx.batch.as_ref().expect("the runs not tried");
+        assert_eq!(batch.not_tried, ["lint.yml (run 6446)"], "{status}");
     }
 }
 

@@ -44,7 +44,7 @@ mod watch;
 use clap::{Args as ClapArgs, Subcommand};
 use forgejo_client::Api;
 use forgejo_core::error::render::Command;
-use forgejo_core::error::{Error, ErrorKind, Result, StepFailure, TargetsPhase};
+use forgejo_core::error::{Batch, Error, ErrorKind, Result, StepFailure, TargetsPhase};
 use forgejo_core::http::redact;
 use forgejo_core::types::{RepoRef, RepoSlug};
 use forgejo_model::ActionRun;
@@ -53,6 +53,7 @@ use crate::args::{ActionsOutcome, Verdict};
 use crate::cmd::run::{RUN_FIELDS, rerun_failed_jobs, warn_if_actions_disabled};
 use crate::cmd::run_ref::JobRef;
 use crate::cmd::support;
+use crate::cmd::support::steps::Steps;
 use crate::cmd::support::{Emit, FieldTable, Interval, Prepared};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
@@ -508,9 +509,11 @@ async fn rerun(
 pub(crate) struct Reruns {
     /// The runs with at least one job rerun.
     pub reran: usize,
-    /// What stopped the loop: a failure no other run would fare better against
+    /// Each job rerun, for the error of a rerun that stopped partway.
+    done: Steps,
+    /// What stopped the loop, and at which run: a failure no other run would fare better against
     /// ([`stops_the_reruns`]), after the reruns before it.
-    stopped: Option<Error>,
+    stopped: Option<(String, Error)>,
     /// How many failed runs were tried.
     tried: usize,
     /// Each run the server refused to rerun (fully), named, in order. Said nowhere as it
@@ -525,8 +528,9 @@ pub(crate) struct Reruns {
 
 impl Reruns {
     /// How many runs were rerun; or what stopped the loop; or the dry run's withheld write; or,
-    /// once every run was tried, the refusals: the only run tried refused is its own error, and
-    /// otherwise they are [`ErrorKind::TargetsFailed`] (naming each run, under the exit code they
+    /// once every run was tried, the refusals. What stopped the loop, or the only run tried
+    /// refusing, is [`ErrorKind::PartlyDone`] when some job had been rerun before it, and its own
+    /// error when none had; otherwise the refusals are [`ErrorKind::TargetsFailed`] (naming each run, under the exit code they
     /// share or 1, retried by `fjo ci rerun` for the same target), as the target executor reports
     /// one target or several.
     ///
@@ -537,25 +541,33 @@ impl Reruns {
         repo: Option<&RepoRef>,
         workflow: Option<&str>,
     ) -> Result<usize> {
-        if let Some(stopped) = self.stopped {
-            return Err(stopped);
-        }
+        // The runs' labels are not arguments `fjo ci rerun` takes; the command for the same
+        // target is the retry, as it reruns whatever is still failed and leaves the rest.
+        let retry = command("rerun", resolved, repo, workflow);
         let mut refused = self.refused;
+        if let Some((run, e)) = self.stopped {
+            let not_tried = e.ctx.batch.as_ref().map(|b| b.not_tried.clone()).unwrap_or_default();
+            // First, since its exit code is the command's.
+            let failed = std::iter::once((run, e)).chain(refused);
+            let failed = failed.map(|(run, e)| (format!("rerun {run}"), e)).collect();
+            return Err(match self.done.several(failed, [retry.into()]) {
+                Ok(e) => e.ending(Batch { failed: Vec::new(), not_tried }),
+                Err(mut alone) => alone.swap_remove(0).1,
+            });
+        }
         if refused.is_empty() {
             return self.withheld.map_or(Ok(self.reran), Err);
         }
         if self.tried == 1
-            && let Some((_, only)) = refused.pop()
+            && let Some((run, only)) = refused.pop()
         {
-            return Err(only);
+            return Err(self.done.failed(format!("rerun the rest of {run}"), only, [retry.into()]));
         }
-        // The runs' labels are not arguments `fjo ci rerun` takes; the command for the same
-        // target is the retry, as it reruns whatever is still failed and leaves the rest.
         Err(Error::new(ErrorKind::TargetsFailed {
             phase: TargetsPhase::Act,
             failed: refused.into_iter().map(|(run, e)| (run, StepFailure::from(&e))).collect(),
             total: self.tried,
-            retry: Some(command("rerun", resolved, repo, workflow)),
+            retry: Some(retry),
         }))
     }
 }
@@ -623,6 +635,9 @@ pub(crate) async fn rerun_failed(
             say(&format!("reran {} of {}", reran.join(", "), label(run)));
             reruns.reran += 1;
         }
+        for job in reran {
+            reruns.done.done(format!("job {job} of run {} was rerun", run.id));
+        }
         match error {
             None => {}
             // A dry run's withheld request was not refused; the report shows it.
@@ -630,11 +645,12 @@ pub(crate) async fn rerun_failed(
                 reruns.withheld.get_or_insert(e);
             }
             Some(e) if stops_the_reruns(&e) => {
-                let before: Vec<(String, StepFailure)> =
-                    reruns.refused.iter().map(|(l, e)| (l.clone(), StepFailure::from(e))).collect();
+                // After a rerun that worked, the error lists what was refused before this.
+                let before = reruns.refused.iter().filter(|_| reruns.reran == 0);
+                let before = before.map(|(l, e)| (l.clone(), StepFailure::from(e))).collect();
                 let rest: Vec<String> = failing[i + 1..].iter().map(|r| label(r)).collect();
                 let e = support::targets::stopped(&mut say, before, &rest, label(run), e);
-                reruns.stopped = Some(e);
+                reruns.stopped = Some((label(run), e));
                 break;
             }
             Some(e) => reruns.refused.push((label(run), e)),

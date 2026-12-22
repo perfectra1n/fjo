@@ -281,7 +281,7 @@ pub fn error_json(e: &Error) -> serde_json::Value {
                     body["request"] = request.as_str().into();
                 }
             }
-            Some((failed, None))
+            Some((failed, e.ctx.batch.as_ref().map(|b| &b.not_tried)))
         }
         (_, Some(batch)) => Some((&batch.failed, Some(&batch.not_tried))),
         (_, None) => None,
@@ -747,6 +747,14 @@ mod tests {
         assert_eq!(v["failed"], listed);
         assert_eq!(v["done"], serde_json::json!(["it was created", "clone it"]));
         assert!(v.get("status").is_none() && v.get("request").is_none(), "neither is the one: {v}");
+        assert_eq!(v["not_tried"], serde_json::json!([]));
+        let (what, not_tried) = ("1 is read".to_owned(), vec!["mark thread 3 read".to_owned()]);
+        let e = ErrorKind::PartlyDone { what, done: vec![], failed: failed.clone(), retry: vec![] };
+        let e = Error::new(e).ending(forgejo_core::error::Batch {
+            failed: Vec::new(),
+            not_tried: not_tried.clone(),
+        });
+        assert_eq!(error_json(&e)["error"]["not_tried"], serde_json::json!(not_tried));
 
         // The only failure is where a command's own is, too, for a program that reads that.
         let v = partly(failed[..1].to_vec());

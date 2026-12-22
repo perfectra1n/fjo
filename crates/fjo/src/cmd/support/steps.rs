@@ -46,17 +46,36 @@ impl Steps {
         let Some((what, done)) = self.done.split_first().filter(|_| self.reports(&e)) else {
             return e;
         };
-        // What `e` says to do names the instance, as it would have on its own.
-        let e = match crate::session::instance() {
+        let failed = vec![(step.into(), e)];
+        Self::partly(what.clone(), done.to_vec(), failed, retry.into_iter().collect())
+    }
+
+    /// The error of the command that ends with each of `failed` (`mark thread 4 read`) not done,
+    /// for steps that do not need one another. `failed` comes back when nothing was done either:
+    /// there is no partial change to report.
+    pub fn several(
+        &self,
+        failed: Vec<(String, Error)>,
+        retry: impl IntoIterator<Item = Carried>,
+    ) -> std::result::Result<Error, Vec<(String, Error)>> {
+        let Some((what, done)) = self.done.split_first() else { return Err(failed) };
+        Ok(Self::partly(what.clone(), done.to_vec(), failed, retry.into_iter().collect()))
+    }
+
+    fn partly(
+        what: String,
+        done: Vec<String>,
+        failed: Vec<(String, Error)>,
+        retry: Vec<Carried>,
+    ) -> Error {
+        // What each says to do names the instance, as it would have on its own.
+        let named = |e: Error| match crate::session::instance() {
             Some(instance) => e.on_instance(instance),
             None => e,
         };
-        Error::new(ErrorKind::PartlyDone {
-            what: what.clone(),
-            done: done.to_vec(),
-            failed: vec![(step.into(), StepFailure::with_remedy(&e))],
-            retry: retry.into_iter().collect(),
-        })
+        let failed =
+            failed.into_iter().map(|(step, e)| (step, StepFailure::with_remedy(&named(e))));
+        Error::new(ErrorKind::PartlyDone { what, done, failed: failed.collect(), retry })
     }
 }
 
