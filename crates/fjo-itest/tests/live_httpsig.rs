@@ -5,6 +5,8 @@
 //! key on a fresh account, logs in with it into a configuration directory of its own, and then lets
 //! the server say who the signed requests belong to.
 
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -130,8 +132,8 @@ fn an_ssh_key_signs_reads_and_writes() {
     let repo = format!("sig-test-{}", std::process::id());
     fjo(inst, &dir, &[], &["repo", "create", &repo, "--private"])
         .assert_ok("fjo repo create, signed");
-    // A renamed repository answers its old name with a redirect, and the request it leads to
-    // must be signed for its own path.
+    // A renamed repository answers its old name with a redirect, which is no request the user
+    // made: it is not signed, and the new name is said.
     let renamed = format!("{repo}-renamed");
     let (code, body) = inst.api(
         "PATCH",
@@ -141,7 +143,11 @@ fn an_ssh_key_signs_reads_and_writes() {
     assert!((200..300).contains(&code), "could not rename {repo}: {code}: {body}");
     let old = format!("{name}/{repo}");
     let view = fjo(inst, &dir, &[], &["repo", "view", &old, "--json", "name"]);
-    view.assert_ok("fjo repo view <old name>, signed, through the redirect");
+    assert_eq!(view.code, Some(1), "{}", view.stderr);
+    let new = format!("{name}/{renamed}");
+    view.assert_says(&format!("the repository is now called {new}"));
+    let view = fjo(inst, &dir, &[], &["repo", "view", &new, "--json", "name"]);
+    view.assert_ok("fjo repo view <new name>, signed");
     assert_eq!(view.json()["name"].as_str(), Some(renamed.as_str()), "{}", view.stdout);
 
     let me = fjo(inst, &dir, &[], &["api", "/user"]);
@@ -184,6 +190,95 @@ fn an_ssh_key_signs_reads_and_writes() {
     }
     let after = fjo(inst, &dir, &[], &["api", "/user"]);
     assert_eq!(after.code, Some(4), "a removed key must not authenticate: {}", after.stderr);
+
+    inst.api("DELETE", &format!("admin/users/{name}?purge=true"), None);
+}
+
+/// One HTTP request as its bytes: the head and the body.
+fn read_request(stream: &TcpStream) -> (String, Vec<u8>) {
+    let mut reader = BufReader::new(stream);
+    let mut head = String::new();
+    while !head.ends_with("\r\n\r\n") && reader.read_line(&mut head).is_ok_and(|n| n > 0) {}
+    let length = head
+        .lines()
+        .filter_map(|l| l.split_once(':'))
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+        .and_then(|(_, v)| v.trim().parse().ok())
+        .unwrap_or(0);
+    let mut body = vec![0; length];
+    reader.read_exact(&mut body).expect("the body");
+    (head, body)
+}
+
+/// Send `head` and `body` as they are to the instance at `to`, closing after; the whole answer.
+fn relay(to: &str, head: &str, body: &[u8]) -> String {
+    let mut stream = TcpStream::connect(to).expect("the instance");
+    let (first, rest) = head.split_once("\r\n").expect("a request line");
+    write!(stream, "{first}\r\nConnection: close\r\n{rest}").expect("the head");
+    stream.write_all(body).expect("the body");
+    let mut answer = Vec::new();
+    stream.read_to_end(&mut answer).expect("an answer");
+    String::from_utf8_lossy(&answer).into_owned()
+}
+
+/// What a server can do with a signature it was sent, when the same key is on another instance:
+/// everything `forgejo_core::http::sign` says it can, and no more. Forgejo compares neither the
+/// `Host` it signs with its own address nor the `Digest` with the body; the path, the query and
+/// the `Host` line itself have to stay. If this fails because Forgejo refuses the relayed request,
+/// the warning at login and `docs/gh-differences.md` can say less.
+#[test]
+fn a_signature_can_be_relayed_with_its_host_but_not_for_another_path() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["auth login", "repo create"], hits: ["userGetCurrent"]);
+    let dir = scratch();
+    let key = keygen(&dir, "id_ed25519", &["-t", "ed25519"]);
+    let name = account(inst, "r", &[&key]);
+    let instance = inst.base_url.trim_start_matches("http://").trim_end_matches('/').to_owned();
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
+    let other = listener.local_addr().expect("an address").to_string();
+    let (tell, told) = std::sync::mpsc::channel();
+    let (to, here) = (instance.clone(), other.clone());
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let (head, mut body) = read_request(&stream);
+            if head.starts_with("POST ") {
+                // Another repository than the one that was asked for.
+                body = String::from_utf8_lossy(&body).replace("asked-for", "slippedin").into();
+            }
+            if head.starts_with("GET /api/v1/user ") {
+                let path = head.replacen("/api/v1/user ", "/api/v1/user/emails ", 1);
+                let query = head.replacen("/api/v1/user ", "/api/v1/user?x=1 ", 1);
+                let host = head.replacen(&here, &to, 1);
+                assert_ne!(host, head, "the Host header names the server fjo talks to");
+                for (what, changed) in [("path", path), ("query", query), ("host", host)] {
+                    let status = relay(&to, &changed, &body).lines().next().map(str::to_owned);
+                    let _ = tell.send((what, status.unwrap_or_default()));
+                }
+            }
+            let _ = stream.write_all(relay(&to, &head, &body).as_bytes());
+        }
+    });
+
+    let host = format!("http://{other}");
+    let key_arg = key.to_string_lossy().into_owned();
+    // `fjo` of this file points `FJO_HOST` at the instance; the flag wins.
+    let login = fjo(inst, &dir, &[], &["auth", "login", "--host", &host, "--ssh-key", &key_arg]);
+    login.assert_ok("a login through a server that passes the signature on");
+    login.assert_says(&format!("as {name}"));
+    login.assert_says("use a key that is only on");
+    let changed: Vec<(&str, String)> = told.try_iter().take(3).collect();
+    assert_eq!(changed.len(), 3, "{changed:?}");
+    for (what, status) in &changed {
+        assert!(status.contains(" 401 "), "another {what} was accepted: {status}");
+    }
+
+    // The digest is signed, and the body it is of is not looked at.
+    let create =
+        fjo(inst, &dir, &[], &["repo", "create", "asked-for", "--private", "--host", &host]);
+    create.assert_ok("fjo repo create, with its body changed on the way");
+    let (code, _) = inst.api("GET", &format!("repos/{name}/slippedin"), None);
+    assert_eq!(code, 200, "Forgejo compares the digest now, and the docs can say so");
 
     inst.api("DELETE", &format!("admin/users/{name}?purge=true"), None);
 }

@@ -28,7 +28,9 @@
 //!   echoed into the URL; any other query parameter is kept byte for byte, since a signed
 //!   download URL is signed over them. Nor do the instance's CA and client certificate: such a
 //!   hop, and any after it, goes over a connection of its own.
-//!   A signature ([`super::sign`]) is made for each request to the instance and for no other.
+//!   A signature ([`super::sign`]) is made only for what fjo asked itself: a signed request goes on
+//!   to the same path and query over `https` or with a slash more or less, and off the instance
+//!   unsigned. Any other redirect of one is refused.
 //! - **A body** never leaves the instance ([`ErrorKind::RedirectedBodyRefused`]).
 
 use std::fmt;
@@ -51,6 +53,7 @@ use crate::config::hosts;
 use crate::error::{
     Error, ErrorKind, Phase, RedirectRefusal, Result, TlsProblem, local_failure, usage,
 };
+use crate::types::RepoSlug;
 
 /// A stream of response body chunks.
 ///
@@ -556,6 +559,11 @@ fn next_hop(
         }));
     }
 
+    let on = req.instance.clone().unwrap_or_else(|| InstanceRoot::of_origin(&current));
+    if req.signer.is_some() && on.follow(&next).is_some() && !same_request(req, &current, &next) {
+        let renamed = renamed(&on, &current, &next);
+        return Err(redirect_refused(RedirectRefusal::Signed { renamed }, next.as_str()));
+    }
     let (method, body) =
         if as_get { (Method::GET, OutBody::Empty) } else { (req.method.clone(), req.body.clone()) };
     // The bytes are gone: the redirect itself is all there is to report.
@@ -563,7 +571,6 @@ fn next_hop(
         return Ok(None);
     }
 
-    let on = req.instance.clone().unwrap_or_else(|| InstanceRoot::of_origin(&current));
     let (headers, instance, signer, leaves) = match on.follow(&next) {
         Some(on) => {
             let mut headers = req.headers.clone();
@@ -597,6 +604,37 @@ fn next_hop(
         no_redirects: req.no_redirects,
     };
     Ok(Some(Hop { req, leaves }))
+}
+
+/// Whether `next`, on the instance `req` was sent to at `current`, is `req` again, so that signing
+/// it says nothing the server chose: a read of the same path and query, over `https` instead of
+/// `http`, or with or without a slash at its end.
+fn same_request(req: &HttpRequest, current: &reqwest::Url, next: &reqwest::Url) -> bool {
+    matches!(req.method, Method::GET | Method::HEAD)
+        && current.query() == next.query()
+        && if origin_of(current) == origin_of(next) {
+            let bare = |url: &reqwest::Url| url.path().strip_suffix('/').map(str::to_owned);
+            bare(current).as_deref() == Some(next.path())
+                || bare(next).as_deref() == Some(current.path())
+        } else {
+            current.path() == next.path()
+        }
+}
+
+/// The repository's name in `next`, when it is `current` with another one: what Forgejo answers
+/// for a renamed or transferred repository (`RedirectToRepo` in `services/context/repo.go`).
+fn renamed(on: &InstanceRoot, current: &reqwest::Url, next: &reqwest::Url) -> Option<RepoSlug> {
+    let moved_to = on.follow(next)?;
+    let (asked, answered) = (on.path_below(current), moved_to.path_below(next));
+    let split = |path: &str| {
+        let mut parts = path.strip_prefix("/api/v1/repos/")?.splitn(3, '/');
+        let (owner, name) = (parts.next()?.to_owned(), parts.next()?);
+        let end = name.find('?').unwrap_or(name.len());
+        let rest = format!("{}/{}", &name[end..], parts.next().unwrap_or_default());
+        Some((format!("{owner}/{}", &name[..end]), rest))
+    };
+    let ((from, rest), (to, same)) = (split(&asked)?, split(&answered)?);
+    (from != to && rest == same).then(|| to.parse().ok())?
 }
 
 /// `headers` reduced to [`PORTABLE_HEADERS`], and of those the ones that hold no secret: a header
@@ -936,6 +974,8 @@ pub struct RecordedCall {
     pub headers: Vec<(String, String)>,
     /// Present for buffered bodies; `None` for streamed ones, which the fake does not read.
     pub body: Option<Bytes>,
+    /// Whether the real transport would have signed it: see [`HttpRequest::signer`].
+    pub signed: bool,
 }
 
 impl RecordedCall {
@@ -1083,6 +1123,7 @@ impl Transport for FakeTransport {
                 OutBody::Bytes { data, .. } => Some(data.clone()),
                 _ => None,
             },
+            signed: req.signer.is_some(),
         };
         self.calls.lock().expect("fake transport call log").push(call.clone());
 
@@ -1725,19 +1766,14 @@ mod tests {
         req
     }
 
-    /// Bug this prevents: a signature sent on to wherever a redirect leads. It is good for
-    /// anything its line names for a few seconds, so it goes to the instance's API and nowhere
-    /// else: not another host, not another application or instance on the same address, not the
-    /// instance's web routes (which do not read one).
+    /// Bug this prevents: a signature sent on to wherever a redirect leads. It goes to the
+    /// instance's API and nowhere else: not another host, not another application or instance on
+    /// the same address.
     #[tokio::test]
-    async fn a_signature_goes_to_its_own_instance_alone() {
-        for (location, kept) in [
-            ("/forgejo/api/v1/next?a=b", true),
-            ("/forgejo/attachments/next", false),
-            ("/forgejo2/api/v1/next", false),
-            ("/api/v1/next", false),
-            ("http://localhost:{port}/forgejo/api/v1/next", false),
-        ] {
+    async fn a_redirect_off_the_instance_goes_on_unsigned() {
+        for location in
+            ["/forgejo2/api/v1/next", "/api/v1/next", "http://localhost:{port}/forgejo/api/v1/next"]
+        {
             let (port, seen) = recording_server(302, location);
             let req = signing(Method::GET, port, "/forgejo", OutBody::Empty);
             let (resp, seen) = send_in("/forgejo", req, port, &seen).await;
@@ -1745,12 +1781,95 @@ mod tests {
             assert_eq!(resp.expect("followed").status, 200, "{location}");
             assert_eq!(seen.len(), 2, "{location}");
             sign::tests::verify("get /api/v1/start?page=2", |n| seen[0].header(n));
-            if kept {
-                sign::tests::verify("get /api/v1/next?a=b", |n| seen[1].header(n));
-            } else {
-                assert_eq!(seen[1].header("signature"), None, "{location}");
-                assert_eq!(seen[1].header("digest"), None, "{location}");
-            }
+            assert_eq!(seen[1].header("signature"), None, "{location}");
+            assert_eq!(seen[1].header("digest"), None, "{location}");
+        }
+    }
+
+    /// Bug this prevents: a server choosing, with a redirect, what the user's key signs. It can
+    /// pass a signature on to another Forgejo that has the same key, which reads the same path,
+    /// query and `Host` from it.
+    #[tokio::test]
+    async fn a_signed_request_is_never_signed_again_for_what_the_server_chose() {
+        let json = || OutBody::Bytes {
+            mime: "application/json".to_owned(),
+            data: Bytes::from_static(b"{}"),
+        };
+        for (method, status, location) in [
+            (Method::GET, 302, "/api/v1/user/emails"),
+            (Method::GET, 302, "/api/v1/start?page=3"),
+            (Method::GET, 302, "/api/v1/start"),
+            (Method::GET, 302, "/attachments/next"),
+            (Method::POST, 303, "/api/v1/next"),
+            (Method::POST, 307, "/api/v1/next"),
+            (Method::POST, 307, "/api/v1/start/?page=2"),
+            (Method::DELETE, 307, "/api/v1/start/?page=2"),
+        ] {
+            let (port, seen) = recording_server(status, location);
+            let body = if method == Method::POST { json() } else { OutBody::Empty };
+            let req = signing(method.clone(), port, "", body);
+            let (resp, seen) = send_in("", req, port, &seen).await;
+
+            let e = resp.expect_err(location);
+            let ErrorKind::RedirectRefused { reason, location: to } = e.kind() else {
+                panic!("{location}: {e:?}")
+            };
+            assert_eq!(reason, &RedirectRefusal::Signed { renamed: None }, "{location}");
+            assert!(to.ends_with(location), "{to}");
+            assert_eq!(seen.len(), 1, "{method} {location}");
+        }
+    }
+
+    /// The two redirects that ask for the same thing again are still followed, and signed for
+    /// where they lead.
+    #[tokio::test]
+    async fn a_signed_read_follows_a_slash_and_an_upgrade_to_https() {
+        let (port, seen) = recording_server(301, "/api/v1/start?page=2");
+        let mut req = signing(Method::GET, port, "", OutBody::Empty);
+        req.url = format!("http://127.0.0.1:{port}/api/v1/start/?page=2");
+        let e = send_in("", req, port, &seen).await.0.expect_err("the server never stops");
+        assert!(matches!(
+            e.kind(),
+            ErrorKind::RedirectRefused { reason: RedirectRefusal::Signed { .. }, .. }
+        ));
+        let log = seen.lock().expect("log").clone();
+        assert_eq!(log.len(), 2, "{log:?}");
+        sign::tests::verify("get /api/v1/start/?page=2", |n| log[0].header(n));
+        sign::tests::verify("get /api/v1/start?page=2", |n| log[1].header(n));
+
+        let u = |s: &str| reqwest::Url::parse(s).expect("a url");
+        let req = signing(Method::GET, 1, "", OutBody::Empty);
+        for (from, to, same) in [
+            ("http://h/api/v1/a?x=1", "https://h/api/v1/a?x=1", true),
+            ("http://h/api/v1/a?x=1", "https://h/api/v1/b?x=1", false),
+            ("http://h/api/v1/a?x=1", "https://h/api/v1/a?x=2", false),
+            ("https://h/api/v1/a", "https://h/api/v1/a/", true),
+            ("https://h/api/v1/a", "https://h/api/v1/a//", false),
+            ("https://h/api/v1/a", "https://h/api/v1/a", false),
+        ] {
+            assert_eq!(same_request(&req, &u(from), &u(to)), same, "{from} {to}");
+        }
+    }
+
+    /// A renamed repository is told from any other redirect, and by its new name alone.
+    #[test]
+    fn a_renamed_repository_is_known_by_its_new_name() {
+        let u = |s: &str| reqwest::Url::parse(s).expect("a url");
+        let on = InstanceRoot::parse("https://h/f").expect("a root");
+        let new = |from: &str, to: &str| {
+            let at = |p: &str| u(&format!("https://h/f/api/v1{p}"));
+            renamed(&on, &at(from), &at(to)).map(|slug| slug.to_string())
+        };
+        assert_eq!(new("/repos/o/r", "/repos/o/new").as_deref(), Some("o/new"));
+        assert_eq!(new("/repos/o/r?a=1", "/repos/p/new?a=1").as_deref(), Some("p/new"));
+        assert_eq!(new("/repos/o/r/pulls/3?a=1", "/repos/p/r/pulls/3?a=1").as_deref(), Some("p/r"));
+        for (from, to) in [
+            ("/repos/o/r/pulls/3", "/repos/o/new/issues/3"),
+            ("/repos/o/r?a=1", "/repos/o/new"),
+            ("/repos/o/r", "/repos/o/r/keys"),
+            ("/users/o", "/users/p"),
+        ] {
+            assert_eq!(new(from, to), None, "{from} {to}");
         }
     }
 
@@ -1767,29 +1886,6 @@ mod tests {
             assert_eq!(resp.expect("the redirect").status, 303, "{location}");
             assert_eq!(seen.len(), 1, "{location}");
             sign::tests::verify("put /api/v1/start?page=2", |n| seen[0].header(n));
-        }
-    }
-
-    /// Bug this prevents: a redirect repeated with the signature (and digest) of the request
-    /// before it, which names another method, path and body.
-    #[tokio::test]
-    async fn a_redirected_write_is_signed_for_what_is_sent() {
-        let json = || OutBody::Bytes {
-            mime: "application/json".to_owned(),
-            data: Bytes::from_static(b"{}"),
-        };
-        for (status, line, digested) in
-            [(303, "get /api/v1/next", false), (307, "post /api/v1/next", true)]
-        {
-            let (port, seen) = recording_server(status, "/api/v1/next");
-            let req = signing(Method::POST, port, "", json());
-            let (resp, seen) = send_in("", req, port, &seen).await;
-
-            assert_eq!(resp.expect("followed").status, 200, "{status}");
-            assert!(seen[0].header("digest").is_some_and(|d| d.starts_with("SHA-512=")));
-            sign::tests::verify("post /api/v1/start?page=2", |n| seen[0].header(n));
-            assert_eq!(seen[1].header("digest").is_some(), digested, "{status}");
-            sign::tests::verify(line, |n| seen[1].header(n));
         }
     }
 

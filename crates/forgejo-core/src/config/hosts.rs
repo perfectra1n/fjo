@@ -653,6 +653,19 @@ impl HostEntry {
         }
     }
 
+    /// Whether what is sent to it crosses a network readable by anyone on the way: plain http to
+    /// anywhere but this machine.
+    pub fn is_clear_text(&self) -> bool {
+        let read = self.name.as_read();
+        let host = read.host();
+        let local = host == "localhost"
+            || host
+                .trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback());
+        self.scheme() == "http" && !local
+    }
+
     /// Where this host is, however its name is saved. Two entries with one address are one
     /// instance saved twice.
     pub(super) fn address(&self) -> Address {
@@ -1897,6 +1910,22 @@ fn permission_warning(path: &Path) -> Option<ErrorKind> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_http_is_in_the_clear_except_to_this_machine() {
+        for (host, clear) in [
+            ("http://git.example.org", true),
+            ("http://192.168.1.5:3000", true),
+            ("git.example.org:80", true),
+            ("https://git.example.org", false),
+            ("git.example.org", false),
+            ("http://localhost:3000", false),
+            ("http://127.0.0.2:3000", false),
+            ("http://[::1]:3000", false),
+        ] {
+            assert_eq!(HostEntry::from_input(host).unwrap().is_clear_text(), clear, "{host}");
+        }
+    }
     use crate::config::{MapEnv, PemPath};
 
     #[test]

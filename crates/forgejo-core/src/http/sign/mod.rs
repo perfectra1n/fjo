@@ -25,21 +25,29 @@
 //!   gone, taken off by the reverse proxy that puts it there (Forgejo itself serves only `/`). So
 //!   the path signed is the decoded path with the instance's sub-path removed. A proxy that
 //!   rewrites the path some other way makes every signature fail.
-//! * `host` binds the signature to the instance's address: the verifier reads it from `r.Host`,
-//!   the `Host` header as it arrived. A proxy in front of Forgejo must pass `Host` through
-//!   unchanged (nginx's default `proxy_set_header Host $proxy_host` does not: set it to `$host`).
-//!   Two instances served under one address differ in the sub-path alone, which is not covered,
-//!   so whoever runs one could replay a signature to the other within its few seconds. fjo sends
-//!   it to its own instance only.
+//! * `host` is the `Host` header as it arrived (`r.Host`), and nothing compares that with the
+//!   instance's own address (`ROOT_URL`): it does **not** bind the signature to one instance. A
+//!   proxy in front of Forgejo must pass `Host` through unchanged (nginx's default
+//!   `proxy_set_header Host $proxy_host` does not: set it to `$host`).
 //! * `digest` is the SHA-512 of the body. Forgejo signs over the header's *value* but never
-//!   compares it with the body, so it protects nothing on its own; it is for a proxy that does.
+//!   compares it with the body, so it protects nothing: whoever has the request can send another
+//!   body with it. It is for a proxy that does compare.
 //!   A streamed body (an upload, a multipart form) is signed without one.
 //! * `(created)` and `(expires)` (ten seconds later) limit replay: the verifier refuses a
 //!   `created` more than ten seconds in the future and an `expires` more than ten seconds in the
 //!   past, so a captured signature works for at most about twenty seconds, for the same method,
-//!   path, query and host, with any body.
+//!   path and query, with any body.
 //! * `sudo` and `x-forgejo-otp` are covered whenever they are sent, since they change who the
 //!   request acts as.
+//!
+//! # What a server can do with a signature it is sent
+//!
+//! Pass it on, with the `Host` it came with, to any other Forgejo that has the same key on an
+//! account, and act there as that account for that one method, path and query. (`live_httpsig.rs`
+//! does it to a real one.) So fjo lets no server choose a path or query that is signed: a redirect
+//! is signed only when it asks for the same again ([`super::transport`]), and a page is asked for
+//! by number, never by the address a `Link` header gives. What is left is the requests the user
+//! makes themselves, which is why a login says to use a key that is on one instance only.
 //!
 //! The transport makes the signature as it sends the request (`signed_headers`), so a retry
 //! and each redirect on the instance get one of their own, and nothing before the wire holds it.

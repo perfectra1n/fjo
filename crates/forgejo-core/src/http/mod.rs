@@ -893,6 +893,8 @@ impl Client {
     /// its own `ROOT_URL` (an internal name, a tunnel) writes the other one in its links; the
     /// token goes only where the user said, so the same page is asked for there, by the link's
     /// query. `None` when the link has none, which leaves the walk to count pages.
+    ///
+    /// Never the link's address for a login that signs its requests: see [`page_of`].
     fn next_page_url(&self, req: &Request, requested: &str, link: &str) -> Option<String> {
         let requested = url::Url::parse(requested).ok()?;
         let api = InstanceRoot::parse(&self.inner.api_base).ok()?;
@@ -1151,9 +1153,12 @@ impl Client {
             }
         };
 
-        // A caller's own `Authorization` is what authenticates the request, as for a token.
+        // A caller's own `Authorization` is what authenticates the request, as for a token. A URL
+        // given whole came from the server, which is not to choose what the key signs.
         let signer = match &self.inner.creds.auth {
-            Auth::Signed(signer) if !headers.contains_key(http::header::AUTHORIZATION) => {
+            Auth::Signed(signer)
+                if url_override.is_none() && !headers.contains_key(http::header::AUTHORIZATION) =>
+            {
                 Some(Arc::clone(signer))
             }
             _ => None,
@@ -1767,15 +1772,29 @@ impl<T: DeserializeOwned> PageWalk<T> {
                 self.stopped = Some(reason);
             }
             paginate::Next::Url(link) => {
-                self.next = Some(match self.client.next_page_url(&self.req, &requested, &link) {
-                    Some(url) => paginate::Next::Url(url),
-                    None => paginate::Next::Page(self.paginator.pages_seen + 1),
+                let counted = self.paginator.pages_seen + 1;
+                self.next = Some(if self.client.inner.creds.auth.is_signed() {
+                    paginate::Next::Page(page_of(&link).unwrap_or(counted))
+                } else {
+                    match self.client.next_page_url(&self.req, &requested, &link) {
+                        Some(url) => paginate::Next::Url(url),
+                        None => paginate::Next::Page(counted),
+                    }
                 });
             }
             next => self.next = Some(next),
         }
         Ok(())
     }
+}
+
+/// The page number in a `Link`: all of it that a signed request takes, since a server that chose
+/// the path and query of one could use the signature on another instance that has the key.
+fn page_of(link: &str) -> Option<u32> {
+    let (_, query) = link.split_once('?')?;
+    let query = query.split('#').next().unwrap_or_default();
+    let page = url::form_urlencoded::parse(query.as_bytes()).find(|(name, _)| name == "page")?.1;
+    page.parse().ok()
 }
 
 #[cfg(test)]
@@ -2581,6 +2600,38 @@ mod tests {
             );
         }
         assert_eq!(t.call_count(), 0, "a refused URL must never reach the network");
+    }
+
+    /// Bug this prevents: a server choosing the path or query of a request the user's key signs,
+    /// with the address of the next page or of a file to download. It could use the signature on
+    /// another instance that has the key.
+    #[tokio::test]
+    async fn no_address_the_server_gave_is_ever_signed() {
+        use futures::TryStreamExt;
+        let next = "<https://git.example.org/api/v1/user/emails?x=y&page=2>; rel=\"next\"";
+        let t = Arc::new(FakeTransport::new().fallback_fn(move |call| {
+            if call.query_param("page") == Some("2") {
+                return Canned::json(200, "[]");
+            }
+            Canned::json(200, "[1]").with_header("link", next)
+        }));
+        let c = Client::builder(
+            "https://git.example.org",
+            Auth::Signed(Arc::new(sign::tests::test_signer())),
+        )
+        .transport(t.clone())
+        .build()
+        .unwrap();
+        let req = Request::get("/user/repos").query("q", "mine");
+        let items: Vec<u32> = c.items::<u32>(req).try_collect().await.unwrap();
+        assert_eq!(items, [1]);
+        let last = t.calls().pop().unwrap();
+        assert_eq!((last.path.as_str(), last.signed), ("/api/v1/user/repos", true));
+        assert_eq!(last.query_param("q"), Some("mine"));
+        assert_eq!((last.query_param("page"), last.query_param("x")), (Some("2"), None));
+
+        drop(c.web_bytes("https://git.example.org/api/v1/user/emails").await.unwrap());
+        assert!(!t.calls().pop().unwrap().signed);
     }
 
     /// Bug this prevents: the refusal of a URL printing the password or token in it, or the one in

@@ -160,6 +160,8 @@ With --ssh-key or --ssh-agent-key there is no token: fjo signs every API request
 with an SSH key that is on your account (ed25519; RSA through ssh-agent only).
 Such a login has the account's full rights. It works on the API alone: git over
 HTTPS, the package registries and private release attachments need a token.
+Use a key that is only on this instance: a server you log in to this way can use
+a signature on any other instance that has the key.
 
   fjo auth login --host git.example.org --ssh-key ~/.ssh/id_ed25519
   fjo auth login --host git.example.org --ssh-agent-key

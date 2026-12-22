@@ -624,6 +624,10 @@ pub enum RedirectRefusal {
     /// A redirect to a `scheme:` URL. fjo follows only `http` and `https`: another scheme could
     /// read a local file or hand the request to another program.
     NotHttp { scheme: String },
+    /// A signed request sent somewhere the server chose. A signature is good on any instance that
+    /// has the key, so only what fjo asked for itself is signed. `renamed` is the repository's new
+    /// name, when that is all that differs.
+    Signed { renamed: Option<RepoSlug> },
 }
 
 /// Which phase of a request timed out. Distinguishing these matters: a connect timeout is

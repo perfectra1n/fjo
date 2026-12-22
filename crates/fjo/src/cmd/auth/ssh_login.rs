@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
 
-use forgejo_core::config::{EnvSecrets, Grant, HostEntry, SignerKey, StoredSigner};
+use forgejo_core::config::{EnvSecrets, Grant, HostEntry, HostKey, SignerKey, StoredSigner};
 use forgejo_core::error::{Error, ErrorKind, Proof, Result, SignFailure};
 use forgejo_core::http::sign::key::LoadError;
 use forgejo_core::http::sign::{AgentSigner, FileSigner, KeyId, SshSigner};
@@ -19,7 +19,7 @@ use forgejo_core::http::{Auth, Credentials as HttpCredentials};
 use super::common::{self, Setup};
 use super::login::{Args, Target, say_whose};
 use crate::args::Refusal;
-use crate::cmd::support::Emit;
+use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
 
 /// `--ssh-agent-key`'s value: none (the agent's only usable key), or a fingerprint.
@@ -98,6 +98,14 @@ pub(super) fn run(
 
     crate::runtime::block_on(async move {
         let entry = HostEntry::from_input(&target.url)?;
+        if entry.is_clear_text() {
+            support::warn(&format!(
+                "warning: {} is plain http, so anyone on the network path can read each signed \
+                 request, and use its signature for a few seconds on any instance that has the \
+                 key; use https",
+                entry.url
+            ));
+        }
         let client = crate::runtime::client_builder(
             &setup.hosts,
             &entry.url,
@@ -123,8 +131,47 @@ pub(super) fn run(
         let mut out = Emit::plain(globals);
         out.line(&format!("Logged in to {key} as {}", me.login))?;
         out.line(&format!("Signing with {} ({})", stored.key_id, stored.describe()))?;
-        out.line(&format!("Login recorded in {}", common::stored_in(&source)))
+        out.line(&format!("Login recorded in {}", common::stored_in(&source)))?;
+        let shared = also_signs_for(&mut setup, key, &stored.key_id);
+        support::warn(&if shared.is_empty() {
+            format!(
+                "note: use a key that is only on {key}: a server you log in to with a key can use \
+                 its signatures on any other instance that has the key"
+            )
+        } else {
+            format!(
+                "warning: this key also signs for {}: each of these servers can use a signature \
+                 it is sent on the others, as you; use a key of its own for each",
+                shared.join(", ")
+            )
+        });
+        Ok(())
     })
+}
+
+/// The other hosts with a login that signs with the key `id`, by what is stored for them. One
+/// whose credential cannot be read is passed over: this is for a warning.
+fn also_signs_for(setup: &mut Setup, key: &HostKey, id: &KeyId) -> Vec<String> {
+    let signing: Vec<(HostKey, String)> = setup
+        .hosts
+        .keys()
+        .iter()
+        .filter(|host| *host != key)
+        .filter_map(|host| setup.hosts.get(host))
+        .flat_map(|entry| entry.logins.iter().map(|login| (entry.name.clone(), login)))
+        .filter(|(_, login)| login.kind.as_deref() == Some(common::SIGNED_KIND))
+        .map(|(host, login)| (host, login.user.clone()))
+        .collect();
+    let mut shared = Vec::new();
+    for (host, login) in signing {
+        let stored =
+            setup.credentials(&host, EnvSecrets::default()).token(&mut setup.hosts, &host, &login);
+        let signer = stored.ok().flatten().and_then(|t| StoredSigner::parse(t.expose()));
+        if signer.is_some_and(|s| s.key_id == *id) {
+            shared.push(host.to_string());
+        }
+    }
+    shared
 }
 
 /// A path as typed, against the shell's directory (not `--cwd`), absolute for later runs.

@@ -404,18 +404,62 @@ fn a_signature_goes_to_its_own_instance_alone() {
     let (asked, _) = fjo(&["api", "user", "--host", &two]);
     assert_eq!(asked[0].header("signature"), None);
     assert_eq!(asked[0].header("authorization"), Some("token tok"));
-    for path in ["away", "web"] {
-        let (asked, _) = fjo(&["api", path, "--host", &one]);
-        assert_eq!(asked.len(), 2, "{path}: {asked:?}");
-        assert!(asked[0].header("signature").is_some(), "{path}");
-        assert_eq!(asked[1].header("signature"), None, "{path}: {asked:?}");
-        assert_eq!(asked[1].header("authorization"), None, "{path}: {asked:?}");
-    }
+    let (asked, _) = fjo(&["api", "away", "--host", &one]);
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    assert!(asked[0].header("signature").is_some());
+    assert_eq!(asked[1].header("signature"), None, "{asked:?}");
+    assert_eq!(asked[1].header("authorization"), None, "{asked:?}");
 
     // A write that is only shown is not signed, and what is shown says nothing of a signature.
     let (asked, said) = fjo(&["api", "-X", "DELETE", "repos/o/r", "--host", &one, "--dry-run"]);
     assert!(asked.iter().all(|a| a.method == "GET"), "{asked:?}");
     assert!(!said.to_ascii_lowercase().contains("signature"), "{said}");
+}
+
+/// Bug this prevents: a server a signed request goes to choosing with a redirect what else the key
+/// signs. It could use that signature on another instance.
+#[test]
+fn a_server_never_chooses_what_is_signed() {
+    let server = Server::start(|asked| match asked.path.split('?').next().unwrap_or_default() {
+        "/api/v1/repos/me/old" => Answer::to("/api/v1/repos/me/new"),
+        "/api/v1/repos/me/bait" => Answer::to("/api/v1/user/emails"),
+        _ => Answer::user("me"),
+    });
+    let dir = tmp();
+    let key = ssh_fixture("ed25519");
+    let login = ["auth", "login", "--host", &server.base, "--ssh-key", &key];
+    cmd(dir.path()).args(login).assert().success();
+    server.take();
+    let refused = |path: &str, says: &str| {
+        cmd(dir.path()).args(["api", path]).assert().code(1).stderr(contains(says));
+        assert_eq!(server.take().len(), 1, "{path}");
+    };
+    refused("repos/me/old", "the repository is now called me/new");
+    refused("repos/me/bait", "refused to sign a request to an address the server chose");
+}
+
+/// Bug this prevents: nobody told that a server can use a signature on another instance with the
+/// same key, least of all when fjo itself has such a login.
+#[test]
+fn a_login_with_a_key_another_host_has_names_that_host() {
+    let server = Server::of("me");
+    let dir = tmp();
+    let key = ssh_fixture("ed25519");
+    let login = |path: &str| {
+        let host = format!("{}/{path}", server.base);
+        let args = ["auth", "login", "--host", &host, "--ssh-key", &key];
+        let out = cmd(dir.path()).args(args).output().unwrap();
+        assert!(out.status.success());
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    let first = login("one");
+    assert!(first.contains("note: use a key that is only on"), "{first}");
+    let again = login("one");
+    assert!(!again.contains("also signs for"), "its own login is no other: {again}");
+    let second = login("two");
+    let one = format!("{}/one", server.base.trim_start_matches("http://"));
+    assert!(second.contains(&format!("this key also signs for {one}")), "{second}");
+    assert!(!second.contains("plain http"), "loopback is on no network: {second}");
 }
 
 /// Bug this prevents: a login saved for a key Forgejo does not know. It answers a signature it

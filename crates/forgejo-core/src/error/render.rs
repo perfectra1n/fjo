@@ -611,6 +611,12 @@ pub fn headline(kind: &ErrorKind) -> String {
         RedirectRefused { reason: RedirectRefusal::NotHttp { scheme }, .. } => {
             format!("refused to follow a redirect to a {scheme}: URL")
         }
+        RedirectRefused { reason: RedirectRefusal::Signed { renamed: Some(to) }, .. } => {
+            format!("the repository is now called {to}")
+        }
+        RedirectRefused { reason: RedirectRefusal::Signed { renamed: None }, .. } => {
+            "refused to sign a request to an address the server chose".to_owned()
+        }
         TlsVerificationDisabled { source: InsecureSource::Flag } => {
             "TLS certificate verification is off for this command".to_owned()
         }
@@ -2574,6 +2580,38 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                  administrator can say why.",
             )),
 
+        RedirectRefused { reason: RedirectRefusal::Signed { renamed: Some(to) }, location } => a
+            .fact("redirected to", location)
+            .todo(Line::text(
+                "nothing was done: this login signs its requests with an SSH key, and fjo signs \
+                 only for the address you gave. Use the new name:",
+            ))
+            .todo(Line::step(1, here(ctx, None, "repo view", Some(to))))
+            .todo(
+                Line::text("2. in a checkout, change the remote's address with ")
+                    .and_cmd("git remote set-url")
+                    .hang(3),
+            ),
+
+        RedirectRefused { reason: RedirectRefusal::Signed { renamed: None }, location } => a
+            .fact("redirected to", location)
+            .todo(Line::text(
+                "this login signs its requests with an SSH key. A server that chose what is \
+                 signed could use the signature on another instance that has the same key, so fjo \
+                 follows a redirect only to the same path.",
+            ))
+            .todo(
+                Line::step(1, here(ctx, None, "api version", None))
+                    .and_text("  (check the instance answers without one)"),
+            )
+            .todo(
+                Line::text(
+                    "2. if the address is the instance's own, for something renamed or moved, \
+                     run the command again for the new name",
+                )
+                .hang(3),
+            ),
+
         TlsVerificationDisabled { source: InsecureSource::Setting { host } } => a
             .fact("host", host.to_string())
             .fact("risk", "anything on the network path can read your token")
@@ -4184,6 +4222,14 @@ mod tests {
             RedirectRefused {
                 reason: RedirectRefusal::NotHttp { scheme: "file".into() },
                 location: "file:///etc/forgejo/app.ini".into(),
+            },
+            RedirectRefused {
+                reason: RedirectRefusal::Signed { renamed: None },
+                location: "https://git.example.org/api/v1/user/emails".into(),
+            },
+            RedirectRefused {
+                reason: RedirectRefusal::Signed { renamed: Some("perf3ct/new".parse().unwrap()) },
+                location: "https://git.example.org/api/v1/repos/perf3ct/new".into(),
             },
             NotAGitRepo,
             RepoNotResolved {
@@ -6433,6 +6479,20 @@ mod tests {
                 location: "https://git.example.org/user/login?redirect_to=%2F".into(),
             },
             ctx()
+        ));
+    }
+
+    #[test]
+    fn snapshot_redirect_refused_signed() {
+        let refused = |renamed: Option<&str>, to: &str| {
+            let reason = RedirectRefusal::Signed { renamed: renamed.map(|r| r.parse().unwrap()) };
+            let location = format!("https://git.example.org/api/v1/{to}");
+            snap(ErrorKind::RedirectRefused { reason, location }, ctx())
+        };
+        insta::assert_snapshot!(format!(
+            "{}\n{}",
+            refused(None, "user/emails"),
+            refused(Some("perf3ct/new"), "repos/perf3ct/new/issues"),
         ));
     }
 

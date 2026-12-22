@@ -59,6 +59,8 @@ InsecureRedirectRefused      1
 RedirectedBodyRefused        1
 RedirectRefused              1
 RedirectRefused              1
+RedirectRefused              1
+RedirectRefused              1
 NotAGitRepo                  1
 RepoNotResolved              1
 AmbiguousRemote              1
