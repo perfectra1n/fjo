@@ -5,6 +5,52 @@ use forgejo_core::context::git::{GitCtx, Rev};
 
 use crate::cmd::support::usage;
 
+/// What is to be backported.
+#[derive(Debug, Default)]
+pub struct Landed {
+    /// Oldest first.
+    pub picks: Vec<String>,
+    /// The merges among the commits that landed. They are left out: picking one takes what the
+    /// branch it merged brought too.
+    pub merges: Vec<Merge>,
+}
+
+/// A merge commit.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Merge {
+    /// Its short id and subject.
+    pub name: String,
+    /// The files in which it is not what git makes of its parents: conflicts resolved by hand, and
+    /// changes that somebody added.
+    pub changes: Vec<String>,
+}
+
+impl Landed {
+    /// The commits of `range` as they are.
+    fn all_of(git: &dyn GitCtx, commits: Vec<Commit>, range: &str) -> Result<Self> {
+        Ok(Self { picks: ids(commits), merges: merges(git, range)? })
+    }
+
+    /// What the backport lacks of the merges, as a warning, and that there were any, as a note.
+    pub fn say_what_is_left_out(&self, of: &str, term: &crate::output::Term) {
+        let changed: Vec<&Merge> = self.merges.iter().filter(|m| !m.changes.is_empty()).collect();
+        if !changed.is_empty() {
+            let list = changed.iter().map(|m| format!("\n  {}: {}", m.name, m.changes.join(", ")));
+            super::support::warn(&format!(
+                "{of} has changes in merge commits, which are not backported; make them again where \
+                 the backport needs them:{}",
+                list.collect::<String>()
+            ));
+        } else if !self.merges.is_empty() {
+            let said = match self.merges.len() {
+                1 => "a merge commit".to_owned(),
+                n => format!("{n} merge commits"),
+            };
+            super::support::note(term, &format!("{said} in {of} left out"));
+        }
+    }
+}
+
 /// A commit, with what a rebase keeps of it and a squash does not.
 struct Commit {
     id: String,
@@ -20,9 +66,7 @@ struct Commit {
 /// them itself. A fast-forward leaves the pull request's own. A squash and a rebase look alike when
 /// there is one commit, and that is the one; with more, a rebase is known by the authors, dates and
 /// subjects it kept.
-///
-/// Merges of the base into the head are left out: picking one takes what the base brought too.
-pub fn landed(git: &dyn GitCtx, merge: &str, merge_base: &str, head: &str) -> Result<Vec<String>> {
+pub fn landed(git: &dyn GitCtx, merge: &str, merge_base: &str, head: &str) -> Result<Landed> {
     // It would answer with those it has, and nothing says that there are more.
     if git.stdout_of(&["rev-parse", "--is-shallow-repository"])? == "true" {
         return Err(usage(
@@ -34,7 +78,8 @@ pub fn landed(git: &dyn GitCtx, merge: &str, merge_base: &str, head: &str) -> Re
     for commit in [merge, head, merge_base].into_iter().filter(|c| !c.is_empty()) {
         Rev::new(commit)?;
     }
-    let ids = |commits: Vec<Commit>| commits.into_iter().map(|c| c.id).collect::<Vec<_>>();
+    // A squash has the changes of the merges in it, and a rebase left them out before.
+    let only = |picks: Vec<String>| Landed { picks, ..Landed::default() };
     let parents = git.stdout_of(&["rev-list", "--parents", "--max-count=1", merge, "--"])?;
     let parents: Vec<&str> = parents.split_whitespace().skip(1).collect();
     if let [base, _] = parents[..]
@@ -42,8 +87,12 @@ pub fn landed(git: &dyn GitCtx, merge: &str, merge_base: &str, head: &str) -> Re
         && base != head
     {
         // The second parent is the head, or for `rebase-merge` what that was rebased to.
-        let merged = ids(commits(git, &[&format!("{merge}^1..{merge}^2")])?);
-        return if merged.is_empty() { Err(unclear(merge)) } else { Ok(merged) };
+        let range = format!("{merge}^1..{merge}^2");
+        let merged = commits(git, &[&range])?;
+        if merged.is_empty() {
+            return Err(unclear(merge));
+        }
+        return Landed::all_of(git, merged, &range);
     }
     let found;
     let merge_base = if merge_base.is_empty() && merge != head {
@@ -56,15 +105,19 @@ pub fn landed(git: &dyn GitCtx, merge: &str, merge_base: &str, head: &str) -> Re
     if merge_base.is_empty() {
         return Err(unclear(merge));
     }
-    let pulled = commits(git, &[&format!("{merge_base}..{head}")])?;
+    let range = format!("{merge_base}..{head}");
+    let pulled = commits(git, &[&range])?;
     if merge == head {
-        return if pulled.is_empty() { Err(unclear(merge)) } else { Ok(ids(pulled)) };
+        if pulled.is_empty() {
+            return Err(unclear(merge));
+        }
+        return Landed::all_of(git, pulled, &range);
     }
     if parents.len() > 1 {
         return Err(unclear(merge));
     }
     if pulled.len() < 2 {
-        return Ok(vec![merge.to_owned()]);
+        return Ok(only(vec![merge.to_owned()]));
     }
     // No more than that can be the pull request's, and none from before it started.
     let max = format!("--max-count={}", pulled.len());
@@ -83,16 +136,38 @@ pub fn landed(git: &dyn GitCtx, merge: &str, merge_base: &str, head: &str) -> Re
         rebased.push(commit.id.clone());
     }
     if rebased.is_empty() {
-        return Ok(vec![merge.to_owned()]);
+        return Ok(only(vec![merge.to_owned()]));
     }
     rebased.reverse();
-    Ok(rebased)
+    Ok(only(rebased))
 }
 
 fn unclear(merge: &str) -> forgejo_core::Error {
     usage(format!(
         "which commits landed with {merge} cannot be told, so this one has to be backported by hand"
     ))
+}
+
+fn ids(commits: Vec<Commit>) -> Vec<String> {
+    commits.into_iter().map(|c| c.id).collect()
+}
+
+/// The merges in `range`, oldest first.
+fn merges(git: &dyn GitCtx, range: &str) -> Result<Vec<Merge>> {
+    let argv = ["log", "--reverse", "--merges", "--format=%H %h %s", range, "--"];
+    let list = git.stdout_of(&argv)?;
+    let merge = |line: &str| {
+        let (id, name) = line.split_once(' ').unwrap_or((line, line));
+        let differs = |how: &str| git.try_run(&["show", how, "--format=", "--name-only", id, "--"]);
+        let mut out = differs("--remerge-diff")?;
+        if !out.ok {
+            // Before git 2.35: the files that are like none of the parents'.
+            out = differs("--cc")?;
+        }
+        let changes = out.stdout.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect();
+        Ok(Merge { name: name.to_owned(), changes })
+    };
+    list.lines().map(merge).collect()
 }
 
 /// The commits `range` selects but for merges, oldest first.

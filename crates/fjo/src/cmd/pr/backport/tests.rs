@@ -11,6 +11,7 @@ use forgejo_core::types::RepoSlug;
 use forgejo_model::{Label, Milestone, PrBranchInfo};
 use serde_json::{Value, json};
 
+use super::landed::Landed;
 use super::*;
 use crate::cmd::support::testing;
 
@@ -83,6 +84,10 @@ impl Clone {
     }
 
     fn landed_from(&self, base: &str) -> Vec<String> {
+        self.all_landed_from(base).picks
+    }
+
+    fn all_landed_from(&self, base: &str) -> Landed {
         landed(
             &self.git(),
             &self.sh(&["rev-parse", "main"]),
@@ -177,6 +182,42 @@ fn of_a_fast_forward_it_is_the_heads_own_commits() {
     clone.sh(&["checkout", "-q", "main"]);
     clone.sh(&["merge", "-q", "--ff-only", "topic"]);
     assert_eq!(clone.landed_from(&base), topic);
+}
+
+/// Bug this prevents: what somebody changed in a merge commit missing in the backport without a word.
+#[test]
+fn a_merge_with_changes_of_its_own_is_told_from_a_plain_one() {
+    let clone = Clone::new();
+    clone.topic();
+    clone.sh(&["checkout", "-q", "topic"]);
+    clone.sh(&["merge", "-q", "-m", "plain", "main"]);
+    clone.sh(&["checkout", "-q", "main"]);
+    clone.commit("the base's b", "b", "theirs\n");
+    clone.sh(&["checkout", "-q", "topic"]);
+    assert!(!clone.git().try_run(&["merge", "-q", "main"]).unwrap().ok, "a conflict");
+    // The side of the head as it was, which no comparison with the parents shows.
+    clone.sh(&["checkout", "-q", "--ours", "b"]);
+    clone.commit("resolved", "extra", "x\n");
+    let start = clone.sh(&["rev-parse", "main~2"]);
+    clone.sh(&["checkout", "-q", "main"]);
+
+    for argv in [&["merge", "-q", "--ff-only", "topic"][..], &["merge", "-q", "--no-ff", "topic"]] {
+        let before = clone.sh(&["rev-parse", "main"]);
+        clone.sh(argv);
+        let from = if argv.contains(&"--ff-only") { &before } else { &start };
+        let landed = clone.all_landed_from(from);
+        assert_eq!(landed.picks.len(), 2, "{argv:?}");
+        let [plain, resolved] = &landed.merges[..] else { panic!("{:?}", landed.merges) };
+        assert!(plain.name.ends_with(" plain") && plain.changes.is_empty(), "{plain:?}");
+        assert!(resolved.name.ends_with(" resolved"), "{resolved:?}");
+        assert_eq!(resolved.changes, ["b", "extra"]);
+        clone.sh(&["reset", "-q", "--hard", &before]);
+    }
+
+    // A squash has it all.
+    clone.sh(&["merge", "-q", "--squash", "topic"]);
+    clone.commit("squashed", "z", "z\n");
+    assert!(clone.all_landed_from(&start).merges.is_empty());
 }
 
 /// Bug this prevents: part of a pull request backported without a word, since a shallow clone does

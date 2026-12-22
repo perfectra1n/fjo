@@ -116,11 +116,11 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
     // The one brings the merged commits here, the other says which of them are the pull request's.
     tip(git, &remote, &format!("refs/heads/{base}"))?;
     let head = tip(git, &remote, &format!("refs/pull/{n}/head"))?;
-    let picks = landed(git, &pr.merge_commit_sha, &pr.merge_base, &head)?;
+    let landed = landed(git, &pr.merge_commit_sha, &pr.merge_base, &head)?;
     let open = |dir: &Path| rt.git_in(dir);
     let cx = Backport {
         open: &open,
-        picks: &picks,
+        picks: &landed.picks,
         keep: args.keep,
         named_milestone: args.milestone.as_deref(),
         host: rt.host().to_string(),
@@ -133,6 +133,7 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
         |target| target.to.clone(),
     )
     .await?;
+    landed.say_what_is_left_out(&format!("#{n}"), rt.term());
     plan.run(async |target| match cx.make(&target).await? {
         Some(opened) => emit.one_text(&opened, |_| format!("{}\n", opened.html_url)),
         None => {
