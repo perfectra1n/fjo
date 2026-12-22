@@ -1094,10 +1094,18 @@ fn seeded(ctx: Option<RepoContext>) -> OnceCell<RepoContext> {
 }
 
 fn wait_line(n: &WaitNotice) -> String {
+    use forgejo_core::http::retry::RetryReason;
     let why = match n.reason {
-        forgejo_core::http::retry::RetryReason::RateLimited => "rate limited".to_owned(),
-        forgejo_core::http::retry::RetryReason::ServerError(s) => format!("HTTP {s}"),
-        forgejo_core::http::retry::RetryReason::Transport => "connection failed".to_owned(),
+        RetryReason::RateLimited => "rate limited".to_owned(),
+        RetryReason::ServerError(s) => format!("HTTP {s}"),
+        RetryReason::Transport => "connection failed".to_owned(),
+        RetryReason::TimedOut(after) if after.is_zero() => "not answering".to_owned(),
+        RetryReason::TimedOut(after) => {
+            format!(
+                "not answering (http_timeout {})",
+                forgejo_core::types::HttpTimeout::after(after)
+            )
+        }
     };
     format!(
         "{} is {why}; waiting {:.1}s before attempt {} of {}",
@@ -1944,6 +1952,9 @@ mod tests {
         assert!(line.contains("git.example.org"), "{line}");
         assert!(line.contains("rate limited"), "{line}");
         assert!(line.contains("attempt 2 of 3"), "{line}");
+        let reason = forgejo_core::http::retry::RetryReason::TimedOut(Duration::from_secs(30));
+        let line = wait_line(&WaitNotice { reason, ..n });
+        assert!(line.contains("is not answering (http_timeout 30s); waiting"), "{line}");
     }
 
     /// The token itself must never appear in a source description; only where it came from.

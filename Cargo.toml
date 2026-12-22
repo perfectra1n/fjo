@@ -43,6 +43,8 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "io-std"
 tokio-util = { version = "0.7", features = ["codec", "io"] }
 futures = "0.3"
 http = "1"
+# The `Body` trait, which reqwest's own body is, to watch an upload move.
+http-body = "1"
 # Already in the tree through reqwest, at this version; named so the host and URL parsers read a
 # URL by the WHATWG standard rather than by hand.
 url = "2.5"

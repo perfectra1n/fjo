@@ -35,7 +35,7 @@ use super::{
 use crate::config::{HostFlag, InstanceKey};
 use crate::context::git::RedirectsOff;
 use crate::http::InsecureSource;
-use crate::types::{RepoRef, RepoSlug};
+use crate::types::{HttpTimeout, RepoRef, RepoSlug};
 
 /// Whether to emit ANSI styling.
 ///
@@ -358,6 +358,10 @@ impl Advice {
     /// A line of the remedy. One that shows a masked value in a `fjo api` command (see
     /// [`Step::Api`]) brings [`masked_note`] with it, so no remedy can show the mask without
     /// saying it is not the value to send.
+    fn todos(self, lines: impl IntoIterator<Item = Line>) -> Self {
+        lines.into_iter().fold(self, Self::todo)
+    }
+
     fn todo(mut self, line: Line) -> Self {
         if line.masked && self.mask_note.is_none() {
             self.mask_note = Some(masked_note());
@@ -1832,17 +1836,27 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             }
         }
 
-        Timeout { host, after, phase } => a
+        Timeout { host, after, phase, stalled } => a
             .fact("host", host)
             .fact(
                 "phase",
                 match phase {
                     Phase::Connect => "opening the connection",
+                    Phase::Send => "sending the request",
                     Phase::Headers => "waiting for a response",
                     Phase::Body => "reading the response body",
                 },
             )
-            .fact("waited", if after.is_zero() { String::new() } else { format!("{:.1?}", after) })
+            .fact(
+                "waited",
+                match (after.is_zero(), stalled) {
+                    (true, _) => String::new(),
+                    (false, false) => format!("{after:.1?}"),
+                    (false, true) => {
+                        format!("{}, the http_timeout set for it", HttpTimeout::after(*after))
+                    }
+                },
+            )
             .todo(Line::text("the request timed out during the phase shown above."))
             .todo(Line::step(1, here(ctx, Some(host), "api version", None)).and_text("  (check server availability)"))
             .todo(
@@ -1851,10 +1865,18 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 )
                 .hang(3),
             )
+            .todos(stalled.then(|| {
+                let longer = HttpTimeout::after(after.saturating_mul(2)).to_string();
+                let set = here_command(ctx, Some(host), "config set", None)
+                    .operand("http_timeout")
+                    .operand(&longer);
+                Line::step(3, set).and_text("  (if the server only needs longer)")
+            }))
             // What is known about the request decides whether a retry can repeat a write, so each
             // phase says exactly that and nothing more.
             .todo(Line::note(match phase {
                 Phase::Connect => "the connection never opened, so nothing was sent. Retrying is safe.",
+                Phase::Send => "part of the request was sent. Check the result before retrying a write.",
                 Phase::Headers => "the request was sent, so a write may have completed. Read-only requests are safe to retry.",
                 Phase::Body => "the response had started. Check the result before retrying a write.",
             })),
@@ -3981,6 +4003,7 @@ mod tests {
                 host: "git.example.org".into(),
                 after: Duration::from_secs(30),
                 phase: Phase::Headers,
+                stalled: false,
             },
             Proxy {
                 proxy: "proxy.corp:3128".into(),
@@ -5145,11 +5168,12 @@ mod tests {
     #[test]
     fn timeout_advice_matches_the_phase() {
         let mut report = String::new();
-        for phase in [Phase::Connect, Phase::Headers, Phase::Body] {
+        for phase in [Phase::Connect, Phase::Send, Phase::Headers, Phase::Body] {
             let kind = ErrorKind::Timeout {
                 host: "git.example.org".into(),
                 after: Duration::from_secs(30),
                 phase,
+                stalled: false,
             };
             let text = snap(kind, ctx());
             if phase == Phase::Connect {
@@ -5157,6 +5181,13 @@ mod tests {
             }
             report.push_str(&format!("== {phase:?}\n{text}\n"));
         }
+        let kind = ErrorKind::Timeout {
+            host: "git.example.org".into(),
+            after: Duration::from_secs(30),
+            phase: Phase::Headers,
+            stalled: true,
+        };
+        report.push_str(&format!("== http_timeout\n{}\n", snap(kind, ctx())));
         insta::assert_snapshot!(report);
     }
 

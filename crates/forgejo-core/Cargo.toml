@@ -22,12 +22,13 @@ toml.workspace = true
 bytes.workspace = true
 reqwest.workspace = true
 # `sync` for the `capabilities` single-flight gate, `rt` to sign requests off the runtime's
-# threads. Named explicitly rather than relied on through feature unification: a transitive
+# threads, `time` for the stall timeout. Named explicitly rather than relied on through feature unification: a transitive
 # feature is not a contract.
-tokio = { workspace = true, features = ["rt", "sync"] }
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
 tokio-util.workspace = true
 futures.workspace = true
 http.workspace = true
+http-body.workspace = true
 url.workspace = true
 jiff.workspace = true
 secrecy.workspace = true

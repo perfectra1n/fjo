@@ -208,7 +208,8 @@ impl WebClient {
             .configure(builder)
             .build()
             .map_err(|e| local_failure("could not initialise the web client", e))?;
-        let mut client = Self::with_transport(web_base, ReqwestTransport::from_client(inner));
+        let transport = ReqwestTransport::from_client(inner).stalling(connection.stall_timeout());
+        let mut client = Self::with_transport(web_base, transport);
         connection.apply_headers(&mut client.headers);
         Ok(client)
     }

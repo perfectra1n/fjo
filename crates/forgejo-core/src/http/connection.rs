@@ -12,9 +12,10 @@
 //! `ClientBuilder::tls_certs_merge` (`add_root_certificate` is deprecated), parsed with
 //! `Certificate::from_pem_bundle`; the client identity is `Identity::from_pem` (one buffer holding
 //! the certificate chain and an unencrypted PKCS#8, PKCS#1 or SEC1 key) given to
-//! `ClientBuilder::identity`; certificate checks off is `tls_danger_accept_invalid_certs`; the
-//! stall timeout is `ClientBuilder::read_timeout`, which bounds each read rather than the whole
-//! request; redirects are `ClientBuilder::redirect(redirect::Policy)`.
+//! `ClientBuilder::identity`; certificate checks off is `tls_danger_accept_invalid_certs`;
+//! redirects are `ClientBuilder::redirect(redirect::Policy)`. The stall timeout is none of these:
+//! the transport keeps it ([`ReqwestTransport`](super::transport::ReqwestTransport)), because
+//! `ClientBuilder::read_timeout` runs while a body is being sent and cuts off a moving upload.
 
 use std::fmt;
 use std::path::Path;
@@ -113,7 +114,7 @@ pub struct Connection {
     roots: Arc<[reqwest::Certificate]>,
     identity: Option<Arc<reqwest::Identity>>,
     headers: Arc<HeaderMap>,
-    read_timeout: Option<Duration>,
+    stall: Option<Duration>,
     git: GitTls,
 }
 
@@ -125,7 +126,7 @@ impl fmt::Debug for Connection {
             .field("roots", &self.roots.len())
             .field("identity", &self.identity.is_some())
             .field("headers", &self.header_names().map(HeaderName::as_str).collect::<Vec<_>>())
-            .field("read_timeout", &self.read_timeout)
+            .field("stall", &self.stall)
             .finish()
     }
 }
@@ -232,7 +233,7 @@ impl Connection {
             roots,
             identity,
             headers: Arc::new(headers),
-            read_timeout: spec.timeout.get(),
+            stall: spec.timeout.get(),
             git,
         };
         Ok((conn, warnings))
@@ -278,12 +279,12 @@ impl Connection {
     /// certificate, no header. Certificate checks stay as they are, because with them off no
     /// redirect to another origin is followed at all.
     pub(crate) fn elsewhere(&self) -> Self {
-        Self { tls: self.tls.clone(), read_timeout: self.read_timeout, ..Self::default() }
+        Self { tls: self.tls.clone(), stall: self.stall, ..Self::default() }
     }
 
     /// [`Connection::elsewhere`] for a host of its own, named in a URL: certificates verified.
     pub(crate) fn verified_elsewhere(&self) -> Self {
-        Self { read_timeout: self.read_timeout, ..Self::default() }
+        Self { stall: self.stall, ..Self::default() }
     }
 
     /// Certificate checks, and why they are off when they are.
@@ -308,11 +309,11 @@ impl Connection {
     }
 
     /// The stall timeout, if any.
-    pub fn read_timeout(&self) -> Option<Duration> {
-        self.read_timeout
+    pub fn stall_timeout(&self) -> Option<Duration> {
+        self.stall
     }
 
-    /// Apply the TLS settings and the stall timeout to a reqwest builder.
+    /// Apply the TLS settings to a reqwest builder.
     pub(crate) fn configure(&self, b: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
         let mut b = b.tls_certs_merge(self.roots.iter().cloned());
         if let Some(id) = &self.identity {
@@ -320,9 +321,6 @@ impl Connection {
         }
         if self.tls.accepts_invalid_certs() {
             b = b.tls_danger_accept_invalid_certs(true);
-        }
-        if let Some(t) = self.read_timeout {
-            b = b.read_timeout(t);
         }
         b
     }

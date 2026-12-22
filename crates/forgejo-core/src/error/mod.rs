@@ -631,6 +631,8 @@ pub enum RedirectRefusal {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
     Connect,
+    /// Sending the request's body.
+    Send,
     Headers,
     Body,
 }
@@ -1040,8 +1042,12 @@ pub enum ErrorKind {
     },
     Timeout {
         host: String,
+        /// How long it was; zero when only the transport knows.
         after: Duration,
         phase: Phase,
+        /// The limit was the user's `http_timeout`, which is then `after`: nothing had moved for
+        /// that long.
+        stalled: bool,
     },
     Proxy {
         proxy: String,

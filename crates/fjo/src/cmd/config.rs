@@ -76,9 +76,10 @@ never printed: `config get headers` shows <set>, or the $NAME they come from.
 git_protocol (https or ssh, default https) is the URL repo clone, repo fork
 and repo create give the remotes they add; --ssh or --https overrides it.
 
-http_timeout is how long a connection may stall, waiting for the next byte,
-before a request fails: 30s, 2m, or 0 for no limit (the default). A transfer
-that keeps moving is never cut off.
+http_timeout is how long a request may go with nothing moving in either
+direction before it fails: 30s, 2m, or 0 for no limit (the default). An upload
+or download that keeps moving is never cut off; the wait for an answer is, so
+leave time for the server's slowest work, such as a migration.
 
 `config get` prints the stored value, or nothing if unset; --show-source
 prints the value in effect (default included) and where it comes from: host,

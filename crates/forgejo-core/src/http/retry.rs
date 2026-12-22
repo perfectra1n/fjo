@@ -72,8 +72,12 @@ pub enum RetryReason {
     RateLimited,
     /// `5xx`. Idempotent methods only.
     ServerError(u16),
-    /// Connect, TLS, DNS, or a timeout before any response bytes. Idempotent methods only.
+    /// No connection, or one that broke before any response bytes. Idempotent methods only.
     Transport,
+    /// Nothing for as long as this, before any response bytes; zero when only the transport knows
+    /// how long. Idempotent methods only. Always announced: every attempt may take that long
+    /// again.
+    TimedOut(Duration),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -185,7 +189,10 @@ impl RetryPolicy {
         if transport_retryable(kind) {
             Decision::Retry {
                 after: self.backoff(attempt, jitter_sample),
-                reason: RetryReason::Transport,
+                reason: match kind {
+                    ErrorKind::Timeout { after, .. } => RetryReason::TimedOut(*after),
+                    _ => RetryReason::Transport,
+                },
             }
         } else {
             Decision::Fail
@@ -216,7 +223,7 @@ fn transport_retryable(kind: &ErrorKind) -> bool {
         Dns { .. } | Connect { .. } => true,
         // No response bytes yet, so the request was not answered. A body timeout was: the
         // server accepted and replied, and repeating it would repeat the side effect.
-        Timeout { phase, .. } => matches!(phase, Phase::Connect | Phase::Headers),
+        Timeout { phase, .. } => !matches!(phase, Phase::Body),
         // The certificate or the proxy configuration: neither changes between attempts, so a
         // retry only delays the same answer. Every other handshake failure is not one of these:
         // the transport classifies it as `Connect`.
@@ -406,6 +413,7 @@ mod tests {
                 host: "h".into(),
                 after: Duration::ZERO,
                 phase: Phase::Headers,
+                stalled: false,
             };
             assert_eq!(p.on_transport(&m, &kind, 1, true, MID), Decision::Fail, "{m} timeout");
         }
@@ -442,8 +450,12 @@ mod tests {
     #[test]
     fn a_failure_after_response_bytes_is_not_retried() {
         let p = RetryPolicy::default();
-        let kind =
-            ErrorKind::Timeout { host: "h".into(), after: Duration::ZERO, phase: Phase::Body };
+        let kind = ErrorKind::Timeout {
+            host: "h".into(),
+            after: Duration::ZERO,
+            phase: Phase::Body,
+            stalled: false,
+        };
         assert_eq!(p.on_transport(&Method::GET, &kind, 1, true, MID), Decision::Fail);
     }
 

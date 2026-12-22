@@ -33,6 +33,7 @@ pub mod redact;
 pub mod retry;
 pub mod root_path;
 pub mod sign;
+mod stall;
 pub mod transport;
 
 use std::borrow::Cow;
@@ -1082,9 +1083,10 @@ impl Client {
 
     /// Announce a wait that a user would otherwise experience as a hang, then sleep.
     async fn wait(&self, attempt: u32, after: Duration, reason: retry::RetryReason) {
-        if after >= retry::NOTIFY_THRESHOLD
-            && let Some(sink) = &self.inner.on_wait
-        {
+        // A timeout is announced however short the wait: the time before it was silent too.
+        let worth_saying =
+            after >= retry::NOTIFY_THRESHOLD || matches!(reason, retry::RetryReason::TimedOut(_));
+        if worth_saying && let Some(sink) = &self.inner.on_wait {
             sink(&WaitNotice {
                 host: self.inner.host.clone(),
                 attempt,
@@ -2222,7 +2224,8 @@ mod tests {
             Error::new(ErrorKind::Connect { host: host(), port: 443, cause, scheme })
         };
         let timeout = |phase| {
-            Error::new(ErrorKind::Timeout { host: host(), phase, after: Duration::from_secs(1) })
+            let after = Duration::from_secs(1);
+            Error::new(ErrorKind::Timeout { host: host(), phase, after, stalled: false })
         };
         for (lost, may_be_done) in [
             (timeout(crate::error::Phase::Headers), true),

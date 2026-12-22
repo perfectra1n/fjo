@@ -46,7 +46,7 @@ use super::connection::Connection;
 use super::instance::{InstanceRoot, is_upgrade, origin_of};
 use super::multipart::{self, Part, Progress};
 use super::sign::{self, SshSigner};
-use super::{Source, encode, redact};
+use super::{Source, encode, redact, stall};
 use crate::config::hosts;
 use crate::error::{
     Error, ErrorKind, Phase, RedirectRefusal, Result, TlsProblem, local_failure, usage,
@@ -297,6 +297,8 @@ pub struct ReqwestTransport {
     inner: reqwest::Client,
     /// How redirects are followed, or `None` to hand every one back.
     follow: Option<Follow>,
+    /// How long a request may go without moving: see [`super::stall`].
+    stall: Option<Duration>,
 }
 
 /// How [`ReqwestTransport`] follows a redirect.
@@ -366,12 +368,20 @@ impl ReqwestTransport {
         Ok(Self {
             inner: reqwest_client(user_agent, connection)?,
             follow: Some(Follow { insecure, elsewhere }),
+            stall: connection.stall_timeout(),
         })
     }
 
     /// A transport over a client of the caller's own making, under whose redirect policy it is.
     pub fn from_client(inner: reqwest::Client) -> Self {
-        Self { inner, follow: None }
+        Self { inner, follow: None, stall: None }
+    }
+
+    /// Give up on a request once nothing of it has moved, in either direction, for `limit`.
+    #[must_use]
+    pub(crate) fn stalling(mut self, limit: Option<Duration>) -> Self {
+        self.stall = limit;
+        self
     }
 
     /// Send one request and take whatever comes back, a redirect included. `left` says a redirect
@@ -408,20 +418,53 @@ impl ReqwestTransport {
             }
         };
 
-        let resp = rb.send().await.map_err(|e| {
+        let failed = |e: reqwest::Error| {
             let error = classify_reqwest(&e, &host, &scheme);
             let error = if left { tls_elsewhere(error) } else { error };
             if e.is_connect() { error.unsent() } else { error }
-        })?;
+        };
+        let request = rb.build().map_err(&failed)?;
+        let resp = match self.stall {
+            Some(limit) => stall::execute(client, request, limit)
+                .await
+                .map_err(|phase| stalled(&host, limit, phase))?,
+            None => client.execute(request).await,
+        }
+        .map_err(failed)?;
         let status = resp.status();
         let headers = resp.headers().clone();
         // `bytes_stream` keeps large downloads out of RAM. A mid-body failure becomes a
         // `Timeout { phase: Body }` rather than a connect error, which matters because the
         // retry policy treats them differently: bytes already delivered means the request
         // *was* processed.
-        let body = resp.bytes_stream().map_err(move |e| classify_reqwest_body(&e, &host)).boxed();
+        let chunks = resp.bytes_stream();
+        let body = match self.stall {
+            // Timed from when the next chunk is asked for, so a slow reader of the body (a pager)
+            // is no stall.
+            Some(limit) => futures::stream::unfold(Some(chunks), move |chunks| {
+                let host = host.clone();
+                async move {
+                    let mut chunks = chunks?;
+                    match tokio::time::timeout(limit, chunks.next()).await {
+                        Ok(chunk) => {
+                            let chunk = chunk?.map_err(|e| classify_reqwest_body(&e, &host));
+                            Some((chunk, Some(chunks)))
+                        }
+                        Err(_) => Some((Err(stalled(&host, limit, Phase::Body)), None)),
+                    }
+                }
+            })
+            .boxed(),
+            None => chunks.map_err(move |e| classify_reqwest_body(&e, &host)).boxed(),
+        };
         Ok(Response::new(status, headers, body))
     }
+}
+
+/// Nothing moved for `limit`, the stall timeout.
+fn stalled(host: &str, limit: Duration, phase: Phase) -> Error {
+    let host = host.to_owned();
+    Error::new(ErrorKind::Timeout { host, after: limit, phase, stalled: true })
 }
 
 /// How many redirects one request follows, the same as reqwest's own default.
@@ -664,6 +707,7 @@ fn classify_reqwest(e: &reqwest::Error, host: &str, scheme: &str) -> Error {
             host: host.to_owned(),
             after: Duration::ZERO,
             phase,
+            stalled: false,
         });
     }
 
@@ -708,6 +752,7 @@ fn classify_reqwest_body(e: &reqwest::Error, host: &str) -> Error {
             host: host.to_owned(),
             after: Duration::ZERO,
             phase: Phase::Body,
+            stalled: false,
         });
     }
     Error::new(ErrorKind::Io(std::io::Error::other(masked_chain(e))))

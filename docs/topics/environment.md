@@ -152,8 +152,11 @@ each time fjo runs, and is never written to disk; put it in single quotes, or th
 fills it in first. An unset variable drops the header with a warning. Any other value is
 stored in hosts.toml. `fjo config get headers` shows `$NAME`, or `<set>`, never a value.
 
-`http_timeout` in config.toml (globally or per host) is how long a connection may stall
-before a request fails: `30s`, `2m`, or `0` for no limit, the default.
+`http_timeout` in config.toml (globally or per host) is how long a request may go with
+nothing moving in either direction before it fails: `30s`, `2m`, or `0` for no limit, the
+default. An upload or download that keeps moving is never cut off; the wait for the answer,
+which starts when the request is sent, is. A read that ran into it is tried again as after
+any lost connection, and fjo says so each time.
 
 ## Environment variables
 
