@@ -243,12 +243,12 @@ pub enum Action<'a> {
 impl Action<'_> {
     fn question(self) -> String {
         match self {
-            Self::Fragment(action) => format!("{action}?"),
+            Self::Fragment(action) => format!("{}?", one_line(action)),
             Self::Question(question) => question.to_owned(),
             Self::Several(actions) => {
                 let mut q = format!("{} changes:\n", actions.len());
                 for action in actions {
-                    q.push_str(&format!("  {action}\n"));
+                    q.push_str(&format!("  {}\n", one_line(action)));
                 }
                 q.push_str(&format!("Go ahead with all {}?", actions.len()));
                 q
@@ -260,15 +260,23 @@ impl Action<'_> {
     /// destructive" with no way forward sends the reader to the manual.
     fn refusal(self) -> String {
         match self {
-            Self::Fragment(action) => format!("{action} is destructive; pass --yes to confirm"),
+            Self::Fragment(action) => {
+                format!("{} is destructive; pass --yes to confirm", one_line(action))
+            }
             Self::Question(question) => format!("{question} Pass --yes to confirm."),
             Self::Several(actions) => format!(
                 "these {} changes are destructive ({}); pass --yes to confirm",
                 actions.len(),
-                actions.join("; ")
+                actions.iter().map(|a| one_line(a)).collect::<Vec<_>>().join("; ")
             ),
         }
     }
+}
+
+/// A fragment on the one line it is given: a title may hold a line break, and what follows one
+/// would read as another change in the list, or as the question itself.
+fn one_line(fragment: &str) -> String {
+    fragment.replace('\r', "\\r").replace('\n', "\\n")
 }
 
 /// The one confirmation, for every destructive command.
@@ -1068,6 +1076,22 @@ mod tests {
             "these 2 changes are destructive (delete webhook 4; delete webhook 5); pass --yes to \
              confirm"
         );
+    }
+
+    /// Bug this prevents: an issue titled `a\n  delete issue #9 (b)` adding a line to the list of
+    /// what one answer confirms.
+    #[test]
+    fn a_line_break_in_a_title_adds_no_line_to_what_is_confirmed() {
+        let each =
+            ["delete issue #1 (a\n  delete issue #9 (b))".to_owned(), "delete it".to_owned()];
+        assert_eq!(
+            Action::Several(&each).question(),
+            "2 changes:\n  delete issue #1 (a\\n  delete issue #9 (b))\n  delete it\n\
+             Go ahead with all 2?"
+        );
+        assert_eq!(Action::Fragment(&each[0]).question().lines().count(), 1);
+        assert_eq!(Action::Several(&each).refusal().lines().count(), 1);
+        assert_eq!(Action::Fragment(&each[0]).refusal().lines().count(), 1);
     }
 
     /// Bug this prevents: `prompt = "disabled"` for a host being honoured by the commands that
