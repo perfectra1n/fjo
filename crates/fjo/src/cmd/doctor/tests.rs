@@ -324,12 +324,10 @@ fn every_remedy_runs_as_it_stands() {
                 parsed.unwrap_or_else(|e| panic!("{command}: {e}"));
             }
             "chmod" => assert_eq!(words.len(), 3, "{command}"),
-            "unset" => assert_eq!(words.len(), 2, "{command}"),
             other => panic!("{other} is no program everybody has: {command}"),
         }
         let filled_in = |w: &String| w.to_uppercase() != *w || !w.contains(char::is_alphabetic);
-        let unset = words[0] == "unset";
-        assert!(unset || words.iter().all(filled_in), "a placeholder: {command}");
+        assert!(words.iter().all(filled_in), "a placeholder: {command}");
         assert!(!command.contains(['<', '…', '`']), "a placeholder: {command}");
         // It asks nothing a report's reader did not expect to be asked.
         assert!(!command.contains("logout") || command.contains("--yes"), "{command}");

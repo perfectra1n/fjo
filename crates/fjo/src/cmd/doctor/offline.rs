@@ -5,12 +5,12 @@ use std::path::{Path, PathBuf};
 
 use forgejo_core::config::{
     Config, ConfigDirSource, CredentialStore, Env, GitProtocol, HostEntry, HostKey, Hosts,
-    Insecure, NamedHost, Origin, PrefKey, Unsaveable,
+    Insecure, NamedHost, Origin, PrefKey, SavedTwice, Unsaveable,
 };
 use forgejo_core::context::remote_url::{self, Resolution};
 use forgejo_core::context::{GitCtx, RepoContext};
 use forgejo_core::error::render::{self, Command};
-use forgejo_core::error::{Error, ErrorKind, Result, remedy};
+use forgejo_core::error::{Error, ErrorKind, Result};
 use forgejo_core::http::TlsPolicy;
 
 use super::check::{Check, CheckName, Fix, explained};
@@ -209,8 +209,7 @@ pub fn config(local: &Local<'_>) -> Check {
             (crate::cmd::alias::shadow_warning(&aliases, name, expansion), fix)
         })
         .collect();
-    let warned =
-        local.file_warnings.iter().map(|e| (render::error_headline(e), Fix::from_error(e)));
+    let warned = local.file_warnings.iter().map(|e| (explained(e), Fix::from_error(e)));
     problems.extend(warned);
     problems.extend(hidden.into_iter().map(|(e, fix)| (render::error_headline(&e), fix)));
     warn_of(CheckName::Config, detail, "; ", problems)
@@ -269,9 +268,13 @@ fn closed_by_mode(dir: &Path) -> bool {
 
 /// Every host saved under two names: a remote on it is then refused, as either could be meant.
 fn twice(hosts: &Hosts) -> Vec<(String, Option<Fix>)> {
-    let said = |(keep, drop, logout): (&HostKey, &HostKey, Vec<String>)| {
+    let said = |twice: SavedTwice<'_>| {
+        let (keep, drop) = twice.names();
         let problem = format!("{keep} and {drop} are saved for the same instance");
-        (problem, Fix::all(logout.iter().map(|c| Fix::rendered(remedy::confirmed(c)))))
+        match twice.removal() {
+            Some(logout) => (problem, Fix::all(logout.into_iter().map(Fix::rendered))),
+            None => (format!("{problem}; {}", twice.choice()), None),
+        }
     };
     hosts.saved_twice().into_iter().map(said).collect()
 }
@@ -326,8 +329,8 @@ pub fn environment(env: &dyn Env, hosts: Option<&Hosts>) -> Check {
         detail.push_str(&format!("; proxy: {}", proxies.join(", ")));
     }
 
-    // Every problem, each with its fix where it has one: fixing the first only to meet the
-    // second on the next run is a slower way to the same place.
+    // A variable to clear is named and has no fix: `unset` is no command of every shell, and
+    // which one this is nothing says for sure (`$SHELL` is the one a login starts).
     let mut problems: Vec<(String, Option<Fix>)> = Vec::new();
     if let (Some(a), Some(b)) = (env.get("FJO_TOKEN"), env.get("FORGEJO_TOKEN"))
         && a != b
@@ -335,7 +338,7 @@ pub fn environment(env: &dyn Env, hosts: Option<&Hosts>) -> Check {
         problems.push((
             "FJO_TOKEN and FORGEJO_TOKEN differ, and where no login is saved fjo sends FJO_TOKEN's"
                 .to_owned(),
-            Some(Fix::unset("FORGEJO_TOKEN")),
+            None,
         ));
     }
     problems.extend(host_problems(env, hosts));
@@ -351,7 +354,7 @@ fn host_problems(env: &dyn Env, hosts: Option<&Hosts>) -> Vec<(String, Option<Fi
         let saved = hosts.is_some_and(|h| matches!(h.typed(&value), Ok(Some(_))));
         let token = forgejo_core::config::secrets::TOKEN_VARS.iter().any(|v| env.get(v).is_some());
         if NamedHost::parse(&value).is_err() {
-            problems.push((format!("${var} is not a host"), Some(Fix::unset(var))));
+            problems.push((format!("${var} is not a host"), None));
         } else if !saved && !token {
             let login = Command::new("auth login").with_host(&value);
             problems.push((
@@ -366,7 +369,7 @@ fn host_problems(env: &dyn Env, hosts: Option<&Hosts>) -> Vec<(String, Option<Fi
     for (var, value) in fallback.into_iter().chain(job) {
         if HostKey::parse(&value).is_err() {
             let what = format!("${var} is not a host, so it is passed over");
-            problems.push((what, Some(Fix::unset(var))));
+            problems.push((what, None));
         }
     }
     problems
@@ -380,7 +383,7 @@ fn unread_values(env: &dyn Env) -> Vec<(String, Option<Fix>)> {
     let format = |v: &str| v.parse::<crate::exit::ErrorFormat>().is_ok();
     let unread = |var: &str, reads: fn(&str) -> bool, why: &str| {
         let bad = env.get(var).is_some_and(|v| !reads(&v));
-        bad.then(|| (format!("${var} {why}"), Some(Fix::unset(var))))
+        bad.then(|| (format!("${var} {why}"), None))
     };
     [
         unread("FJO_WEB_SESSION", web, "is not a session that `fjo auth export --web` printed"),
@@ -662,27 +665,33 @@ pub fn completion(files: &[(String, PathBuf, Option<String>)], program: &str) ->
             "no completion script where the installers put one; see fjo completion --help",
         );
     }
-    // Every script that needs writing again: one fjo cannot read (it is written as the default
-    // kind), and every stale one, with the command that writes it.
+    // Every stale script, with the command that writes it again. One that cannot be read may hold
+    // somebody's own lines too.
     let mut problems: Vec<String> = Vec::new();
     let mut fixes: Vec<Fix> = Vec::new();
     for (shell, path, text) in files {
-        let origin = text.as_deref().map(crate::cmd::completion::origin);
         let path_shown = path.display();
-        let problem = match origin {
-            None => format!("cannot read {path_shown}"),
-            Some(o) if o.current => continue,
-            Some(o) if o.edited => {
-                problems.push(format!(
-                    "{path_shown} was written by another version of fjo and changed since: \
-                     replace fjo's part of it by hand"
-                ));
-                continue;
-            }
-            Some(_) => format!("{path_shown} was written by another version of fjo"),
+        let Some(origin) = text.as_deref().map(crate::cmd::completion::origin) else {
+            problems.push(format!(
+                "cannot read {path_shown}, so whose it is and whether it is current is not known"
+            ));
+            continue;
         };
-        problems.push(problem);
-        let command = Fix::shell(&regenerate(program, shell, text.as_deref()));
+        if origin.current {
+            continue;
+        }
+        if origin.edited {
+            problems.push(format!(
+                "{path_shown} was written by another version of fjo and changed since: replace \
+                 fjo's part of it by hand"
+            ));
+            continue;
+        }
+        problems.push(format!("{path_shown} was written by another version of fjo"));
+        // `--static` for a static one, which one with no marker is.
+        let mut words = vec![program];
+        words.extend(crate::cmd::completion::regenerate_args(shell, origin.kind));
+        let command = Fix::shell(&words);
         fixes.push(match shell.as_str() {
             "powershell" => command.to_file_powershell(path),
             _ => command.to_file(path),
@@ -693,17 +702,6 @@ pub fn completion(files: &[(String, PathBuf, Option<String>)], program: &str) ->
     }
     let listed: Vec<String> = files.iter().map(|(_, p, _)| p.display().to_string()).collect();
     Check::ok(CheckName::Completion, format!("current: {}", listed.join(", ")))
-}
-
-/// `<program> completion <shell>`, with `--static` when the installed script is a static one (or
-/// one with no marker, which only a fjo writing static scripts left).
-fn regenerate<'a>(program: &'a str, shell: &'a str, installed: Option<&str>) -> Vec<&'a str> {
-    // A script that cannot be read is written as the default kind.
-    let kind = installed
-        .map_or(crate::cmd::completion::Kind::Dynamic, |s| crate::cmd::completion::origin(s).kind);
-    let mut words = vec![program];
-    words.extend(crate::cmd::completion::regenerate_args(shell, kind));
-    words
 }
 
 /// The program a completion script is written with: `fjo`, or this executable's path when the
@@ -818,20 +816,65 @@ mod tests {
         assert_eq!(on(ONE, "git@forge.test:o/r.git", host).status, Status::Ok);
     }
 
-    /// One instance saved under two names is reported with the logout that removes the one that
-    /// is not active.
+    /// Bug this prevents: `auth logout --yes` as the fix for an instance saved twice, which took
+    /// the one copy of a token with it. There is a fix only where the kept entry has all that goes.
     #[test]
-    fn an_instance_saved_twice_is_a_warning_with_the_logout() {
-        let twice = format!(
-            "{ONE}[[hosts]]\nname = \"forge.test:443\"\nurl = \"https://forge.test:443\"\n\
-             [[hosts.logins]]\nuser = \"ada\"\ntoken = 'planted'\n"
-        );
-        let c = on(&twice, "https://forge.test/o/r.git", config);
-        assert_eq!(c.status, Status::Warning, "{c:?}");
-        assert!(c.detail.contains("forge.test and forge.test:443 are saved"), "{}", c.detail);
-        assert!(!c.detail.contains("planted"), "{}", c.detail);
-        let fix = c.fix.expect("a fix").to_string();
-        assert_eq!(fix, "fjo auth logout --host forge.test:443 --login ada --yes");
+    fn an_instance_saved_twice_has_a_fix_only_when_nothing_is_lost() {
+        let kept = "active_login = \"ada\"\n[[hosts.logins]]\nuser = \"ada\"\ntoken = 'planted'\n";
+        let second = "[[hosts]]\nname = \"forge.test:443\"\nurl = \"https://forge.test:443\"\n";
+        let ada = "[[hosts.logins]]\nuser = \"ada\"\ntoken = 'planted'\n";
+        let bob = "[[hosts.logins]]\nuser = \"bob\"\ntoken = 'planted-too'\n";
+        let logout = "fjo auth logout --host forge.test:443 --login ada --yes";
+        for (keeps, drops, fix) in [
+            (kept, ada.to_owned(), Some(logout)),
+            (kept, String::new(), Some("fjo auth logout --host forge.test:443 --yes")),
+            // Somebody else's, on the other entry alone.
+            (kept, bob.to_owned(), None),
+            (kept, format!("{ada}{bob}"), None),
+            // Another token of the same login: which is the good one fjo does not know.
+            (kept, ada.replace("planted", "planted-other"), None),
+            // In the keyring, so not seen here.
+            (kept, ada.replace("token = 'planted'\n", ""), None),
+            (kept, format!("{ada}web_session = 'planted-cookie'\n"), None),
+            (kept, format!("insecure = true\n{ada}"), None),
+            ("", ada.to_owned(), None),
+        ] {
+            let text = format!("{ONE}{keeps}{second}{drops}");
+            let c = on(&text, "https://forge.test/o/r.git", config);
+            assert_eq!(c.status, Status::Warning, "{c:?}");
+            assert!(c.detail.contains("forge.test and forge.test:443 are saved"), "{}", c.detail);
+            assert!(!c.detail.contains("planted"), "{}", c.detail);
+            assert_eq!(c.fix.as_ref().map(Fix::as_str), fix, "{text}");
+            // The choice is there to make, with no command that would not ask first.
+            let choice = "to keep forge.test: `fjo auth logout --host forge.test:443";
+            assert_eq!(c.detail.contains(choice), fix.is_none(), "{}", c.detail);
+            assert!(!c.detail.contains("--yes"), "{}", c.detail);
+        }
+        let c = on(&format!("{ONE}{kept}{second}{bob}"), "https://forge.test/o/r.git", config);
+        for lost in
+            ["--login bob` (forge.test has no login bob)", "(forge.test:443 has no login ada)"]
+        {
+            assert!(c.detail.contains(lost), "{}", c.detail);
+        }
+    }
+
+    /// An entry only its exact name selects has the only copy of its token as well.
+    #[test]
+    fn a_host_entry_whose_name_is_no_host_has_no_fix_that_forgets_its_token() {
+        let odd = "[[hosts]]\nname = \"not a host\"\nurl = \"https://forge.test\"\n\
+                   [[hosts.logins]]\nuser = \"me\"\ntoken = 'planted'\n";
+        let dir = tempfile::tempdir().unwrap();
+        let env = MapEnv::new();
+        let mut hosts = hosts_file(dir.path(), odd);
+        let warnings = hosts.take_warnings().into_iter().map(Error::new);
+        let mode = |e: &Error| matches!(e.kind(), ErrorKind::CredFilePermissions { .. });
+        let warnings = warnings.filter(|e| !mode(e)).collect();
+        let mut l = local(&env, hosts, FakeGit::not_a_repo(), &GlobalOpts::default());
+        l.file_warnings = warnings;
+        let c = config(&l);
+        assert!(c.fix.is_none(), "{c:?}");
+        let logout = "`fjo auth logout --host 'not a host' --login me`";
+        assert!(c.detail.contains(logout), "{}", c.detail);
     }
 
     /// git over HTTPS wants a password, which a login that signs with an SSH key has none of.
@@ -877,7 +920,7 @@ mod tests {
         let c = environment(&MapEnv::new().with("FJO_WEB_SESSION", "planted-cookie"), None);
         assert_eq!(c.status, Status::Warning, "{c:?}");
         assert!(c.detail.contains("FJO_WEB_SESSION") && !c.detail.contains("planted"), "{c:?}");
-        assert_eq!(c.fix.unwrap().to_string(), "unset FJO_WEB_SESSION");
+        assert!(c.fix.is_none(), "{c:?}");
     }
 
     #[test]
@@ -891,7 +934,8 @@ mod tests {
             c.detail
         );
         assert!(!c.detail.contains("secret"), "{}", c.detail);
-        assert_eq!(c.fix.unwrap().to_string(), "unset FORGEJO_TOKEN");
+        // How a variable is cleared depends on the shell, which nothing says.
+        assert!(c.fix.is_none(), "{c:?}");
     }
 
     /// Every problem is reported, with every fix, not only the first.
@@ -908,7 +952,7 @@ mod tests {
             "{}",
             c.detail
         );
-        assert_eq!(c.fix.unwrap().to_string(), "unset FORGEJO_TOKEN; unset FJO_ERROR_FORMAT");
+        assert!(c.fix.is_none(), "{c:?}");
     }
 
     #[test]
@@ -1163,13 +1207,19 @@ mod tests {
         assert!(c.detail.contains("/b/fjo was written by another version"), "{}", c.detail);
         assert!(c.detail.contains("changed since"), "{}", c.detail);
         assert_eq!(c.fix.unwrap().to_string(), "fjo completion fish > /f/fjo.fish");
-        // A script fjo cannot read is its own problem, written again as the default kind.
-        let c = completion(&[("bash".to_owned(), PathBuf::from("/b/fjo"), None)], "fjo");
-        assert_eq!(c.detail, "cannot read /b/fjo");
-        assert_eq!(c.fix.unwrap().to_string(), "fjo completion bash > /b/fjo");
+        // One fjo cannot read may be somebody's own: it is not written over.
+        let unread = || ("bash".to_owned(), PathBuf::from("/b/fjo"), None);
+        let c = completion(&[unread()], "fjo");
+        assert_eq!((c.status, c.fix), (Status::Warning, None));
+        assert!(c.detail.starts_with("cannot read /b/fjo, so whose it is"), "{}", c.detail);
+        let c = completion(
+            &[unread(), ("fish".to_owned(), PathBuf::from("/f/fjo.fish"), old())],
+            "fjo",
+        );
+        assert_eq!(c.fix.unwrap().to_string(), "fjo completion fish > /f/fjo.fish");
         // When `fjo` on PATH is another file, the fix runs this one, by its quoted path.
         let c =
-            completion(&[("bash".to_owned(), PathBuf::from("/b/fjo"), None)], "/opt/my fjo/fjo");
+            completion(&[("bash".to_owned(), PathBuf::from("/b/fjo"), old())], "/opt/my fjo/fjo");
         assert_eq!(c.fix.unwrap().to_string(), "'/opt/my fjo/fjo' completion bash > /b/fjo");
     }
 

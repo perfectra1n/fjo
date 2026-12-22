@@ -648,14 +648,14 @@ fn a_login_that_no_store_is_asked_for_is_said_to_be_there() {
     let (status, detail, fix) = row(&rows, "account");
     assert_eq!(status, "failed", "{rows}");
     assert!(detail.contains("$FJO_CREDENTIAL_STORE is env"), "{detail}");
-    assert_eq!(fix, "unset FJO_CREDENTIAL_STORE");
+    assert!(fix.is_empty() && detail.contains("clear it in your shell"), "{rows}");
 
     // One that names no store is the environment check's alone to report.
     let (rows, _) = doctor(dir.path(), dir.path(), &[("FJO_CREDENTIAL_STORE", "vault")], &[]);
     let naming = rows.to_string().matches("CREDENTIAL_STORE is none of").count()
         + rows.to_string().matches("vault").count();
     assert_eq!(naming, 1, "{rows}");
-    assert_eq!(row(&rows, "environment").2, "unset FJO_CREDENTIAL_STORE");
+    assert_eq!(row(&rows, "environment").2, "", "{rows}");
     assert_eq!(row(&rows, "account").0, "ok", "{rows}");
 }
 
@@ -703,10 +703,10 @@ fn a_web_session_that_cannot_be_read_is_not_taken_for_none() {
     let (rows, _) = doctor(dir.path(), dir.path(), &vars, &[]);
     assert!(!rows.to_string().contains("c00k1e"), "{rows}");
     assert_eq!(rows.to_string().matches("is not a session").count(), 1, "{rows}");
-    assert_eq!(row(&rows, "environment").2, "unset FJO_WEB_SESSION");
+    assert_eq!(row(&rows, "environment").2, "", "{rows}");
     let shown = auth_status(&vars, &[]);
     assert!(shown.contains("Web session: $FJO_WEB_SESSION is not a session"), "{shown}");
-    assert!(shown.contains("`unset FJO_WEB_SESSION`"), "{shown}");
+    assert!(shown.contains("; clear it in your shell"), "{shown}");
     let said = boards(&vars);
     assert!(said.contains("$FJO_WEB_SESSION is not a session"), "{said}");
 }
@@ -800,7 +800,9 @@ fn a_variable_that_names_no_login_stops_the_command() {
             let out = c.output().unwrap();
             let said = text(&out.stderr);
             assert_eq!(out.status.code(), Some(2), "{args:?}: {said}");
-            for part in ["bob", "$FJO_USER", stub.name(), "tester", "unset FJO_USER", "--login"] {
+            for part in ["bob", "$FJO_USER", stub.name(), "tester", "clear $FJO_USER in", "--login"]
+            {
+                assert!(!said.contains("unset"), "{said}");
                 assert!(said.contains(part), "{args:?}: no {part}: {said}");
             }
         }
@@ -811,7 +813,7 @@ fn a_variable_that_names_no_login_stops_the_command() {
         doctor(dir.path(), dir.path(), &[("FJO_USER", "bob")], &["--host", stub.name()]);
     assert_eq!(code, Some(1), "{rows}");
     let (status, detail, fix) = row(&rows, "account");
-    assert_eq!((status.as_str(), fix.as_str()), ("failed", "unset FJO_USER"), "{rows}");
+    assert_eq!((status.as_str(), fix.as_str()), ("failed", ""), "{rows}");
     assert!(detail.contains("$FJO_USER"), "{detail}");
     assert_eq!(row(&rows, "instance").0, "ok", "{rows}");
 

@@ -2051,8 +2051,9 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
         UnknownLogin { host, login, var, known } => a
             .fact("logins", if known.is_empty() { "none".to_owned() } else { known.join(", ") })
             .todos(var.map(|var| {
-                Line::text("use another login with --login, or the active one: ")
-                    .and_cmd(format!("unset {var}"))
+                Line::text(format!(
+                    "use another login with --login, or the active one: clear ${var} in your shell"
+                ))
             }))
             .todo(Line::text(format!("{} as {login}:", if var.is_some() { "or log in" } else { "log in" })))
             .todo(Line::step(1, sign_in(ctx, host).with_login(login)))
@@ -2659,8 +2660,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             }
         }
         Warning { fix: WarningFix::Unset(vars), .. } => a.todo(
-            Line::text("only the shell that set it can clear it: ")
-                .and_cmd(format!("unset {}", vars.join(" "))),
+            Line::text(format!("clear {} in the shell that set it", vars.join(" and "))),
         ),
         Warning { fix: WarningFix::SetOneOf { var, values }, .. } => a.todo(
             Line::text(format!("set it to one of the values fjo reads ({}): ", values.join(", ")))
@@ -5351,11 +5351,15 @@ mod tests {
             // So too a listing that never ended with no request to name: its remedy is the
             // user's own command with --limit.
             // So too a command cancelled before it sent anything.
+            // So too a variable to clear: the command is one of the reader's shell, which fjo does
+            // not know.
             // So too several targets' failure when the command could not be named: its remedy is
             // the user's own command, whole or with only the failed targets, said in words.
             let own_command = matches!(
                 kind,
-                ErrorKind::DryRunWithheld { .. } | ErrorKind::Cancelled { after_write: false }
+                ErrorKind::DryRunWithheld { .. }
+                    | ErrorKind::Cancelled { after_write: false }
+                    | ErrorKind::Warning { fix: WarningFix::Unset(_), .. }
             ) || matches!(&kind, ErrorKind::TargetsFailed { retry, .. } if retry.is_empty())
                 || (ctx.path.is_none()
                     && matches!(kind, ErrorKind::PaginationDidNotTerminate { .. }));
@@ -5504,7 +5508,7 @@ mod tests {
         );
         ends(
             WarningFix::Unset(vec!["FJO_TOKEN".into(), "FORGEJO_TOKEN".into()]),
-            "  only the shell that set it can clear it: unset FJO_TOKEN FORGEJO_TOKEN",
+            "  clear FJO_TOKEN and FORGEJO_TOKEN in the shell that set it",
         );
         ends(
             WarningFix::SetOneOf {

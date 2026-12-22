@@ -28,7 +28,9 @@ use crate::error::{Error, ErrorKind, Result, WarningFix, local_failure, usage};
 use crate::types::HttpTimeout;
 
 pub use hosts::longest_subpath_prefix;
-pub use hosts::{HostEntry, HostFlag, HostKey, HostPart, Hosts, Login, NamedHost, Origin};
+pub use hosts::{
+    HostEntry, HostFlag, HostKey, HostPart, Hosts, Login, NamedHost, Origin, SavedTwice,
+};
 pub use instance::Instance;
 pub use save::Unsaveable;
 pub use secrets::{

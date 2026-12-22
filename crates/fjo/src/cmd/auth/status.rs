@@ -191,10 +191,9 @@ fn web_session(
         Ok(Some(t)) => {
             let read = crate::runtime::web_credential(&t, key);
             // What makes a saved one anew is in the error; one in the environment is cleared.
-            let unset = forgejo_core::error::remedy::unset("FJO_WEB_SESSION", cfg!(windows));
             let read = read.map_err(|e| match t.is_from_env() {
                 true => crate::cmd::support::usage(format!(
-                    "{}; clear it: `{unset}`",
+                    "{}; clear it in your shell",
                     render::error_headline(&e)
                 )),
                 false => e,

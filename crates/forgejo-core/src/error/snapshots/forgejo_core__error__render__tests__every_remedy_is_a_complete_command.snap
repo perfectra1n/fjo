@@ -6,14 +6,12 @@ NoHostConfigured: fjo auth login
 UnknownHost: fjo auth login --host codeberg.org
 NotAuthenticated: fjo auth login --host git.example.org
 UnknownLogin: fjo auth login --host git.example.org --login bob
-UnknownLogin: unset FJO_USER
 WebSessionMissing: fjo auth login --with-password --host git.example.org
 WebSessionExpired: fjo auth login --with-password --host git.example.org
 TokenRejected: fjo auth login --host git.example.org
 OauthRefreshFailed: fjo auth login --web --host git.example.org --login perf3ct
 CredFilePermissions: chmod 600 /home/u/.config/fjo/hosts.toml
 TlsVerificationDisabled: fjo config unset insecure --host git.example.org
-LogOut: fjo auth logout --host 'not a host' --login alice --yes; fjo auth logout --host 'not a host' --login bob --yes
 RenameAlias: fjo alias set doctor-alias 'pr list'; fjo alias delete doctor
 SetPref: fjo config unset http_timeout --host git.example.org
 SetForHost: fjo config set pager cat --host git.example.org

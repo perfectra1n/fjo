@@ -340,8 +340,10 @@ fn nobody(rt: &Runtime) -> Check {
         check.detail.push_str(&format!(
             "; {setting} is env, so only $FJO_TOKEN and $FORGEJO_TOKEN are read, and no saved login"
         ));
-        let saved = saved_host(rt).is_some_and(|h| !h.logins.is_empty());
-        check.fix = (set && saved).then(|| Fix::unset(STORE));
+        check.fix = None;
+        if set && saved_host(rt).is_some_and(|h| !h.logins.is_empty()) {
+            check.detail.push_str("; clear it in your shell to use the saved login");
+        }
     }
     check
 }

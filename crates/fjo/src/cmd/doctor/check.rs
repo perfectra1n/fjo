@@ -1,7 +1,7 @@
 //! One check's result, how a report of them is printed, and the exit code it ends in.
 
 use forgejo_core::error::{
-    Error, ErrorKind, RemoteCandidate, Result, SignFailure, TlsProblem, remedy, render,
+    Error, ErrorKind, RemoteCandidate, Result, SignFailure, TlsProblem, WarningFix, remedy, render,
 };
 use serde::ser::SerializeStruct;
 use serde::{Serialize, Serializer};
@@ -140,16 +140,6 @@ impl Fix {
         Self(quoted.join(" "))
     }
 
-    /// Clear the environment variable `var` in the shell the user runs fjo from: `unset VAR`,
-    /// or on Windows, where that shell is PowerShell, `Remove-Item Env:VAR`.
-    pub fn unset(var: &str) -> Self {
-        Self::unset_on(var, cfg!(windows))
-    }
-
-    fn unset_on(var: &str, windows: bool) -> Self {
-        Self(remedy::unset(var, windows))
-    }
-
     /// This command with its output written to `path`: `fjo completion bash > path`.
     #[must_use]
     pub fn to_file(self, path: &std::path::Path) -> Self {
@@ -273,6 +263,13 @@ pub fn explained(err: &Error) -> String {
         ErrorKind::RemoteHostUnknown { host, .. } => {
             let login = render::Command::new("auth login").with_host(host);
             format!("if that is a Forgejo instance, `{login}`")
+        }
+        ErrorKind::UnknownLogin { var: Some(_), known, .. } => {
+            format!("clear it in your shell, or choose with --login: {}", known.join(", "))
+        }
+        ErrorKind::Warning { fix: WarningFix::LogOut(commands), .. } => {
+            let logouts: Vec<String> = commands.iter().map(|c| format!("`{c}`")).collect();
+            format!("rename or remove the entry with {}", logouts.join(" and "))
         }
         _ => return render::error_headline(err),
     };
@@ -446,12 +443,6 @@ mod tests {
             let said = explained(&Error::new(kind));
             assert!(said.ends_with(&ends) && !said.contains("client error"), "{said}");
         }
-    }
-
-    #[test]
-    fn an_unset_fix_is_the_one_the_platforms_shell_takes() {
-        assert_eq!(Fix::unset_on("FJO_TOKEN", false).as_str(), "unset FJO_TOKEN");
-        assert_eq!(Fix::unset_on("FJO_TOKEN", true).as_str(), "Remove-Item Env:FJO_TOKEN");
     }
 
     #[test]

@@ -1143,15 +1143,15 @@ impl Hosts {
     }
 
     /// The saved names that are for an instance saved before them under another, each with that
-    /// other and the commands that remove it. The one to keep is the active host's.
-    pub fn saved_twice(&self) -> Vec<(&HostKey, &HostKey, Vec<String>)> {
+    /// other. The one to keep is the active host's.
+    pub fn saved_twice(&self) -> Vec<SavedTwice<'_>> {
         let hosts = &self.data.hosts;
         let is_active = |h: &HostEntry| self.data.active.as_ref() == Some(&h.name);
         let pairs = hosts.iter().enumerate().filter_map(|(i, second)| {
             let first = hosts[..i].iter().find(|h| h.address().is(&second.address()))?;
             Some(if is_active(second) { (second, first) } else { (first, second) })
         });
-        pairs.map(|(keep, drop)| (&keep.name, &drop.name, logout_commands(drop))).collect()
+        pairs.map(|(keep, drop)| SavedTwice { keep, drop }).collect()
     }
 
     /// Whether another fjo logged `login` out of `host`, saved in `hosts.toml` when this run read
@@ -2032,8 +2032,8 @@ impl Hosts {
         Err(usage(format!(
             "hosts.toml has both '{a}' and '{b}' for the same instance; keep either and \
              log out every login of the other. To keep '{a}': {}. To keep '{b}': {}",
-            logout_every_login(second),
-            logout_every_login(host),
+            logouts_to_keep(host, second),
+            logouts_to_keep(second, host),
         )))
     }
 
@@ -2131,9 +2131,63 @@ fn selecting_logouts(hosts: &[HostEntry], entry: &HostEntry) -> Vec<String> {
     logout_commands(entry)
 }
 
-/// [`logout_commands`] in a sentence: each in backticks, `` and ``-joined.
-fn logout_every_login(entry: &HostEntry) -> String {
-    logout_commands(entry).iter().map(|c| format!("`{c}`")).collect::<Vec<_>>().join(" and ")
+/// The [`logout_commands`] of `drop` in a sentence, each in backticks, `` and ``-joined, and the
+/// logins that `keep`, the entry of the same instance that stays, does not have.
+fn logouts_to_keep(keep: &HostEntry, drop: &HostEntry) -> String {
+    let logouts: Vec<String> = logout_commands(drop).iter().map(|c| format!("`{c}`")).collect();
+    let only = drop.logins.iter().map(|l| l.user.as_str()).filter(|u| keep.login(u).is_none());
+    let only: Vec<&str> = only.collect();
+    let lost = match only.as_slice() {
+        [] => String::new(),
+        _ => format!(" ({} has no login {})", keep.name, only.join(", ")),
+    };
+    logouts.join(" and ") + &lost
+}
+
+/// One instance saved under two names.
+#[derive(Debug)]
+pub struct SavedTwice<'a> {
+    /// The active host's entry, or the first.
+    keep: &'a HostEntry,
+    drop: &'a HostEntry,
+}
+
+impl SavedTwice<'_> {
+    /// The two names, the one to keep first.
+    pub fn names(&self) -> (&HostKey, &HostKey) {
+        (&self.keep.name, &self.drop.name)
+    }
+
+    /// Either way out, in a sentence.
+    pub fn choice(&self) -> String {
+        let (a, b) = (self.keep, self.drop);
+        format!(
+            "to keep {}: {}; to keep {}: {}",
+            a.name,
+            logouts_to_keep(a, b),
+            b.name,
+            logouts_to_keep(b, a)
+        )
+    }
+
+    /// The commands that remove the second entry without asking, when all it has is on the first
+    /// as well: the same settings, and of each login the same credentials. `None` when there is
+    /// more, or a credential that is not in the file and so is not seen here.
+    pub fn removal(&self) -> Option<Vec<String>> {
+        let (keep, drop) = (self.keep, self.drop);
+        let same = |a: &Option<SecretString>, b: &Option<SecretString>| matches!((a, b), (Some(a), Some(b)) if a.expose_secret() == b.expose_secret());
+        let there = |l: &Login| {
+            keep.login(&l.user).is_some_and(|k| {
+                same(&l.token, &k.token)
+                    && (l.web_session.is_none() || same(&l.web_session, &k.web_session))
+            })
+        };
+        let settled =
+            drop.settings == InstanceSettings::default() || drop.settings == keep.settings;
+        let bare = drop.logins.is_empty() && drop.active_login.is_some();
+        (settled && !bare && drop.logins.iter().all(there))
+            .then(|| logout_commands(drop).into_iter().map(|c| format!("{c} --yes")).collect())
+    }
 }
 
 /// The commands that remove `entry`: one `fjo auth logout` per login, each naming its host and

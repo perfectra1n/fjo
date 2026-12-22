@@ -22,7 +22,6 @@ pub fn remedy(err: &Error) -> Option<String> {
             Command::new("auth login").with_host(given)
         }
         ErrorKind::NotAuthenticated { host } | ErrorKind::TokenRejected { host, .. } => login(host),
-        ErrorKind::UnknownLogin { var: Some(var), .. } => return Some(unset(var, cfg!(windows))),
         ErrorKind::UnknownLogin { host, login: name, var: None, .. } => {
             login(host).with_login(name)
         }
@@ -45,11 +44,6 @@ pub fn remedy(err: &Error) -> Option<String> {
     Some(command.to_string())
 }
 
-/// What clears `var` in the shell fjo was started from: PowerShell on Windows.
-pub fn unset(var: &str, windows: bool) -> String {
-    if windows { format!("Remove-Item Env:{var}") } else { format!("unset {var}") }
-}
-
 /// Commands to run in turn. `;` separates them in every shell fjo writes for.
 fn in_turn(commands: impl IntoIterator<Item = String>) -> Option<String> {
     let commands: Vec<String> = commands.into_iter().collect();
@@ -58,7 +52,6 @@ fn in_turn(commands: impl IntoIterator<Item = String>) -> Option<String> {
 
 fn warned(fix: &WarningFix) -> Option<String> {
     match fix {
-        WarningFix::LogOut(logout) => in_turn(logout.iter().map(|c| confirmed(c))),
         WarningFix::RenameAlias { name, to, expansion } => in_turn([
             Command::new("alias set").operand(to).operand(expansion).to_string(),
             Command::new("alias delete").operand(name).to_string(),
@@ -72,11 +65,14 @@ fn warned(fix: &WarningFix) -> Option<String> {
                 None => unset.to_string(),
             })
         }
-        WarningFix::RemoveCredentials { .. }
+        // What it forgets may be nowhere else, so its reader is asked.
+        WarningFix::LogOut(_)
+        | WarningFix::RemoveCredentials { .. }
         | WarningFix::RemoveCredentialsOrEntry { .. }
         | WarningFix::ReplaceAlias { .. }
         | WarningFix::CorrectAlias { .. }
         | WarningFix::LogInAs { .. }
+        // How depends on the shell, which nothing says for sure.
         | WarningFix::Unset(_)
         | WarningFix::SetOneOf { .. }
         | WarningFix::UpgradeOrDelete { .. }
@@ -86,9 +82,4 @@ fn warned(fix: &WarningFix) -> Option<String> {
         | WarningFix::SetCertFirst { .. }
         | WarningFix::RemoveHeader { .. } => None,
     }
-}
-
-/// A `fjo auth logout` that asks nothing.
-pub fn confirmed(logout: &str) -> String {
-    format!("{logout} --yes")
 }
