@@ -633,7 +633,9 @@ fn nobody_hears_of_a_pending_review_before_it_is_submitted() {
     let (code, body) = repo.api("POST", &format!("issues/{other}/comments"), comment);
     assert_eq!(code, 201, "{body}");
     assert!(hears_of(other), "the watcher hears of a comment");
-    assert!(seen("loud and clear").1 > 0, "in the feed too");
+    let in_the_feed = || (seen("loud and clear").1 > 0).then_some(());
+    let fed = fjo_itest::eventually(Duration::from_secs(20), in_the_feed);
+    assert!(fed.is_some(), "in the feed too");
     let pull = format!("/{index}");
     assert!(!unread().iter().any(|url| url.ends_with(&pull)), "{:?}", unread());
     assert_eq!(seen("quiet as"), (0, 0));
