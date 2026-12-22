@@ -767,10 +767,26 @@ impl Client {
             // Asked anonymously, which is what a private repository's attachment is refused for.
             let refused = matches!(e.ctx.status, Some(401 | 403 | 404));
             if refused && self.inner.creds.auth.is_signed() {
-                return e.with_hint(UNSIGNED_WEB);
+                return e.with_hint(self.unsigned_web());
             }
             e
         })
+    }
+
+    /// The command that replaces the login with one by token.
+    fn token_login(&self) -> Command {
+        // The whole address: `host` is without the path an instance may have, where another is.
+        Command::new("auth login").with_host(&self.inner.web_base).flag("--with-token")
+    }
+
+    /// Why a request on the web root failed, when the login signs its requests.
+    fn unsigned_web(&self) -> String {
+        format!(
+            "this login signs its requests with an SSH key, which Forgejo accepts on its API \
+             alone: this address was asked for without a login. If it is private, log in with a \
+             token (`{}`), which replaces the SSH-key login",
+            self.token_login()
+        )
     }
 
     /// An error for a login that signs its requests with an SSH key: the package registries read
@@ -780,9 +796,7 @@ impl Client {
         if !self.inner.creds.auth.is_signed() {
             return Ok(());
         }
-        // The whole address: `host` is without the path an instance may have, where another is.
-        let address = &self.inner.web_base;
-        let token = Command::new("auth login").with_host(address).flag("--with-token");
+        let (address, token) = (&self.inner.web_base, self.token_login());
         Err(usage(format!(
             "the login on {address} signs its requests with an SSH key, which Forgejo's package \
              registry does not accept: log in with a token (`{token}`), which replaces the SSH-key \
@@ -1630,11 +1644,6 @@ impl ClientBuilder {
         })
     }
 }
-
-/// Why a request on the web root failed, when the login signs its requests.
-const UNSIGNED_WEB: &str = "this login signs its requests with an SSH key, which Forgejo accepts \
-    on its API alone: this address was asked for without a login. If it is private, log in with a \
-    token.";
 
 /// `e`, an error about `req`, a request on the web root, reported as one: its path the web path
 /// and its route [`Route::Web`](crate::error::Route::Web).

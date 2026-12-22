@@ -945,6 +945,12 @@ fn credential_relevant(kind: &ErrorKind) -> bool {
     )
 }
 
+/// Whether the hint stands in for the general advice on a refusal: a file on the web root has no
+/// number to check and no list, and one asked for as nobody is not the account's to be let at.
+fn hint_is_the_advice(ctx: &RequestCtx) -> bool {
+    ctx.route == crate::error::Route::Web && ctx.hint.is_some()
+}
+
 /// The step that reads what the failed request was for: a `GET`, whatever its method was, of
 /// its path or, for an action route such as `runs/5/rerun`, of the resource it acted on (see
 /// [`read_back`](super::read_back)). Where nothing in the API reads it, the step says to check
@@ -3032,6 +3038,9 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 .fact("organization", org.clone().unwrap_or_default())
                 .fact(kind.name(), id)
                 .fact("server says", server_message.as_deref().unwrap_or_default());
+            if hint_is_the_advice(ctx) {
+                return a;
+            }
             let list = |kind| list_command(kind, slug.as_ref(), org.as_deref(), ctx);
             let a = a.todo(Line::text(format!(
                 "check the {kind} identifier and list the available resources:"
@@ -3397,6 +3406,10 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 )
                 .hang(3),
             ),
+
+        Forbidden { server_message } if hint_is_the_advice(ctx) => {
+            a.fact("server says", quoted(server_message))
+        }
 
         Forbidden { server_message } => a
             .fact("server says", quoted(server_message))

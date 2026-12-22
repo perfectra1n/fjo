@@ -803,6 +803,51 @@ fn no_other_server_named_in_an_answer_sees_a_signature() {
     }
 }
 
+/// Bug this prevents: a private file said to be gone, when a login that signs its requests asked
+/// for it as nobody, which only another kind of login changes.
+#[test]
+fn a_file_a_signing_login_cannot_fetch_is_not_said_to_be_gone() {
+    const FILES: &str = r#"[{"id":3,"name":"a.txt","size":2,"uuid":"u3","type":"attachment",
+        "browser_download_url":"https://git.test/attachments/u3"}]"#;
+    let key = ssh_fixture("ed25519");
+    for refused in [404, 403] {
+        let server =
+            Server::start(move |asked| match asked.path.split('?').next().unwrap_or_default() {
+                "/api/v1/repos/o/r/issues/4/assets" => Answer::ok(FILES),
+                "/api/v1/repos/o/r/releases/tags/v1" => {
+                    Answer::ok(format!(r#"{{"id":1,"tag_name":"v1","assets":{FILES}}}"#))
+                }
+                "/api/v1/repos/o/r/pulls/4" => Answer::ok(r#"{"id":4,"number":4,"title":"t"}"#),
+                "/attachments/u3" => Answer(refused, Vec::new(), String::new()),
+                _ => Answer::user("me"),
+            });
+        for signs in [true, false] {
+            let dir = tmp();
+            let how = if signs { &["--ssh-key", &key][..] } else { &["--with-token"] };
+            let login = ["auth", "login", "--host", &server.base];
+            cmd(dir.path()).args(login).args(how).write_stdin("tok\n").assert().success();
+            for what in [
+                &["release", "download", "v1"][..],
+                &["issue", "attachment", "download", "4"],
+                &["pr", "attachment", "download", "4"],
+            ] {
+                let out = cmd(dir.path()).args(what).args(["-R", "o/r"]).assert().failure();
+                let err = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
+                let said = err.split_whitespace().collect::<Vec<_>>().join(" ");
+                let token = format!("fjo auth login --host {} --with-token", server.base);
+                let as_nobody = said.contains("without a login") && said.contains(&token);
+                assert_eq!(as_nobody, signs, "{what:?} {refused}: {err}");
+                assert_eq!(said.contains("the file is gone"), !signs && refused == 404, "{err}");
+                // Advice on numbers, and on an account that did not ask.
+                for stray in ["auth status", "number shown in the web", "confirm who you are"] {
+                    let fits = !signs && refused == 403;
+                    assert!(fits || !said.contains(stray), "{stray}: {err}");
+                }
+            }
+        }
+    }
+}
+
 /// Bug this prevents: nobody told that a server can use a signature on another instance with the
 /// same key, least of all when fjo itself has such a login.
 #[test]
