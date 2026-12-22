@@ -124,3 +124,81 @@ fn a_note_on_a_commit_is_written_replaced_shown_and_removed() {
     note(&["remove", "main", "--yes"]).assert_ok("commit note remove");
     note(&["view", "main"]).assert_code(5, "the note is gone");
 }
+
+/// The server keeps the flags as each verb says, one name at most once, and shows them to nobody
+/// but a site administrator.
+#[test]
+fn flags_are_added_removed_replaced_and_cleared() {
+    let inst = instance_or_skip!();
+    cover!(
+        porcelain: ["repo flag list", "repo flag add", "repo flag remove", "repo flag set", "repo flag clear"],
+        hits: ["repoListFlags", "repoAddFlag", "repoDeleteFlag", "repoReplaceAllFlags", "repoDeleteAllFlags"]
+    );
+    let repo = TestRepo::create_initialized(inst, "flags");
+    patch(inst, &repo.slug(), &json!({"private": false}));
+    let slug = repo.slug();
+    let flag = |args: &[&str]| inst.fjo([&["repo", "flag"][..], args, &["-R", &slug]].concat());
+    let is = |want: Value| assert_eq!(read(inst, &slug, "/flags"), want);
+
+    flag(&["add", "a b", "one", "one"]).assert_ok("repo flag add");
+    is(json!(["a b", "one"]));
+    let set = flag(&["set", "two", "three", "two", "--jq", "[.[].name]"]);
+    set.assert_ok("a name given twice, which the server fails on");
+    assert_eq!(set.json(), json!(["three", "two"]));
+    flag(&["remove", "nope"]).assert_code(5, "no such flag").assert_says("three, two");
+    flag(&["remove", "two"]).assert_ok("repo flag remove");
+    is(json!(["three"]));
+    flag(&["clear"]).assert_code(2, "clear without --yes");
+    flag(&["clear", "--yes"]).assert_ok("repo flag clear");
+    is(json!([]));
+    flag(&["list"]).assert_ok("repo flag list");
+
+    let user = inst.scoped_user("flags", &["read:repository"]).expect("a second account");
+    let seen = inst.fjo_as(&user.token, ["repo", "flag", "list", "-R", &slug]);
+    assert!(!seen.ok(), "flags shown to {}: {}", user.name, seen.stdout);
+}
+
+/// A converted mirror keeps its commits, and the server has nothing left to fetch.
+#[test]
+fn a_mirror_is_converted_into_an_ordinary_repository() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["repo convert"], hits: ["repoConvert"]);
+    let source = TestRepo::create_initialized(inst, "convert-src");
+    patch(inst, &source.slug(), &json!({"private": false}));
+    let mirror = mirror_of(inst, &source, "convert");
+    let slug = mirror.slug.clone();
+
+    inst.fjo(["repo", "convert", &source.slug(), "--yes"]).assert_code(2, "not a mirror");
+    inst.fjo(["repo", "convert", &slug]).assert_code(2, "no --yes").assert_says(&source.slug());
+    assert_eq!(read(inst, &slug, "")["mirror"], json!(true));
+    let converted = inst.fjo(["repo", "convert", &slug, "--yes", "--json", "mirror"]);
+    converted.assert_ok("repo convert");
+    assert_eq!(converted.json(), json!({"mirror": false}));
+    let after = read(inst, &slug, "");
+    assert_eq!(after["mirror"], json!(false));
+    assert_eq!(after["empty"], json!(false));
+}
+
+/// A pull mirror, deleted with the test that made it.
+struct Mirror<'a> {
+    inst: &'a Instance,
+    slug: String,
+}
+
+impl Drop for Mirror<'_> {
+    fn drop(&mut self) {
+        let _ = self.inst.api("DELETE", &format!("repos/{}", self.slug), None);
+    }
+}
+
+/// A pull mirror of `source`, which must be public.
+fn mirror_of<'a>(inst: &'a Instance, source: &TestRepo<'_>, prefix: &str) -> Mirror<'a> {
+    let name = inst.unique_repo_name(prefix);
+    let from = format!("{}/{}.git", inst.internal_url(), source.slug());
+    let body = json!({
+        "clone_addr": from, "repo_name": name, "mirror": true, "service": "git", "private": true
+    });
+    let (code, said) = inst.api("POST", "repos/migrate", Some(&body.to_string()));
+    assert!((200..300).contains(&code), "could not mirror {from}: {code} {said}");
+    Mirror { inst, slug: format!("{}/{name}", inst.user) }
+}

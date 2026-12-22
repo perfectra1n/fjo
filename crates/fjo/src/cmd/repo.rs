@@ -27,8 +27,10 @@ pub mod activity;
 mod applied;
 pub mod archive;
 pub mod clone;
+pub mod convert;
 pub mod create;
 pub mod edit;
+pub mod flag;
 pub mod fork;
 pub mod list;
 pub mod migrate;
@@ -82,6 +84,8 @@ pub enum Cmd {
     Archive(archive::Args),
     /// Un-archive a repository
     Unarchive(archive::Args),
+    /// Convert a mirror into an ordinary repository
+    Convert(convert::Args),
     /// Bring a fork's branch up to date with its upstream
     Sync(sync::Args),
     /// Record which remote `fjo` should treat as the repository
@@ -89,6 +93,11 @@ pub enum Cmd {
     SetDefault(set_default::Args),
     /// Show what happened in a repository: pushes, issues, reviews, releases
     Activity(activity::Args),
+    /// List and change the flags a site administrator marks a repository with
+    Flag {
+        #[command(subcommand)]
+        command: flag::Cmd,
+    },
     /// List and view the licence templates `repo create --license` takes
     License {
         #[command(subcommand)]
@@ -116,6 +125,7 @@ impl Cmd {
             | Self::Migrate(_)
             | Self::View(_)
             | Self::List(_)
+            | Self::Convert(_)
             | Self::Edit(_) => FieldTable::Model(forgejo_client::fields::FIELDS_REPOSITORY),
             Self::Clone(_)
             | Self::Delete(_)
@@ -125,6 +135,7 @@ impl Cmd {
             // The new address, and the name recorded.
             Self::Rename(_) | Self::SetDefault(_) => FieldTable::MESSAGE,
             Self::Activity(_) => FieldTable::Model(forgejo_client::fields::FIELDS_ACTIVITY),
+            Self::Flag { .. } => FieldTable::Local(flag::FIELDS),
             Self::License { command } => command.fields(),
             Self::Gitignore { command } => command.fields(),
             Self::LabelSet { command } => command.fields(),
@@ -182,6 +193,12 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         }
         Cmd::Unarchive(a) => {
             in_runtime(globals, emit, async |rt, _| archive::run(rt, globals, a, false).await)
+        }
+        Cmd::Convert(a) => {
+            in_runtime(globals, emit, async |rt, out| convert::run(rt, globals, a, out).await)
+        }
+        Cmd::Flag { command } => {
+            in_runtime(globals, emit, async |rt, out| flag::run(rt, globals, command, out).await)
         }
         Cmd::Sync(a) => in_runtime(globals, emit, async |rt, _| sync::run(rt, globals, a).await),
         Cmd::SetDefault(a) => {

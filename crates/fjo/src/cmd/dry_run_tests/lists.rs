@@ -316,6 +316,9 @@ const LISTS: &[List] = &[
         "/api/v1/repos/o/r/activities/feeds",
         r#"{"id":#,"op_type":"star_repo"}"#,
     ),
+    list(&["repo", "flag", "list"], "/api/v1/repos/o/r/flags", r##""g#""##)
+        .key(".name")
+        .serves(Serves::Whole),
     list(&["repo", "gitignore", "list"], "/api/v1/gitignore/templates", r##""g#""##)
         .key(".name")
         .serves(Serves::Whole),

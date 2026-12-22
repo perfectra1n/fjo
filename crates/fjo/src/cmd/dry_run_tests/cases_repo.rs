@@ -14,6 +14,8 @@ const LABEL_FILE: &str =
 const ASSET: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
 
 const REPO: &str = r#"{"id":1,"name":"r","full_name":"o/r","clone_url":"https://forge.test/o/r.git","owner":{"login":"o"}}"#;
+const MIRRORED: &str = r#"{"id":1,"name":"r","full_name":"o/r","mirror":true}"#;
+const FLAGS: &str = r#"["featured"]"#;
 const WIKI_REPO: &str = r#"{"id":1,"name":"r","full_name":"o/r","has_wiki":true,"has_wiki_contents":true,"wiki_clone_url":"https://forge.test/o/r.wiki.git"}"#;
 const RELEASE: &str = r#"{"id":5,"tag_name":"v1","name":"v1","assets":[{"id":9,"name":"a.bin"}]}"#;
 const LABELS: &str =
@@ -72,9 +74,34 @@ pub const CASES: &[Case] = &[
         reads: &[("/api/v1/repos/o/r", REPO)],
         git: no_checkout,
     },
+    Case {
+        argv: &["repo", "convert", "o/r", "--yes"],
+        reads: &[("/api/v1/repos/o/r", MIRRORED)],
+        git: no_checkout,
+    },
     Case { argv: &["repo", "create", "o/n", "--private"], reads: &[], git: no_checkout },
     Case { argv: &["repo", "delete", "o/r", "--yes"], reads: &[], git: no_checkout },
     Case { argv: &["repo", "edit", "o/r", "--description", "d"], reads: &[], git: no_checkout },
+    Case {
+        argv: &["repo", "flag", "add", "new", "-R", "o/r"],
+        reads: &[("/api/v1/repos/o/r/flags", FLAGS)],
+        git: no_checkout,
+    },
+    Case {
+        argv: &["repo", "flag", "clear", "--yes", "-R", "o/r"],
+        reads: &[("/api/v1/repos/o/r/flags", FLAGS)],
+        git: no_checkout,
+    },
+    Case {
+        argv: &["repo", "flag", "remove", "featured", "-R", "o/r"],
+        reads: &[("/api/v1/repos/o/r/flags", FLAGS)],
+        git: no_checkout,
+    },
+    Case {
+        argv: &["repo", "flag", "set", "new", "-R", "o/r"],
+        reads: &[("/api/v1/repos/o/r/flags", FLAGS)],
+        git: no_checkout,
+    },
     Case { argv: &["repo", "fork", "o/r"], reads: &[], git: no_checkout },
     Case {
         argv: &["repo", "migrate", "https://example.com/a/b.git", "o/b", "--private"],
