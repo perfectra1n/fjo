@@ -438,6 +438,61 @@ fn a_server_never_chooses_what_is_signed() {
     refused("repos/me/bait", "refused to sign a request to an address the server chose");
 }
 
+/// Bug this prevents: a signature sent to another server because the login's own named it, as the
+/// next page of a list or as where a release's file is. Only addresses fjo builds are signed.
+#[test]
+fn no_other_server_named_in_an_answer_sees_a_signature() {
+    let other = Server::start(|_| Answer::ok("[]"));
+    let named = other.base.clone();
+    let server = Server::start(move |asked| {
+        let (path, query) = asked.path.split_once('?').unwrap_or((&asked.path, ""));
+        let file = |id: u32, kind: &str| {
+            format!(
+                r#"{{"id":{id},"name":"{kind}","size":2,"uuid":"u{id}","type":"{kind}",
+                   "browser_download_url":"{named}/{kind}"}}"#
+            )
+        };
+        match path {
+            "/api/v1/user/repos" if query.contains("page=2") => Answer::ok("[]"),
+            "/api/v1/user/repos" => {
+                let next = format!("<{named}/api/v1/user/repos?page=2>; rel=\"next\"");
+                Answer(200, vec![("Link", next)], r#"[{"id":1}]"#.to_owned())
+            }
+            "/api/v1/repos/o/r/releases/tags/v1" => {
+                let files = [file(1, "external"), file(2, "attachment")].join(",");
+                Answer::ok(format!(r#"{{"id":1,"tag_name":"v1","assets":[{files}]}}"#))
+            }
+            _ => Answer::user("me"),
+        }
+    });
+    let dir = tmp();
+    let key = ssh_fixture("ed25519");
+    let login = ["auth", "login", "--host", &server.base, "--ssh-key", &key];
+    cmd(dir.path()).args(login).assert().success();
+    server.take();
+
+    cmd(dir.path()).args(["api", "user/repos", "--paginate"]).assert().success();
+    let mut pages = server.take();
+    pages.retain(|a| a.path.contains("user/repos"));
+    assert_eq!(pages.len(), 2, "the second page is asked for by its number: {pages:?}");
+    assert!(pages.iter().all(|a| a.header("signature").is_some()), "{pages:?}");
+    assert!(other.take().is_empty(), "the next page was asked of the other server");
+
+    let get = |pattern: &str| {
+        let args = ["release", "download", "v1", "-R", "o/r", "-p", pattern, "--dir", "."];
+        cmd(dir.path()).args(args).output().unwrap()
+    };
+    let out = get("external");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let asked = other.take();
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    for name in ["signature", "authorization", "cookie"] {
+        assert_eq!(asked[0].header(name), None, "{asked:?}");
+    }
+    assert!(!get("attachment").status.success(), "the instance's own files are on the instance");
+    assert!(other.take().is_empty());
+}
+
 /// Bug this prevents: nobody told that a server can use a signature on another instance with the
 /// same key, least of all when fjo itself has such a login.
 #[test]
