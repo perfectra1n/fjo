@@ -100,6 +100,13 @@ impl Matcher {
         Self::glob(rule, true)
     }
 
+    /// The status checks a rule's required `context` stands for: a glob whose `*` takes a `/`
+    /// too, and which Forgejo leaves out, hence `None`, when it cannot read it.
+    pub fn of_context(context: &str) -> Option<Self> {
+        super::readable_glob(context).ok()?;
+        Some(Self::glob(context, false))
+    }
+
     /// Exactly `name`.
     pub fn name(name: &str) -> Self {
         Self(vec![name.chars().map(|c| Token::One(Set::is(c))).collect()])
@@ -251,6 +258,22 @@ mod tests {
                 assert!(!protects(rule, branch), "{rule} does not protect {branch}");
             }
         }
+    }
+
+    #[test]
+    fn a_required_context_matches_the_checks_forgejo_says_it_does() {
+        for (required, check, matches) in [
+            ("ci/build", "ci/build", true),
+            ("ci/build", "CI/build", false),
+            ("ci/*", "ci/build / test (push)", true),
+            ("*", "ci/build", true),
+            ("c?/build", "ci/build", true),
+            ("ci/*", "lint", false),
+        ] {
+            let glob = Matcher::of_context(required).expect("readable");
+            assert_eq!(glob.overlaps(&Matcher::name(check)), matches, "{required} and {check}");
+        }
+        assert_eq!(Matcher::of_context("ci["), None);
     }
 
     #[test]

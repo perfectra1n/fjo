@@ -206,6 +206,42 @@ fn commits_are_listed_viewed_diffed_and_compared() {
     assert!(!bytes.windows(3).any(|w| w == "\u{fffd}".as_bytes()), "a byte was replaced");
 }
 
+/// Forgejo holds a merge back for a required check no status was posted for, and `pr checks` says
+/// the same: 8 until it reports.
+#[test]
+fn a_required_check_that_never_reported_is_pending_until_it_does() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["pr checks"], hits: ["repoGetBranch", "repoGetCombinedStatusByRef"]);
+    let repo = TestRepo::create_initialized(inst, "required-check");
+    let scratch = tempfile::tempdir().expect("a scratch directory");
+    let clone = scratch.path().join("clone");
+    repo.clone_to(&clone);
+    commit_and_push(&clone, "topic", "f.txt", "one\n", "Add f.txt");
+    let body = Some(r#"{"title":"t","head":"topic","base":"main"}"#);
+    let (code, said) = repo.api("POST", "pulls", body);
+    assert_eq!(code, 201, "{said}");
+    let sha = git(&clone, &["rev-parse", "HEAD"]).trim().to_owned();
+    let here = scratch.path();
+    let checks = || fjo_r(inst, &repo, here, &["pr", "checks", "1"]);
+
+    checks().assert_code(0, "nothing reported and nothing required");
+    // `**` takes the place of any rule name, so the branch's effective rule is what is read.
+    let rule = r#"{"rule_name":"**","enable_status_check":true,"status_check_contexts":["ci/*"]}"#;
+    let (code, said) = repo.api("POST", "branch_protections", Some(rule));
+    assert_eq!(code, 201, "{said}");
+    checks().assert_code(8, "required, nothing reported").assert_says("ci/* (required, not");
+    post_status(&repo, &sha, "lint", "success");
+    checks().assert_code(8, "required, another reported").assert_says("ci/* (required, not");
+    let merge = || repo.api("POST", "pulls/1/merge", Some(r#"{"Do":"merge"}"#));
+    let (code, said) = merge();
+    assert_eq!(code, 405, "Forgejo waits for it too: {said}");
+    // The `*` of a context takes a `/`.
+    post_status(&repo, &sha, "ci/build/linux", "success");
+    checks().assert_ok("it reported");
+    let (code, said) = merge();
+    assert_eq!(code, 200, "{said}");
+}
+
 #[test]
 fn commit_status_follows_external_statuses_with_the_checks_exit_codes() {
     let inst = instance_or_skip!();

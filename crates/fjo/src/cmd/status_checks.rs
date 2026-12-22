@@ -18,7 +18,7 @@
 //! | --- | --- | --- |
 //! | 0 | every check passed (`success`, `skipped`, `warning`), or none reported | `Ok(())`, with a `no checks` note on a terminal |
 //! | 1 | at least one check is `failure` or `error`; a failure outranks a pending sibling | [`ErrorKind::ChecksFailed`] |
-//! | 8 | nothing failed and at least one check is pending or queued | [`ErrorKind::ChecksPending`] |
+//! | 8 | nothing failed and at least one check is pending or queued, or one the base branch requires has not reported | [`ErrorKind::ChecksPending`] |
 //!
 //! `--json` gets the same exit code; its stdout is the [`CombinedStatus`] document alone.
 //!
@@ -58,6 +58,7 @@ use forgejo_core::types::{CommitSha, RepoRef, RepoSlug};
 use forgejo_core::{Error, ErrorKind, Result};
 use forgejo_model::{CombinedStatus, CommitStatus, CommitStatusState};
 
+use crate::cmd::protection::glob::Matcher;
 use crate::cmd::run_ref::parse_run_url;
 use crate::cmd::support::render::Blank;
 use crate::cmd::support::{self, Emit};
@@ -249,6 +250,38 @@ fn precedence(state: &CommitStatusState) -> u8 {
     }
 }
 
+/// The checks a branch protection rule wants before a merge.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Required {
+    /// No rule, or one that asks for none.
+    #[default]
+    Nothing,
+    /// The checks these contexts, or globs, stand for, each of them at least once. With no
+    /// context Forgejo wants every check that reports to pass, and at least one to report.
+    Contexts(Vec<String>),
+}
+
+impl Required {
+    /// What is required and no status was posted for, as Forgejo counts it: such a check blocks
+    /// the merge like a pending one, but no status says so.
+    fn unreported(&self, status: &CombinedStatus) -> Vec<String> {
+        let Self::Contexts(contexts) = self else { return Vec::new() };
+        let globs: Vec<_> =
+            contexts.iter().filter_map(|c| Some((c, Matcher::of_context(c)?))).collect();
+        if globs.is_empty() && status.statuses.is_empty() {
+            return vec!["any check (one is required, none has reported yet)".to_owned()];
+        }
+        let reported = |glob: &Matcher| {
+            status.statuses.iter().any(|s| glob.overlaps(&Matcher::name(&s.context)))
+        };
+        globs
+            .iter()
+            .filter(|(_, glob)| !reported(glob))
+            .map(|(context, _)| format!("{context} (required, not reported yet)"))
+            .collect()
+    }
+}
+
 /// Where a set of checks lives and what it was asked about: everything [`show`], [`report`] and
 /// [`finish`] need besides the status itself.
 #[derive(Debug, Clone)]
@@ -262,6 +295,8 @@ pub struct Checked<'a> {
     pub sha: &'a CommitSha,
     /// What the user asked about; the error's headline and advice name it.
     pub subject: CheckSubject,
+    /// The checks that have to pass, whether or not one has reported.
+    pub required: Required,
 }
 
 impl Checked<'_> {
@@ -278,14 +313,25 @@ impl Checked<'_> {
 pub async fn show(rt: &Runtime, emit: &mut Emit, api: &Api, at: Checked<'_>) -> Result<()> {
     let status = match at.subject {
         CheckSubject::Commit { .. } => known(api, at.slug, at.sha).await?,
-        _ => combined(api, at.slug, at.sha).await?,
+        CheckSubject::PullRequest { .. } => combined(api, at.slug, at.sha).await?,
     };
+    let unreported = at.required.unreported(&status);
     print_checks(emit, &status, &at, &mut crate::output::stderr())?;
-    if status.statuses.is_empty() && !emit.machine() {
+    if status.statuses.is_empty() && unreported.is_empty() && !emit.machine() {
         support::empty_note(rt.term(), "checks");
     }
     let repo = at.repo();
-    finish(verdict(&status), &repo, at.subject, &status)
+    match verdict(&status) {
+        Verdict::None | Verdict::Passed | Verdict::Pending if !unreported.is_empty() => {
+            let pending = [pending_names(&status), unreported].concat();
+            Err(Error::new(ErrorKind::ChecksPending {
+                repo: Some(repo),
+                subject: at.subject,
+                pending,
+            }))
+        }
+        verdict => finish(verdict, &repo, at.subject, &status),
+    }
 }
 
 /// What a checks leaf prints: the selected document alone, or the table with its summary and hint,
@@ -725,6 +771,26 @@ mod tests {
     }
 
     #[test]
+    fn a_required_check_no_status_was_posted_for_is_named() {
+        let of = |contexts: &[&str], reported: &[&str]| {
+            let status = status(reported.iter().map(|c| check(c, "success")).collect());
+            Required::Contexts(contexts.iter().map(|c| (*c).to_owned()).collect())
+                .unreported(&status)
+                .join(", ")
+        };
+        assert_eq!(of(&["ci/build"], &["ci/lint"]), "ci/build (required, not reported yet)");
+        assert_eq!(of(&["ci/*", "docs"], &["ci/a/b"]), "docs (required, not reported yet)");
+        assert_eq!(of(&["ci/build"], &["ci/build", "ci/lint"]), "");
+        // No context, or none that can be read: whatever reports has to pass, and something must.
+        for contexts in [&[][..], &["ci["]] {
+            let any = "any check (one is required, none has reported yet)";
+            assert_eq!(of(contexts, &[]), any);
+            assert_eq!(of(contexts, &["ci/lint"]), "");
+        }
+        assert!(Required::Nothing.unreported(&status(Vec::new())).is_empty());
+    }
+
+    #[test]
     fn check_table_snapshots_for_a_terminal_and_a_pipe() {
         let s = status(vec![
             check("build", "success"),
@@ -793,7 +859,8 @@ mod tests {
     /// `f` given the checks of `subject` in `them/proj` on [`host`].
     fn about<T>(subject: CheckSubject, f: impl FnOnce(&Checked<'_>) -> T) -> T {
         let (host, slug, sha) = (host(), RepoSlug::new("them", "proj"), sha());
-        f(&Checked { host: &host, slug: &slug, sha: &sha, subject })
+        let required = Required::Nothing;
+        f(&Checked { host: &host, slug: &slug, sha: &sha, subject, required })
     }
 
     /// `them/proj` on [`host`], as `finish` is handed it.

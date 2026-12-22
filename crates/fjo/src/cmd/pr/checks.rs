@@ -9,11 +9,11 @@ use forgejo_client::Api;
 use forgejo_core::Result;
 use forgejo_core::error::CheckSubject;
 use forgejo_core::types::CommitSha;
-use forgejo_model::CombinedStatus;
+use forgejo_model::{CombinedStatus, StateType};
 
 use super::common;
 use crate::args::PrSelector;
-use crate::cmd::status_checks::{self, Checked};
+use crate::cmd::status_checks::{self, Checked, Required};
 use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
 use crate::output::escape;
@@ -24,7 +24,8 @@ use crate::runtime::Runtime;
 #[command(long_about = "\
 Show CI checks for a pull request.
 
-Exit codes: 0 for passed or no checks, 1 for failed checks, 8 for pending checks.
+Exit codes: 0 for passed or no checks, 1 for failed checks, 8 for pending checks. A check the
+protection rule of the base branch requires is pending until it reports.
 
   fjo pr checks
   fjo pr checks 42
@@ -75,8 +76,37 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
         slug: &found.slug,
         sha: &sha,
         subject: CheckSubject::PullRequest { index: found.pr.number.to_string() },
+        required: required(&api, &found).await,
     };
     status_checks::show(rt, emit, &api, at).await
+}
+
+/// The checks an open pull request's base branch requires, which anyone who can read the branch is
+/// told.
+///
+/// Not being told is no reason to withhold the checks that did report, but it is said: exit 0 then
+/// means less than it does otherwise.
+async fn required(api: &Api, found: &common::Found) -> Required {
+    let Some(base) = found.pr.base.as_ref().map(|b| b.r#ref.as_str()).filter(|b| !b.is_empty())
+    else {
+        return Required::Nothing;
+    };
+    if found.pr.state != StateType::Open {
+        return Required::Nothing;
+    }
+    match api.repo().get_branch(&found.slug.owner, &found.slug.name, base).await {
+        Ok(branch) if branch.enable_status_check => {
+            Required::Contexts(branch.status_check_contexts)
+        }
+        Ok(_) => Required::Nothing,
+        Err(e) => {
+            support::warn(&format!(
+                "the checks {base:?} requires could not be read, so one that has not reported is \
+                 not listed: {e}"
+            ));
+            Required::Nothing
+        }
+    }
 }
 
 pub async fn run_status(
@@ -152,6 +182,7 @@ fn head_sha(pr: &forgejo_model::PullRequest) -> Option<CommitSha> {
 mod tests {
     use super::*;
     use crate::cmd::support::testing;
+    use forgejo_core::http::transport::Canned;
     use forgejo_core::types::RepoSlug;
 
     const SHA: &str = "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed";
@@ -169,6 +200,59 @@ mod tests {
         let argv = ["pr", "checks", "5", "-R", "o/r"];
         let saved = testing::saved_over_stale(&argv, &std::sync::Arc::new(fake), testing::checkout);
         assert_eq!(saved, "");
+    }
+
+    /// `pr checks 5` with `statuses` reported and `branch` as the answer for its base, `main`:
+    /// the exit code, and what was said about it.
+    fn checked(state: &str, statuses: &str, branch: Canned) -> (i32, String, Vec<String>) {
+        let pr = format!(
+            r#"{{"number":5,"state":"{state}","head":{{"sha":"{SHA}"}},"base":{{"ref":"main"}}}}"#
+        );
+        let status = format!(r#"{{"sha":"{SHA}","state":"success","statuses":[{statuses}]}}"#);
+        let on = |fake, path: &str, answer| {
+            testing::on(fake, "GET", &format!("/api/v1/repos/o/r/{path}"), answer)
+        };
+        let fake = on(testing::transport(), "pulls/5", Canned::json(200, pr));
+        let fake = on(fake, &format!("commits/{SHA}/status"), Canned::json(200, status));
+        let fake = std::sync::Arc::new(on(fake, "branches/main", branch));
+        let argv = ["pr", "checks", "5", "-R", "o/r"];
+        let (result, said) = testing::run_said(&argv, fake, testing::checkout);
+        let pending = match result.as_ref().map_err(forgejo_core::Error::kind) {
+            Err(forgejo_core::ErrorKind::ChecksPending { pending, .. }) => pending.clone(),
+            _ => Vec::new(),
+        };
+        (result.map_or_else(|e| i32::from(e.exit_code()), |()| 0), said, pending)
+    }
+
+    /// Bug this prevents: `pr checks && pr merge` going on before the required check, which had
+    /// not started yet, has reported anything.
+    #[test]
+    fn a_required_check_that_has_not_reported_is_pending() {
+        const LINT: &str = r#"{"id":1,"context":"ci/lint","status":"success"}"#;
+        const BAD: &str = r#"{"id":1,"context":"ci/lint","status":"failure"}"#;
+        let main = |enabled: bool, contexts: &str| {
+            Canned::json(
+                200,
+                format!(
+                    r#"{{"name":"main","protected":true,"enable_status_check":{enabled},"status_check_contexts":{contexts}}}"#
+                ),
+            )
+        };
+        let build = r#"["ci/build","ci/lint"]"#;
+        let missing = vec!["ci/build (required, not reported yet)".to_owned()];
+        let (code, _, pending) = checked("open", LINT, main(true, build));
+        assert_eq!((code, pending), (8, missing.clone()));
+        let (code, _, pending) = checked("open", "", main(true, build));
+        assert_eq!((code, pending.len()), (8, 2), "{pending:?}");
+        assert_eq!(checked("open", "", main(true, "[]")).0, 8, "at least one has to report");
+        assert_eq!(checked("open", BAD, main(true, build)).0, 1, "a failure outranks it");
+        assert_eq!(checked("open", LINT, main(true, r#"["ci/*"]"#)).0, 0);
+        assert_eq!(checked("open", LINT, main(false, build)).0, 0, "the requirement is off");
+        assert_eq!(checked("closed", LINT, main(true, build)).0, 0, "nothing left to require");
+
+        let (code, said, _) = checked("open", LINT, Canned::json(403, r#"{"message":"no"}"#));
+        assert_eq!(code, 0);
+        assert!(said.contains(r#"the checks "main" requires could not be read"#), "{said}");
     }
 
     /// Bug this prevents — the reported one. `fjo pr status --json state` fetched the combined
