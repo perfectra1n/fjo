@@ -373,6 +373,19 @@ fn commit_status_json_is_the_combined_status_and_keeps_the_exit_code() {
     assert_eq!(doc["statuses"][0]["context"], "ci/build");
 }
 
+/// Bug this prevents: exit 0, "no checks", for a commit there is, when the server answers its
+/// statuses with a 404.
+#[test]
+fn commit_status_answered_with_a_404_is_an_error() {
+    let gone = Canned::json(404, r#"{"message":"The target couldn't be found."}"#);
+    let path = format!("/api/v1/repos/o/r/commits/{SHA}/status");
+    let known = format!("/api/v1/repos/o/r/git/commits/{SHA}");
+    let fake = t::on(t::transport(), "GET", &path, gone);
+    let fake = t::on(fake, "GET", &known, Canned::json(200, commit_json()));
+    let (result, out) = t::run_captured(&["commit", "status", SHA], Arc::new(fake), t::checkout);
+    assert_eq!((result.unwrap_err().exit_code(), out.as_str()), (5, ""));
+}
+
 fn expanding_checkout() -> FakeGit {
     t::checkout().with_response(
         forgejo_core::context::git::GitOutput::success().with_stdout(format!("{SHA}\n")),

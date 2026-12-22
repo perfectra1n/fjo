@@ -129,7 +129,8 @@ fn verdict(status: &CombinedStatus) -> Verdict {
 /// A 404 on the status endpoint means the *commit* is not known to the instance — which happens for
 /// an AGit pull request whose commits have been garbage-collected, and for a fork whose objects were
 /// never mirrored. Neither is a check failure, so both come back as an empty status rather than as an
-/// error the user cannot act on. A caller that needs the commit to exist checks that first.
+/// error the user cannot act on. A caller that needs the commit to exist checks that first, and asks
+/// [`known`].
 ///
 /// Every page of `statuses` is read: the route pages them, and a verdict over the first page alone
 /// passes a commit whose failed check is on the second. The walk ends once the route's
@@ -137,6 +138,28 @@ fn verdict(status: &CombinedStatus) -> Verdict {
 /// is the size of the page it came with, so it cannot end the walk; when more than one page held
 /// statuses, its `state` and `total_count` are recomputed over all of them ([`combined_state`]).
 pub async fn combined(api: &Api, slug: &RepoSlug, sha: &CommitSha) -> Result<CombinedStatus> {
+    read(api, slug, sha, Unknown::HasNoChecks).await
+}
+
+/// [`combined`] of a commit the server has, where a 404 is an error: "no checks" would be a green
+/// answer to a question nobody answered.
+pub async fn known(api: &Api, slug: &RepoSlug, sha: &CommitSha) -> Result<CombinedStatus> {
+    read(api, slug, sha, Unknown::IsAnError).await
+}
+
+/// What a commit is that the status route answers with a 404.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unknown {
+    HasNoChecks,
+    IsAnError,
+}
+
+async fn read(
+    api: &Api,
+    slug: &RepoSlug,
+    sha: &CommitSha,
+    unknown: Unknown,
+) -> Result<CombinedStatus> {
     let mut first: Option<CombinedStatus> = None;
     let mut statuses: Vec<CommitStatus> = Vec::new();
     let mut pages = 0_u32;
@@ -187,8 +210,14 @@ pub async fn combined(api: &Api, slug: &RepoSlug, sha: &CommitSha) -> Result<Com
             }
             None => none(),
         }),
-        // Only an unknown commit: a 404 on a later page must not throw away what was read.
-        Err(e) if first.is_none() && (e.is_not_found() || e.answered_not_found()) => Ok(none()),
+        // Only on the first page: a 404 on a later one must not throw away what was read.
+        Err(e)
+            if unknown == Unknown::HasNoChecks
+                && first.is_none()
+                && (e.is_not_found() || e.answered_not_found()) =>
+        {
+            Ok(none())
+        }
         Err(e) => Err(e),
     }
 }
@@ -247,7 +276,10 @@ impl Checked<'_> {
 /// it (the document under `--json`, the table, summary and hint otherwise), and turn the
 /// [`Verdict`] into the exit-code contract the module docs describe.
 pub async fn show(rt: &Runtime, emit: &mut Emit, api: &Api, at: Checked<'_>) -> Result<()> {
-    let status = combined(api, at.slug, at.sha).await?;
+    let status = match at.subject {
+        CheckSubject::Commit { .. } => known(api, at.slug, at.sha).await?,
+        _ => combined(api, at.slug, at.sha).await?,
+    };
     print_checks(emit, &status, &at, &mut crate::output::stderr())?;
     if status.statuses.is_empty() && !emit.machine() {
         support::empty_note(rt.term(), "checks");
