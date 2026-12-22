@@ -1,6 +1,6 @@
 use super::cancel::cancel_run;
 use super::delete::{delete_prompt, delete_runs};
-use super::list::{empty_ref_note, fetch_runs};
+use super::list::{Filter, empty_ref_note, fetch_runs};
 use super::logs::{job_header, logged_jobs};
 use super::rerun::{Rerun, request_rerun, rerun_run};
 use super::run_ref::{JobRef, RunRef};
@@ -62,22 +62,24 @@ async fn list_sends_every_filter_as_a_query_parameter() {
         "/api/v1/repos/o/r/actions/runs",
         Canned::json(200, r#"{"total_count":1,"workflow_runs":[{"id":9,"status":"waiting"}]}"#),
     ));
-    let args = ListArgs {
-        workflow: Some("ci.yml".into()),
-        status: vec![RunStatusFilter::Waiting],
+    let query = query::ListActionRunsQuery {
+        workflow_id: Some("ci.yml".into()),
+        status: vec!["waiting".into()],
         event: vec!["push".into(), "workflow_dispatch".into()],
-        git_ref: Some("refs/heads/main".into()),
-        commit: Some("deadbeef".into()),
+        r#ref: Some("refs/heads/main".into()),
+        head_sha: Some("deadbeef".into()),
+        ..Default::default()
     };
+    let filter = Filter { query, ..Filter::default() };
     let out = fetch_runs(
         &api_for(fake.clone()),
         &RepoSlug::new("o", "r"),
-        &args,
+        &filter,
         crate::cmd::support::Window::new(&GlobalOpts::default()),
     )
     .await
     .unwrap();
-    assert_eq!(out.0.len(), 1);
+    assert_eq!(out.runs.len(), 1);
 
     let q = crate::cmd::support::testing::calls(&fake, "GET", "/api/v1/repos/o/r/actions/runs")[0]
         .query
@@ -104,19 +106,17 @@ async fn a_limit_trims_the_wrapped_run_list() {
             r#"{"total_count":9,"workflow_runs":[{"id":1},{"id":2},{"id":3},{"id":4}]}"#,
         ),
     ));
-    let args =
-        ListArgs { workflow: None, status: vec![], event: vec![], git_ref: None, commit: None };
     let out = fetch_runs(
         &api_for(fake),
         &RepoSlug::new("o", "r"),
-        &args,
+        &Filter::default(),
         crate::cmd::support::Window::new(&GlobalOpts { limit: Some(2), ..GlobalOpts::default() }),
     )
     .await
     .unwrap();
-    assert_eq!(out.0.len(), 2);
+    assert_eq!(out.runs.len(), 2);
     // The banner still needs the real size of the collection.
-    assert_eq!(out.1, Some(9));
+    assert_eq!(out.total, Some(9));
 }
 
 /// The whole point of the group. Bug this prevents: a run that waits forever because no
@@ -507,7 +507,91 @@ fn job_flag_wins_over_a_job_url() {
 }
 
 fn no_filters() -> ListArgs {
-    ListArgs { workflow: None, status: vec![], event: vec![], git_ref: None, commit: None }
+    ListArgs::default()
+}
+
+/// 120 runs, newest first and an hour apart from 2026-09-10T12:00Z back; alice triggered the even
+/// ones and nobody is named for the odd.
+fn runs_an_hour_apart(call: &forgejo_core::http::transport::RecordedCall) -> Canned {
+    let of = |name: &str| call.query_param(name).and_then(|v| v.parse::<i64>().ok());
+    let (page, limit) = (of("page").unwrap_or(1), of("limit").unwrap_or(30));
+    let runs: Vec<serde_json::Value> = (0..limit)
+        .map(|i| 120 - (page - 1) * limit - i)
+        .filter(|id| *id >= 1)
+        .map(|id| {
+            let created = jiff::Timestamp::from_second(1_789_041_600 - (120 - id) * 3600).unwrap();
+            let by = (id % 2 == 0).then(|| serde_json::json!({"login": "alice"}));
+            serde_json::json!({
+                "id": id, "status": "success", "created": created.to_string(), "trigger_user": by,
+            })
+        })
+        .collect();
+    let body = serde_json::json!({"total_count": 120, "workflow_runs": runs});
+    Canned::json(200, body.to_string())
+}
+
+/// `run list` with `argv` over [`runs_an_hour_apart`]: the ids it printed, and its requests.
+fn listed(argv: &[&str]) -> (Vec<i64>, Vec<String>) {
+    use crate::cmd::support::testing as t;
+    let path = "/api/v1/repos/o/r/actions/runs";
+    let fake = Arc::new(t::on_fn(t::transport(), "GET", path, runs_an_hour_apart));
+    let mut all = vec!["run", "list", "--jq", ".[].id"];
+    all.extend(argv);
+    let (result, out) = t::run_captured(&all, Arc::clone(&fake), t::checkout);
+    result.unwrap_or_else(|e| panic!("{all:?}: {e}"));
+    (out.lines().map(|l| l.parse().unwrap()).collect(), t::page_requests(&fake, path))
+}
+
+/// Bug this prevents: `--user` and the time window sent to Forgejo, which has neither filter and
+/// drops them, so everybody's runs came back as one person's. They are left out here, and
+/// `--page` and `--limit` count what is left.
+#[test]
+fn a_user_and_a_window_are_filtered_here() {
+    let first = |n: i64| (0..n).map(|i| 120 - 2 * i).collect::<Vec<_>>();
+    assert_eq!(listed(&["-u", "Alice", "-L", "3"]), (first(3), vec!["page=1 limit=50".into()]));
+    let (second, _) = listed(&["-u", "alice", "-L", "3", "--page", "2"]);
+    assert_eq!(second, [114, 112, 110]);
+    // Nothing after the first run older than `--since` can match: the second page is not read.
+    let (found, asked) = listed(&["--since", "2026-09-10T09:00:00Z", "-L", "100"]);
+    assert_eq!((found, asked.len()), (vec![120, 119, 118, 117], 1));
+    let (found, _) = listed(&["--until", "2026-09-10T10:00:00Z", "-L", "2"]);
+    assert_eq!(found, [118, 117]);
+    // A name nobody has reads every page and lists nothing.
+    let (found, asked) = listed(&["-u", "bob"]);
+    assert_eq!((found.len(), asked.len()), (0, 3));
+}
+
+/// Bug this prevents: `-b main` sent as `ref=main`, which Forgejo compares with `refs/heads/main`.
+#[test]
+fn a_branch_is_asked_for_by_its_whole_ref() {
+    use crate::cmd::support::testing as t;
+    let path = "/api/v1/repos/o/r/actions/runs";
+    let empty = || Canned::json(200, r#"{"total_count":0,"workflow_runs":[]}"#);
+    let fake = Arc::new(t::on(t::transport(), "GET", path, empty()));
+    let argv = ["run", "list", "-b", "feat/x", "-s", "failure,cancelled"];
+    t::run_captured(&argv, Arc::clone(&fake), t::checkout).0.unwrap();
+    let call = &t::calls(&fake, "GET", path)[0];
+    assert_eq!(call.query_param("ref"), Some("refs%2Fheads%2Ffeat%2Fx"));
+    assert!(call.query.contains("status=failure&status=cancelled"), "{}", call.query);
+}
+
+/// Bug this prevents: a repository with Actions switched off, where Forgejo answers every Actions
+/// route with a bare 404, reported as a route or a repository that does not exist.
+#[test]
+fn actions_switched_off_is_said() {
+    use crate::cmd::support::testing as t;
+    let gone = || Canned::json(404, r#"{"message":"The target couldn't be found."}"#);
+    for (has_actions, code) in [(false, 2), (true, 5)] {
+        let fake = t::on(t::transport(), "GET", "/api/v1/repos/o/r/actions/runs", gone());
+        let repo = format!(r#"{{"id":1,"full_name":"o/r","has_actions":{has_actions}}}"#);
+        let fake = Arc::new(t::on(fake, "GET", "/api/v1/repos/o/r", Canned::json(200, repo)));
+        for argv in [&["run", "list"][..], &["ci", "status", &"a".repeat(40)]] {
+            let e = t::run_captured(argv, Arc::clone(&fake), t::checkout).0.unwrap_err();
+            assert_eq!(e.exit_code(), code, "{argv:?}: {e}");
+            let said = e.to_string().contains("Actions is switched off for o/r");
+            assert_eq!(said, !has_actions, "{argv:?}: {e}");
+        }
+    }
 }
 
 /// Bug this prevents: `run list --ref …` printing nothing for a branch whose only CI is its
@@ -525,6 +609,9 @@ fn an_empty_ref_listing_points_at_fjo_ci() {
     let note = empty_ref_note(&short, &here()).unwrap();
     assert!(note.contains("did you mean `--ref refs/heads/feature`?"), "{note}");
     assert!(note.contains("`fjo ci feature --host git.example.org -R o/r`"), "{note}");
+
+    let branch = ListArgs { branch: Some("feature".into()), ..no_filters() };
+    assert_eq!(empty_ref_note(&branch, &here()), empty_ref_note(&full, &here()));
 
     assert_eq!(empty_ref_note(&no_filters(), &here()), None);
 }

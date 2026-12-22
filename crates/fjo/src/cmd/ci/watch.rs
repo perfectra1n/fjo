@@ -52,7 +52,7 @@ pub(super) async fn run(
     let selected = select(&runs, false, poll.workflow);
     let shown =
         Shown { resolved: &resolved, runs: &runs, selected: &selected, workflow: poll.workflow };
-    report(rt, emit, globals, api, &shown).await?;
+    report(emit, globals, api, &shown).await?;
     // An empty list is success for `status`. Here it is CI that never looked at the commit, which
     // `fjo ci watch && fjo pr merge` must not take for one that passed.
     if selected.is_empty() {

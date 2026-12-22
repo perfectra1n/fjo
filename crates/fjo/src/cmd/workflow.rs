@@ -53,6 +53,7 @@ use serde_json::Value;
 use crate::api::fields::{self, Typing};
 use crate::cmd::support;
 use crate::cmd::support::render::YesNo;
+use crate::cmd::support::resolve::{self, Matching, Miss};
 use crate::cmd::support::{Emit, FieldTable, Prepared, Shown};
 use crate::global::GlobalOpts;
 use crate::output::Term;
@@ -324,9 +325,7 @@ async fn dispatch(
 
     let git_ref = match &args.git_ref {
         Some(r) => r.clone(),
-        None => {
-            support::resolve::current_or_default_branch(rt.git(), api, rt.repo(globals)?).await?
-        }
+        None => resolve::current_or_default_branch(rt.git(), api, rt.repo(globals)?).await?,
     };
 
     // The name, not a path and not an id: that is what the endpoint takes. Looked up at the ref
@@ -665,16 +664,7 @@ async fn resolve_file(
 ) -> Result<ContentsResponse> {
     let given = as_named(given);
     let id = workflow_id(given);
-    let missing = || {
-        Error::new(ErrorKind::ResourceNotFound {
-            kind: Resource::Workflow,
-            id: redact::typed(given),
-            slug: Some(slug.clone()),
-            org: None,
-            // Discovered locally: there was no server reply to quote.
-            server_message: None,
-        })
-    };
+    let missing = || not_there(slug, given);
     // No path in a repository, a URL included: there is no such directory to ask for.
     if id.split('/').any(|part| matches!(part, "" | "." | "..")) {
         return Err(missing());
@@ -703,6 +693,56 @@ async fn resolve_file(
         }
     }
     Err(unsure.unwrap_or_else(missing))
+}
+
+/// The workflow the user named: its file, as [`resolve_file`] finds it, or its display `name:`.
+///
+/// Only the extension tells the two apart: a name may hold a slash (`Build / Deploy`), and a
+/// workflow file always ends in `.yml` or `.yaml`. A name costs a read of every workflow file, and
+/// two files with one name are refused, naming both.
+async fn named_or_file(
+    api: &Api,
+    slug: &RepoSlug,
+    given: &str,
+    git_ref: Option<&str>,
+) -> Result<ContentsResponse> {
+    if is_workflow_file(given) {
+        return resolve_file(api, slug, given, git_ref).await;
+    }
+    let files = discover(api, slug, git_ref).await?;
+    let parsed = read_all(api, slug, &files, git_ref).await?;
+    let named: Vec<(String, &ContentsResponse)> =
+        files.iter().zip(&parsed).map(|(e, p)| (p.display_name(&e.path), e)).collect();
+    match resolve::pick(&named, given, |(name, _)| name, Matching::IgnoreCase) {
+        Ok((_, entry)) => Ok((*entry).clone()),
+        Err(Miss::Ambiguous { hits }) => Err(support::usage(format!(
+            "{} workflows of {slug} are named {given:?}: {}; pass the file instead",
+            hits.len(),
+            hits.iter().map(|(_, e)| e.name.as_str()).collect::<Vec<_>>().join(", ")
+        ))),
+        Err(Miss::None { .. }) => {
+            let missing = not_there(slug, given);
+            Err(if named.is_empty() {
+                missing
+            } else {
+                let have: Vec<String> =
+                    named.iter().map(|(name, e)| format!("{} ({name})", e.name)).collect();
+                missing.with_hint(format!("its workflows are {}", have.join(", ")))
+            })
+        }
+    }
+}
+
+/// No workflow `given` in `slug`.
+fn not_there(slug: &RepoSlug, given: &str) -> Error {
+    Error::new(ErrorKind::ResourceNotFound {
+        kind: Resource::Workflow,
+        id: redact::typed(given),
+        slug: Some(slug.clone()),
+        org: None,
+        // Discovered locally: there was no server reply to quote.
+        server_message: None,
+    })
 }
 
 /// Read a workflow file's text.
@@ -773,7 +813,7 @@ fn as_json(entry: &ContentsResponse, parsed: &yaml::Parsed) -> Value {
     })
 }
 
-fn is_workflow_file(name: &str) -> bool {
+pub(crate) fn is_workflow_file(name: &str) -> bool {
     name.ends_with(".yml") || name.ends_with(".yaml")
 }
 
@@ -824,6 +864,16 @@ pub(crate) fn other_directory_note(given: &str) -> Option<String> {
              {first}/{id} where the repository has {first}"
         )
     })
+}
+
+/// The id of the workflow somebody named to filter runs by: a file as [`workflow_id`] reads it,
+/// and anything else as the `name:` of a file on the default branch. A file is not looked up, as
+/// the runs of one since removed are still there.
+pub(crate) async fn id_of(api: &Api, slug: &RepoSlug, given: &str) -> Result<String> {
+    if is_workflow_file(given) {
+        return Ok(workflow_id(given).to_owned());
+    }
+    Ok(named_or_file(api, slug, given, None).await?.name)
 }
 
 /// Say [`other_directory_note`] about a `--workflow`, if there is one to say.
@@ -1269,6 +1319,41 @@ mod tests {
         assert_eq!(names, ["from a.yml", "from b.yml", "from c.yml"]);
         assert!(fake.calls()[0].path.ends_with("c.yml"), "the last one asked was answered first");
         assert_eq!(fake.call_count(), entries.len());
+    }
+
+    /// Bug this prevents: `--workflow CI` sent as a file name, which no run has, so a repository
+    /// full of CI runs listed as having none. A name that two files share is refused, not guessed.
+    #[tokio::test]
+    async fn a_workflow_is_found_by_its_name() {
+        use forgejo_core::error::render::{Color, render};
+
+        let raw = |n: &str| format!("/api/v1/repos/o/r/raw/.forgejo/workflows/{n}");
+        let mut fake = FakeTransport::new().on(
+            "GET".parse().unwrap(),
+            "/api/v1/repos/o/r/contents/.forgejo/workflows",
+            dir_of(".forgejo/workflows", &["a.yml", "b.yml", "c.yml", "d.yml"]),
+        );
+        for (file, name) in [("a.yml", "CI"), ("b.yml", "ci"), ("c.yml", "Docs"), ("d.yml", "docs")]
+        {
+            let body = format!("name: {name}\non: push\n");
+            fake = fake.on("GET".parse().unwrap(), &raw(file), Canned::text(200, body));
+        }
+        let fake = Arc::new(fake);
+        let api = api_for(fake.clone());
+        let slug = RepoSlug::new("o", "r");
+
+        assert_eq!(id_of(&api, &slug, "CI").await.unwrap(), "a.yml", "an exact name wins");
+        let err = id_of(&api, &slug, "DOCS").await.unwrap_err();
+        assert_eq!(err.exit_code(), 2, "{err}");
+        assert!(err.to_string().contains("c.yml, d.yml"), "{err}");
+        let err = id_of(&api, &slug, "Nightly").await.unwrap_err();
+        assert_eq!(err.exit_code(), 5, "{err}");
+        assert!(render(&err, Color::Never).contains("a.yml (CI)"), "{err:?}");
+
+        // A file is taken at its word: no request says what it is called.
+        let before = fake.call_count();
+        assert_eq!(id_of(&api, &slug, ".forgejo/workflows/gone.yml").await.unwrap(), "gone.yml");
+        assert_eq!(fake.call_count(), before);
     }
 
     /// Bug this prevents: every directory 404ing because the *repository* is gone, and the command

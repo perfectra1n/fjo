@@ -14,6 +14,7 @@ pub mod bytes;
 pub mod color;
 mod decimal;
 pub mod duration;
+pub mod local_rev;
 pub mod open_enum;
 pub mod refusal;
 pub mod repo;
@@ -28,6 +29,7 @@ pub mod yes;
 pub use actions::{ActionsOutcome, RunStatus, RunStatusFilter, Verdict};
 pub use bytes::ByteLimit;
 pub use color::ColorEdit;
+pub use local_rev::LocalRev;
 pub use open_enum::{OpenEnumParser, known_enum, open_enum};
 pub use refusal::{Refusal, account_name, ref_name, refusing, repo_path, topic_name};
 pub use repo::{DefaultOwner, RepoArg};
@@ -36,7 +38,7 @@ pub use select::{PrRef, PrSelector};
 pub use state::{OpenClosed, PrState, PrStateFilter, SortOrder, StateFilter, ThreadState};
 pub use user::{UserArg, resolve_users};
 pub use vocab::{HookContentType, PackageType, RepoSort, UserSort};
-pub use when::{Deadline, EndBound, TimeBound};
+pub use when::{Deadline, EndBound, TimeBound, check_window};
 pub use yes::YesArg;
 
 #[cfg(test)]

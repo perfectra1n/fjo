@@ -48,7 +48,7 @@ use forgejo_core::context::RepoContext;
 use forgejo_core::error::Result;
 use forgejo_core::types::RepoSlug;
 
-use crate::args::{RunStatusFilter, YesArg};
+use crate::args::{EndBound, LocalRev, RunStatusFilter, TimeBound, UserArg, YesArg};
 use crate::cmd::support::{self, Emit, FieldTable, Prepared};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
@@ -56,6 +56,7 @@ use run_ref::{JobRef, RunRef};
 
 mod artifacts;
 mod cancel;
+mod commit;
 mod delete;
 mod jobs;
 mod list;
@@ -66,7 +67,7 @@ mod runners;
 mod view;
 mod watch;
 
-pub(crate) use list::warn_if_actions_disabled;
+pub(crate) use list::or_actions_are_off;
 pub(crate) use logs::{concat_logs, fetch_logs};
 pub(crate) use rerun::rerun_failed_jobs;
 pub(crate) use runners::diagnose_waiting;
@@ -127,23 +128,36 @@ Needs Forgejo 17 or later: earlier releases have no rerun route.
     Runners(RunnersArgs),
 }
 
-#[derive(Debug, ClapArgs)]
+#[derive(Debug, Default, ClapArgs)]
 pub struct ListArgs {
-    /// Only runs of this workflow file, e.g. `ci.yml`
-    #[arg(long, value_name = "FILE")]
+    /// Only runs of this workflow: its file (`ci.yml`) or its `name:`
+    #[arg(short = 'W', long, value_name = "WORKFLOW")]
     pub workflow: Option<String>,
-    /// Only runs with this status; repeatable
-    #[arg(long, value_name = "STATUS", value_enum)]
+    /// Only runs with this status; several (`-s failure,cancelled`) match any of them
+    #[arg(short = 's', long, value_name = "STATUS", value_enum, value_delimiter = ',')]
     pub status: Vec<RunStatusFilter>,
     /// Only runs triggered by this event, e.g. `push`, `workflow_dispatch`; repeatable
     #[arg(long, value_name = "EVENT")]
     pub event: Vec<String>,
-    /// Only runs for this git reference, e.g. `refs/heads/main`
+    /// Only runs on this branch. Not those of its pull requests, which have a ref of their own
+    #[arg(short = 'b', long, value_name = "BRANCH", conflicts_with = "git_ref",
+          value_parser = crate::args::ref_name)]
+    pub branch: Option<String>,
+    /// Only runs for this git reference, e.g. `refs/tags/v1.0` or `refs/pull/12/head`
     #[arg(long = "ref", value_name = "REF", value_parser = crate::args::ref_name)]
     pub git_ref: Option<String>,
-    /// Only runs for this commit
-    #[arg(long, value_name = "SHA", value_parser = crate::args::ref_name)]
-    pub commit: Option<String>,
+    /// Only runs for this commit: a SHA, short or whole, or a revision such as `HEAD`
+    #[arg(long, value_name = "REV")]
+    pub commit: Option<LocalRev>,
+    /// Only runs triggered by this user; `@me` for yourself
+    #[arg(short = 'u', long, value_name = "LOGIN")]
+    pub user: Option<UserArg>,
+    /// Only runs created at or after this: a date, an RFC 3339 instant, or a duration ago (`24h`)
+    #[arg(long, value_name = "WHEN")]
+    pub since: Option<TimeBound>,
+    /// Only runs created up to this point, same formats as --since; a date includes that day
+    #[arg(long, value_name = "WHEN")]
+    pub until: Option<EndBound>,
 }
 
 #[derive(Debug, ClapArgs)]

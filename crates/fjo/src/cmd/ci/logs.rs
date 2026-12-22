@@ -37,7 +37,7 @@ pub(super) async fn run(
     let runs = target::runs_for_sha(api, &resolved.slug, &resolved.sha).await?;
     let selected = select(&runs, false, args.workflow.as_deref());
     if selected.is_empty() {
-        no_runs(rt, api, &resolved, &runs, args.workflow.as_deref()).await?;
+        no_runs(api, &resolved, &runs, args.workflow.as_deref()).await?;
         return emit.nothing();
     }
     let picked = pick(api, &resolved.slug, &selected, args.all, args.job.as_ref()).await?;
