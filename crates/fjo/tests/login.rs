@@ -262,6 +262,50 @@ fn an_answer_from_outside_the_instance_is_not_the_instances() {
     }
 }
 
+/// Bug this prevents: git asking for one account's credential and being given the active one's, so
+/// that a push went out as somebody else, and, once refused, git had nothing to ask.
+#[test]
+fn git_is_given_the_token_of_the_account_it_names() {
+    let dir = tmp();
+    let text = "active = \"h.example\"\n[[hosts]]\nname = \"h.example\"\nurl = \"https://h.example\"\n\
+                active_login = \"ada\"\n[[hosts.logins]]\nuser = \"ada\"\ntoken = \"adas\"\n\
+                [[hosts.logins]]\nuser = \"bot\"\ntoken = \"bots\"\n";
+    std::fs::write(dir.path().join("hosts.toml"), text).expect("write hosts.toml");
+    let ask = |operation: &str, name: &str, env: Option<&str>, login: &[&str]| {
+        let named = if name.is_empty() { String::new() } else { format!("username={name}\n") };
+        let mut c = cmd(dir.path());
+        if let Some(token) = env {
+            c.env("FJO_HOST", "h.example").env("FJO_TOKEN", token);
+        }
+        let asked = format!("protocol=https\nhost=h.example\n{named}\n");
+        let out = c.args(["auth", "git-credential", operation]).args(login).write_stdin(asked);
+        String::from_utf8_lossy(&out.assert().success().get_output().stdout).into_owned()
+    };
+    for (name, password) in [
+        ("", "adas"),
+        ("ada", "adas"),
+        ("bot", "bots"),
+        ("Bot", "bots"),
+        ("oauth2", "adas"),
+        ("x-access-token", "adas"),
+        ("git", "adas"),
+        ("token", "adas"),
+    ] {
+        let said = ask("get", name, None, &[]);
+        assert!(said.contains(&format!("password={password}\n")), "{name}: {said}");
+    }
+    assert_eq!(ask("get", "eve", None, &[]), "");
+    assert_eq!(ask("get", "bot", None, &["--login", "ada"]), "");
+    assert!(ask("get", "git", None, &["--login", "bot"]).contains("password=bots\n"));
+    // Nobody saved: the token exported for this host is its own answer.
+    assert!(ask("get", "eve", Some("exported"), &[]).contains("password=exported\n"));
+    // A refused password is no reason to forget anybody's.
+    for operation in ["erase", "store"] {
+        assert_eq!(ask(operation, "eve", None, &[]), "");
+    }
+    assert_eq!(hosts_toml(dir.path()), text);
+}
+
 /// `hosts.toml` in `dir` as a link to a file in `kept`, holding `text`.
 #[cfg(unix)]
 fn hosts_elsewhere(dir: &Path, kept: &Path, text: &str) -> PathBuf {

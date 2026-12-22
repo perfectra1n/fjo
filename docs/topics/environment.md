@@ -106,7 +106,10 @@ github.com say, makes the two differ as well, so give such a step no other host,
 git-credential`, which git asks about every remote it meets, gives the environment's
 token only to the host the environment names: steps 1, 3 and 6, and never a host taken
 from hosts.toml. When several instances share an address, it answers only if git says
-which path it is asking about; `fjo auth setup-git` sets that up.
+which path it is asking about; `fjo auth setup-git` sets that up. A remote that names an
+account (`https://bot@HOST/...`) gets the token of that login, or none and git asks; the
+active login's is for remotes with no name, or one that is nobody's (`git`, `oauth2`,
+`token`, `x-access-token`, `fjo`).
 
 A token goes to the instance's own address and path prefix only. An instance at the root
 of an address owns every path there except those of the other instances in hosts.toml;

@@ -11,6 +11,8 @@
 //! * On `get`, a helper that cannot answer is expected to say **nothing** and exit 0, so git moves
 //!   on to the next helper or prompts. Exiting non-zero makes `git push` fail outright, so a host
 //!   `fjo` happens not to know about would break pushes that used to work.
+//! * git can name the account it wants (`https://bot@host/…`). It gets that one's token or nothing,
+//!   never the active login's: see `login_for`.
 //! * `store` is ignored, because git would otherwise hand us a password a *user* typed and we
 //!   would silently overwrite the token `auth login` verified.
 //! * `erase` is ignored, and this one matters most: git erases credentials after a 401. Honouring
@@ -202,7 +204,7 @@ fn lookup(globals: &GlobalOpts, request: &Request) -> Option<(String, common::Cr
         return None;
     }
 
-    let login = setup.login(&key, globals.login.as_deref()).ok()?;
+    let login = login_for(&setup, globals, &key, request.get("username")).ok()?;
     let mut creds = setup.credentials(&key, env_secrets_for);
     let token =
         crate::runtime::read_token(&mut creds, &mut setup.hosts, &key, login.as_deref()).ok()??;
@@ -283,6 +285,38 @@ fn lookup(globals: &GlobalOpts, request: &Request) -> Option<(String, common::Cr
     // exception and saves itself, because a rotated refresh token that is not recorded is a
     // session that cannot be renewed again.
     Some((login, credential))
+}
+
+/// The names a URL has where the token is what counts: `git` from an SSH address, and those that
+/// scripts, Forgejo's own migrations (`oauth2`) and the checkout action (`x-access-token`) write.
+const PLACEHOLDERS: [&str; 5] = ["oauth2", "x-access-token", "git", "token", "fjo"];
+
+/// The login to answer with when git asks for `name`'s credential on `host`: the saved one of that
+/// name. The active one is only for a name that is nobody's; for somebody else it would push as
+/// the wrong account, where git should ask. `Ok(None)` leaves the environment's token, which
+/// carries its own identity.
+fn login_for(
+    setup: &Setup,
+    globals: &GlobalOpts,
+    host: &HostKey,
+    name: Option<&str>,
+) -> Result<Option<String>> {
+    let named = name.filter(|n| !n.is_empty());
+    let is = |login: &str| named.is_some_and(|n| n.eq_ignore_ascii_case(login));
+    let anybodys = named.is_none() || PLACEHOLDERS.into_iter().any(is);
+    if let Some(asked) = &globals.login {
+        let login = setup.login(host, Some(asked))?;
+        return match anybodys || is(asked) {
+            true => Ok(login),
+            false => Err(crate::cmd::support::usage("git asks for another login")),
+        };
+    }
+    let logins = setup.hosts.get(host).map(|h| h.logins.as_slice()).unwrap_or_default();
+    match logins.iter().find(|l| is(&l.user)) {
+        Some(saved) => Ok(Some(saved.user.clone())),
+        None if anybodys => setup.login(host, None),
+        None => Ok(None),
+    }
 }
 
 /// Why the helper has no answer for a login on `host` that signs its requests: git over HTTPS
