@@ -17,14 +17,14 @@
 
 use clap::Args as ClapArgs;
 use forgejo_client::Api;
-use forgejo_core::context::git::{FetchSpec, GitCtx};
+use forgejo_core::context::git::{Checkout, FetchSpec, GitCtx};
 use forgejo_core::types::RepoSlug;
 use forgejo_core::{Error, Result};
 use forgejo_model::SyncForkInfo;
 
 use crate::args::{DefaultOwner, RepoArg};
-use crate::cmd::support;
-use crate::cmd::support::usage;
+use crate::cmd::support::tree_moves::{self, Forwarded};
+use crate::cmd::support::{self, steps, usage};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -33,10 +33,11 @@ use crate::runtime::Runtime;
 Update a fork from its source repository.
 
 Without a destination, fetches and fast-forwards the current checkout.
--f uses a hard reset if the branch has diverged; local changes can be lost.
+-f moves a branch that has diverged to the source's, dropping the commits only it
+has. Uncommitted changes are never dropped: the command stops instead.
 
-With a destination, asks Forgejo to sync that fork. Server-side sync does not
-support -f.
+With a destination, asks Forgejo to sync that fork. That only ever
+fast-forwards, and does not support -f.
 
   fjo repo sync                     # this checkout, from upstream
   fjo repo sync -b main -f
@@ -92,14 +93,14 @@ async fn remote_sync(
         Some(b) => api.repo().sync_fork_branch_info(&slug.owner, &slug.name, b).await?,
         None => api.repo().sync_fork_default_info(&slug.owner, &slug.name).await?,
     };
-    // Ask first, act second. The `GET` is what lets a refusal say *why*, and it is what lets an
-    // already-current fork be a no-op with exit 0 instead of a pointless write.
-    if let Some(reason) = refusal(globals, &info, slug, branch) {
-        return Err(reason);
-    }
-    if info.commits_behind == 0 {
-        support::note(rt.term(), &format!("{slug} is already up to date"));
-        return Ok(());
+    // Ask first, act second: the refusal of the `POST` never says why, and a fork that is up to
+    // date is refused as well.
+    if !info.allowed {
+        if !info.base_commit.is_empty() && info.base_commit == info.fork_commit {
+            support::note(rt.term(), &format!("{slug} is already up to date"));
+            return Ok(());
+        }
+        return Err(refusal(globals, &info, slug, branch));
     }
     match branch {
         Some(b) => api.repo().sync_fork_branch(&slug.owner, &slug.name, b).await?,
@@ -118,34 +119,35 @@ async fn remote_sync(
     Ok(())
 }
 
-/// Why Forgejo will not sync this fork, if it will not.
+/// Why Forgejo will not sync this fork.
 ///
-/// `allowed: false` covers several unrelated situations — not a fork, the branch has diverged, the
-/// base branch is gone — and the API does not say which. So the message lists what it *can* be
-/// rather than asserting one, and gives the two ways forward.
+/// `allowed: false` covers several situations and the answer does not say which, but the commits
+/// it names tell most of them apart (`GetSyncForkInfo` fills them in as it goes): no fork commit
+/// is an archived repository, no base commit a branch the base does not have, and two different
+/// ones a branch with commits of its own.
 fn refusal(
     globals: &GlobalOpts,
     info: &SyncForkInfo,
     slug: &RepoSlug,
     branch: Option<&str>,
-) -> Option<Error> {
-    if info.allowed {
-        return None;
+) -> Error {
+    let which = branch.map(|b| format!("{slug} ({b})")).unwrap_or_else(|| slug.to_string());
+    let refused = |why: &str| usage(format!("Forgejo will not sync {which}: {why}"));
+    if info.fork_commit.is_empty() {
+        return refused("it is archived, or is not a fork");
+    }
+    if info.base_commit.is_empty() {
+        return refused("the repository it was forked from has no branch of that name");
     }
     // The repository is the checkout's own: `sync` with no destination takes it from there.
     let local = support::Reach::of(globals)
         .command("repo sync")
         .flag_value("-b", branch.unwrap_or("BRANCH"))
         .flag("-f");
-    let which = branch.map(|b| format!("{slug} ({b})")).unwrap_or_else(|| slug.to_string());
-    Some(usage(format!(
-        "Forgejo will not sync {which}: it reports the sync as not allowed, which means the \
-         branch has diverged from the base, the base branch is gone, or this is not a fork.\n\
-         it is {} commit(s) behind the base.\n\
-         sync this checkout instead (`{local}`) and push, or open a pull \
-         request from the base branch",
-        info.commits_behind
-    )))
+    refused("the branch has diverged: it has commits its base does not").with_hint(format!(
+        "open a pull request from the base branch to merge them, or drop the fork's own commits: \
+         run `{local}` in a checkout of the fork, and push"
+    ))
 }
 
 // ------------------------------------------------------------------------------------ local sync
@@ -171,15 +173,17 @@ async fn local_sync(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &Args) 
     let current = rt.git().current_branch()?;
     if current.as_deref() == Some(branch.as_str()) {
         // Fetching into the *checked-out* branch's ref is what git refuses outright, so this path
-        // fetches and then moves HEAD, and the other path updates the ref directly.
-        git.fetch(&FetchSpec::new(&remote).with_refspec(&branch))?;
+        // fetches the remote's tip and then moves HEAD, and the other path updates the ref
+        // directly.
         return fast_forward(rt, git, &remote, &branch, args.force);
     }
     // `<branch>:<branch>` updates the local ref without checking anything out. Non-fast-forward is
     // refused by git unless forced, which is the behaviour we want and is why `--force` is threaded
     // through rather than always passed.
     git.fetch(
-        &FetchSpec::new(&remote).with_refspec(format!("{branch}:{branch}")).forced(args.force),
+        &FetchSpec::new(&remote)
+            .with_refspec(format!("refs/heads/{branch}:refs/heads/{branch}"))
+            .forced(args.force),
     )?;
     support::note(rt.term(), &format!("Updated local {branch} from {remote}/{branch}"));
     Ok(())
@@ -193,22 +197,44 @@ fn fast_forward(
     branch: &str,
     force: bool,
 ) -> Result<()> {
+    let done = move_branch(git, remote, branch, force)?;
+    support::note(rt.term(), &done);
+    Ok(())
+}
+
+/// [`fast_forward`]'s git half, answering what it did. It moves to the commit the remote has
+/// for `branch` ([`tree_moves::fetch_remote_tip`]), by id: `<remote>/<branch>` may be stale. Both
+/// moves leave ignored files to git (`--no-overwrite-ignore`), which refuses, naming them, rather
+/// than replacing one the target tracks; `reset --hard` would replace it without a word, so `-f`
+/// moves the branch with `checkout -B`, the same move on the clean tree it requires.
+fn move_branch(git: &dyn GitCtx, remote: &str, branch: &str, force: bool) -> Result<String> {
     let target = format!("{remote}/{branch}");
-    if git.merge_ff_only(&target)? {
-        support::note(rt.term(), &format!("Fast-forwarded {branch} to {target}"));
-        return Ok(());
+    let tip = tree_moves::fetch_remote_tip(git, remote, branch, false)?
+        .ok_or_else(|| usage(format!("{remote} has no branch {branch} to sync from")))?;
+    // git calls a merge of what is already there a success too.
+    if git.is_ancestor(&tip, &format!("refs/heads/{branch}"))? {
+        return Ok(format!("{branch} already has everything in {target}"));
+    }
+    match tree_moves::fast_forward_to(git, branch, &tip)? {
+        Forwarded::Done => return Ok(format!("Fast-forwarded {branch} to {target}")),
+        Forwarded::Uncommitted => {
+            return Err(usage(format!(
+                "{branch} is behind {target}, but git will not fast-forward over the uncommitted \
+                 changes to tracked files here; commit or stash them, then sync again"
+            )));
+        }
+        Forwarded::Diverged => {}
     }
     if !force {
         return Err(usage(format!(
             "{branch} cannot be fast-forwarded to {target}: it has commits {target} does not.\n\
              pass -f to reset {branch} to {target} and lose them, or rebase them yourself with \
-             `git rebase {}`",
-            forgejo_core::dry_run::shell_word(&target)
+             `{}`",
+            steps::git(None, &["rebase", &target])
         )));
     }
     // Refusing to throw away *uncommitted* work even under `-f`: the flag is about the branch's
-    // history, and nobody types `-f` meaning "and also delete the file I am editing". `git reset
-    // --hard` would do exactly that, silently.
+    // history, and nobody types `-f` meaning "and also delete the file I am editing".
     let dirty = git.porcelain_status()?;
     if !dirty.is_empty() {
         return Err(usage(format!(
@@ -217,16 +243,19 @@ fn fast_forward(
             dirty
         )));
     }
-    git.reset_hard(&target)?;
-    support::note(rt.term(), &format!("Reset {branch} to {target}"));
-    Ok(())
+    // `--no-track`: a fork clone's branch tracks the fork; `-B` from `upstream/main` would make
+    // it track the parent, and the next `git push` go there.
+    let reset = Checkout::new_branch(branch).from_point(&tip).forced(true).no_track();
+    tree_moves::in_the_way(git.checkout(&reset), "checkout")?;
+    Ok(format!("Reset {branch} to {target}"))
 }
 
 /// No remote in this checkout points at `base`.
 fn no_remote(base: &RepoSlug) -> Error {
     usage(format!(
-        "no git remote in this checkout points at {base}; add one with `git remote add upstream \
-         URL`, or name the fork to sync on the server instead"
+        "no git remote in this checkout points at {base}; add one with `{}`, or name the fork to \
+         sync on the server instead",
+        steps::git(None, &["remote", "add", "upstream", "URL"])
     ))
 }
 
@@ -241,42 +270,256 @@ mod tests {
         crate::cmd::support::testing::assert_pasteable(&no_remote(&base).to_string());
     }
 
-    fn info(allowed: bool, behind: i64) -> SyncForkInfo {
-        SyncForkInfo { allowed, commits_behind: behind, ..SyncForkInfo::default() }
+    /// Bug this prevents: a fork that is up to date reported as a refusal, and one that is not
+    /// allowed to sync said to be so for every reason at once.
+    #[test]
+    fn a_fork_is_synced_up_to_date_or_refused_for_its_own_reason() {
+        use crate::cmd::support::testing;
+        use forgejo_core::http::transport::Canned;
+        let run = |info: &str| {
+            let fake = testing::on(
+                testing::transport(),
+                "GET",
+                "/api/v1/repos/me/proj/sync_fork/main",
+                Canned::json(200, info),
+            );
+            let fake =
+                testing::on(fake, "POST", "/api/v1/repos/me/proj/sync_fork/main", testing::empty());
+            let fake = std::sync::Arc::new(fake);
+            let argv = ["repo", "sync", "me/proj", "-b", "main"];
+            let result = testing::run_argv(&argv, fake.clone(), testing::checkout);
+            let posted =
+                !testing::calls(&fake, "POST", "/api/v1/repos/me/proj/sync_fork/main").is_empty();
+            (result, posted)
+        };
+        let (ok, posted) =
+            run(r#"{"allowed":true,"fork_commit":"a","base_commit":"b","commits_behind":2}"#);
+        ok.unwrap();
+        assert!(posted);
+        let (ok, posted) =
+            run(r#"{"allowed":false,"fork_commit":"a","base_commit":"a","commits_behind":0}"#);
+        ok.unwrap();
+        assert!(!posted, "nothing to do");
+        for (info, why) in [
+            (r#"{"allowed":false,"fork_commit":"","base_commit":""}"#, "archived"),
+            (r#"{"allowed":false,"fork_commit":"a","base_commit":""}"#, "no branch of that name"),
+            (r#"{"allowed":false,"fork_commit":"a","base_commit":"b"}"#, "diverged"),
+        ] {
+            let (refused, posted) = run(info);
+            let e = refused.unwrap_err();
+            assert!(!posted && e.exit_code() == 2, "{e}");
+            assert!(e.to_string().contains(why) && e.to_string().contains("me/proj (main)"), "{e}");
+        }
     }
 
-    /// Bug this prevents: reporting a refusal as a bare failure. `allowed: false` is the API's
-    /// only signal and it covers several causes, so the message has to name them and say what to
-    /// do — this is the same discipline that keeps `pr merge` from printing "failed to merge".
+    /// Bug this prevents: a diverged fork refused without a way forward.
     #[test]
-    fn a_refusal_names_the_possible_causes_and_a_way_forward() {
+    fn a_diverged_fork_names_the_command_that_resets_it() {
         let slug = RepoSlug::new("me", "proj");
         let typed = GlobalOpts { host: Some("forge.test".to_owned()), ..GlobalOpts::default() };
-        let e = refusal(&typed, &info(false, 4), &slug, Some("main")).expect("a refusal");
-        let message = e.to_string();
-        assert!(message.contains("me/proj (main)"), "{message}");
-        assert!(message.contains("diverged"), "{message}");
-        assert!(message.contains("4 commit(s) behind"), "{message}");
-        assert!(message.contains("`fjo repo sync --host forge.test -b main -f`"), "{message}");
+        let info = SyncForkInfo {
+            fork_commit: "a".into(),
+            base_commit: "b".into(),
+            ..SyncForkInfo::default()
+        };
+        let e = refusal(&typed, &info, &slug, Some("main"));
+        let said = format!("{e:?}");
+        assert!(said.contains("`fjo repo sync --host forge.test -b main -f`"), "{said}");
+    }
+
+    /// Bug this prevents: a branch that is ahead said to have been fast-forwarded.
+    #[test]
+    fn a_branch_that_has_it_all_is_said_to() {
+        let git = forgejo_core::context::git::FakeGit::repo()
+            .with_branch("main")
+            .with_advertised("refs/heads/main", "tip")
+            .with_rev("tip^{commit}")
+            .with_ancestor("tip", "refs/heads/main");
+        let said = move_branch(&git, "upstream", "main", true).unwrap();
+        assert_eq!(said, "main already has everything in upstream/main");
+        assert!(!git.command_lines().iter().any(|l| l.starts_with("merge ")));
+    }
+
+    /// Bug this prevents: `repo sync` on the checked-out branch replacing an ignored file the
+    /// upstream tracks (`-f` through `reset --hard`), or reading git's refusal as a divergence.
+    /// git refuses either move, and the files are named; `-f` moves the branch with
+    /// `checkout -B`.
+    #[test]
+    fn local_moves_leave_ignored_files_to_git() {
+        use forgejo_core::context::git::FakeGit;
+        for force in [false, true] {
+            let git = FakeGit::repo()
+                .with_branch("main")
+                .with_advertised("refs/heads/main", "tip")
+                .with_rev("tip^{commit}")
+                .with_in_the_way(&["local.toml"]);
+            let e = move_branch(&git, "upstream", "main", force).expect_err("in the way");
+            assert_eq!(e.exit_code(), 2);
+            assert!(e.to_string().contains("local.toml"), "{e}");
+            assert!(!e.to_string().contains("cannot be fast-forwarded"), "{e}");
+        }
+        let git = FakeGit::repo()
+            .with_branch("main")
+            .with_advertised("refs/heads/main", "tip")
+            .with_rev("tip^{commit}")
+            .with_diverged_branch();
+        assert_eq!(
+            move_branch(&git, "upstream", "main", true).unwrap(),
+            "Reset main to upstream/main"
+        );
+        let lines = git.command_lines().join("\n");
+        assert!(lines.contains("checkout --no-overwrite-ignore --no-track -B main tip"), "{lines}");
+        assert!(!lines.contains("reset --hard"), "{lines}");
+    }
+
+    /// Bug this prevents: `repo sync` on the checked-out branch merging `upstream/main`, which a
+    /// single-branch clone or a narrowed fetch refspec never updates, so the sync "succeeded"
+    /// against a stale ref. The tip is what `ls-remote` says the remote has, fetched and moved to
+    /// by its id, as `pr clean` brings the base up.
+    #[test]
+    fn the_checked_out_branch_moves_to_the_tip_the_remote_advertises() {
+        use forgejo_core::context::git::FakeGit;
+        let tip = "c".repeat(40);
+        let git = FakeGit::repo()
+            .with_branch("main")
+            .with_advertised("refs/heads/main", &tip)
+            .with_rev(&format!("{tip}^{{commit}}"));
+        assert_eq!(
+            move_branch(&git, "upstream", "main", false).unwrap(),
+            "Fast-forwarded main to upstream/main"
+        );
+        let lines = git.command_lines().join("\n");
+        assert!(lines.contains("ls-remote upstream refs/heads/main"), "{lines}");
+        assert!(lines.contains(&format!("merge --ff-only --no-overwrite-ignore {tip}")), "{lines}");
+        assert!(!lines.contains("upstream/main"), "{lines}");
+
+        let git = FakeGit::repo()
+            .with_branch("main")
+            .with_advertised("refs/heads/main", &tip)
+            .with_rev(&format!("{tip}^{{commit}}"))
+            .with_diverged_branch();
+        move_branch(&git, "upstream", "main", true).unwrap();
+        let lines = git.command_lines().join("\n");
+        assert!(lines.contains(&format!("--no-track -B main {tip}")), "{lines}");
+
+        // A remote without the branch is said so, not taken for a divergence.
+        let e = move_branch(&FakeGit::repo().with_branch("main"), "upstream", "main", true)
+            .unwrap_err();
+        assert!(e.to_string().contains("no branch main"), "{e}");
+    }
+
+    /// Bug this prevents: a branch behind its remote with uncommitted changes to tracked files
+    /// reported as diverged ("it has commits … does not", pass -f) when git refused to
+    /// fast-forward over the edits; and, the other way, edits in a file the remote does not touch
+    /// refused when git would fast-forward over them and keep them. The fast-forward is tried
+    /// first; only when git refuses is the message picked, from the tree and the history.
+    #[test]
+    fn uncommitted_changes_are_named_only_when_they_stop_the_fast_forward() {
+        use forgejo_core::context::git::FakeGit;
+        let behind = || {
+            FakeGit::repo()
+                .with_branch("main")
+                .with_advertised("refs/heads/main", "tip")
+                .with_rev("tip^{commit}")
+                .with_ancestor("refs/heads/main", "tip")
+                .with_status(" M src/lib.rs\n")
+        };
+        // Edits git can carry over: fast-forwarded, the edit kept (no reset, no stash).
+        let git = behind();
+        assert_eq!(
+            move_branch(&git, "upstream", "main", false).unwrap(),
+            "Fast-forwarded main to upstream/main"
+        );
+        let lines = git.command_lines().join("\n");
+        assert!(lines.contains("merge --ff-only --no-overwrite-ignore tip"), "{lines}");
+        assert!(!lines.contains("checkout") && !lines.contains("stash"), "{lines}");
+
+        // Edits git refuses to overwrite: named as such, not as a divergence.
+        let git = behind().with_diverged_branch();
+        let e = move_branch(&git, "upstream", "main", false).unwrap_err();
+        assert_eq!(e.exit_code(), 2);
+        let said = e.to_string();
+        assert!(said.contains("uncommitted") && !said.contains("has commits"), "{said}");
+
+        // A real divergence with a dirty tree is still a divergence.
+        let diverged = FakeGit::repo()
+            .with_branch("main")
+            .with_advertised("refs/heads/main", "tip")
+            .with_rev("tip^{commit}")
+            .with_status(" M src/lib.rs\n")
+            .with_diverged_branch();
+        let e = move_branch(&diverged, "upstream", "main", false).unwrap_err();
+        assert!(e.to_string().contains("has commits"), "{e}");
+    }
+
+    /// The same with git itself: nothing the user has not committed or pushed is lost without
+    /// `-f`, and with it only the branch's own commits.
+    #[test]
+    fn a_real_sync_loses_nothing_it_was_not_told_to() {
+        use crate::cmd::support::testing::git_in;
+        use forgejo_core::context::git::GitCli;
+        let dir = tempfile::tempdir().unwrap();
+        let (up, here) = (dir.path().join("up"), dir.path().join("here"));
+        std::fs::create_dir(&up).unwrap();
+        git_in(&up, &["init", "-q", "-b", "main"]);
+        std::fs::write(up.join("a"), "1\n").unwrap();
+        std::fs::write(up.join("b"), "1\n").unwrap();
+        git_in(&up, &["add", "."]);
+        git_in(&up, &["commit", "-qm", "one"]);
+        git_in(dir.path(), &["clone", "-q", up.to_str().unwrap(), "here"]);
+        std::fs::write(up.join("a"), "2\n").unwrap();
+        git_in(&up, &["commit", "-qam", "two"]);
+        let git = GitCli::in_dir(&here);
+        let sync = |force| move_branch(&git, "origin", "main", force).map_err(|e| e.to_string());
+        let read = |file: &str| std::fs::read_to_string(here.join(file)).unwrap();
+
+        // An edit in the way stops it, and is still there.
+        std::fs::write(here.join("a"), "mine\n").unwrap();
+        assert!(sync(false).unwrap_err().contains("uncommitted"));
+        assert_eq!(read("a"), "mine\n");
+        git_in(&here, &["checkout", "-q", "a"]);
+        // One that is not is carried along.
+        std::fs::write(here.join("b"), "mine\n").unwrap();
+        assert_eq!(sync(false).unwrap(), "Fast-forwarded main to origin/main");
+        assert_eq!((read("a").as_str(), read("b").as_str()), ("2\n", "mine\n"));
+
+        // A commit of its own that is not upstream: ahead, then diverged.
+        git_in(&here, &["commit", "-qam", "own"]);
+        let own = git_in(&here, &["rev-parse", "HEAD"]);
+        assert!(sync(true).unwrap().contains("already has everything"));
+        std::fs::write(up.join("ignored"), "theirs\n").unwrap();
+        git_in(&up, &["add", "."]);
+        git_in(&up, &["commit", "-qm", "three"]);
+        assert!(sync(false).unwrap_err().contains("has commits"));
+        std::fs::write(here.join("b"), "again\n").unwrap();
+        assert!(sync(true).unwrap_err().contains("uncommitted changes"));
+        assert_eq!(git_in(&here, &["rev-parse", "HEAD"]), own);
+        git_in(&here, &["checkout", "-q", "b"]);
+        // An ignored file upstream tracks is not replaced, even with `-f`.
+        std::fs::write(here.join(".git/info/exclude"), "ignored\n").unwrap();
+        std::fs::write(here.join("ignored"), "mine\n").unwrap();
+        assert!(sync(true).unwrap_err().contains("ignored"));
+        assert_eq!(read("ignored"), "mine\n");
+        std::fs::remove_file(here.join("ignored")).unwrap();
+        assert_eq!(sync(true).unwrap(), "Reset main to origin/main");
+        assert_eq!(git_in(&here, &["rev-parse", "HEAD"]), git_in(&up, &["rev-parse", "HEAD"]));
     }
 
     /// Bug this prevents: advice that, pasted, runs what a branch is called.
     #[test]
     fn the_rebase_a_divergence_suggests_is_one_word_for_the_branch() {
         use crate::cmd::support::testing;
-        let git = || testing::checkout().with_branch("a&b").with_diverged_branch();
+        let git = || {
+            testing::checkout()
+                .with_branch("a&b")
+                .with_advertised("refs/heads/a&b", "tip")
+                .with_rev("tip^{commit}")
+                .with_diverged_branch()
+        };
         let fake = std::sync::Arc::new(testing::transport());
         let e = testing::run_argv(&["repo", "sync", "-b", "a&b"], fake, git)
             .expect_err("it has diverged");
         assert!(e.to_string().contains("`git rebase 'origin/a&b'`"), "{e}");
-    }
-
-    #[test]
-    fn an_allowed_sync_is_not_a_refusal() {
-        assert!(
-            refusal(&GlobalOpts::default(), &info(true, 0), &RepoSlug::new("me", "proj"), None)
-                .is_none()
-        );
     }
 
     /// Bug this prevents: `-f` being silently accepted for a server-side sync, where Forgejo has
