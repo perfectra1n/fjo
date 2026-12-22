@@ -881,7 +881,7 @@ fn route_of(path: &str) -> &str {
     if p.is_empty() { "/" } else { p }
 }
 
-/// Derive the scope an operation probably needs, from its method and path.
+/// Derive the scope an operation probably needs, from its method and its path under the API root.
 ///
 /// Mirrors the codegen rule — `read:` for GET/HEAD and `write:` otherwise, over the route group
 /// from the spec's `tags[0]` — so an inferred scope and a generated one agree. It is a *guess*
