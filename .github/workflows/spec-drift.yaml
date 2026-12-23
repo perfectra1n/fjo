@@ -80,19 +80,20 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # Codeberg's `releases/latest` is the newest non-prerelease, non-draft release,
-      # which is what a user installing Forgejo today gets. Forgejo also keeps an LTS
-      # line (v15.x) receiving point releases; the newest release by date could in
-      # principle be one of those, so the tag is sanity-checked to be at least the
-      # vendored major before either job below does anything with it.
+      # The highest version among the newest non-prerelease, non-draft releases. Not
+      # Codeberg's `releases/latest`, which is the newest by date: Forgejo keeps an LTS
+      # line, and v15.0.14, out after v17.0.4, failed this job.
+      # The tag is still checked to be at least the vendored major before either job
+      # below does anything with it.
       - name: Resolve the latest release and the forgejo branch head
         id: refs
         run: |
           set -euo pipefail
 
           latest="$(curl --silent --show-error --fail --proto =https --tlsv1.2 \
-            https://codeberg.org/api/v1/repos/forgejo/forgejo/releases/latest \
-            | jq -r '.tag_name')"
+            'https://codeberg.org/api/v1/repos/forgejo/forgejo/releases?draft=false&pre-release=false&limit=50' \
+            | jq -r '[.[].tag_name | select(test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))]
+                | max_by(ltrimstr("v") | split(".") | map(tonumber)) // ""')"
           if ! [[ "$latest" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "::error::latest release tag '$latest' is not a vX.Y.Z tag"; exit 1
           fi
