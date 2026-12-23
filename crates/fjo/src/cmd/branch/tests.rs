@@ -334,6 +334,39 @@ fn delete_leaves_a_branch_when_it_cannot_tell_what_that_closes() {
     }
 }
 
+/// Bug this prevents: an open pull request that was found not named, because another list could not
+/// be read, and then closed by the --close-prs that the error advised.
+#[test]
+fn delete_names_what_it_found_though_another_list_fails() {
+    let repo = r#"{"full_name":"o/r","default_branch":"main","fork":true,"forks_count":1,
+        "parent":{"full_name":"up/r"}}"#;
+    let from = r#"[{"number":9,"head":{"ref":"feature","repo":{"full_name":"o/r"}},
+        "base":{"ref":"main"}}]"#;
+    let mut fake = t::on(t::transport(), "GET", "/api/v1/repos/o/r", Canned::json(200, repo));
+    for (path, answer) in [
+        ("o/r/pulls", t::one_page("[]")),
+        ("o/r/forks", t::one_page(r#"[{"full_name":"al/r"}]"#)),
+        ("up/r/pulls", t::one_page(from)),
+        ("al/r/pulls", Canned::json(502, "{}")),
+    ] {
+        fake = t::on(fake, "GET", &format!("/api/v1/repos/{path}"), answer);
+    }
+    let fake = Arc::new(server_from(fake));
+    let run = |more: &[&str]| {
+        let argv = [&["branch", "delete", "feature", "--yes"], more].concat();
+        t::run_both(&argv, &fake, t::checkout)
+    };
+    let refused = run(&[]).result.unwrap_err().to_string();
+    assert!(refused.contains("would close the open pull requests up/r#9"), "{refused}");
+    assert!(writes(&fake).is_empty());
+    let done = run(&["--close-prs"]);
+    done.result.unwrap();
+    assert!(done.err.contains("closes the open pull requests up/r#9"), "{}", done.err);
+    assert!(done.err.contains("may be more open pull requests from feature"), "{}", done.err);
+    assert!(done.err.contains("the pull requests of al/r could not be read"), "{}", done.err);
+    assert_eq!(writes(&fake).len(), 1);
+}
+
 /// Bug this prevents: the pull request a fork's branch was made for, in the repository it was forked
 /// from, closed without a word. Also where the fork is given by a name it had before.
 #[test]

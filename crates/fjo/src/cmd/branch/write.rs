@@ -320,17 +320,24 @@ async fn closed_with(
     may_close: bool,
 ) -> Result<Vec<Closes>> {
     let e = match head_branch::closed_with(api, (slug, Some(repo)), branch, None).await {
-        Ok(Ok(users)) => {
+        Ok(users) => {
             if let Some(unseen) = users.unseen {
                 head_branch::say_unseen(branch, &unseen);
             }
-            return Ok(users.open.iter().map(|user| Closes::of(user, slug)).collect());
+            let open: Vec<_> = users.open.iter().map(|user| Closes::of(user, slug)).collect();
+            let Some(why) = users.unread else { return Ok(open) };
+            if !open.is_empty() {
+                support::warn(&format!(
+                    "there may be more open pull requests from {branch}: {why}"
+                ));
+                return Ok(open);
+            }
+            Error::new(ErrorKind::StateConflict {
+                resource: Some(format!("branch {branch}")),
+                state: None,
+                server_message: why,
+            })
         }
-        Ok(Err(why)) => Error::new(ErrorKind::StateConflict {
-            resource: Some(format!("branch {branch}")),
-            state: None,
-            server_message: why,
-        }),
         Err(e) => e,
     };
     if may_close {
