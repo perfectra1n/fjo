@@ -2,7 +2,7 @@
 //! that checks out or fast-forwards (`pr checkout`, `pr clean`, `pr backport`, `repo sync`).
 
 use forgejo_core::Result;
-use forgejo_core::context::git::{Checkout, FetchSpec, GitCtx, Refspec, Rev};
+use forgejo_core::context::git::{BranchName, Checkout, FetchSpec, GitCtx, Refspec, Rev};
 
 /// How many times [`fetch_ref_commit`] asks for a ref and fetches it before giving up on one
 /// that keeps moving.
@@ -252,28 +252,71 @@ impl Adrift {
     }
 
     fn left_behind(&self, git: &dyn GitCtx) -> Option<String> {
-        const SHOWN: usize = 5;
-        let head = self.head.as_ref()?;
-        let mut argv = vec!["log", "--format=%h %s", head, "--not", "HEAD", "--glob=refs/*"];
-        argv.extend(self.fetched.as_deref());
+        let left = Loose::of(git, self.head.as_ref()?, self.fetched.as_deref())?;
+        Some(left.said(|commits| format!("HEAD was detached, and {commits} made there")))
+    }
+}
+
+/// Reset `branch`, which is checked out, with `to`, and name the commits it alone had.
+pub fn reset(git: &dyn GitCtx, branch: &BranchName, to: &Checkout) -> Result<()> {
+    let full = branch.full();
+    let old = git.ref_id(&full)?;
+    in_the_way(switch(git, to), "checkout")?;
+    let Some(old) = old else { return Ok(()) };
+    // git moves it from wherever it is by then, and its reflog has where that was. Without one, or
+    // where a hook has moved it since, it is where it was read.
+    let before = git.try_run(&["rev-parse", "--verify", "--quiet", &format!("{full}@{{1}}")]);
+    let before = before.ok().filter(|out| out.ok).map(|out| out.stdout.trim().to_owned());
+    let later = before.filter(|id| git.is_ancestor(&old, id).unwrap_or(false));
+    report_dropped(git, branch.as_str(), &later.unwrap_or(old));
+    Ok(())
+}
+
+/// Name the commits that `branch`, reset from `old`, was the only one to have, and the command that
+/// brings them back. Asked once it is reset. git says nothing about them.
+pub fn report_dropped(git: &dyn GitCtx, branch: &str, old: &str) {
+    if let Some(left) = Loose::of(git, old, None) {
+        super::warn(&left.said(|commits| format!("{branch} was reset, and {commits} it had")));
+    }
+}
+
+/// Commits that no ref leads to.
+struct Loose {
+    /// The last of them.
+    tip: String,
+    /// Each as `<id> <subject>`, the last first.
+    commits: Vec<String>,
+}
+
+impl Loose {
+    /// Those `tip` leads to, except what `but` does; `None` for none. Best effort: whatever moved
+    /// has moved, and git's reflog has them.
+    fn of(git: &dyn GitCtx, tip: &str, but: Option<&str>) -> Option<Self> {
+        let mut argv = vec!["log", "--format=%h %s", tip, "--not", "HEAD", "--glob=refs/*"];
+        argv.extend(but);
         argv.push("--");
-        // Best effort: the checkout is made, and git's reflog has the commit.
-        let left = git.stdout_of(&argv).ok()?;
-        let left: Vec<&str> = left.lines().collect();
-        let (what, them) = match left.len() {
-            0 => return None,
-            1 => ("a commit made there is".to_owned(), "it"),
-            n => (format!("{n} commits made there are"), "them"),
+        let commits: Vec<String> = git.stdout_of(&argv).ok()?.lines().map(str::to_owned).collect();
+        (!commits.is_empty()).then(|| Self { tip: tip.to_owned(), commits })
+    }
+
+    /// `whose` says where they were, given "a commit" or "2 commits".
+    fn said(&self, whose: impl FnOnce(&str) -> String) -> String {
+        const SHOWN: usize = 5;
+        let (whose, are, them) = match self.commits.len() {
+            1 => (whose("a commit"), "is", "it"),
+            n => (whose(&format!("{n} commits")), "are", "them"),
         };
-        let mut list: Vec<String> = left.iter().take(SHOWN).map(|c| format!("  {c}")).collect();
-        if left.len() > SHOWN {
-            list.push(format!("  and {} more", left.len() - SHOWN));
+        let mut list: Vec<String> =
+            self.commits.iter().take(SHOWN).map(|c| format!("  {c}")).collect();
+        if self.commits.len() > SHOWN {
+            list.push(format!("  and {} more", self.commits.len() - SHOWN));
         }
-        Some(format!(
-            "HEAD was detached, and {what} on no branch now:\n{}\n`{}` keeps {them}",
+        format!(
+            "{whose} {are} on no branch now:\n{}\n`{}` keeps {them}; git deletes {them} in time \
+             otherwise",
             list.join("\n"),
-            super::steps::git(None, &["branch", "NAME", head])
-        ))
+            super::steps::git(None, &["branch", "NAME", &self.tip])
+        )
     }
 }
 
@@ -353,7 +396,67 @@ fn refused_as(paths: &[String], does: &str, which: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use forgejo_core::context::git::BranchName;
+    use forgejo_core::context::git::{GitCli, GitIo, GitOutput, Remote};
+    use std::path::{Path, PathBuf};
+
+    /// Real git, in a clone where somebody commits right before a checkout.
+    struct Busy<'a>(GitCli, &'a Path);
+
+    impl GitCtx for Busy<'_> {
+        fn exec(&self, argv: &[std::ffi::OsString], io: GitIo) -> Result<GitOutput> {
+            if argv.first().is_some_and(|sub| sub == "checkout") {
+                let late = ["commit", "-q", "--allow-empty", "-m", "late"];
+                crate::cmd::support::testing::git_in(self.1, &late);
+            }
+            self.0.exec(argv, io)
+        }
+        fn git_dir(&self) -> Result<Option<PathBuf>> {
+            self.0.git_dir()
+        }
+        fn remotes(&self) -> Result<Vec<Remote>> {
+            self.0.remotes()
+        }
+        fn config_get(&self, key: &str) -> Result<Option<String>> {
+            self.0.config_get(key)
+        }
+        fn config_get_regexp(&self, pattern: &str) -> Result<Vec<(String, String)>> {
+            self.0.config_get_regexp(pattern)
+        }
+        fn config_set_local(&self, key: &str, value: &str) -> Result<()> {
+            self.0.config_set_local(key, value)
+        }
+        fn config_unset_local(&self, key: &str) -> Result<()> {
+            self.0.config_unset_local(key)
+        }
+        fn current_branch(&self) -> Result<Option<String>> {
+            self.0.current_branch()
+        }
+    }
+
+    /// Bug this prevents: a commit made between fjo's look at the branch and git's reset of it
+    /// dropped and not named. Without a reflog, what fjo saw is.
+    #[test]
+    fn a_reset_names_a_commit_made_just_before_it() {
+        for reflog in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let sh = |args: &[&str]| crate::cmd::support::testing::git_in(dir.path(), args);
+            sh(&["init", "-q", "-b", "main"]);
+            sh(&["config", "core.logAllRefUpdates", if reflog { "true" } else { "false" }]);
+            sh(&["commit", "-q", "--allow-empty", "-m", "base"]);
+            let base = sh(&["rev-parse", "HEAD"]);
+            sh(&["commit", "-q", "--allow-empty", "-m", "early"]);
+            let git = Busy(GitCli::in_dir(dir.path()), dir.path());
+            let main = BranchName::new("main").unwrap();
+            let to = Checkout::new_branch(main.clone()).from_point(Rev::new(&*base).unwrap());
+            let to = to.forced(true);
+            let moved = || reset(&git, &main, &to).unwrap();
+            let ((), said) = crate::output::capture::said_by(moved);
+            assert_eq!(sh(&["rev-parse", "HEAD"]), base);
+            assert!(said.contains(" early\n"), "{said}");
+            assert_eq!(said.contains(" late\n"), reflog, "{said}");
+            assert!(said.contains("git deletes"), "{said}");
+        }
+    }
 
     /// Bug this prevents: a ref force-pushed between `ls-remote` and the fetch, so the id fjo
     /// went on to merge, reset to or cherry-pick onto was one the clone never received. The
