@@ -883,6 +883,40 @@ fn an_approval_is_dismissed_once_and_restored() {
     assert_eq!(act(&["undismiss", &n, "--review", &id]).json()["dismissed"], false);
 }
 
+/// A repository goes on being known by the name it had before a rename: a branch of a fork that an
+/// open pull request comes from is kept, and a repository's own branch is taken for its own.
+#[test]
+fn a_repository_under_its_old_name_is_the_same_one() {
+    let inst = instance_or_skip!();
+    cover!(
+        porcelain: ["branch delete", "pr close"],
+        hits: ["repoDeleteBranch", "repoListPullRequests"]
+    );
+    let repo = TestRepo::create_initialized(inst, "pr-renamed");
+    let (author, number) = pull_request_from_a_fork(inst, &repo, "renamed", "topic");
+    let rename = |from: &str, to: &str| {
+        let body = format!(r#"{{"name":"{to}"}}"#);
+        let (code, said) = inst.api("PATCH", &format!("repos/{from}"), Some(&body));
+        assert_eq!(code, 200, "{said}");
+    };
+    let (fork, new) = (format!("{}/{}", author.name, repo.name), format!("{}-new", repo.name));
+    rename(&fork, &new);
+    let refused = inst.fjo(["branch", "delete", "topic", "--yes", "-R", &fork]);
+    refused.assert_code(2, "a pull request comes from it");
+    refused.assert_says(&format!("{}#{number} (from it)", repo.slug()));
+
+    let dir = tempfile::tempdir().expect("a scratch directory");
+    let own = open_pull_request(&repo, &dir.path().join("clone"), "own", "a.txt").to_string();
+    rename(&repo.slug(), &new);
+    let closed = inst.fjo(["pr", "close", &own, "-d", "-R", &repo.slug()]);
+    let there = inst.api("GET", &format!("repos/{}/{new}/branches/own", inst.user), None).0;
+    // The fixture deletes it by the name it made it with.
+    rename(&format!("{}/{new}", inst.user), &repo.name);
+    closed.assert_ok("fjo pr close -d");
+    assert_eq!(there, 404, "the branch is the repository's own: {}", closed.stderr);
+    let _ = inst.api("DELETE", &format!("repos/{}/{new}", author.name), None);
+}
+
 // ------------------------------------------------------------------------------- pr merge ----
 
 /// `fjo <argv> -R <repo>`, in `dir`.

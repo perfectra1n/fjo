@@ -731,6 +731,19 @@ mod tests {
         assert!(!common::head_in_repo(&slug, &pr("tabs", Some("them/proj2"), 0)));
     }
 
+    /// Bug this prevents: the same with a repository given by a name it had before: Forgejo
+    /// answers for that name with the new one.
+    #[test]
+    fn the_head_repository_is_compared_by_id() {
+        let mut renamed = pr("tabs", Some("them/new"), 0);
+        renamed.head.as_mut().unwrap().repo_id = 5;
+        let base = |repo_id| Some(PrBranchInfo { repo_id, ..PrBranchInfo::default() });
+        renamed.base = base(5);
+        assert!(common::head_in_repo(&RepoSlug::new("them", "old"), &renamed));
+        renamed.base = base(6);
+        assert!(!common::head_in_repo(&RepoSlug::new("them", "new"), &renamed));
+    }
+
     #[test]
     fn the_note_says_where_a_foreign_pull_request_came_from() {
         assert_eq!(common::head_repo_name(&pr("", None, 1)), "an AGit push (no branch)");

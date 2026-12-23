@@ -335,19 +335,21 @@ fn delete_leaves_a_branch_when_it_cannot_tell_what_that_closes() {
 }
 
 /// Bug this prevents: the pull request a fork's branch was made for, in the repository it was forked
-/// from, closed without a word.
+/// from, closed without a word. Also where the fork is given by a name it had before.
 #[test]
 fn delete_looks_for_pull_requests_where_the_repository_was_forked_from() {
-    let of = |repo: &str| {
+    let of = |id: u32, repo: &str| {
         format!(
-            r#"{{"number":9,"head":{{"ref":"feature","repo":{{"full_name":"{repo}"}}}},"base":{{"ref":"main"}}}}"#
+            r#"{{"number":9,"head":{{"ref":"feature","repo":{{"id":{id},"full_name":"{repo}"}}}},"base":{{"ref":"main"}}}}"#
         )
     };
-    for (repo, kept) in [("o/r", true), ("someone/r", false)] {
-        let fork = r#"{"full_name":"o/r","default_branch":"main","fork":true,"parent":{"full_name":"up/r"}}"#;
+    for (id, repo, kept) in
+        [(0, "o/r", true), (0, "someone/r", false), (4, "o/new", true), (5, "o/r", false)]
+    {
+        let fork = r#"{"id":4,"full_name":"o/new","default_branch":"main","fork":true,"parent":{"full_name":"up/r"}}"#;
         let fake = t::on(t::transport(), "GET", "/api/v1/repos/o/r", Canned::json(200, fork));
         let fake = t::on(fake, "GET", "/api/v1/repos/o/r/pulls", t::one_page("[]"));
-        let there = t::one_page(&format!("[{}]", of(repo)));
+        let there = t::one_page(&format!("[{}]", of(id, repo)));
         let fake = Arc::new(server_from(t::on(fake, "GET", "/api/v1/repos/up/r/pulls", there)));
         let argv = ["branch", "delete", "feature", "--yes"];
         let result = t::run_captured(&argv, fake.clone(), t::checkout).0;

@@ -86,7 +86,7 @@ impl HeadBranch {
                 pr.number
             )));
         }
-        let this = (slug, pr.number.get());
+        let this = (slug, pr);
         Self::if_unused(api, (slug, of), (branch, &head.sha), this).await
     }
 
@@ -96,7 +96,7 @@ impl HeadBranch {
         api: &Api,
         (slug, of): (&RepoSlug, Option<&Repository>),
         (branch, at): (&str, &str),
-        but: (&RepoSlug, i64),
+        but: (&RepoSlug, &PullRequest),
     ) -> Result<Self> {
         let users = match closed_with(api, (slug, of), branch, Some(but)).await? {
             Ok(users) => users,
@@ -191,8 +191,20 @@ pub fn say_unseen(branch: &str, unseen: &str) {
 pub struct User {
     pub slug: RepoSlug,
     pub number: i64,
+    /// Its id on the instance: a repository that was renamed is asked under two names.
+    id: i64,
     /// It goes into the branch, and does not come from it.
     pub into: bool,
+}
+
+impl User {
+    /// Whether it is `pr` of `slug`.
+    fn is(&self, slug: &RepoSlug, pr: &PullRequest) -> bool {
+        match (self.id, pr.id.get()) {
+            (a, b) if a > 0 && b > 0 => a == b,
+            _ => self.number == pr.number.get() && self.slug.same_repo(slug),
+        }
+    }
 }
 
 impl std::fmt::Display for User {
@@ -220,9 +232,9 @@ pub async fn closed_with(
     api: &Api,
     (slug, of): (&RepoSlug, Option<&Repository>),
     branch: &str,
-    but: Option<(&RepoSlug, i64)>,
+    but: Option<(&RepoSlug, &PullRequest)>,
 ) -> Result<std::result::Result<Users, String>> {
-    let here = futures::try_join!(from(api, slug, slug, branch), open_into(api, slug, branch));
+    let here = futures::try_join!(from(api, slug, (slug, of), branch), into(api, slug, branch));
     let (from_it, into_it) = match here {
         Ok(both) => both,
         Err(e) if !e.stops_a_batch() && is_closed_to_us(&e) => {
@@ -236,17 +248,16 @@ pub async fn closed_with(
         }
         Err(e) => return Err(e),
     };
-    let user = |into: bool| move |number| User { slug: slug.clone(), number, into };
-    let mut open: Vec<User> = from_it.into_iter().map(user(false)).collect();
-    open.extend(into_it.into_iter().map(user(true)));
+    let mut open = from_it;
+    open.extend(into_it);
     let (others, unseen) = match elsewhere(api, (slug, of), branch, but.map(|(at, _)| at)).await? {
         Ok(found) => found,
         Err(why) => return Ok(Err(why)),
     };
     open.extend(others);
-    open.retain(|user| {
-        but.is_none_or(|(slug, number)| user.number != number || !user.slug.same_repo(slug))
-    });
+    open.retain(|user| but.is_none_or(|(slug, pr)| !user.is(slug, pr)));
+    let mut seen = std::collections::BTreeSet::new();
+    open.retain(|user| user.id <= 0 || seen.insert(user.id));
     Ok(Ok(Users { open, unseen }))
 }
 
@@ -284,15 +295,11 @@ async fn elsewhere(
         ask.push(target.clone());
     }
     let asked = futures::stream::iter(&ask)
-        .map(|there| async move { (there, from(api, there, slug, branch).await) })
+        .map(|there| async move { (there, from(api, there, (slug, of), branch).await) })
         .buffered(FORKS_AT_ONCE);
     for (there, open) in asked.collect::<Vec<_>>().await {
         match open {
-            Ok(open) => users.extend(open.into_iter().map(|number| User {
-                slug: there.clone(),
-                number,
-                into: false,
-            })),
+            Ok(open) => users.extend(open),
             Err(e) if e.stops_a_batch() => return Err(e),
             Err(e) if is_closed_to_us(&e) => match &parent {
                 Some(Some(parent)) if parent == there => unseen_parent = true,
@@ -359,55 +366,75 @@ pub async fn commit_of_own_ref(
     Ok(refs.into_iter().find(|r| r.r#ref == name).and_then(|r| r.object).map(|o| o.sha))
 }
 
-/// The open pull requests of `slug` that go into `branch`.
+/// The numbers of the open pull requests of `slug` that go into `branch`.
 pub async fn open_into(api: &Api, slug: &RepoSlug, branch: &str) -> Result<Vec<i64>> {
+    Ok(into(api, slug, branch).await?.into_iter().map(|user| user.number).collect())
+}
+
+async fn into(api: &Api, slug: &RepoSlug, branch: &str) -> Result<Vec<User>> {
     let query = RepoListPullRequestsQuery::default()
         .with_state(StateFilter::Open.as_query())
         .with_base(branch);
-    listed(api, slug, &query, |pr| pr.base.as_ref().is_some_and(|b| b.r#ref == branch)).await
+    let is = |pr: &PullRequest| pr.base.as_ref().is_some_and(|b| b.r#ref == branch);
+    listed(api, slug, &query, true, is).await
 }
 
-/// The open pull requests of `target` that come from `branch` of `source`, as `owner/name#N`.
+/// The open pull requests of `target` that come from `branch` of `source`, as `owner/name#N`. The
+/// repository `source` is known by its id, where the caller has it.
 pub async fn open_from(
     api: &Api,
     target: &RepoSlug,
-    source: &RepoSlug,
+    source: (&RepoSlug, Option<&Repository>),
     branch: &str,
 ) -> Result<Vec<String>> {
-    let numbers = from(api, target, source, branch).await?;
-    Ok(numbers.into_iter().map(|n| format!("{target}#{n}")).collect())
+    Ok(from(api, target, source, branch).await?.iter().map(ToString::to_string).collect())
 }
 
-/// The numbers of [`open_from`].
-async fn from(api: &Api, target: &RepoSlug, source: &RepoSlug, branch: &str) -> Result<Vec<i64>> {
+/// [`open_from`], each as it is.
+async fn from(
+    api: &Api,
+    target: &RepoSlug,
+    (source, of): (&RepoSlug, Option<&Repository>),
+    branch: &str,
+) -> Result<Vec<User>> {
     let query = RepoListPullRequestsQuery::default()
         .with_state(StateFilter::Open.as_query())
         .with_head(branch);
     let same = target.same_repo(source);
-    let here = |other: &PullRequest, head: &PrBranchInfo| {
-        let repo = head.repo.as_ref();
-        head.r#ref == branch
-            && (repo.is_some_and(|r| source.is_full_name(&r.full_name))
-                || (same && resolve::head_is_base_repo(other, source)))
+    let id = of.map(|repo| repo.id.get()).filter(|id| *id > 0);
+    // By id: `source` may be an old name, and what Forgejo answers has the new one.
+    let from_it = |other: &PullRequest, head: &PrBranchInfo| match (id, resolve::side_id(head)) {
+        (Some(id), Some(there)) => id == there,
+        _ if same => resolve::head_is_base_repo(other, source),
+        _ => head.repo.as_ref().is_some_and(|r| source.is_full_name(&r.full_name)),
     };
+    let here =
+        |other: &PullRequest, head: &PrBranchInfo| head.r#ref == branch && from_it(other, head);
     // One over AGit names its topic there, and no branch.
-    listed(api, target, &query, |other| {
+    listed(api, target, &query, false, |other| {
         !common::is_agit(other) && other.head.as_ref().is_some_and(|head| here(other, head))
     })
     .await
 }
 
-/// The number of each pull request of `query` that `is` one looked for: a server that does not
-/// know a filter answers with all of them.
+/// Each pull request of `query` that `is` one looked for, going `into` the branch or not: a server
+/// that does not know a filter answers with all of them.
 async fn listed(
     api: &Api,
     slug: &RepoSlug,
     query: &RepoListPullRequestsQuery,
+    into: bool,
     is: impl Fn(&PullRequest) -> bool,
-) -> Result<Vec<i64>> {
+) -> Result<Vec<User>> {
     let found: Vec<PullRequest> =
         api.repo().list_pull_requests(&slug.owner, &slug.name, query).try_collect().await?;
-    Ok(found.iter().filter(|pr| is(pr)).map(|pr| pr.number.get()).collect())
+    let user = |pr: &PullRequest| User {
+        slug: slug.clone(),
+        number: pr.number.get(),
+        id: pr.id.get(),
+        into,
+    };
+    Ok(found.iter().filter(|pr| is(pr)).map(user).collect())
 }
 
 #[cfg(test)]
@@ -588,6 +615,41 @@ mod tests {
         let (sent, said) = server.close();
         assert_eq!(sent, [COMMENT, CLOSE, DELETE]);
         assert!(!said.contains("looked for"), "{said}");
+    }
+
+    /// Bug this prevents: with a repository named as it was called before, which Forgejo redirects,
+    /// its own branch taken for another repository's, and an open pull request that needs it not
+    /// seen, so that deleting the branch closed that one.
+    #[test]
+    fn a_renamed_repository_is_known_by_its_id() {
+        let new =
+            json!({"id": 1, "full_name": "o/new", "fork": true, "parent": {"full_name": "up/r"}});
+        let up = json!({"id": 2, "full_name": "up/r"});
+        let into = |n, base: &Value| pull(n, "open", side(&new, "fix"), side(base, "main"));
+        let answer = |prs: Value| Canned::json(200, prs.to_string());
+        for (there, goes) in [
+            (json!([into(3, &up)]), false),
+            // Another repository that has the old name now.
+            (
+                json!([pull(
+                    3,
+                    "open",
+                    side(&json!({"id": 9, "full_name": "o/r"}), "fix"),
+                    side(&up, "main")
+                )]),
+                true,
+            ),
+            (json!([]), true),
+        ] {
+            let server = Server { pr: into(5, &new), parent: answer(there), ..Server::default() };
+            let (sent, said) = server.close();
+            assert_eq!(sent.contains(&DELETE.to_owned()), goes, "{said}");
+            assert_eq!(said.contains("close up/r#3"), !goes, "{said}");
+        }
+        // The same pull request, seen again in a parent under its other name, is no other one.
+        let own = into(5, &new);
+        let server = Server { pr: own.clone(), parent: answer(json!([own])), ..Server::default() };
+        assert_eq!(server.close().0, [COMMENT, CLOSE, DELETE]);
     }
 
     /// Bug this prevents: work pushed while the pull request was being closed deleted with the

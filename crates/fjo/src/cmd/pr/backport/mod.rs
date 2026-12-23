@@ -367,8 +367,9 @@ impl Opening<'_> {
         if !e.may_have_arrived() && !matches!(e.kind(), ErrorKind::Conflict { .. }) {
             return None;
         }
-        let from =
-            head_branch::open_from(self.api, slug, slug, record.branch.as_str()).await.ok()?;
+        let from = head_branch::open_from(self.api, slug, (slug, None), record.branch.as_str())
+            .await
+            .ok()?;
         for name in from {
             let number = name.rsplit('#').next()?.parse().ok()?;
             let pr =

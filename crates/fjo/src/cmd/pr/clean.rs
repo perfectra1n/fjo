@@ -182,11 +182,12 @@ impl Here<'_> {
         };
         // A fork's branch is not deleted, but its copy here may be another pull request's too.
         let fork = (!common::head_in_repo(slug, pr) && !common::is_agit(pr))
-            .then(|| pr.head.as_ref()?.repo.as_ref()?.full_name.parse::<RepoSlug>().ok())
-            .flatten();
-        if let Some(fork) = fork {
+            .then(|| pr.head.as_ref()?.repo.as_ref())
+            .flatten()
+            .and_then(|of| Some((of.full_name.parse::<RepoSlug>().ok()?, of)));
+        if let Some((fork, of)) = fork {
             let head = common::head_branch(pr);
-            let others = head_branch::open_from(self.api, slug, &fork, head).await?;
+            let others = head_branch::open_from(self.api, slug, (&fork, Some(of)), head).await?;
             if !others.is_empty() {
                 return Err(usage(format!(
                     "nothing was deleted: {} comes from branch {head} of {fork} too, so local \
@@ -214,7 +215,7 @@ impl Here<'_> {
         {
             return kept(format!("it follows {upstream}, which is not the head"));
         }
-        let others = head_branch::open_from(self.api, slug, slug, &branch).await?;
+        let others = head_branch::open_from(self.api, slug, (slug, None), &branch).await?;
         if !others.is_empty() {
             return kept(format!("{} comes from a branch of that name", others.join(", ")));
         }
