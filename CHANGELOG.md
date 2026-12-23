@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.2](https://github.com/perfectra1n/fjo/compare/v0.4.1...v0.4.2) (2026-12-23)
+
+
+### Continuous Integration
+
+* **spec:** take the highest Forgejo release, not the newest by date ([6e4e5b1](https://github.com/perfectra1n/fjo/commit/6e4e5b1debcfb069b811738fc61385651f6c27ab))
+
 ## [0.4.1](https://github.com/perfectra1n/fjo/compare/v0.4.0...v0.4.1) (2026-12-23)
 
 
