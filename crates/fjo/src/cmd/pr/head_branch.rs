@@ -16,6 +16,7 @@
 
 use forgejo_client::Api;
 use forgejo_client::query::{ListForksQuery, RepoListPullRequestsQuery};
+use forgejo_core::error::ErrorKind;
 use forgejo_core::error::render::{Carried, Command};
 use forgejo_core::types::RepoSlug;
 use forgejo_core::{Error, Result};
@@ -99,15 +100,13 @@ impl HeadBranch {
         (branch, at): (&str, &str),
         but: (&RepoSlug, &PullRequest),
     ) -> Result<Self> {
-        let users = match closed_with(api, (slug, of), branch, Some(but)).await? {
-            Ok(users) => users,
-            Err(why) => {
+        let users = closed_with(api, (slug, of), branch, Some(but)).await?;
+        if users.open.is_empty() {
+            if let Some(why) = users.unread {
                 return Ok(Self::Kept(format!(
                     "branch {branch} was kept: {why}, and an open pull request may need it"
                 )));
             }
-        };
-        if users.open.is_empty() {
             let (branch, at) = (branch.to_owned(), at.to_owned());
             return Ok(Self::Delete { branch, at, unseen: users.unseen });
         }
@@ -220,12 +219,14 @@ pub struct Users {
     pub open: Vec<User>,
     /// [Where](Unseen::said) the caller cannot be told of any.
     pub unseen: Option<String>,
+    /// Why there may be more: what a server that failed to answer was asked for.
+    pub unread: Option<String>,
 }
 
 /// What Forgejo closes when `branch` of `slug`, which is `of`, is deleted, other than `but`: the
 /// open pull requests from it or into it there, and those from it in the repository `slug` was
 /// forked from, in the one that was forked from, in the forks of `slug` and of its parent, and in
-/// the repository of `but`. The inner error is why that is not known.
+/// the repository of `but`.
 ///
 /// Every deletion of a branch that is not a part of a merge asks this, so that none forgets a place
 /// to look.
@@ -234,7 +235,7 @@ pub async fn closed_with(
     (slug, of): (&RepoSlug, Option<&Repository>),
     branch: &str,
     but: Option<(&RepoSlug, &PullRequest)>,
-) -> Result<std::result::Result<Users, String>> {
+) -> Result<Users> {
     let here = futures::try_join!(from(api, slug, (slug, of), branch), into(api, slug, branch));
     let (from_it, into_it) = match here {
         Ok(both) => both,
@@ -243,7 +244,8 @@ pub async fn closed_with(
             // a caller who may see the code alone.
             let off = of.is_some_and(|repo| !repo.has_pull_requests) && e.answered_not_found();
             if !off {
-                return Ok(Err(format!("the pull requests of {slug} could not be read ({e})")));
+                let why = format!("the pull requests of {slug} could not be read ({e})");
+                return Ok(Users { unread: Some(why), ..Users::default() });
             }
             Default::default()
         }
@@ -251,15 +253,16 @@ pub async fn closed_with(
     };
     let mut open = from_it;
     open.extend(into_it);
-    let (others, unseen) = match elsewhere(api, (slug, of), branch, but.map(|(at, _)| at)).await? {
-        Ok(found) => found,
-        Err(why) => return Ok(Err(why)),
-    };
-    open.extend(others);
+    let (others, stop) = elsewhere(api, (slug, of), branch, but.map(|(at, _)| at)).await?;
+    open.extend(others.open);
     open.retain(|user| but.is_none_or(|(slug, pr)| !user.is(slug, pr)));
     let mut seen = std::collections::BTreeSet::new();
     open.retain(|user| user.id <= 0 || seen.insert(user.id));
-    Ok(Ok(Users { open, unseen }))
+    match stop {
+        // With nothing to name, it says more than that something could not be read.
+        Some(e) if open.is_empty() => Err(e),
+        _ => Ok(Users { open, ..others }),
+    }
 }
 
 /// What a repository is to the one a branch is in.
@@ -277,6 +280,10 @@ enum Kin {
 struct Relatives {
     ask: Vec<(Kin, RepoSlug)>,
     unseen: Unseen,
+    /// The first of [`Users::unread`].
+    unread: Option<String>,
+    /// The first error that every later request would meet too.
+    stop: Option<Error>,
 }
 
 /// How many of each could not be looked in.
@@ -316,40 +323,28 @@ impl Unseen {
 }
 
 impl Relatives {
-    /// Those of `slug`, which is `of`. The inner error is why they are not known.
-    async fn of(
-        api: &Api,
-        slug: &RepoSlug,
-        of: Option<&Repository>,
-    ) -> Result<std::result::Result<Self, String>> {
+    /// Those of `slug`, which is `of`.
+    async fn of(api: &Api, slug: &RepoSlug, of: Option<&Repository>) -> Result<Self> {
         let mut found = Self::default();
-        let Some(repo) = of else { return Ok(Ok(found)) };
-        if repo.fork
-            && let Err(why) = found.above(api, slug, repo).await?
-        {
-            return Ok(Err(why));
+        let Some(repo) = of else { return Ok(found) };
+        if repo.fork {
+            found.above(api, slug, repo).await?;
         }
         let count = usize::try_from(repo.forks_count).unwrap_or_default();
-        let seen = match known(forks(api, slug, count).await, || format!("the forks of {slug}"))? {
-            Ok(seen) => seen,
-            Err(why) => return Ok(Err(why)),
-        };
-        found.unseen.forks = count.saturating_sub(seen.len());
-        found.add(Kin::Fork, &seen);
-        Ok(Ok(found))
+        let seen = forks(api, slug, count).await;
+        if let Some(seen) = found.known(seen, || format!("the forks of {slug}"))? {
+            found.unseen.forks = count.saturating_sub(seen.len());
+            found.add(Kin::Fork, &seen);
+        }
+        Ok(found)
     }
 
     /// The repository `repo` was forked from, what that was forked from, and its other forks.
-    async fn above(
-        &mut self,
-        api: &Api,
-        slug: &RepoSlug,
-        repo: &Repository,
-    ) -> Result<std::result::Result<(), String>> {
+    async fn above(&mut self, api: &Api, slug: &RepoSlug, repo: &Repository) -> Result<()> {
         let named = |repo: &Repository| repo.full_name.parse::<RepoSlug>().ok();
         let Some((parent, up)) = repo.parent.as_ref().and_then(|p| Some((p, named(p)?))) else {
             self.unseen.parent = true;
-            return Ok(Ok(()));
+            return Ok(());
         };
         self.ask.push((Kin::Parent, up.clone()));
         if parent.fork {
@@ -358,16 +353,16 @@ impl Relatives {
                 Err(e) if is_closed_to_us(&e) => Ok(None),
                 read => read.map(|up| up.parent.as_deref().and_then(named)),
             };
-            match known(read, || up.to_string())? {
-                Ok(Some(above)) => self.ask.push((Kin::Grandparent, above)),
-                Ok(None) => self.unseen.grandparent = true,
-                Err(why) => return Ok(Err(why)),
+            match self.known(read, || up.to_string())? {
+                Some(Some(above)) => self.ask.push((Kin::Grandparent, above)),
+                Some(None) => self.unseen.grandparent = true,
+                None => {}
             }
         }
         let count = usize::try_from(parent.forks_count).unwrap_or_default();
-        let mut seen = match known(forks(api, &up, count).await, || format!("the forks of {up}"))? {
-            Ok(seen) => seen,
-            Err(why) => return Ok(Err(why)),
+        let seen = forks(api, &up, count).await;
+        let Some(mut seen) = self.known(seen, || format!("the forks of {up}"))? else {
+            return Ok(());
         };
         // `repo` is one of them.
         self.unseen.siblings = count.saturating_sub(seen.len().max(1));
@@ -379,24 +374,27 @@ impl Relatives {
             !same && fork.open_pr_counter > 0
         });
         self.add(Kin::Sibling, &seen);
-        Ok(Ok(()))
+        Ok(())
+    }
+
+    /// What was `read`, or none where a server failed to answer for `what`, which is kept in
+    /// `unread`, with the error where no other request gets past it. An interrupt ends it.
+    fn known<T>(&mut self, read: Result<T>, what: impl FnOnce() -> String) -> Result<Option<T>> {
+        match read {
+            Ok(read) => Ok(Some(read)),
+            Err(e) if matches!(e.kind(), ErrorKind::Cancelled { .. }) => Err(e),
+            Err(e) => {
+                self.unread.get_or_insert_with(|| format!("{} could not be read ({e})", what()));
+                if e.stops_a_batch() {
+                    self.stop.get_or_insert(e);
+                }
+                Ok(None)
+            }
+        }
     }
 
     fn add(&mut self, kin: Kin, repos: &[Repository]) {
         self.ask.extend(repos.iter().filter_map(|r| Some((kin, r.full_name.parse().ok()?))));
-    }
-}
-
-/// What was `read`, or why `what` is not known, as a server that fails to answer has it. An error
-/// that no other request gets past is one here too.
-fn known<T>(
-    read: Result<T>,
-    what: impl FnOnce() -> String,
-) -> Result<std::result::Result<T, String>> {
-    match read {
-        Ok(read) => Ok(Ok(read)),
-        Err(e) if e.stops_a_batch() => Err(e),
-        Err(e) => Ok(Err(format!("{} could not be read ({e})", what()))),
     }
 }
 
@@ -406,11 +404,9 @@ async fn elsewhere(
     (slug, of): (&RepoSlug, Option<&Repository>),
     branch: &str,
     target: Option<&RepoSlug>,
-) -> Result<std::result::Result<(Vec<User>, Option<String>), String>> {
-    let Relatives { mut ask, mut unseen } = match Relatives::of(api, slug, of).await? {
-        Ok(relatives) => relatives,
-        Err(why) => return Ok(Err(why)),
-    };
+) -> Result<(Users, Option<Error>)> {
+    let mut all = Relatives::of(api, slug, of).await?;
+    let mut ask = std::mem::take(&mut all.ask);
     if let Some(target) = target
         && !target.same_repo(slug)
         && !ask.iter().any(|(_, asked)| asked.same_repo(target))
@@ -425,15 +421,15 @@ async fn elsewhere(
     let mut users: Vec<User> = Vec::new();
     for (kin, there, open) in asked.collect::<Vec<_>>().await {
         if open.as_ref().is_err_and(|e| !e.stops_a_batch() && is_closed_to_us(e)) {
-            unseen.add(kin);
+            all.unseen.add(kin);
             continue;
         }
-        match known(open, || format!("the pull requests of {there}"))? {
-            Ok(open) => users.extend(open),
-            Err(why) => return Ok(Err(why)),
-        }
+        users.extend(
+            all.known(open, || format!("the pull requests of {there}"))?.into_iter().flatten(),
+        );
     }
-    Ok(Ok((users, unseen.said())))
+    let users = Users { open: users, unseen: all.unseen.said(), unread: all.unread };
+    Ok((users, all.stop))
 }
 
 /// Whether `e` says that the caller may not see what was asked for: a private repository, or one
@@ -774,6 +770,13 @@ mod tests {
             (up(0, true), vec![parent, ("top/r/pulls", none)], "", true),
             (up(0, true), vec![("up/r", no(404))], "in the one its parent was forked from;", true),
             (up(0, true), vec![("up/r", no(500))], "up/r could not be read", false),
+            // One that was found is named, whatever could not be read after or before it.
+            (
+                up(3, true),
+                vec![("up/r", no(500)), listed, ("sib/r/pulls", from(3))],
+                "close sib/r#3",
+                false,
+            ),
         ] {
             let (deleted, said) = run(&up, &extra);
             assert_eq!(deleted, goes, "{says}: {said}");
