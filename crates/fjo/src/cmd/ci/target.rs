@@ -218,14 +218,9 @@ fn from_pr(slug: RepoSlug, pr: &PullRequest, selector: Option<String>) -> Result
             pr.number
         )));
     };
-    // The branch as people know it. An AGit pull request has no branch, only `refs/pull/N/head`,
-    // and a label of that reads worse than none.
-    let branch = head
-        .map(|h| if h.label.is_empty() { h.r#ref.clone() } else { h.label.clone() })
-        .filter(|b| !b.is_empty() && !b.starts_with("refs/"));
-    let label = match branch {
-        Some(b) => format!("PR #{} ({b})", pr.number),
-        None => format!("PR #{}", pr.number),
+    let label = match crate::cmd::pr::common::head_name(pr) {
+        branch if branch.is_empty() => format!("PR #{}", pr.number),
+        branch => format!("PR #{} ({branch})", pr.number),
     };
     Ok(Found { slug, sha, label, selector })
 }

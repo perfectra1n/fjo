@@ -593,11 +593,11 @@ mod tests {
             .args
     }
 
-    /// `flow` is `1` for an AGit pull request, shaped the way Forgejo reports one: a blank label and
-    /// a `refs/pull/<n>/head` ref.
+    /// `flow` is `1` for an AGit pull request, shaped the way Forgejo reports one: a label with the
+    /// user and the topic, and a `refs/pull/<n>/head` ref.
     fn pr(head_ref: &str, head_repo: Option<&str>, flow: i64) -> PullRequest {
         let (r#ref, label) = if flow == 1 {
-            ("refs/pull/42/head".to_owned(), String::new())
+            ("refs/pull/42/head".to_owned(), "alice/topic".to_owned())
         } else {
             (head_ref.to_owned(), head_ref.to_owned())
         };

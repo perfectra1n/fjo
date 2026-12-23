@@ -90,6 +90,13 @@ fn agit_creates_a_pull_request_without_a_branch() {
     let pulls: Vec<serde_json::Value> = serde_json::from_str(&body).expect("an array");
     assert_eq!(pulls.len(), 1, "AGit should have opened exactly one pull request: {body}");
     assert_eq!(pulls[0]["title"], "AGit PR");
+    // What `pr create` finds it by where the push does not name it.
+    let pushed = git(scratch.path(), &["rev-parse", "HEAD"]);
+    assert_eq!(pulls[0]["head"]["sha"], pushed.trim(), "{body}");
+    let label = pulls[0]["head"]["label"].as_str().expect("a label");
+    assert!(label.ends_with("/my-topic"), "{label}");
+    inst.fjo(["pr", "view", "1", "-R", &repo.slug()]).assert_ok("fjo pr view").assert_says(label);
+    assert_eq!(pulls[0]["flow"], 1, "{body}");
 
     // The whole point of AGit: the contribution exists without a branch on the server.
     let after = branch_names(&repo);

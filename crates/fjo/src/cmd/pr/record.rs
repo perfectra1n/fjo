@@ -358,7 +358,7 @@ mod tests {
     /// A fork's pull request from `alice/r`'s `{head}`, at `{sha}`, into `o/r`'s `main`.
     fn forks_pr(head: &str, sha: &str) -> String {
         format!(
-            r#"{{"number":3,"title":"t","state":"open","head":{{"ref":"{head}","label":"alice:{head}","sha":"{sha}","repo":{{"full_name":"alice/r"}}}},"base":{{"ref":"main","repo":{{"full_name":"o/r","default_branch":"main"}}}}}}"#
+            r#"{{"number":3,"title":"t","state":"open","head":{{"ref":"{head}","label":"{head}","sha":"{sha}","repo":{{"full_name":"alice/r"}}}},"base":{{"ref":"main","repo":{{"full_name":"o/r","default_branch":"main"}}}}}}"#
         )
     }
 

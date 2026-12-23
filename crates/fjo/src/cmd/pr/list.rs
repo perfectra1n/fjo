@@ -378,7 +378,7 @@ mod tests {
             title: format!("change {number}"),
             state: StateType::from(state),
             merged,
-            head: Some(PrBranchInfo { label: "feature".to_owned(), ..PrBranchInfo::default() }),
+            head: Some(PrBranchInfo { r#ref: "feature".to_owned(), ..PrBranchInfo::default() }),
             ..PullRequest::default()
         }
     }

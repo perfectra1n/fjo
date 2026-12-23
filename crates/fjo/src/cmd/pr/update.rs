@@ -229,7 +229,7 @@ mod tests {
 
     #[test]
     fn agit_is_refused_with_a_hint_and_nothing_sent() {
-        let agit = r#"{"number":7,"state":"open","flow":1,"head":{"ref":"refs/pull/7/head","label":""},"base":{"ref":"main"}}"#;
+        let agit = r#"{"number":7,"state":"open","flow":1,"head":{"ref":"refs/pull/7/head","label":"alice/topic"},"base":{"ref":"main"}}"#;
         let fake = forge(agit);
         let err =
             t::run_argv(&["pr", "update-branch", "7", "-R", "o/r"], fake.clone(), t::checkout)

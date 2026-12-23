@@ -166,7 +166,7 @@ mod tests {
     /// `alice/r:main`'s pull request, a fork's head that merely shares the name.
     #[test]
     fn a_forks_head_of_the_same_name_is_not_deleted_for_the_current_branch() {
-        let fork = r#"{"id":30,"number":3,"title":"t3","state":"open","head":{"ref":"main","label":"alice:main","sha":"9999","repo":{"full_name":"alice/r"}},"base":{"ref":"main","sha":"def","repo":{"full_name":"o/r"}}}"#;
+        let fork = r#"{"id":30,"number":3,"title":"t3","state":"open","head":{"ref":"main","label":"main","sha":"9999","repo":{"full_name":"alice/r"}},"base":{"ref":"main","sha":"def","repo":{"full_name":"o/r"}}}"#;
         let fake = testing::on(
             testing::transport(),
             "GET",
