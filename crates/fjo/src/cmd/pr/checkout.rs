@@ -39,7 +39,9 @@ use crate::runtime::Runtime;
 Check out a pull request locally.
 
 Supports forks and AGit pull requests by fetching refs/pull/<number>/head from
-the base repository. Use -f to force checkout; --force is a separate global option.
+the base repository. Use -f to reset a local branch that has other commits; those
+that only it had are named, with the command that keeps them. --force is a
+separate global option.
 
   fjo pr checkout 42
   fjo pr checkout 42 -b review/42
@@ -356,7 +358,7 @@ fn update_branch(
             // `checkout -B` onto the head is the same move on a clean tree, and refuses it.
             let reset =
                 Checkout::new_branch(branch.clone()).from_point(Rev::new(head)?).forced(true);
-            return tree_moves::in_the_way(tree_moves::switch(git, &reset), "checkout");
+            return tree_moves::reset(git, branch, &reset);
         }
         // Asked before merging, so each refusal says which of the two it is.
         if !lags {
@@ -379,7 +381,11 @@ fn update_branch(
     if old.is_some() && !force {
         guard_existing_branch(git, branch.as_str(), &head, index)?;
     }
-    git.update_ref(&full, &head, old.as_deref())
+    git.update_ref(&full, &head, old.as_deref())?;
+    if let Some(old) = old.filter(|_| force) {
+        tree_moves::report_dropped(git, branch.as_str(), &old);
+    }
+    Ok(())
 }
 
 /// Fetch the pull request's head into no ref, and name its commit, as `<id>^{commit}`.
@@ -1221,6 +1227,42 @@ mod tests {
             lines.contains("checkout --no-overwrite-ignore -B feature fresh^{commit}"),
             "{lines}"
         );
+    }
+
+    /// Bug this prevents: `-f` dropping commits that are nowhere else with nothing to find them by,
+    /// on the branch that is checked out and on another.
+    #[test]
+    fn a_reset_names_the_commits_it_drops() {
+        use crate::cmd::support::testing::git_in;
+        use forgejo_core::context::git::GitCli;
+        for checked_out in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let (up, here) = (dir.path().join("up"), dir.path().join("here"));
+            std::fs::create_dir(&up).unwrap();
+            let commit = |repo: &Path, what: &str| {
+                git_in(repo, &["commit", "-q", "--allow-empty", "-m", what]);
+                git_in(repo, &["rev-parse", "HEAD"])
+            };
+            git_in(&up, &["init", "-q", "-b", "main"]);
+            commit(&up, "one");
+            git_in(dir.path(), &["clone", "-q", up.to_str().unwrap(), "here"]);
+            commit(&up, "theirs");
+            git_in(&up, &["update-ref", "refs/pull/42/head", "HEAD"]);
+            git_in(&here, &["checkout", "-q", "-b", "feature"]);
+            let own = commit(&here, "mine");
+            if !checked_out {
+                git_in(&here, &["checkout", "-q", "main"]);
+            }
+            let git = GitCli::in_dir(&here);
+            let pr = pr("feature", None, 0);
+            let reset = || {
+                update_branch(&git, "origin", &pr, &branch("feature"), true, AGAIN).unwrap();
+            };
+            let ((), said) = crate::output::capture::said_by(reset);
+            assert!(said.contains("feature was reset, and a commit it had is on no"), "{said}");
+            assert!(said.contains(&format!("`git branch NAME {own}` keeps it")), "{said}");
+            assert_eq!(crate::output::capture::said_by(reset).1, "", "nothing left to drop");
+        }
     }
 
     /// Untracked files do not block a fast-forward, which refuses to overwrite one itself. They

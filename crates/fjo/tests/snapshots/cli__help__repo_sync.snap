@@ -6,7 +6,8 @@ Update a fork from its source repository.
 
 Without a destination, fetches and fast-forwards the current checkout.
 -f moves a branch that has diverged to the source's, dropping the commits only it
-has. Uncommitted changes are never dropped: the command stops instead.
+has: they are named, with the command that keeps them. Uncommitted changes are
+never dropped: the command stops instead.
 
 With a destination, asks Forgejo to sync that fork. That only ever
 fast-forwards, and does not support -f.

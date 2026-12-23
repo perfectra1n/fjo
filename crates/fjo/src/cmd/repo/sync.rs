@@ -35,7 +35,8 @@ Update a fork from its source repository.
 
 Without a destination, fetches and fast-forwards the current checkout.
 -f moves a branch that has diverged to the source's, dropping the commits only it
-has. Uncommitted changes are never dropped: the command stops instead.
+has: they are named, with the command that keeps them. Uncommitted changes are
+never dropped: the command stops instead.
 
 With a destination, asks Forgejo to sync that fork. That only ever
 fast-forwards, and does not support -f.
@@ -250,7 +251,7 @@ fn move_branch(git: &dyn GitCtx, remote: &str, branch: &BranchName, force: bool)
     // it track the parent, and the next `git push` go there.
     let reset =
         Checkout::new_branch(branch.clone()).from_point(Rev::new(&*tip)?).forced(true).no_track();
-    tree_moves::in_the_way(tree_moves::switch(git, &reset), "checkout")?;
+    tree_moves::reset(git, branch, &reset)?;
     Ok(format!("Reset {branch} to {target}"))
 }
 
@@ -279,6 +280,9 @@ fn move_ref(
         Some(_) => return Err(diverged(branch, target, &["rebase", target, branch.as_str()])),
     };
     git.update_ref(&full, tip, old)?;
+    if let Some(old) = old.filter(|_| force) {
+        tree_moves::report_dropped(git, branch.as_str(), old);
+    }
     Ok(said)
 }
 
@@ -659,6 +663,54 @@ mod tests {
         git_in(&here, &["branch", "-qD", "topic"]);
         assert_eq!(sync(false).unwrap(), "Created topic at origin/topic");
         assert_eq!(at(), theirs);
+    }
+
+    /// Bug this prevents: `-f` dropping commits that are nowhere else with nothing to find them by.
+    /// One that another branch has, or a branch that only follows, is no loss.
+    #[test]
+    fn a_reset_names_the_commits_it_drops() {
+        use crate::cmd::support::testing::git_in;
+        use forgejo_core::context::git::GitCli;
+        for checked_out in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let (up, here) = (dir.path().join("up"), dir.path().join("here"));
+            std::fs::create_dir(&up).unwrap();
+            let commit = |repo: &std::path::Path, what: &str| {
+                git_in(repo, &["commit", "-q", "--allow-empty", "-m", what]);
+                git_in(repo, &["rev-parse", "HEAD"])
+            };
+            git_in(&up, &["init", "-q", "-b", "topic"]);
+            commit(&up, "one");
+            git_in(dir.path(), &["clone", "-q", up.to_str().unwrap(), "here"]);
+            let git = GitCli::in_dir(&here);
+            let sync = || {
+                let moved = || move_branch(&git, "origin", &branch("topic"), true).unwrap();
+                crate::output::capture::said_by(moved)
+            };
+            commit(&up, "two");
+            assert_eq!(sync().1, "", "it only follows");
+            commit(&here, "mine");
+            let own = commit(&here, "mine too");
+            commit(&up, "three");
+            if !checked_out {
+                git_in(&here, &["checkout", "-q", "--detach", "origin/topic"]);
+            }
+            let (done, said) = sync();
+            assert_eq!(done, "Reset topic to origin/topic");
+            assert!(
+                said.contains("topic was reset, and 2 commits it had are on no branch"),
+                "{said}"
+            );
+            assert!(said.contains("mine too") && !said.contains("two"), "{said}");
+            assert!(said.contains(&format!("`git branch NAME {own}` keeps them")), "{said}");
+
+            git_in(&here, &["branch", "saved", &own]);
+            git_in(&here, &["update-ref", "refs/heads/topic", &own]);
+            if checked_out {
+                git_in(&here, &["reset", "-q", "--hard"]);
+            }
+            assert_eq!(sync(), ("Reset topic to origin/topic".to_owned(), String::new()));
+        }
     }
 
     /// Bug this prevents: advice that, pasted, runs what a branch is called.

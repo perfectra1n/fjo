@@ -5,7 +5,9 @@ expression: help
 Check out a pull request locally.
 
 Supports forks and AGit pull requests by fetching refs/pull/<number>/head from
-the base repository. Use -f to force checkout; --force is a separate global option.
+the base repository. Use -f to reset a local branch that has other commits; those
+that only it had are named, with the command that keeps them. --force is a
+separate global option.
 
   fjo pr checkout 42
   fjo pr checkout 42 -b review/42
