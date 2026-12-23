@@ -422,6 +422,12 @@ fn is_fjo_helper(value: &str) -> bool {
     fjo_of_helper(value).is_some()
 }
 
+/// Whether git asks some fjo for the credentials of `url`.
+pub(super) fn is_set_for(git: &dyn GitCtx, url: &str) -> bool {
+    git.try_run(&["config", "--get-urlmatch", "credential.helper", url])
+        .is_ok_and(|out| out.ok && is_fjo_helper(out.stdout.trim()))
+}
+
 /// The fjo that the helper entry `value` runs, if some fjo wrote it ([`helper_for`]).
 pub(crate) fn fjo_of_helper(value: &str) -> Option<std::path::PathBuf> {
     let exe = value.strip_prefix('!')?.strip_suffix(" auth git-credential")?;

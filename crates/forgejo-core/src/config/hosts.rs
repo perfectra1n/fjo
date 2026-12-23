@@ -659,6 +659,11 @@ impl HostEntry {
         }
     }
 
+    /// Whether it is reached over plain http, however the scheme is written in `hosts.toml`.
+    pub fn is_http(&self) -> bool {
+        self.scheme() == "http"
+    }
+
     /// Whether what is sent to it crosses a network readable by anyone on the way: plain http to
     /// anywhere but this machine.
     pub fn is_clear_text(&self) -> bool {
@@ -669,7 +674,7 @@ impl HostEntry {
                 .trim_matches(['[', ']'])
                 .parse::<std::net::IpAddr>()
                 .is_ok_and(|ip| ip.is_loopback());
-        self.scheme() == "http" && !local
+        self.is_http() && !local
     }
 
     /// Where this host is, however its name is saved. Two entries with one address are one

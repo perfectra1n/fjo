@@ -688,6 +688,44 @@ fn a_login_follows_the_instance_to_https_before_it_sends_anything() {
     }
 }
 
+/// Bug this prevents: the same with an address written `HTTP://` by hand, which was not asked
+/// whether it moved; and a login kept at the `http://` address after it was checked at another
+/// saved host's, so that every later command sent the credential unencrypted first.
+#[test]
+fn a_saved_host_that_moved_to_https_is_never_logged_in_to_over_http() {
+    let server = Server::start(|asked| Answer::to(asked.path.replacen("http://", "https://", 1)));
+    let helper = "[credential \"http://git.test\"]\n\thelper = !fjo auth git-credential\n";
+    let login = |host: &str, hosts: &str| {
+        let dir = tmp();
+        std::fs::write(dir.path().join("hosts.toml"), hosts).unwrap();
+        std::fs::write(dir.path().join("gitconfig"), helper).unwrap();
+        let out = cmd(dir.path())
+            .env("HTTP_PROXY", &server.base)
+            .env("HTTPS_PROXY", "http://127.0.0.1:1")
+            .env("GIT_CONFIG_GLOBAL", dir.path().join("gitconfig"))
+            .args(["auth", "login", "--host", host, "--with-token"])
+            .write_stdin("tok\n")
+            .output()
+            .unwrap();
+        assert!(server.take().is_empty(), "something was sent over http");
+        assert_eq!(hosts_toml(dir.path()), hosts);
+        (out.status.code(), String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+    let one = "[[hosts]]\nname = \"git.test\"\nurl = \"HTTP://git.test\"\n";
+    let (_, said) = login("git.test", one);
+    assert!(said.contains("redirects to https://git.test; fjo logs in there"), "{said}");
+    assert!(said.contains("fjo auth setup-git --host git.test`"), "{said}");
+    let (_, said) = login("https://git.test", one);
+    assert!(said.contains("fjo auth setup-git --host git.test`"), "{said}");
+
+    let two = "[[hosts]]\nname = \"git.test\"\nurl = \"http://git.test\"\n\n\
+               [[hosts]]\nname = \"git.test:443\"\nurl = \"https://me:s3cret@git.test:443\"\n";
+    let (code, said) = login("git.test", two);
+    assert_eq!(code, Some(2), "{said}");
+    assert!(said.contains("fjo auth login --host git.test:443"), "{said}");
+    assert!(!said.contains("s3cret") && !said.contains("fjo logs in there"), "{said}");
+}
+
 /// A signed write to an address that moved to `https://` would have to be signed again, for what
 /// the server chose; it is not, and the error has the login that ends it.
 #[test]
