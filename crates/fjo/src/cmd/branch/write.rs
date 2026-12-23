@@ -67,8 +67,8 @@ branch and protected ones are refused.
 
 Forgejo then closes every open pull request from the branch, in this or another repository, and
 every one into it. So a branch with open pull requests in this repository, in the one it was
-forked from or in a fork is refused, and so is one where that cannot be found out, unless
---close-prs says that they may be closed.
+forked from or in another fork is refused, and so is one where that cannot be found out,
+unless --close-prs says that they may be closed.
 
   fjo branch delete old-feature
   fjo branch delete old-a old-b --yes

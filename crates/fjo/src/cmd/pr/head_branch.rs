@@ -2,9 +2,10 @@
 //!
 //! Forgejo closes every open pull request that has a deleted branch as its head *or its base*
 //! (`CloseBranchPulls` in its `services/pull/pull.go`), and one that has it as its head may be in
-//! the branch's repository, in the one that was forked from, or in a fork. Deleting the branch at
-//! the bottom of a stack would close the rest of it, so a branch that another open pull request is
-//! known to use is kept. A fork may be closed to the caller, or there may be too many to ask: then
+//! the branch's repository, in the one that was forked from, or in a fork: the web form takes one
+//! from any repository, so also in another fork of the same one, or one further up. Deleting the
+//! branch at the bottom of a stack would close the rest of it, so a branch that another open pull
+//! request is known to use is kept. A fork may be closed to the caller, or there may be too many to ask: then
 //! the branch goes as asked, and what was not looked at is said. A server that fails to answer is
 //! another matter, and keeps the branch. The default branch is kept because Forgejo refuses to
 //! delete it, and a branch with commits the pull request was not closed with because they would be
@@ -217,14 +218,14 @@ impl std::fmt::Display for User {
 #[derive(Debug, Default)]
 pub struct Users {
     pub open: Vec<User>,
-    /// [Where](unseen) the caller cannot be told of any.
+    /// [Where](Unseen::said) the caller cannot be told of any.
     pub unseen: Option<String>,
 }
 
 /// What Forgejo closes when `branch` of `slug`, which is `of`, is deleted, other than `but`: the
 /// open pull requests from it or into it there, and those from it in the repository `slug` was
-/// forked from, in its forks and in the repository of `but`. The inner error is why that is not
-/// known.
+/// forked from, in the one that was forked from, in the forks of `slug` and of its parent, and in
+/// the repository of `but`. The inner error is why that is not known.
 ///
 /// Every deletion of a branch that is not a part of a merge asks this, so that none forgets a place
 /// to look.
@@ -261,6 +262,144 @@ pub async fn closed_with(
     Ok(Ok(Users { open, unseen }))
 }
 
+/// What a repository is to the one a branch is in.
+#[derive(Debug, Clone, Copy)]
+enum Kin {
+    Parent,
+    Grandparent,
+    Fork,
+    /// Another fork of the parent.
+    Sibling,
+}
+
+/// The repositories that may have pull requests from a branch elsewhere.
+#[derive(Debug, Default)]
+struct Relatives {
+    ask: Vec<(Kin, RepoSlug)>,
+    unseen: Unseen,
+}
+
+/// How many of each could not be looked in.
+#[derive(Debug, Default)]
+struct Unseen {
+    parent: bool,
+    grandparent: bool,
+    forks: usize,
+    siblings: usize,
+}
+
+impl Unseen {
+    fn add(&mut self, kin: Kin) {
+        match kin {
+            Kin::Parent => self.parent = true,
+            Kin::Grandparent => self.grandparent = true,
+            Kin::Fork => self.forks += 1,
+            Kin::Sibling => self.siblings += 1,
+        }
+    }
+
+    /// Where no pull request could be looked for.
+    fn said(&self) -> Option<String> {
+        let count = |n: usize, what: &str| {
+            (n > 0).then(|| format!("{n} {what}{}", support::plural_s(n as u64)))
+        };
+        let places = [
+            self.parent.then(|| "the repository this one was forked from".to_owned()),
+            self.grandparent.then(|| "the one its parent was forked from".to_owned()),
+            count(self.forks, "fork"),
+            count(self.siblings, "other fork").map(|forks| format!("{forks} of its parent")),
+        ];
+        let places: Vec<String> = places.into_iter().flatten().collect();
+        let (last, rest) = places.split_last()?;
+        Some(if rest.is_empty() { last.clone() } else { format!("{} and {last}", rest.join(", ")) })
+    }
+}
+
+impl Relatives {
+    /// Those of `slug`, which is `of`. The inner error is why they are not known.
+    async fn of(
+        api: &Api,
+        slug: &RepoSlug,
+        of: Option<&Repository>,
+    ) -> Result<std::result::Result<Self, String>> {
+        let mut found = Self::default();
+        let Some(repo) = of else { return Ok(Ok(found)) };
+        if repo.fork
+            && let Err(why) = found.above(api, slug, repo).await?
+        {
+            return Ok(Err(why));
+        }
+        let count = usize::try_from(repo.forks_count).unwrap_or_default();
+        let seen = match known(forks(api, slug, count).await, || format!("the forks of {slug}"))? {
+            Ok(seen) => seen,
+            Err(why) => return Ok(Err(why)),
+        };
+        found.unseen.forks = count.saturating_sub(seen.len());
+        found.add(Kin::Fork, &seen);
+        Ok(Ok(found))
+    }
+
+    /// The repository `repo` was forked from, what that was forked from, and its other forks.
+    async fn above(
+        &mut self,
+        api: &Api,
+        slug: &RepoSlug,
+        repo: &Repository,
+    ) -> Result<std::result::Result<(), String>> {
+        let named = |repo: &Repository| repo.full_name.parse::<RepoSlug>().ok();
+        let Some((parent, up)) = repo.parent.as_ref().and_then(|p| Some((p, named(p)?))) else {
+            self.unseen.parent = true;
+            return Ok(Ok(()));
+        };
+        self.ask.push((Kin::Parent, up.clone()));
+        if parent.fork {
+            // Forgejo names the parent of the repository that is asked for, and no further one.
+            let read = match api.repo().get(&up.owner, &up.name).await {
+                Err(e) if is_closed_to_us(&e) => Ok(None),
+                read => read.map(|up| up.parent.as_deref().and_then(named)),
+            };
+            match known(read, || up.to_string())? {
+                Ok(Some(above)) => self.ask.push((Kin::Grandparent, above)),
+                Ok(None) => self.unseen.grandparent = true,
+                Err(why) => return Ok(Err(why)),
+            }
+        }
+        let count = usize::try_from(parent.forks_count).unwrap_or_default();
+        let mut seen = match known(forks(api, &up, count).await, || format!("the forks of {up}"))? {
+            Ok(seen) => seen,
+            Err(why) => return Ok(Err(why)),
+        };
+        // `repo` is one of them.
+        self.unseen.siblings = count.saturating_sub(seen.len().max(1));
+        seen.retain(|fork| {
+            let same = match (fork.id.get(), repo.id.get()) {
+                (a, b) if a > 0 && b > 0 => a == b,
+                _ => slug.is_full_name(&fork.full_name),
+            };
+            !same && fork.open_pr_counter > 0
+        });
+        self.add(Kin::Sibling, &seen);
+        Ok(Ok(()))
+    }
+
+    fn add(&mut self, kin: Kin, repos: &[Repository]) {
+        self.ask.extend(repos.iter().filter_map(|r| Some((kin, r.full_name.parse().ok()?))));
+    }
+}
+
+/// What was `read`, or why `what` is not known, as a server that fails to answer has it. An error
+/// that no other request gets past is one here too.
+fn known<T>(
+    read: Result<T>,
+    what: impl FnOnce() -> String,
+) -> Result<std::result::Result<T, String>> {
+    match read {
+        Ok(read) => Ok(Ok(read)),
+        Err(e) if e.stops_a_batch() => Err(e),
+        Err(e) => Ok(Err(format!("{} could not be read ({e})", what()))),
+    }
+}
+
 /// Those of [`closed_with`] that come from the branch in other repositories, `target` among them.
 async fn elsewhere(
     api: &Api,
@@ -268,49 +407,33 @@ async fn elsewhere(
     branch: &str,
     target: Option<&RepoSlug>,
 ) -> Result<std::result::Result<(Vec<User>, Option<String>), String>> {
-    let mut users: Vec<User> = Vec::new();
-    let (mut unseen_forks, mut unseen_parent) = (0, false);
-    let mut ask: Vec<RepoSlug> = Vec::new();
-    let parent = of
-        .filter(|repo| repo.fork)
-        .map(|repo| repo.parent.as_ref().and_then(|p| p.full_name.parse::<RepoSlug>().ok()));
-    match &parent {
-        Some(Some(parent)) => ask.push(parent.clone()),
-        Some(None) => unseen_parent = true,
-        None => {}
-    }
-    let count = of.and_then(|repo| usize::try_from(repo.forks_count).ok()).unwrap_or_default();
-    match forks(api, slug, count).await {
-        Ok(seen) => {
-            unseen_forks += count.saturating_sub(seen.len());
-            ask.extend(seen);
-        }
-        Err(e) if e.stops_a_batch() => return Err(e),
-        Err(e) => return Ok(Err(format!("the forks of {slug} could not be read ({e})"))),
-    }
+    let Relatives { mut ask, mut unseen } = match Relatives::of(api, slug, of).await? {
+        Ok(relatives) => relatives,
+        Err(why) => return Ok(Err(why)),
+    };
     if let Some(target) = target
         && !target.same_repo(slug)
-        && !ask.iter().any(|asked| asked.same_repo(target))
+        && !ask.iter().any(|(_, asked)| asked.same_repo(target))
     {
-        ask.push(target.clone());
+        ask.push((Kin::Fork, target.clone()));
     }
     let asked = futures::stream::iter(&ask)
-        .map(|there| async move { (there, from(api, there, (slug, of), branch).await) })
+        .map(
+            |(kin, there)| async move { (*kin, there, from(api, there, (slug, of), branch).await) },
+        )
         .buffered(FORKS_AT_ONCE);
-    for (there, open) in asked.collect::<Vec<_>>().await {
-        match open {
+    let mut users: Vec<User> = Vec::new();
+    for (kin, there, open) in asked.collect::<Vec<_>>().await {
+        if open.as_ref().is_err_and(|e| !e.stops_a_batch() && is_closed_to_us(e)) {
+            unseen.add(kin);
+            continue;
+        }
+        match known(open, || format!("the pull requests of {there}"))? {
             Ok(open) => users.extend(open),
-            Err(e) if e.stops_a_batch() => return Err(e),
-            Err(e) if is_closed_to_us(&e) => match &parent {
-                Some(Some(parent)) if parent == there => unseen_parent = true,
-                _ => unseen_forks += 1,
-            },
-            Err(e) => {
-                return Ok(Err(format!("the pull requests of {there} could not be read ({e})")));
-            }
+            Err(why) => return Ok(Err(why)),
         }
     }
-    Ok(Ok((users, unseen(unseen_parent, unseen_forks))))
+    Ok(Ok((users, unseen.said())))
 }
 
 /// Whether `e` says that the caller may not see what was asked for: a private repository, or one
@@ -319,30 +442,17 @@ pub fn is_closed_to_us(e: &Error) -> bool {
     matches!(e.ctx.status, Some(403 | 404))
 }
 
-/// Where no pull request could be looked for.
-fn unseen(parent: bool, forks: usize) -> Option<String> {
-    let parent = parent.then(|| "the repository this one was forked from".to_owned());
-    let forks = (forks > 0).then(|| format!("{forks} fork{}", support::plural_s(forks as u64)));
-    match (parent, forks) {
-        (Some(parent), Some(forks)) => Some(format!("{parent} and {forks}")),
-        (parent, forks) => parent.or(forks),
-    }
-}
-
 /// The forks of `slug` that can be asked, of the `count` it says it has: none when those are too
 /// many or closed to the caller. One that the caller may not see is in the count alone.
-async fn forks(api: &Api, slug: &RepoSlug, count: usize) -> Result<Vec<RepoSlug>> {
+async fn forks(api: &Api, slug: &RepoSlug, count: usize) -> Result<Vec<Repository>> {
     if count == 0 || count > FORKS {
         return Ok(Vec::new());
     }
     let query = ListForksQuery::default();
-    let listed = api.repo().list_forks(&slug.owner, &slug.name, &query).try_collect().await;
-    let listed: Vec<Repository> = match listed {
-        Ok(listed) => listed,
-        Err(e) if !e.stops_a_batch() && is_closed_to_us(&e) => return Ok(Vec::new()),
-        Err(e) => return Err(e),
-    };
-    Ok(listed.iter().filter_map(|repo| repo.full_name.parse().ok()).collect())
+    match api.repo().list_forks(&slug.owner, &slug.name, &query).try_collect().await {
+        Err(e) if !e.stops_a_batch() && is_closed_to_us(&e) => Ok(Vec::new()),
+        listed => listed,
+    }
 }
 
 fn own_ref(pr: &PullRequest) -> String {
@@ -615,6 +725,61 @@ mod tests {
         let (sent, said) = server.close();
         assert_eq!(sent, [COMMENT, CLOSE, DELETE]);
         assert!(!said.contains("looked for"), "{said}");
+    }
+
+    /// Bug this prevents: a pull request opened on the web in another fork of the same repository,
+    /// or in the one its parent was forked from, closed by deleting the branch it comes from.
+    #[test]
+    fn a_branch_used_further_away_in_the_fork_network_is_kept() {
+        let fork = |of: &Value| json!({"id": 1, "full_name": "o/r", "fork": true, "parent": of});
+        let up = |forks: u32, fork: bool| json!({"id": 2, "full_name": "up/r", "fork": fork, "forks_count": forks});
+        let sibling = json!({"id": 3, "full_name": "sib/r", "open_pr_counter": 1});
+        let idle = json!({"id": 4, "full_name": "idle/r", "open_pr_counter": 0});
+        let me = json!({"id": 1, "full_name": "o/r", "open_pr_counter": 1});
+        let forks = json!([me, sibling, idle]).to_string();
+        let above = json!({"full_name": "up/r", "fork": true, "parent": {"full_name": "top/r"}});
+        let run = |parent: &Value, extra: &[(&str, Canned)]| {
+            let head = fork(parent);
+            let pr = pull(5, "open", side(&head, "fix"), side(&head, "main"));
+            let mut fake = Arc::into_inner(Server { pr, ..Server::default() }.start()).unwrap();
+            for (path, answer) in extra {
+                fake = t::on(fake, "GET", &format!("/api/v1/repos/{path}"), answer.clone());
+            }
+            let fake = Arc::new(fake);
+            let argv = ["pr", "close", "5", "-d", "-R", "o/r"];
+            let (result, said) = t::run_said(&argv, fake.clone(), t::checkout);
+            result.unwrap_or_else(|e| panic!("{e:?}"));
+            (t::requests(&fake).contains(&DELETE.to_owned()), said)
+        };
+        let from = |n: u32| {
+            let pr = pull(n, "open", side(&fork(&up(1, false)), "fix"), side(&sibling, "main"));
+            t::one_page(&json!([pr]).to_string())
+        };
+        let (none, no) = (t::one_page("[]"), |status| Canned::json(status, "{}"));
+        let listed = ("up/r/forks", t::one_page(&forks));
+        let parent = ("up/r", Canned::json(200, above.to_string()));
+        for (up, extra, says, goes) in [
+            (up(3, false), vec![listed.clone(), ("sib/r/pulls", from(3))], "close sib/r#3", false),
+            // `idle/r` has no answer here: it has no open pull request, so it is not asked.
+            (up(3, false), vec![listed.clone(), ("sib/r/pulls", none.clone())], "", true),
+            (
+                up(5, false),
+                vec![listed.clone(), ("sib/r/pulls", no(404))],
+                "in 3 other forks of its parent;",
+                true,
+            ),
+            (up(51, false), vec![], "in 50 other forks of its parent;", true),
+            (up(3, false), vec![("up/r/forks", no(500))], "the forks of up/r could not", false),
+            (up(0, true), vec![parent.clone(), ("top/r/pulls", from(4))], "close top/r#4", false),
+            (up(0, true), vec![parent, ("top/r/pulls", none)], "", true),
+            (up(0, true), vec![("up/r", no(404))], "in the one its parent was forked from;", true),
+            (up(0, true), vec![("up/r", no(500))], "up/r could not be read", false),
+        ] {
+            let (deleted, said) = run(&up, &extra);
+            assert_eq!(deleted, goes, "{says}: {said}");
+            assert!(said.contains(says), "{says}: {said}");
+            assert!(!says.is_empty() || !said.contains("looked for"), "{said}");
+        }
     }
 
     /// Bug this prevents: with a repository named as it was called before, which Forgejo redirects,

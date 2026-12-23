@@ -917,6 +917,75 @@ fn a_repository_under_its_old_name_is_the_same_one() {
     let _ = inst.api("DELETE", &format!("repos/{}/{new}", author.name), None);
 }
 
+/// Open a pull request into `main` of `base` from `head` (`owner/name:branch`) with the web form,
+/// which takes one from any repository. The API takes one from a fork or from the parent alone.
+fn open_in_the_browser(inst: &Instance, pass: &str, base: &str, head: &str) {
+    let dir = tempfile::tempdir().expect("a scratch directory");
+    let post = |path: &str, fields: &[String]| {
+        let mut curl = std::process::Command::new("curl");
+        curl.args(["-sS", "-o", "answer", "-w", "%{http_code}", "-c", "jar", "-b", "jar"]);
+        fields.iter().for_each(|field| {
+            curl.args(["--data-urlencode", field]);
+        });
+        let out = curl.arg(format!("{}/{path}", inst.base_url)).current_dir(&dir).output();
+        let code = String::from_utf8(out.expect("curl runs").stdout).expect("a status");
+        assert!(["200", "303"].contains(&code.as_str()), "{path}: HTTP {code}");
+    };
+    post("user/login", &[format!("user_name={}", inst.user), format!("password={pass}")]);
+    post(&format!("{base}/compare/main...{head}"), &["title=by hand".to_owned()]);
+    let (_, open) = inst.api("GET", &format!("repos/{base}/pulls?state=open"), None);
+    assert!(open.contains("by hand"), "no pull request was opened: {open}");
+}
+
+/// Bug this prevents: a branch deleted, and with it a pull request closed, where that one is in
+/// another fork of the same repository or in the one its parent was forked from.
+#[test]
+fn a_branch_used_anywhere_in_the_fork_network_is_kept() {
+    let inst = instance_or_skip!();
+    cover!(
+        porcelain: ["branch delete"],
+        hits: ["repoDeleteBranch", "repoListPullRequests", "listForks"]
+    );
+    let Some(pass) = inst.web_password() else {
+        eprintln!("SKIPPED: attached to an instance whose web password is not known");
+        return;
+    };
+    let repo = TestRepo::create_initialized(inst, "pr-network");
+    let (code, said) = repo.api("PATCH", "", Some(r#"{"private":false}"#));
+    assert_eq!(code, 200, "{said}");
+    let user = |tag: &str| {
+        inst.scoped_user(tag, &["write:repository", "read:user"])
+            .unwrap_or_else(|e| panic!("could not mint an account: {e}"))
+    };
+    // `below` is forked from `fork`, which is forked from `repo`, as `sibling` is.
+    let (fork, sibling, below) = (user("net-fork"), user("net-sibling"), user("net-below"));
+    let slug = |of: &ScopedUser| format!("{}/{}", of.name, repo.name);
+    for (from, by) in [(repo.slug(), &fork), (repo.slug(), &sibling), (slug(&fork), &below)] {
+        let (code, said) =
+            inst.api_as(&by.token, "POST", &format!("repos/{from}/forks"), Some("{}"));
+        assert_eq!(code, 202, "{said}");
+    }
+    let topic = |of: &ScopedUser| {
+        let body =
+            r#"{"content":"dGhlaXJzCg==","message":"m","branch":"main","new_branch":"topic"}"#;
+        let path = format!("repos/{}/contents/topic.txt", slug(of));
+        let (code, said) = inst.api_as(&of.token, "POST", &path, Some(body));
+        assert_eq!(code, 201, "{said}");
+    };
+    topic(&fork);
+    topic(&below);
+    open_in_the_browser(inst, pass, &slug(&sibling), &format!("{}:topic", slug(&fork)));
+    open_in_the_browser(inst, pass, &repo.slug(), &format!("{}:topic", slug(&below)));
+    for (from, used) in [(slug(&fork), slug(&sibling)), (slug(&below), repo.slug())] {
+        let refused = inst.fjo(["branch", "delete", "topic", "--yes", "-R", &from]);
+        refused.assert_code(2, "a pull request comes from it");
+        refused.assert_says(&format!("{used}#1 (from it)"));
+    }
+    for of in [&below, &sibling, &fork] {
+        let _ = inst.api("DELETE", &format!("repos/{}", slug(of)), None);
+    }
+}
+
 // ------------------------------------------------------------------------------- pr merge ----
 
 /// `fjo <argv> -R <repo>`, in `dir`.
