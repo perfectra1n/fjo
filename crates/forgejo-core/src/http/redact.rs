@@ -31,9 +31,15 @@
 //!    value is read again on its own. A space ends the URL in free text ([`urls_in_text`]); where
 //!    the whole value is one ([`url()`], [`argument`]) a password may hold that too, so the `@` is
 //!    then the last one before the first `/`: `https://u:pa ss@h/o/r`.
+//!
+//! What a command line holds is looked for besides, however it can be read: see [`Typed`].
 
 use std::borrow::Cow;
 use std::ops::Range;
+
+mod typed;
+
+pub use typed::Typed;
 
 /// What replaces a redacted value. Deliberately not `***` — a distinctive marker is easy to
 /// grep for in a test that asserts nothing leaked.
@@ -1104,8 +1110,10 @@ fn is_host(authority: &str, after: &str) -> bool {
     }
 }
 
+const SSH_SCHEMES: [&str; 3] = ["ssh://", "git+ssh://", "ssh+git://"];
+
 fn is_ssh(scheme: &str) -> bool {
-    ["ssh://", "git+ssh://", "ssh+git://"].iter().any(|s| s.eq_ignore_ascii_case(scheme))
+    SSH_SCHEMES.iter().any(|s| s.eq_ignore_ascii_case(scheme))
 }
 
 /// Rule 1: the value of each sensitive parameter, from the first `?` or `#` on.

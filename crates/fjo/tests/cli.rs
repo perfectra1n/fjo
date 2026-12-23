@@ -896,6 +896,55 @@ fn refused_values_keep_their_error() {
     }
 }
 
+/// Bug this prevents: a password on the terminal, and in whatever log is pasted from it, because
+/// of what is in it or because the address it was typed in is a wrong one. The commands are one
+/// for each way a value gets into a message: a parser's refusal, clap's own, a list, a request.
+#[test]
+fn a_password_in_an_odd_address_is_never_printed() {
+    let dir = tmp();
+    let commands: &[&[&str]] = &[
+        &["pr", "view", "{}"],
+        &["pr", "list", "{}"],
+        &["pr", "list", "--json", "{}"],
+        &["config", "set", "git_protocol", "{}"],
+        &["variable", "get", "{}"],
+        &["wiki", "view", "{}"],
+        &["api", "{}"],
+        &["--debug", "tag", "view", "{}"],
+    ];
+    let refused = |argv: &[String], var: Option<(&str, &str)>, format: &str| {
+        let mut c = cmd(dir.path());
+        c.env("FJO_HOST", "http://127.0.0.1:1").env("FJO_TOKEN", "t");
+        c.env("FJO_REPO", "o/r").env("FJO_ERROR_FORMAT", format).envs(var);
+        let out = c.args(["--max-retries", "0"]).args(argv).output().expect("fjo runs");
+        let said = [out.stdout, out.stderr].concat();
+        let said = String::from_utf8(said).expect("the output is UTF-8");
+        assert!(!out.status.success(), "{argv:?} {var:?}:\n{said}");
+        let leaked = said.contains("s3cr3t") || said.contains("z9tail");
+        assert!(!leaked, "{argv:?} {var:?}:\n{said}");
+        assert!(said.contains("<redacted>"), "{argv:?} {var:?}:\n{said}");
+    };
+    for between in [" ", "://", ",", "\\", "\""] {
+        for lead in ["https://", "https:/", ""] {
+            let value = format!("{lead}u:s3cr3t{between}z9tail@h.example/o/r");
+            for format in ["text", "json"] {
+                for argv in commands {
+                    let argv: Vec<_> = argv.iter().map(|arg| arg.replace("{}", &value)).collect();
+                    refused(&argv, None, format);
+                }
+            }
+        }
+    }
+    for var in ["FJO_HOST", "FJO_REPO"] {
+        for value in ["https:/u:s3cr3t z9tail@h.example/o/r", "u:s3cr3t://z9tail@h.example/o/r"] {
+            refused(&["pr".into(), "list".into()], Some((var, value)), "text");
+            if var == "FJO_HOST" {
+                refused(&["doctor".into(), "--offline".into()], Some((var, value)), "text");
+            }
+        }
+    }
+}
+
 /// Bug this prevents: `fjo user star other.example/o/r` dropping the host it was given and starring
 /// `o/r` on whichever instance the command talks to. A repository named on another host is refused
 /// before any request, as `repo view` always refused it.

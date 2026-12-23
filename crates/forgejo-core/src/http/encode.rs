@@ -56,6 +56,11 @@ fn encode<'a>(s: &'a str, extra: &[u8]) -> Cow<'a, str> {
     Cow::Owned(out)
 }
 
+/// `s` as [`seg`] writes it, for looking for it: a dot segment is no error.
+pub(super) fn every_byte(s: &str) -> String {
+    encode(s, b"").into_owned()
+}
+
 /// Encode a value that occupies exactly one path segment: `{owner}`, `{repo}`, `{index}`, …
 ///
 /// `/` is encoded. If a value containing `/` reached the URL unencoded it would add a path
