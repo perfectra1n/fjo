@@ -205,7 +205,7 @@ Merging to `main` opens (or updates) a `chore(release): x.y.z` pull request hold
 Two details are worth knowing before they surprise you.
 
 - **The version lives in `.release-please-manifest.json`, not in any `Cargo.toml`.** release-please runs as release-type `simple`. Its Rust strategy cannot be used here: it calls `CargoToml` on the workspace root, which throws on a manifest with no `[package]` section, and this root is virtual. So the crates stay at their own versions and `fjo --version` lags the tag. `release.yaml`'s verify job reads the JSON file for the same reason.
-- **`release.yaml` is dispatched, not triggered.** GitHub refuses to start a workflow from an event raised by `GITHUB_TOKEN`, so the tag release-please pushes reaches nothing on its own. `release-please.yaml` therefore calls `createWorkflowDispatch` at the new tag. Changing `release.yaml`'s triggers without reading that comment will produce releases with no binaries.
+- **`release.yaml` is dispatched, not triggered.** GitHub refuses to start a workflow from an event raised by `GITHUB_TOKEN`, so the tag release-please pushes reaches nothing on its own. `release-please.yaml` therefore calls `createWorkflowDispatch` at the new tag. Changing `release.yaml`'s triggers without reading that comment will produce releases with no binaries. Until the binaries are attached the release is marked as a pre-release, which the installers and `fjo upgrade` pass over.
 
 While the version is below 1.0, `bump-patch-for-minor-pre-major` and `bump-minor-pre-major` shift everything down a level: `feat` bumps the patch, and a breaking change (`!` or a `BREAKING CHANGE:` footer) bumps the minor rather than the major.
 

@@ -284,7 +284,15 @@ jobs:
       - uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
         with:
           files: dist/*
-          # Say it rather than rely on the default: `releases/latest` is what older
-          # copies of install.sh resolve, and this repository also holds releases of gea
-          # (tags gea-v*) from the time it was developed here.
-          make_latest: true
+          make_latest: false
+      # release-please.yaml made it a pre-release, which nothing installs, as it had no
+      # files. A step of its own: the one above edits the release before it uploads.
+      #
+      # `--latest` is said rather than left to the default: `releases/latest` is what older
+      # copies of install.sh resolve, and this repository also holds releases of gea
+      # (tags gea-v*) from the time it was developed here.
+      - name: Offer the release to the installers
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release edit "$GITHUB_REF_NAME" --prerelease=false --latest
