@@ -24,7 +24,7 @@ use forgejo_core::types::ids::{LabelId, MilestoneId};
 /// `Ärger` is `ärger`.
 pub use forgejo_core::types::same_name_ci;
 use forgejo_core::types::{AbbrevSha, CommitSha, RepoSlug};
-use forgejo_model::{Label, Milestone, PullRequest, StateType, Team};
+use forgejo_model::{Label, Milestone, PrBranchInfo, PullRequest, StateType, Team};
 use futures::{StreamExt, TryStreamExt};
 
 use super::set_edit::SetEdit;
@@ -1255,10 +1255,7 @@ fn several_forks(slug: &RepoSlug, branch: &str, prs: &[&PullRequest]) -> Error {
 /// Whether two pull requests come from one repository's branch: by the repository's id, which a
 /// deleted fork may no longer have, and then by who opened them.
 pub fn from_one_repo(a: &PullRequest, b: &PullRequest) -> bool {
-    let id = |pr: &PullRequest| {
-        let head = pr.head.as_ref()?;
-        Some(head.repo.as_ref().map_or(head.repo_id, |r| r.id.get())).filter(|id| *id > 0)
-    };
+    let id = |pr: &PullRequest| side_id(pr.head.as_ref()?);
     let user = |pr: &PullRequest| pr.user.as_ref().map(|u| u.login.clone());
     match (id(a), id(b)) {
         (Some(a), Some(b)) => a == b,
@@ -1289,18 +1286,25 @@ pub fn head_matches(pr: &PullRequest, branch: &str) -> bool {
 /// opening a pull request from its own `main` has a head labelled `main` too, and is not "the pull
 /// request for `main`" when the question is about the base repository's branch.
 ///
-/// Repository ids when the server sends both (a renamed or transferred repository keeps its id);
-/// otherwise the head repository's `full_name` against `slug`, case-insensitively as Forgejo's names
-/// are. When neither is known the answer is no: a wrong yes would report another repository's
-/// branch as this one's.
+/// Repository ids when the server sends both: a renamed or transferred repository keeps its id, and
+/// Forgejo answers for `slug`, its old name, with the new one. Otherwise the names of the two, with
+/// `slug` for a base that has none, case-insensitively as Forgejo's names are. When neither is known
+/// the answer is no: a wrong yes would report another repository's branch as this one's.
 pub fn head_is_base_repo(pr: &PullRequest, slug: &RepoSlug) -> bool {
     let Some(head) = &pr.head else { return false };
-    let base_id = pr.base.as_ref().map_or(0, |b| b.repo_id);
-    let head_id = head.repo.as_ref().map_or(head.repo_id, |r| r.id.get());
-    if base_id != 0 && head_id != 0 {
-        return base_id == head_id;
+    let base = pr.base.as_ref();
+    if let (Some(base), Some(head)) = (base.and_then(side_id), side_id(head)) {
+        return base == head;
     }
-    head.repo.as_ref().is_some_and(|r| slug.is_full_name(&r.full_name))
+    let named = base.and_then(|b| b.repo.as_ref()).and_then(|r| r.full_name.parse().ok());
+    let base = named.as_ref().unwrap_or(slug);
+    head.repo.as_ref().is_some_and(|r| base.is_full_name(&r.full_name))
+}
+
+/// The id of the repository a side of a pull request is in. Forgejo sends -1 for one that is gone.
+pub fn side_id(side: &PrBranchInfo) -> Option<i64> {
+    let ids = [side.repo_id, side.repo.as_ref().map_or(0, |r| r.id.get())];
+    ids.into_iter().find(|id| *id > 0)
 }
 
 #[cfg(test)]

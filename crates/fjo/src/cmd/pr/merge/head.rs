@@ -113,13 +113,13 @@ impl Head {
     /// What `-d` can do for `pr`, an open pull request in `slug`, as a part of its merge. Forgejo
     /// itself keeps a branch then that another open pull request comes from, wherever that is.
     pub async fn of(api: &Api, slug: &RepoSlug, pr: &PullRequest) -> Result<Self> {
-        let Place { repo: repo_name, branch, own, .. } = match Place::of(api, slug, pr).await? {
+        let Place { repo: repo_name, of, branch, own } = match Place::of(api, slug, pr).await? {
             Ok(place) => place,
             Err(not) => return Ok(not.into()),
         };
         let kept = |why: String| Ok(Self::Kept(format!("branch {branch} was kept: {why}")));
         let this = format!("{slug}#{}", pr.number);
-        let mut from = head_branch::open_from(api, slug, &repo_name, &branch).await?;
+        let mut from = head_branch::open_from(api, slug, (&repo_name, Some(of)), &branch).await?;
         from.retain(|other| *other != this);
         if !from.is_empty() {
             return kept(format!("{} comes from it too", from.join(", ")));
@@ -171,7 +171,7 @@ impl Head {
             );
             return Ok((repo, HeadBranch::Kept(why)));
         }
-        let this = (slug, pr.number.get());
+        let this = (slug, pr);
         let head = HeadBranch::if_unused(api, (&repo, Some(of)), (&branch, now), this).await?;
         Ok((repo, head))
     }

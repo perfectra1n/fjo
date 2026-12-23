@@ -148,14 +148,17 @@ fn checkout_is_the_head(
 ) -> bool {
     let Some(head) = found.pr.head.as_ref() else { return false };
     let Some(current) = git.current_branch().ok().flatten() else { return false };
-    let Some(head_repo) = head.repo.as_ref().and_then(|r| r.full_name.parse::<RepoSlug>().ok())
-    else {
-        return false;
+    let own = common::head_in_repo(&found.slug, &found.pr);
+    // A remote may have the name the repository was found by, and not the one it has now.
+    let head_repo = match own {
+        true => Some(found.slug.clone()),
+        false => head.repo.as_ref().and_then(|r| r.full_name.parse::<RepoSlug>().ok()),
     };
+    let Some(head_repo) = head_repo else { return false };
     let Ok(Some(head_remote)) = crate::cmd::repo::remote_in(git, host, &head_repo) else {
         return false;
     };
-    if common::head_in_repo(&found.slug, &found.pr) && current == head.r#ref {
+    if own && current == head.r#ref {
         return true;
     }
     git.local_branches().unwrap_or_default().iter().any(|b| {

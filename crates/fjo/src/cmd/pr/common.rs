@@ -390,7 +390,8 @@ pub fn is_agit(pr: &PullRequest) -> bool {
     pr.flow == 1
 }
 
-/// Whether the pull request's head branch lives in `slug`, the repository it targets.
+/// Whether the pull request's head branch lives in `slug`, the repository it targets, by
+/// [`resolve::head_is_base_repo`]: `slug` may be an old name of it.
 ///
 /// False for AGit, which has no head branch, and for a head repository that is gone: a deleted
 /// fork is foreign, the conservative direction for every caller — configuring a push, or
@@ -399,10 +400,7 @@ pub fn head_in_repo(slug: &RepoSlug, pr: &PullRequest) -> bool {
     if is_agit(pr) {
         return false;
     }
-    pr.head
-        .as_ref()
-        .and_then(|h| h.repo.as_ref())
-        .is_some_and(|repo| slug.is_full_name(&repo.full_name))
+    pr.head.as_ref().is_some_and(|h| h.repo.is_some()) && resolve::head_is_base_repo(pr, slug)
 }
 
 // -------------------------------------------------------------------------------------- vocabulary
