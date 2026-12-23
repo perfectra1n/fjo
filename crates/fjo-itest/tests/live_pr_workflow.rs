@@ -349,7 +349,10 @@ fn pull_request_from_a_fork(
 #[test]
 fn a_forks_main_is_not_taken_for_the_main_here() {
     let inst = instance_or_skip!();
-    cover!(porcelain: ["pr checkout", "pr view"], hits: ["repoListPullRequests"]);
+    cover!(
+        porcelain: ["pr checkout", "pr list", "pr view"],
+        hits: ["repoListPullRequests"]
+    );
     let repo = TestRepo::create_initialized(inst, "pr-fork-main");
     let (author, number) = pull_request_from_a_fork(inst, &repo, "forkmain", "main");
     let clones = tempfile::tempdir().expect("a scratch directory");
@@ -371,6 +374,13 @@ fn a_forks_main_is_not_taken_for_the_main_here() {
         refused.stderr
     );
     view(&[&format!("{}:main", author.name)]).assert_ok("named with its owner").assert_says(&n);
+
+    // Forgejo's label has no owner in it, so whose `main` it is has to come from the repository.
+    let theirs = format!("{}:main", author.name);
+    for verb in [&["pr", "list"][..], &["pr", "view", &n]] {
+        let argv = [verb, &["-R", &slug]].concat();
+        inst.fjo_in(&clone, argv).assert_ok("a fork's head shown").assert_says(&theirs);
+    }
 
     inst.fjo_in(&clone, ["pr", "checkout", &n, "-R", &slug]).assert_ok("fjo pr checkout");
     assert_eq!(git(&clone, &["branch", "--show-current"]).trim(), format!("pr/{n}"));

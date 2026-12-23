@@ -1273,13 +1273,13 @@ pub fn local_head(git: &dyn GitCtx) -> Option<CommitSha> {
     out.stdout.parse().ok()
 }
 
-/// Whether a pull request's head is `branch`, in either of the two forms Forgejo reports.
+/// Whether a pull request's head is a branch called `branch`, in this repository or a fork.
+///
+/// The `label` is the branch's bare name, a fork's too, and is all that keeps it once the branch is
+/// deleted. Whose branch it is only the head's repository says.
 pub fn head_matches(pr: &PullRequest, branch: &str) -> bool {
     let Some(head) = &pr.head else { return false };
-    head.r#ref == branch
-        || head.label == branch
-        // `owner:branch`, which is how a fork's head is labelled.
-        || head.label.rsplit_once(':').is_some_and(|(_, b)| b == branch)
+    head.r#ref == branch || head.label == branch
 }
 
 /// Whether the pull request's head branch lives in the repository it targets — not a fork's. A fork
@@ -1916,13 +1916,13 @@ mod tests {
         assert!(newest_open_first(Vec::new()).is_empty());
     }
 
-    /// Bug this prevents: a pull request from a fork not being found by its branch name, because
-    /// its head is labelled `contributor:branch` rather than `branch`.
+    /// Bug this prevents: a pull request not being found by its branch's name once the branch is
+    /// deleted, when only the label has it.
     #[test]
-    fn a_forks_head_label_still_matches_the_branch_name() {
-        let forked = pr(r#"{"number":1,"head":{"ref":"x","label":"contributor:feature"}}"#);
-        assert!(head_matches(&forked, "feature"));
-        assert!(!head_matches(&forked, "other"));
+    fn a_deleted_heads_label_still_matches_the_branch_name() {
+        let gone = pr(r#"{"number":1,"head":{"ref":"refs/pull/1/head","label":"feature"}}"#);
+        assert!(head_matches(&gone, "feature"));
+        assert!(!head_matches(&gone, "other"));
     }
 
     /// Without ids, the head repository's name decides, and it is compared case-insensitively

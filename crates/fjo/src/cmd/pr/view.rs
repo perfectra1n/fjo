@@ -111,7 +111,11 @@ mod tests {
     use crate::cmd::support::testing;
     use crate::output::Term;
     use forgejo_core::types::ids::{CommentId, IssueIndex};
-    use forgejo_model::{Comment, PrBranchInfo, PullRequest, StateType, User};
+    use forgejo_model::{Comment, PrBranchInfo, PullRequest, Repository, StateType, User};
+
+    fn repo(full: &str) -> Repository {
+        Repository { full_name: full.to_owned(), ..Repository::default() }
+    }
 
     fn pr() -> PullRequest {
         PullRequest {
@@ -122,10 +126,15 @@ mod tests {
             additions: 24,
             deletions: 3,
             user: Some(User { login: "alice".to_owned(), ..User::default() }),
-            base: Some(PrBranchInfo { r#ref: "main".to_owned(), ..PrBranchInfo::default() }),
+            base: Some(PrBranchInfo {
+                r#ref: "main".to_owned(),
+                repo: Some(repo("them/proj")),
+                ..PrBranchInfo::default()
+            }),
             head: Some(PrBranchInfo {
                 r#ref: "tabs".to_owned(),
-                label: "alice:tabs".to_owned(),
+                label: "tabs".to_owned(),
+                repo: Some(repo("alice/proj")),
                 ..PrBranchInfo::default()
             }),
             html_url: "https://git.example.org/them/proj/pulls/42".to_owned(),

@@ -59,11 +59,11 @@ use forgejo_core::context::RepoContext;
 use forgejo_core::context::git::{AgitPush, AgitRef, FetchSpec, GitCtx, Refspec};
 use forgejo_core::dry_run::shell_word;
 use forgejo_core::error::{ErrorKind, StepFailure};
-use forgejo_core::types::RepoSlug;
 use forgejo_core::types::ids::{IssueIndex, LabelId};
+use forgejo_core::types::{CommitSha, RepoSlug};
 use forgejo_core::{Error, Result};
 use forgejo_model::{CreatePullRequestOption, PullRequest};
-use futures::StreamExt;
+use futures::{StreamExt, TryStreamExt};
 
 use super::common;
 use super::reviewers::{self, Reviewers};
@@ -950,7 +950,9 @@ impl Opening<'_> {
         // further out, where every other possible error reaches it too. Fixing the decoder fixed one
         // error; this fixes the position.
         let unread = Some(Unread { number: outcome.pull_index });
-        match locate(&support::api(rt), slug, outcome.pull_index, base, topic).await {
+        // What was pushed is `HEAD:refs/for/…`, and nothing has moved it since.
+        let pushed = || support::resolve::local_head(rt.git());
+        match locate(&support::api(rt), slug, outcome.pull_index, (base, topic), pushed).await {
             Ok(Some(pr)) => Ok((pr, None)),
             // The push succeeded, so the pull request exists; we just could not identify which one.
             // Reporting that honestly beats failing a command that did what it was asked.
@@ -1011,35 +1013,45 @@ fn topic_for(rt: &Runtime, args: &Args) -> Result<String> {
 ///
 /// The server tells us: it prints the URL as a `remote:` line, which
 /// [`forgejo_core::context::git::agit::pull_index`] reads back — far more reliable than guessing
-/// from the topic. Listing is the fallback for an instance whose message differs from the one we
-/// know.
+/// from a listing. That is the fallback for an instance whose message differs from the one we
+/// know: the one meant is at the commit that was `pushed`, and its label is the topic with the
+/// user's name before it. None is meant when two are.
 async fn locate(
     api: &Api,
     slug: &RepoSlug,
     reported: Option<i64>,
-    base: &str,
-    topic: &str,
+    (base, topic): (&str, &str),
+    pushed: impl FnOnce() -> Option<CommitSha>,
 ) -> Result<Option<PullRequest>> {
     if let Some(index) = reported {
         return api.repo().get_pull_request(&slug.owner, &slug.name, index).await.map(Some);
     }
+    let Some(pushed) = pushed() else { return Ok(None) };
+    // The push was the latest change to it, new or not.
     let query = forgejo_client::query::RepoListPullRequestsQuery::default()
         .with_state(StateFilter::Open.as_query())
-        .with_base(base);
-    let mut stream = api.repo().list_pull_requests(&slug.owner, &slug.name, &query).take(50);
-    let mut best: Option<PullRequest> = None;
-    while let Some(item) = stream.next().await {
-        let pr = item?;
-        let matches_topic =
-            pr.head.as_ref().is_some_and(|h| h.r#ref.contains(topic) || h.label.contains(topic));
-        if super::common::is_agit(&pr)
-            && matches_topic
-            && best.as_ref().is_none_or(|b| pr.number.get() > b.number.get())
-        {
-            best = Some(pr);
-        }
-    }
-    Ok(best)
+        .with_base(base)
+        .with_sort("recentupdate");
+    let listed: Vec<PullRequest> = api
+        .repo()
+        .list_pull_requests(&slug.owner, &slug.name, &query)
+        .take(50)
+        .try_collect()
+        .await?;
+    // An instance too old to know the filter lists those into every branch.
+    let into_base = |pr: &PullRequest| pr.base.as_ref().is_some_and(|b| b.r#ref == base);
+    let at_pushed = |pr: &PullRequest| {
+        pr.head.as_ref().is_some_and(|h| {
+            // `alice/topic`, or the topic alone where it starts with `alice/` itself.
+            let before = h.label.strip_suffix(topic);
+            h.sha.eq_ignore_ascii_case(pushed.as_str())
+                && before.is_some_and(|user| user.is_empty() || user.ends_with('/'))
+        })
+    };
+    let mut meant = listed
+        .into_iter()
+        .filter(|pr| super::common::is_agit(pr) && into_base(pr) && at_pushed(pr));
+    Ok(meant.next().filter(|_| meant.next().is_none()))
 }
 
 // ------------------------------------------------------------------------------------------- misc
@@ -1203,6 +1215,45 @@ mod tests {
         let shown = render::render(&err, render::Color::Never);
         assert!(shown.contains("--force-push"), "{shown}");
         assert!(shown.contains("non-fast-forward"), "{shown}");
+    }
+
+    /// Bug this prevents: where the push names no pull request, any with the topic somewhere in its
+    /// label taken for it: `fix` found `bob/fix-parser`, and `7` or `head` a `refs/pull/7/head`.
+    #[tokio::test]
+    async fn an_agit_pull_request_is_found_by_its_topic_and_commit() {
+        use crate::cmd::support::testing;
+        const PUSHED: &str = "1111111111111111111111111111111111111111";
+        const OTHER: &str = "2222222222222222222222222222222222222222";
+        let pull = |n: i64, flow: i64, label: &str, sha: &str, base: &str| {
+            format!(
+                r#"{{"number":{n},"state":"open","flow":{flow},"head":{{"ref":"refs/pull/{n}/head","label":"{label}","sha":"{sha}"}},"base":{{"ref":"{base}"}}}}"#
+            )
+        };
+        let others = [
+            pull(7, 1, "bob/fix", OTHER, "main"),
+            pull(8, 0, "fix", PUSHED, "main"),
+            pull(9, 1, "alice/fix", PUSHED, "dev"),
+            pull(10, 1, "alice/fix-parser", PUSHED, "main"),
+            pull(11, 1, "alice/hotfix", PUSHED, "main"),
+        ];
+        let one = || pull(5, 1, "alice/fix", PUSHED, "main");
+        for (more, topic, found) in [
+            (vec![], "fix", None),
+            (vec![], "7", None),
+            (vec![], "head", None),
+            (vec![one()], "fix", Some(5)),
+            (vec![one()], "alice/fix", Some(5)),
+            (vec![one(), pull(6, 1, "bob/fix", PUSHED, "main")], "fix", None),
+        ] {
+            let listed = [others.to_vec(), more].concat().join(",");
+            let listed = testing::one_page(&format!("[{listed}]"));
+            let fake = testing::on(testing::transport(), "GET", "/api/v1/repos/o/r/pulls", listed);
+            let api = testing::api(std::sync::Arc::new(fake));
+            let pushed = || PUSHED.parse().ok();
+            let slug = RepoSlug::new("o", "r");
+            let pr = locate(&api, &slug, None, ("main", topic), pushed).await.unwrap();
+            assert_eq!(pr.map(|pr| pr.number.get()), found, "{topic}");
+        }
     }
 
     /// Bug this prevents: `--agit -r bob` ending well with nobody asked, because the pull request

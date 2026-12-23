@@ -35,7 +35,7 @@ use forgejo_core::error::Resource;
 use forgejo_core::error::render::Command;
 use forgejo_core::types::{CommitSha, RepoSlug};
 use forgejo_core::{Error, ErrorKind, Result};
-use forgejo_model::PullRequest;
+use forgejo_model::{PrBranchInfo, PullRequest};
 
 use super::record::{self, Clone};
 use crate::args::{MatchHead, PrRef, PrSelector, PrState, StateFilter};
@@ -321,6 +321,24 @@ pub fn head_branch(pr: &PullRequest) -> &str {
     }
 }
 
+/// The head as a person names it, and as `fjo pr view` takes it: a fork's branch as `owner:branch`,
+/// which Forgejo's `label` has no owner in, and an AGit push's as the label, `user/topic`.
+pub fn head_name(pr: &PullRequest) -> String {
+    if is_agit(pr) {
+        return pr.head.as_ref().map(|h| h.label.clone()).unwrap_or_default();
+    }
+    let branch = head_branch(pr);
+    let full = |side: Option<&PrBranchInfo>| Some(side?.repo.as_ref()?.full_name.clone());
+    let foreign = match (full(pr.head.as_ref()), full(pr.base.as_ref())) {
+        (Some(head), Some(base)) => !head.eq_ignore_ascii_case(&base),
+        _ => false,
+    };
+    match head_owner(pr) {
+        Some(owner) if foreign => format!("{owner}:{branch}"),
+        _ => branch.to_owned(),
+    }
+}
+
 /// Whether the head branch is gone, so that the head is `refs/pull/N/head` alone.
 pub fn head_is_deleted(pr: &PullRequest) -> bool {
     pr.head.as_ref().is_some_and(|h| h.r#ref.starts_with("refs/pull/"))
@@ -433,7 +451,7 @@ pub fn row(pr: &PullRequest, term: &Term) -> Vec<String> {
     vec![
         format!("#{}", pr.number),
         pr.title.clone(),
-        pr.head.as_ref().map(|h| h.label.clone()).unwrap_or_default(),
+        head_name(pr),
         support::render::state_cell(term, PrState::from(pr)),
         support::render::ago(pr.updated_at.as_ref(), Blank::Empty),
     ]
@@ -451,7 +469,7 @@ pub fn detail(pr: &PullRequest, term: &Term, body: bool) -> String {
 
     let author = pr.user.as_ref().map(|u| u.login.clone()).unwrap_or_default();
     let base = pr.base.as_ref().map(|b| b.r#ref.clone()).unwrap_or_default();
-    let head = pr.head.as_ref().map(|h| h.label.clone()).unwrap_or_default();
+    let head = head_name(pr);
     out.push_str(&paint(
         term,
         dim,
@@ -518,6 +536,28 @@ pub fn detail(pr: &PullRequest, term: &Term, body: bool) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// Bug this prevents: a fork's pull request shown as `into main from main`. Forgejo's label is
+    /// the bare branch, whoever's it is.
+    #[test]
+    fn a_forks_head_is_named_with_its_owner() {
+        let named = |head: &str, flow: i64| {
+            let json = format!(
+                r#"{{"number":1,"flow":{flow},"head":{{{head}}},"base":{{"ref":"main","repo":{{"full_name":"o/r"}}}}}}"#
+            );
+            super::head_name(&serde_json::from_str(&json).unwrap())
+        };
+        let own = r#""ref":"main","label":"main","repo":{"full_name":"O/r"}"#;
+        let fork = r#""ref":"main","label":"main","repo":{"full_name":"alice/r"}"#;
+        let deleted = r#""ref":"refs/pull/1/head","label":"fix","repo":{"full_name":"alice/r"}"#;
+        let no_fork = r#""ref":"refs/pull/1/head","label":"fix","repo":null"#;
+        let agit = r#""ref":"refs/pull/1/head","label":"alice/fix","repo":{"full_name":"o/r"}"#;
+        assert_eq!(named(own, 0), "main");
+        assert_eq!(named(fork, 0), "alice:main");
+        assert_eq!(named(deleted, 0), "alice:fix");
+        assert_eq!(named(no_fork, 0), "fix");
+        assert_eq!(named(agit, 1), "alice/fix");
+    }
+
     /// Bug this prevents: the headline quoting prose as if it were a name, `there is no pull
     /// request "head branch feat" in o/r`. The id is the branch; what it is the head of is the
     /// hint.

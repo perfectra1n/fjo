@@ -660,7 +660,7 @@ mod tests {
     /// `alice/r:main`'s pull request, a fork's head that merely shares the name.
     #[tokio::test]
     async fn a_forks_head_of_the_same_name_is_not_the_current_branchs() {
-        let fork = r#"[{"number":3,"title":"t","state":"open","head":{"ref":"main","label":"alice:main","sha":"9999999999999999999999999999999999999999","repo":{"full_name":"alice/r"}},"base":{"ref":"main","repo":{"full_name":"o/r","default_branch":"main"}}}]"#;
+        let fork = r#"[{"number":3,"title":"t","state":"open","head":{"ref":"main","label":"main","sha":"9999999999999999999999999999999999999999","repo":{"full_name":"alice/r"}},"base":{"ref":"main","repo":{"full_name":"o/r","default_branch":"main"}}}]"#;
         let fake = Arc::new(testing::on_fn(
             testing::transport(),
             "GET",
