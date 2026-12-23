@@ -77,9 +77,23 @@ jobs:
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |
+            // The release has no files until release.yaml attaches them, which takes a
+            // quarter of an hour, and longer when no macOS runner is free, as for v0.4.1.
+            // install.sh, install.ps1 and `fjo upgrade` take the newest release that is no
+            // pre-release, so it is one until release.yaml's last job says otherwise.
+            const { owner, repo } = context.repo;
+            const tag = '${{ steps.release.outputs.tag_name }}';
+            try {
+              const { data } = await github.rest.repos.getReleaseByTag({ owner, repo, tag });
+              await github.rest.repos.updateRelease({
+                owner, repo, release_id: data.id, prerelease: true,
+              });
+            } catch (e) {
+              core.warning(`${tag} is visible before it has files: ${e.message}`);
+            }
             await github.rest.actions.createWorkflowDispatch({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
+              owner,
+              repo,
               workflow_id: 'release.yaml',
-              ref: '${{ steps.release.outputs.tag_name }}',
+              ref: tag,
             });
