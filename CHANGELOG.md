@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.4.1](https://github.com/perfectra1n/fjo/compare/v0.4.0...v0.4.1) (2026-12-23)
+
+
+### Bug Fixes
+
+* **auth:** never log in over http to a saved host that moved to https ([6ae2732](https://github.com/perfectra1n/fjo/commit/6ae27329fd06faa8f1af0d18eb736f012e4a7963))
+* **auth:** never log in over http to a saved host that moved to https ([9456f9c](https://github.com/perfectra1n/fjo/commit/9456f9c92fb0fc2b4b73b96bbb5e3d6ddee645da))
+* **branch,pr:** know a repository by its id under a name it had before ([6412da8](https://github.com/perfectra1n/fjo/commit/6412da8872854a28886d0a0fe87d60f5b60d0975))
+* **branch,pr:** know a repository by its id under a name it had before ([3226f1d](https://github.com/perfectra1n/fjo/commit/3226f1db0d1304d8c3baaa9001395117cff54471))
+* **branch,pr:** look for pull requests in the whole fork network ([8fa233e](https://github.com/perfectra1n/fjo/commit/8fa233ee798643ebf782cf84703a98a3d37ccd1b))
+* **branch,pr:** look for pull requests in the whole fork network ([4603a8a](https://github.com/perfectra1n/fjo/commit/4603a8aa4c16f2f01b632c0dcfd157363fda18d8))
+* **branch,pr:** name the pull requests found when another list fails ([5ad4301](https://github.com/perfectra1n/fjo/commit/5ad43018a4317b1788ac91904382b981c4b6b21a))
+* **branch,pr:** name the pull requests found when another list fails ([2bba1c7](https://github.com/perfectra1n/fjo/commit/2bba1c7d9e73f3189cab1142bba4a18446b35764))
+* never print a password typed in an odd address ([90b5bc9](https://github.com/perfectra1n/fjo/commit/90b5bc9a1019ca4b8cd7febf01ac025fa0b2d267))
+* never print a password typed in an odd address ([46ca81d](https://github.com/perfectra1n/fjo/commit/46ca81d655fbbc5bc70212a342fa077d09ce6407))
+* **pr,repo:** name the commits that -f drops ([60febb1](https://github.com/perfectra1n/fjo/commit/60febb188a8ac7ae7896a4d29de0df3f308c2f73))
+* **pr,repo:** name the commits that -f drops ([bcdf8b8](https://github.com/perfectra1n/fjo/commit/bcdf8b81324e45064885d285a934b79e59245908))
+* **pr:** show whose branch a fork's is, and match an AGit topic exactly ([fa0c008](https://github.com/perfectra1n/fjo/commit/fa0c008a732e5d4c6dca28c6bfbce00d742c9c7b))
+* **pr:** show whose branch a fork's is, and match an AGit topic exactly ([5f1e103](https://github.com/perfectra1n/fjo/commit/5f1e103c89e9ff6ada2536def903ffb83c40f8a7))
+
 ## [0.4.0](https://github.com/perfectra1n/fjo/compare/v0.3.5...v0.4.0) (2026-12-22)
 
 
