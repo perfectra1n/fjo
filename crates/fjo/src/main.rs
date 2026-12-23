@@ -45,6 +45,8 @@ fn main() -> ExitCode {
             fjo::cmd::completion::engine::answer(&shell, &argv).map_err(Fail::from),
         );
     }
+    let arguments = argv.iter().skip(1).map(|arg| arg.to_string_lossy().into_owned());
+    fjo::output::hide_typed(arguments.chain(fjo::env::addresses(&fjo::env::PROCESS)));
     exit::report(dispatch(&argv))
 }
 

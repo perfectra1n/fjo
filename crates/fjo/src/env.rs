@@ -34,6 +34,20 @@ pub fn programs() -> &'static dyn Env {
     &Nothing
 }
 
+/// What the variables that name an instance or a repository hold: each may be an address with
+/// credentials in it.
+pub fn addresses(env: &dyn Env) -> impl Iterator<Item = String> {
+    let named = [
+        "FJO_HOST",
+        "FORGEJO_HOST",
+        "FJO_REPO",
+        "FORGEJO_REPO",
+        "FJ_FALLBACK_HOST",
+        "FORGEJO_SERVER_URL",
+    ];
+    named.into_iter().filter_map(|name| env.get(name))
+}
+
 /// Whether this process is part of a Forgejo Actions job, by the variable the runner sets.
 pub fn in_actions(env: &dyn Env) -> bool {
     env.get("FORGEJO_ACTIONS").as_deref() == Some("true")

@@ -47,6 +47,7 @@ use std::path::{Path, PathBuf};
 
 use forgejo_core::Error;
 use forgejo_core::error::usage;
+use forgejo_core::http::redact::Typed;
 use serde_json::Value;
 
 pub use color::{display_width, strip_ansi, truncate_visible};
@@ -427,6 +428,44 @@ pub fn mute() {
     MUTED.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
+static TYPED: std::sync::OnceLock<Typed> = std::sync::OnceLock::new();
+
+/// From now on, mask the credentials in `arguments`, the command line and the addresses in the
+/// environment, in whatever this process says on standard error. The messages mask what they quote; this has what they cannot tell.
+pub fn hide_typed<S: AsRef<str>>(arguments: impl IntoIterator<Item = S>) {
+    let typed = Typed::of(arguments);
+    if !typed.is_empty() {
+        let _ = TYPED.set(typed);
+    }
+}
+
+/// Holds what is written until it is flushed or dropped, and passes it on without the credentials
+/// of `typed`: one may come in several pieces.
+struct Hiding<'a> {
+    typed: &'a Typed,
+    held: Vec<u8>,
+    to: Box<dyn Write>,
+}
+
+impl Write for Hiding<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.held.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        let held = std::mem::take(&mut self.held);
+        self.to.write_all(self.typed.masked(&String::from_utf8_lossy(&held)).as_bytes())?;
+        self.to.flush()
+    }
+}
+
+impl Drop for Hiding<'_> {
+    fn drop(&mut self) {
+        let _ = self.flush();
+    }
+}
+
 /// Standard error, likewise: the one place it is taken, and guarded on a terminal.
 ///
 /// `FJO_FORCE_TTY` counts as a terminal here too: someone reads what it is set for.
@@ -440,11 +479,28 @@ pub fn stderr() -> Box<dyn Write> {
     if let Some(buf) = capture::said() {
         return Box::new(buf);
     }
-    if tty::stderr_is_terminal() || Term::detect().tty {
+    let to: Box<dyn Write> = if tty::stderr_is_terminal() || Term::detect().tty {
         Box::new(escape::Guard::diagnostics(raw_stderr()))
     } else {
         Box::new(raw_stderr())
+    };
+    match TYPED.get() {
+        Some(typed) => Box::new(Hiding { typed, held: Vec::new(), to }),
+        None => to,
     }
+}
+
+/// `text` as [`stderr`] would say it, for a report on standard output that quotes a refusal.
+pub fn without_typed(text: String) -> String {
+    match TYPED.get() {
+        Some(typed) => typed.masked(&text).into_owned(),
+        None => text,
+    }
+}
+
+/// Whether [`stderr`] has something to mask, and so has to have everything.
+pub fn hides_typed() -> bool {
+    TYPED.get().is_some()
 }
 
 #[expect(clippy::disallowed_methods, reason = "this is the one place")]

@@ -156,7 +156,10 @@ fn settle(result: Result<(), Fail>, dry_run: bool) -> Settled {
 fn print_failure(failure: &Printed, format: ErrorFormat, color: render::Color) -> u8 {
     match (failure, format) {
         (Printed::Clap(e), ErrorFormat::Text) => {
-            let _ = e.print();
+            let _ = match output::hides_typed() {
+                true => write!(output::stderr(), "{}", e.render()),
+                false => e.print(),
+            };
             2
         }
         (Printed::Clap(e), ErrorFormat::Json) => {

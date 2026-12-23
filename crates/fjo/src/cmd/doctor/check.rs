@@ -189,27 +189,32 @@ impl std::fmt::Display for Fix {
 pub struct Check {
     pub name: CheckName,
     pub status: Status,
-    /// One line, for a person. Never a secret: names and places only.
+    /// One line, for a person. Never a secret: names and places only. See [`shown`].
     pub detail: String,
     /// What to run, for a check that is not `ok`.
     pub fix: Option<Fix>,
 }
 
+/// A detail as the report has it: on standard output, where nothing else masks what was typed.
+fn shown(detail: impl Into<String>) -> String {
+    crate::output::without_typed(detail.into())
+}
+
 impl Check {
     pub fn ok(name: CheckName, detail: impl Into<String>) -> Self {
-        Self { name, status: Status::Ok, detail: detail.into(), fix: None }
+        Self { name, status: Status::Ok, detail: shown(detail), fix: None }
     }
 
     pub fn warning(name: CheckName, detail: impl Into<String>, fix: Option<Fix>) -> Self {
-        Self { name, status: Status::Warning, detail: detail.into(), fix }
+        Self { name, status: Status::Warning, detail: shown(detail), fix }
     }
 
     pub fn failed(name: CheckName, detail: impl Into<String>, fix: Option<Fix>) -> Self {
-        Self { name, status: Status::Failed, detail: detail.into(), fix }
+        Self { name, status: Status::Failed, detail: shown(detail), fix }
     }
 
     pub fn skipped(name: CheckName, why: impl Into<String>) -> Self {
-        Self { name, status: Status::Skipped, detail: why.into(), fix: None }
+        Self { name, status: Status::Skipped, detail: shown(why), fix: None }
     }
 
     /// A check that failed because of `err`: [`explained`] as the detail, prefixed with `context`
