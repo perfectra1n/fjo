@@ -199,8 +199,14 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     // Registering the host now gives us its canonical URL for the token-creation hint, and the
     // name it is saved under: a host already saved under another spelling keeps its name. Nothing
     // reaches disk until the token verifies: `Hosts` is only ever saved on the success path.
+    let saved: Vec<_> =
+        setup.hosts.hosts().iter().map(|h| (h.name.clone(), h.url.clone())).collect();
     let (key, url, settings_url) = {
         let entry = setup.hosts.add_host(&host_input)?;
+        if let Some((_, old)) = saved.iter().find(|(name, _)| *name == entry.name) {
+            crate::runtime::spell_host(entry);
+            say_git_helper_left(old, entry);
+        }
         (entry.name.clone(), entry.url.clone(), entry.token_settings_url())
     };
     common::same_host(globals, &setup.hosts, &key)?;
@@ -262,7 +268,7 @@ impl Target {
     /// An instance that redirects `http://` to `https://` is logged in to there, and saved so:
     /// every request would go out unencrypted first, with the credential, to be sent on.
     fn settle_address(&mut self, setup: &mut Setup, exposed: &str) -> Result<()> {
-        if !self.url.starts_with("http://") {
+        if !setup.hosts.get(&self.key).is_some_and(HostEntry::is_http) {
             return Ok(());
         }
         let nobody = HttpCredentials::default();
@@ -271,11 +277,23 @@ impl Target {
                 .build()?;
         let ask = async move { Ok::<_, forgejo_core::Error>(client.https_address().await) };
         if let Some(https) = crate::runtime::block_on_value(ask)? {
+            let entry = setup.hosts.add_host(&https)?;
+            if entry.name != self.key {
+                // Saved here, the login would go on being used over http.
+                let there = &entry.name;
+                return Err(support::usage(format!(
+                    "{} redirects to {https}, which is saved as {there} already; log in there with \
+                     `{}`",
+                    redact::url(&self.url),
+                    Command::new("auth login").with_host(there.as_str())
+                )));
+            }
+            crate::runtime::spell_host(entry);
             support::warn(&format!(
                 "note: {} redirects to {https}; fjo logs in there and keeps that address",
                 redact::url(&self.url)
             ));
-            let entry = setup.hosts.add_host(&https)?;
+            say_git_helper_left(&self.url, entry);
             self.url.clone_from(&entry.url);
             self.settings_url = entry.token_settings_url();
         } else if setup.hosts.get(&self.key).is_some_and(HostEntry::is_clear_text) {
@@ -286,6 +304,19 @@ impl Target {
             ));
         }
         Ok(())
+    }
+}
+
+/// Say how to set git up again for `host`, which was reached at `old` until now, if git asks fjo
+/// for credentials there and not at its new address.
+fn say_git_helper_left(old: &str, host: &HostEntry) {
+    let git = crate::runtime::work_dir_git();
+    let helped = |url: &str| super::setup_git::is_set_for(git.as_ref(), url);
+    if old != host.url && helped(old) && !helped(&host.url) {
+        support::warn(&format!(
+            "note: git asks fjo for credentials at the old address only; once logged in, run `{}`",
+            Command::new("auth setup-git").with_host(host.name.as_str())
+        ));
     }
 }
 

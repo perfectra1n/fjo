@@ -1656,9 +1656,10 @@ pub fn spell_hosts(hosts: &Hosts) {
 /// [`spell_hosts`] for one host, for a command that may run against one that is not saved.
 pub fn spell_host(entry: &HostEntry) {
     forgejo_core::error::render::root_is(entry.name.as_str(), &entry.url);
-    if let Some(address) = entry.host_flag() {
-        forgejo_core::error::render::spell_host_as(entry.name.as_str(), &address);
-    }
+    let name = entry.name.as_str();
+    // The name too, where it will do: a host that moved to https had its old address here.
+    let address = entry.host_flag();
+    forgejo_core::error::render::spell_host_as(name, address.as_deref().unwrap_or(name));
 }
 
 /// Terminal detection, then the `--color` flag or the stored preference on top.
