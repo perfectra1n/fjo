@@ -8396,7 +8396,7 @@
       "url": "http://opensource.org/licenses/MIT"
     },
     "title": "Forgejo API",
-    "version": "17.0.4"
+    "version": "17.0.5"
   },
   "paths": {
     "/actions/run": {

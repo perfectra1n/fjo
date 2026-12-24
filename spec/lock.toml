@@ -3,10 +3,10 @@
 # `upstream_sha256` proves what we fetched; `canonical_sha256` proves what the
 # generator read and is the value stamped into every generated file's header.
 
-tag = "v17.0.4"
-version = "17.0.4"
-source = "https://codeberg.org/forgejo/forgejo/raw/tag/v17.0.4/templates/swagger/v1_json.tmpl"
+tag = "v17.0.5"
+version = "17.0.5"
+source = "https://codeberg.org/forgejo/forgejo/raw/tag/v17.0.5/templates/swagger/v1_json.tmpl"
 upstream = "v1_json.tmpl"
 upstream_sha256 = "9e6e453e631793e47c01b2b1391274c3a78296aab8fd192d029484304ddd4bc9"
-canonical = "forgejo-v17.0.4.json"
-canonical_sha256 = "793882f5f924229025f38ea4a80a5a3bce9ee30a9841f4394c1ccaf11dcfde99"
+canonical = "forgejo-v17.0.5.json"
+canonical_sha256 = "97bfd60d2decc0e9eb4956b1809fd374fe11bc48c90f4da0e5f75321889cbdd6"
